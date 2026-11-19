@@ -23,24 +23,22 @@
 // 清单会写两份，下载地址分别指向两个能真正下到包的地方（见 scripts/lib/update-manifest.mjs）：
 //   release/updates/latest.json → 自建源（传到服务器的 /updates/），国内快，主用路径
 //   仓库根 latest.json           → GitHub Pages 备用源，地址指向 GitHub Release 资产
-// gh 未安装或未登录时会跳过 GitHub 上传并告警，此时备用源清单【不提供下载地址】——
-// 它只会表现为"没有更新"，而不会先弹提示再下载失败。
+// 本地打包只生成自建源预览；正式发布从线上主清单合并，GitHub 上传成功后再更新备用清单。
 //
 // 注意：versionCode 必须单调递增，Android 只认它。versionName 是给人看的，因此允许
 // 手机端与桌面端各自递增（桌面端 release.mjs 已不再改 Android 版本号）。
 
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  githubReleaseBase,
-  pruneRemoteDownloads,
-  publishGithubRelease,
+  fileSha256,
+  hasWindowsDownload,
+  publishRelease,
   readManifest,
+  readRemoteManifest,
   setPlatform,
-  toFallbackManifest,
   toSelfHostedManifest,
   writeManifest,
 } from "./lib/update-manifest.mjs";
@@ -55,6 +53,7 @@ const args = process.argv.slice(2);
 const bumpOnly = args.includes("--bump-only");
 const noBuild = args.includes("--no-build");
 const deploy = args.includes("--deploy");
+const deployTarget = process.env.MILEVIA_DEPLOY_TARGET;
 const allowDebug = args.includes("--allow-debug");
 const positional = args.filter((a) => !a.startsWith("--"));
 
@@ -68,12 +67,15 @@ const notes = positional.slice(1).join(" ") || "Milevia 手机端新版本";
 if (!/^\d+\.\d+\.\d+$/.test(nextVersion)) {
   throw new Error(`版本号必须形如 0.1.6（MAJOR.MINOR.PATCH），收到：${nextVersion}`);
 }
+if (!bumpOnly && deploy && !deployTarget) {
+  throw new Error("--deploy 需要设置 MILEVIA_DEPLOY_TARGET（scp 目标目录，例如 root@host:/var/www/milevia/dist/updates/）");
+}
 
 /* ── 1. 升 Android 版本号 ────────────────────────────────── */
 const gradleFile = join(androidDir, "app/build.gradle");
 const gradleSource = readFileSync(gradleFile, "utf8");
 
-function readKeystoreProperties(file) {
+function readProperties(file) {
   const values = new Map();
   for (const rawLine of readFileSync(file, "utf8").split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -85,11 +87,55 @@ function readKeystoreProperties(file) {
   return values;
 }
 
+function findAapt2() {
+  const config = join(androidDir, "local.properties");
+  const configuredSdk = existsSync(config) ? readProperties(config).get("sdk.dir") : null;
+  const localSdk = configuredSdk?.replace(/\\u([0-9a-f]{4})|\\(.)/gi, (_, unicode, literal) =>
+    unicode ? String.fromCodePoint(parseInt(unicode, 16)) : literal);
+  const name = process.platform === "win32" ? "aapt2.exe" : "aapt2";
+  const roots = [localSdk && resolve(androidDir, localSdk), process.env.ANDROID_HOME, process.env.ANDROID_SDK_ROOT];
+  for (const root of roots.filter(Boolean)) {
+    const buildTools = join(root, "build-tools");
+    if (!existsSync(buildTools)) continue;
+    const versions = readdirSync(buildTools).sort((a, b) => b.localeCompare(a, "en", { numeric: true }));
+    for (const version of versions) {
+      const executable = join(buildTools, version, name);
+      if (existsSync(executable)) return executable;
+    }
+  }
+  return "aapt2";
+}
+
+function inspectApk(file) {
+  if (!existsSync(file)) throw new Error(`未找到 Android 安装包：${file}，请先构建对应的 APK。`);
+  const digest = fileSha256(file);
+  let badging;
+  try {
+    badging = execFileSync(findAapt2(), ["dump", "badging", file], { encoding: "utf8" });
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      throw new Error("找不到 aapt2。请安装 Android SDK Build Tools，并在 ANDROID_HOME 或 android/local.properties 中配置 SDK 路径。");
+    }
+    throw new Error(`无法读取 APK 内的版本信息：${file}（${error.stderr?.trim() || error.message}）`);
+  }
+  const line = badging.split(/\r?\n/).find((text) => text.startsWith("package: "));
+  return {
+    applicationId: line?.match(/\bname='([^']+)'/)?.[1],
+    versionName: line?.match(/\bversionName='([^']+)'/)?.[1],
+    versionCode: Number(line?.match(/\bversionCode='(\d+)'/)?.[1]),
+    digest,
+  };
+}
+
+function isVersionCode(value) {
+  return Number.isInteger(value) && value > 0 && value <= 2_147_483_647;
+}
+
 function resolveReleaseSigning() {
   const propertiesFile = join(androidDir, "keystore.properties");
   const requiredKeys = ["storeFile", "storePassword", "keyAlias", "keyPassword"];
   if (existsSync(propertiesFile)) {
-    const values = readKeystoreProperties(propertiesFile);
+    const values = readProperties(propertiesFile);
     const missing = requiredKeys.filter((key) => !values.get(key));
     if (missing.length > 0) {
       throw new Error(`Android 正式签名配置不完整，${propertiesFile} 缺少：${missing.join(", ")}`);
@@ -133,8 +179,41 @@ if (!codeMatch || !nameMatch) {
 }
 const currentCode = Number(codeMatch[1]);
 const currentName = nameMatch[1];
-// 同一版本重跑（例如只补出包）不再递增，避免 versionCode 被无意义地抬高。
-const nextCode = currentName === nextVersion ? currentCode : currentCode + 1;
+const applicationId = gradleSource.match(/^[ \t]*applicationId\s*(?:=\s*)?["']([^"']+)["']/m)?.[1];
+if (!isVersionCode(currentCode) || (!bumpOnly && !applicationId)) {
+  throw new Error(`${gradleFile} 缺少有效的 versionCode 或 applicationId`);
+}
+const downloadBase = (process.env.MILEVIA_DOWNLOAD_BASE || "https://keyanjia.info:8443/updates").replace(/\/+$/, "");
+const remote = deploy && !bumpOnly ? await readRemoteManifest(downloadBase) : null;
+if (remote && !hasWindowsDownload(remote.manifest)) {
+  throw new Error("主源清单缺少 Windows 下载条目，请先恢复或发布桌面更新。");
+}
+const onlineAndroid = remote?.manifest.platforms.android;
+const onlineCode = onlineAndroid ? Number(onlineAndroid.versionCode) : 0;
+if (onlineAndroid && !isVersionCode(onlineCode)) {
+  throw new Error("主源清单的 Android versionCode 无效，请先恢复原清单。");
+}
+// 同一版本重跑沿用已发布的编号，新版本的编号须高于线上。
+const localCode = currentName === nextVersion ? currentCode : currentCode + 1;
+const samePublishedVersion = onlineAndroid?.version === nextVersion;
+
+const buildType = hasKeystore ? "release" : "debug";
+const gradleTask = hasKeystore ? "assembleRelease" : "assembleDebug";
+const outputDir = join(androidDir, "app/build/outputs/apk", buildType);
+const builtApkName = `app-${buildType}.apk`;
+const builtApk = join(outputDir, builtApkName);
+const reusedApk = noBuild && !bumpOnly ? inspectApk(builtApk) : null;
+if (reusedApk) {
+  const minimum = remote ? onlineCode + 1 : localCode;
+  if (reusedApk.applicationId !== applicationId || reusedApk.versionName !== nextVersion ||
+      !isVersionCode(reusedApk.versionCode) ||
+      (samePublishedVersion ? reusedApk.versionCode !== onlineCode : reusedApk.versionCode < minimum)) {
+    const expected = samePublishedVersion ? `versionCode ${onlineCode}` : `至少 versionCode ${minimum}`;
+    throw new Error(`APK 内的版本信息与 ${applicationId} ${nextVersion}（${expected}）不符，请去掉 --no-build 重新构建。`);
+  }
+}
+const nextCode = reusedApk?.versionCode ?? (samePublishedVersion ? onlineCode : Math.max(localCode, onlineCode + 1));
+if (!isVersionCode(nextCode)) throw new Error(`无法生成有效的 Android versionCode：${nextCode}`);
 
 writeFileSync(
   gradleFile,
@@ -151,8 +230,6 @@ if (bumpOnly) {
 }
 
 /* ── 2. 构建 APK ─────────────────────────────────────────── */
-const buildType = hasKeystore ? "release" : "debug";
-const gradleTask = hasKeystore ? "assembleRelease" : "assembleDebug";
 if (!hasKeystore) {
   console.warn(
     "〔警告〕未找到 Android 正式签名配置（apps/web/android/keystore.properties 或 MILEVIA_ANDROID_KEYSTORE）：\n" +
@@ -162,7 +239,6 @@ if (!hasKeystore) {
 }
 const apkFileName = `Milevia_${nextVersion}_android.apk`;
 const apkPath = join(releaseDir, apkFileName);
-const builtApk = join(androidDir, `app/build/outputs/apk/${buildType}/app-${buildType}.apk`);
 
 if (!noBuild) {
   // 直接用 node 跑各工具的入口，不经过 pnpm 的 shell shim：这里要的是稳定的
@@ -189,17 +265,15 @@ if (!noBuild) {
   });
 }
 
-if (!existsSync(builtApk)) {
-  throw new Error(
-    `未找到 Android 安装包：${builtApk}\n` +
-      `  当前按「${hasKeystore ? "已配置正式 keystore" : "未配置正式 keystore"}」选择了 ${gradleTask}。` +
-      (noBuild ? "\n  你带了 --no-build，请去掉该参数重新构建。" : ""),
-  );
+const packageInfo = reusedApk ?? inspectApk(builtApk);
+if (packageInfo.applicationId !== applicationId || packageInfo.versionName !== nextVersion || packageInfo.versionCode !== nextCode) {
+  throw new Error(`APK 内的版本信息与构建目标 ${applicationId} ${nextVersion}（versionCode ${nextCode}）不符。`);
 }
 mkdirSync(releaseDir, { recursive: true });
 copyFileSync(builtApk, apkPath);
 const apkSize = statSync(apkPath).size;
-const apkSha256 = createHash("sha256").update(readFileSync(apkPath)).digest("hex");
+const apkSha256 = fileSha256(apkPath);
+if (apkSha256 !== packageInfo.digest) throw new Error("APK 在版本校验后发生变化，请重新发布。");
 console.log(`Android 安装包（${buildType} 签名）：${apkPath}`);
 console.log(`  大小 ${apkSize} 字节 · sha256 ${apkSha256}`);
 
@@ -208,20 +282,19 @@ console.log(`  大小 ${apkSize} 字节 · sha256 ${apkSha256}`);
 // 这里【只替换 platforms.android】。若顺手把顶层 version 改成手机端版本号，桌面端会
 // 认为有新版本可升、而它的下载地址仍指向旧的 .exe —— 一次手机发版就会把桌面端的更新
 // 提示弄坏，所以必须原样保留。
-//
-// 清单读写与分发在 scripts/lib/update-manifest.mjs：这里写出的两份分别是"自建源"和
-// "GitHub Pages 备用源"，备用源会把下载地址换到 GitHub Release 资产（拿不到资产时
-// 不提供下载地址，表现为"没有更新"—— 绝不给一个注定失败的下载）。
-const stored = readManifest([join(updatesDir, "latest.json"), join(repoRoot, "latest.json")]);
-if (!stored) {
+const selfHostedManifestPath = join(updatesDir, "latest.json");
+const local = deploy ? null : readManifest([selfHostedManifestPath, join(repoRoot, "latest.json")])?.manifest;
+if (!remote && !local) {
   throw new Error(
-    `找不到现有更新清单（找过 ${join(updatesDir, "latest.json")} 与 ${join(repoRoot, "latest.json")}）。\n` +
+    `找不到现有更新清单（找过 ${selfHostedManifestPath} 与 ${join(repoRoot, "latest.json")}）。\n` +
       "  请先用桌面端发版脚本生成一份，本脚本只在它之上合并 android 段，不会凭空造清单。",
   );
 }
-const manifest = stored.manifest;
-const downloadBase = (process.env.MILEVIA_DOWNLOAD_BASE || "https://keyanjia.info:8443/updates").replace(/\/+$/, "");
-setPlatform(manifest, "android", {
+const manifest = remote
+  ? { ...remote.manifest, platforms: { ...remote.manifest.platforms } }
+  : toSelfHostedManifest(local, downloadBase);
+const platform = "android";
+setPlatform(manifest, platform, {
   version: nextVersion,
   versionCode: nextCode,
   notes,
@@ -238,59 +311,25 @@ setPlatform(manifest, "android", {
 });
 
 mkdirSync(updatesDir, { recursive: true });
-const selfHostedManifestPath = join(updatesDir, "latest.json");
-writeManifest(selfHostedManifestPath, toSelfHostedManifest(manifest, downloadBase));
+writeManifest(selfHostedManifestPath, manifest);
 copyFileSync(apkPath, join(updatesDir, apkFileName));
 console.log(`已更新清单（仅替换 platforms.android，桌面端字段未动）：${selfHostedManifestPath}`);
-console.log(`已生成自托管上传目录：${updatesDir}`);
 
-/* ── 4. 发布：GitHub Release 资产 + 自建源 ────────────────── */
-const githubBase = githubReleaseBase(repoRoot);
-const publishedTags = new Set();
+/* ── 4. 发布：自建源 + GitHub Release 资产 ────────────────── */
 if (deploy) {
-  // 先把 APK 传到 GitHub Release，再据此写 Pages 备用清单：只有确实传上去了，
-  // 备用源才敢宣称能下载。
-  const uploaded = githubBase && publishGithubRelease({
+  await publishRelease({
     repoRoot,
-    tag: `v${nextVersion}`,
+    target: deployTarget,
+    downloadBase,
+    baseline: remote,
+    manifest,
+    key: platform,
     title: `Milevia v${nextVersion}（Android）`,
     notes,
-    files: [apkPath],
+    file: apkPath,
+    fileDigest: apkSha256,
+    prune: ["Milevia_*_android.apk"],
   });
-  if (uploaded) publishedTags.add(`v${nextVersion}`);
-  // 桌面端那份若已存在，说明桌面端脚本发布过并上传过它的安装包；
-  // 记下它的标签，让备用源也能给出桌面的下载地址。
-  if (manifest.platforms?.["windows-x86_64"] && typeof manifest.version === "string" && manifest.version) {
-    publishedTags.add(`v${manifest.version}`);
-  }
+} else {
+  console.log("\n本地打包完成。正式发布请设置 MILEVIA_DEPLOY_TARGET，再加 --deploy 重跑；已有安装包可用 --no-build。");
 }
-
-const fallback = toFallbackManifest(manifest, { base: githubBase, publishedTags });
-const fallbackManifestPath = join(repoRoot, "latest.json");
-writeManifest(fallbackManifestPath, fallback);
-const fallbackPlatforms = Object.keys(fallback.platforms);
-console.log(
-  `已生成 Pages 备用清单：${fallbackManifestPath}` +
-    `（可下载平台：${fallbackPlatforms.length ? fallbackPlatforms.join("、") : "无 —— 备用源只报告版本、不提供下载"}）`,
-);
-
-/* ── 5. 可选：上传到自建更新源 ────────────────────────────── */
-if (deploy) {
-  const target = process.env.MILEVIA_DEPLOY_TARGET;
-  if (!target) {
-    throw new Error("--deploy 需要设置 MILEVIA_DEPLOY_TARGET（scp 目标目录，例如 root@host:/var/www/milevia/dist/updates/）");
-  }
-  console.log(`正在通过 scp 上传 APK 与清单到 ${target} …`);
-  execFileSync("scp", [join(updatesDir, apkFileName), selfHostedManifestPath, target], { stdio: "inherit" });
-  console.log("已上传。手机上打开 App 即可看到「发现新版本」提示。");
-
-  // 服务器磁盘紧张：手机的 APK 只保留本次这一份（单个近 30MB，不清理几次就上百 MB）。
-  // 只清 android 形态的历史文件，不会碰到桌面端的安装包。
-  pruneRemoteDownloads({
-    target,
-    entries: [{ glob: "Milevia_*_android.apk", keep: apkFileName }],
-  });
-  process.exit(0);
-}
-
-console.log(`\n后续动作：\n  scp release/updates/${apkFileName} release/updates/latest.json <服务器>:/var/www/milevia/dist/updates/\n  或直接重跑并加 --deploy（同时会把 APK 传到 GitHub Release）。`);

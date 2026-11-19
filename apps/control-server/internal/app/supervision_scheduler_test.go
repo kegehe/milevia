@@ -137,6 +137,7 @@ func TestSupervisionSchedulerStreamChecksCapabilitiesOrderAndOutputBounds(t *tes
 		{"shell_available", strings.Replace(schedulerInitForTest, `"tools":[]`, `"tools":["Bash"]`, 1), false},
 		{"mcp_available", strings.Replace(schedulerInitForTest, `"mcp_servers":[]`, `"mcp_servers":[{"name":"local"}]`, 1), false},
 		{"plugin_loaded", strings.Replace(schedulerInitForTest, `"plugins":[]`, `"plugins":[{"name":"local"}]`, 1), false},
+		{"builtin_privacy_plugin_still_rejected", strings.Replace(schedulerInitForTest, `"plugins":[]`, `"plugins":[{"name":"cc-plugin-privacy","path":"builtin","source":"cc-plugin-privacy@builtin"}]`, 1), false},
 		{"result_before_init", result, false},
 		{"duplicate_init", schedulerInitForTest + "\n" + schedulerInitForTest, false},
 		{"tool_request", schedulerInitForTest + "\n" + `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}`, false},
@@ -180,7 +181,7 @@ func TestSupervisionSchedulerClaudeArgsAndEnvironmentCannotEnableExecution(t *te
 	if err := json.Unmarshal([]byte(supervisionSchedulerClaudeSettings), &settings); err != nil || !settings.DisableAllHooks || !settings.DisableBundledSkills {
 		t.Fatal("scheduler settings do not disable hooks and bundled skills")
 	}
-	for _, name := range []string{"cc-plugin-agents-md@builtin", "cc-plugin-plugin-authoring@builtin"} {
+	for _, name := range []string{"cc-plugin-agents-md@builtin", "cc-plugin-plugin-authoring@builtin", "cc-plugin-privacy@builtin"} {
 		if enabled, exists := settings.EnabledPlugins[name]; !exists || enabled {
 			t.Fatalf("builtin plugin is not explicitly disabled: %s", name)
 		}

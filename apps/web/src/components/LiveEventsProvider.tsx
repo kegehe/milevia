@@ -14,9 +14,11 @@ import {
   type ReactNode,
 } from "react";
 import { createWebSocket } from "../lib/runtime";
+import { createStateEventDeduper } from "../lib/state-event-deduper";
 
 /** 服务端 /ws/events 推送的失效信号。 */
 export type StateEvent = {
+  id?: string;
   type: "projects" | "scheduled-tasks" | "all" | string;
   projectId?: string;
 };
@@ -60,6 +62,7 @@ export function useLiveStateEventsFor(
 }
 
 export function LiveEventsProvider({ children }: { children: ReactNode }) {
+  const acceptEvent = useMemo(() => createStateEventDeduper(), []);
   const handlersRef = useRef(new Set<LiveEventsHandler>());
   const wsRef = useRef<WebSocket | null>(null);
   const channelRef = useRef<BroadcastChannel | null>(null);
@@ -73,6 +76,7 @@ export function LiveEventsProvider({ children }: { children: ReactNode }) {
 
   const dispatch = useCallback((event: StateEvent) => {
     if (!event || typeof event.type !== "string") return;
+    if (!acceptEvent(event)) return;
     for (const handler of handlersRef.current) {
       try {
         handler(event);
@@ -80,7 +84,7 @@ export function LiveEventsProvider({ children }: { children: ReactNode }) {
         /* 单个监听器异常不得阻断其余监听器 */
       }
     }
-  }, []);
+  }, [acceptEvent]);
 
   // WS 实时 + 自动重连 + 转发到其他 Tab
   useEffect(() => {
@@ -131,6 +135,7 @@ export function LiveEventsProvider({ children }: { children: ReactNode }) {
     channel.onmessage = (e: MessageEvent) => {
       if (e.data?.type === "state") {
         const event = e.data.payload as StateEvent;
+        // 新服务端按 ID 去重；旧服务端没有 ID 时仍接收转发，OPEN 不代表已经收到该事件。
         if (event && typeof event.type === "string") dispatch(event);
       }
     };

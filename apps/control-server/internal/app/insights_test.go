@@ -1178,8 +1178,18 @@ func TestPassBRepairsOnlyMissingFindings(t *testing.T) {
 		t.Errorf("repaired Pass B: status/count/error = %q/%d/%q want completed/2/empty", status, n, errMsg)
 	}
 	reqs := stub.capturedRequests()
-	if len(reqs) != 3 || strings.Contains(reqs[2].Prompt, `"title":"已核实"`) || !strings.Contains(reqs[2].Prompt, `1. {"title":"未覆盖"`) {
-		t.Fatalf("repair must contain only the missing candidate with index 1: %+v", reqs)
+	if len(reqs) != 3 {
+		t.Fatalf("agent calls=%d, want A + B + one repair", len(reqs))
+	}
+	// Confirmed candidates remain as dedup references; only the candidate list
+	// must exclude them. Checking the entire prompt incorrectly rejects that
+	// reference section (also covered by the verification contract tests).
+	repair, refs, hasRefs := strings.Cut(reqs[2].Prompt, "\n\n本轮此前已确认候选")
+	if strings.Contains(repair, `"title":"已核实"`) || !strings.Contains(repair, `1. {"title":"未覆盖"`) {
+		t.Fatalf("repair must contain only the missing candidate with index 1: %s", repair)
+	}
+	if !hasRefs || !strings.Contains(refs, `"title":"已核实"`) || strings.Contains(refs, `"title":"未覆盖"`) {
+		t.Fatalf("repair must keep only confirmed candidates as dedup references: %s", refs)
 	}
 }
 

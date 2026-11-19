@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -149,6 +150,77 @@ func TestDesktopSessionProtectsHTTPAndWebSocket(t *testing.T) {
 	defer connection.Close()
 	if connection.Subprotocol() != server.websocketSessionProtocol() {
 		t.Fatalf("unexpected WebSocket protocol: %q", connection.Subprotocol())
+	}
+}
+
+func TestDesktopSupervisionWritePreflight(t *testing.T) {
+	const origin = "https://tauri.localhost"
+	const token = "test-desktop-session-token"
+	server := newDesktopTestServer(t, Config{
+		DatabasePath:   filepath.Join(t.TempDir(), "milevia.db"),
+		AllowedRoot:    t.TempDir(),
+		Mode:           "desktop-api",
+		SessionToken:   token,
+		AllowedOrigins: []string{origin},
+	})
+	routes := server.routes()
+	requestedHeaders := []string{"content-type", "idempotency-key", "x-milevia-session"}
+	for _, operation := range []struct{ method, path string }{
+		{http.MethodPost, "/api/projects/test-project/supervision"},
+		{http.MethodPut, "/api/supervision/test-session/archive"},
+	} {
+		t.Run(operation.method, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodOptions, operation.path, nil)
+			request.Header.Set("Origin", origin)
+			request.Header.Set("Access-Control-Request-Method", operation.method)
+			request.Header.Set("Access-Control-Request-Headers", strings.Join(requestedHeaders, ","))
+			response := httptest.NewRecorder()
+			routes.ServeHTTP(response, request)
+			if response.Code != http.StatusNoContent || response.Header().Get("Access-Control-Allow-Origin") != origin {
+				t.Fatalf("preflight status=%d headers=%v", response.Code, response.Header())
+			}
+			methods := strings.Split(response.Header().Get("Access-Control-Allow-Methods"), ",")
+			if !slices.ContainsFunc(methods, func(value string) bool { return strings.TrimSpace(value) == operation.method }) {
+				t.Errorf("preflight did not allow %s: %v", operation.method, methods)
+			}
+			headers := strings.Split(response.Header().Get("Access-Control-Allow-Headers"), ",")
+			for _, name := range requestedHeaders {
+				if !slices.ContainsFunc(headers, func(value string) bool { return strings.EqualFold(strings.TrimSpace(value), name) }) {
+					t.Errorf("preflight did not allow %q: %v", name, headers)
+				}
+			}
+
+			write := httptest.NewRequest(operation.method, operation.path, strings.NewReader(`{}`))
+			write.Header.Set("Origin", origin)
+			write.Header.Set("Content-Type", "application/json")
+			write.Header.Set("Idempotency-Key", "test-write")
+			unauthorized := httptest.NewRecorder()
+			routes.ServeHTTP(unauthorized, write)
+			if unauthorized.Code != http.StatusUnauthorized {
+				t.Errorf("write without a session: got %d want %d", unauthorized.Code, http.StatusUnauthorized)
+			}
+
+			// A valid desktop session must reach the handler with the idempotency
+			// header intact. Invalid JSON keeps the probe free of domain mutations.
+			authorizedWrite := httptest.NewRequest(operation.method, operation.path, strings.NewReader(`{`))
+			authorizedWrite.Header = write.Header.Clone()
+			authorizedWrite.Header.Set("X-Milevia-Session", token)
+			authorized := httptest.NewRecorder()
+			routes.ServeHTTP(authorized, authorizedWrite)
+			if authorized.Code != http.StatusBadRequest || !strings.Contains(authorized.Body.String(), "请求内容不是有效的 JSON。") {
+				t.Errorf("authenticated write did not reach the handler: status=%d body=%s", authorized.Code, authorized.Body.String())
+			}
+			if got := authorized.Header().Get("Access-Control-Allow-Origin"); got != origin {
+				t.Errorf("handler response did not allow desktop origin: %q", got)
+			}
+
+			request.Header.Set("Origin", "https://untrusted.example")
+			foreign := httptest.NewRecorder()
+			routes.ServeHTTP(foreign, request)
+			if got := foreign.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Errorf("foreign origin was allowed for an idempotent write: %q", got)
+			}
+		})
 	}
 }
 

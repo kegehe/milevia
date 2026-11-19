@@ -50,9 +50,10 @@ await server.listen();
 const base = `http://127.0.0.1:${server.httpServer.address().port}`;
 let browser;
 
-async function verify({ mobile = false, listFailure = false, restoreConflict = false, restoreWithoutIndex = false, staleState = false, unborn = false, merging = false, switchIdentity = "" } = {}) {
+async function verify({ mobile = false, listFailure = false, restoreConflict = false, restoreWithoutIndex = false, staleState = false, unborn = false, merging = false, switchIdentity = "", operation = "apply", storageOptions = false, clearChanged = false } = {}) {
   const context = await browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 } });
   const page = await context.newPage();
+  page.setDefaultNavigationTimeout(120_000);
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
   let dirty = true;
@@ -73,12 +74,27 @@ async function verify({ mobile = false, listFailure = false, restoreConflict = f
       }
       if (suffix === "stashes") {
         assert.equal(payload.message, "切换前保存");
+        assert.equal(payload.scope, storageOptions ? "tracked" : "untracked");
+        assert.equal(payload.keepIndex, storageOptions);
+        assert.deepEqual(payload.paths, storageOptions ? ["tracked.txt"] : []);
         dirty = false;
         stashes = [{ oid: "a".repeat(40), ref: "stash@{0}", subject: "On main: 切换前保存", createdAt: "2026-10-26T08:00:00Z" }];
-      } else if (suffix === "stashes/apply") {
+      } else if (["stashes/apply", "stashes/pop", "stashes/branch"].includes(suffix)) {
         assert.equal(payload.oid, stashes[0].oid);
-        assert.equal(payload.restoreIndex, !restoreWithoutIndex);
+        assert.equal(payload.ref, stashes[0].ref);
+        if (suffix === "stashes/branch") assert.equal(payload.branch, "feature/stash-restore");
+        else assert.equal(payload.restoreIndex, !restoreWithoutIndex);
         dirty = true;
+        if (suffix !== "stashes/apply") stashes = [];
+      } else if (suffix === "stashes/drop" || suffix === "stashes/clear") {
+        if (suffix === "stashes/clear") {
+          assert.deepEqual(payload.expectedStashes, stashes.map((stash) => `${stash.ref}:${stash.oid}`));
+          if (clearChanged) {
+            await route.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ error: "Stash 列表已经变化，请刷新后重新确认清空范围" }) });
+            return;
+          }
+        } else assert.equal(payload.oid, stashes[0].oid);
+        stashes = [];
       } else {
         throw new Error(`unexpected write: ${suffix}`);
       }
@@ -99,6 +115,9 @@ async function verify({ mobile = false, listFailure = false, restoreConflict = f
     } else if (suffix === "stashes") {
       status = listFailure ? 503 : 200;
       data = listFailure ? { error: "list unavailable" } : stashes;
+    } else if (suffix === "stashes/show") {
+      assert.equal(new URL(req.url()).searchParams.get("oid"), stashes[0].oid);
+      data = { content: "diff --git a/tracked.txt b/tracked.txt\n+saved content\n", truncated: false };
     } else if (suffix === "conflicts") {
       data = { context: { operationType: merging ? "merge" : "none", oursLabel: "main", canAbort: merging, canFinish: merging }, files: [] };
     } else if (suffix === "branches") {
@@ -146,6 +165,12 @@ async function verify({ mobile = false, listFailure = false, restoreConflict = f
       return;
     }
     await dialog.getByRole("textbox", { name: "说明（可选）" }).fill("切换前保存");
+    if (storageOptions) {
+      await dialog.getByRole("combobox", { name: "保存范围" }).selectOption("tracked");
+      await dialog.getByRole("checkbox", { name: "保留暂存区 (--keep-index)", exact: true }).check();
+      await dialog.getByRole("checkbox", { name: "仅收起指定文件", exact: true }).check();
+      await dialog.getByRole("checkbox", { name: "tracked.txt", exact: true }).check();
+    }
     await dialog.getByRole("button", { name: "确认收起", exact: true }).click();
     if (staleState) {
       await page.locator("#errors").getByText("仓库状态已经变化，请重新确认", { exact: true }).waitFor();
@@ -158,16 +183,51 @@ async function verify({ mobile = false, listFailure = false, restoreConflict = f
     }
     await dialog.waitFor({ state: "hidden" });
     await page.getByRole("tab", { name: "变更", exact: true }).click();
-    const restore = panel.getByRole("button", { name: "恢复", exact: true });
+    await panel.getByRole("button", { name: "查看内容", exact: true }).click();
+    const preview = page.getByRole("dialog", { name: "Stash 内容", exact: true });
+    await preview.getByText("+saved content", { exact: false }).waitFor();
+    await preview.getByRole("button", { name: "关闭", exact: true }).last().click();
+    if (operation === "drop" || operation === "clear") {
+      await panel.getByRole("button", { name: operation === "drop" ? "删除" : "清空全部", exact: true }).click();
+      const removal = page.getByRole("dialog", { name: operation === "drop" ? "删除 Stash" : "清空全部 Stash", exact: true });
+      await removal.getByText("永久删除", { exact: true }).waitFor();
+      assert.equal(writes.length, 1, "opening confirmation must not remove Stash");
+      await removal.getByRole("button", { name: operation === "drop" ? "确认删除" : "确认清空", exact: true }).click();
+      if (clearChanged) {
+        await removal.getByRole("alert").getByText("Stash 列表已经变化，请刷新后重新确认清空范围", { exact: true }).waitFor();
+        assert.equal(stashes.length, 1);
+      } else {
+        await removal.waitFor({ state: "hidden" });
+        await panel.getByText("没有收起的改动", { exact: true }).waitFor();
+        assert.equal(stashes.length, 0);
+      }
+      assert.deepEqual(writes.map((write) => write.suffix), ["stashes", `stashes/${operation}`]);
+      assert.deepEqual(pageErrors, []);
+      console.log(`PASS: ${mobile ? "mobile" : "desktop"} ${operation}${clearChanged ? " rejects changed list" : ""}`);
+      return;
+    }
+    if (operation === "pop" || operation === "branch") {
+      await panel.getByRole("button", { name: operation === "pop" ? "弹出 (pop)" : "创建分支", exact: true }).click();
+      const restore = page.getByRole("dialog", { name: operation === "pop" ? "弹出 Stash (pop)" : "从 Stash 创建分支", exact: true });
+      if (operation === "branch") await restore.getByRole("textbox", { name: "新分支名称" }).fill("feature/stash-restore");
+      await restore.getByRole("button", { name: operation === "pop" ? "确认弹出" : "创建分支并恢复", exact: true }).click();
+      await restore.waitFor({ state: "hidden" });
+      await panel.getByText("没有收起的改动", { exact: true }).waitFor();
+      assert.deepEqual(writes.map((write) => write.suffix), ["stashes", `stashes/${operation}`]);
+      assert.deepEqual(pageErrors, []);
+      console.log(`PASS: ${mobile ? "mobile" : "desktop"} ${operation}`);
+      return;
+    }
+    const restore = panel.getByRole("button", { name: "应用 (apply)", exact: true });
     await restore.click();
-    const restoreDialog = page.getByRole("dialog", { name: "恢复收起的改动", exact: true });
+    const restoreDialog = page.getByRole("dialog", { name: "应用 Stash (apply)", exact: true });
     await restoreDialog.getByText("恢复后保留 Stash 备份", { exact: true }).waitFor();
     const restoreIndex = restoreDialog.getByRole("checkbox", { name: "恢复原有暂存状态", exact: true });
     assert.equal(await restoreIndex.isChecked(), true);
     if (restoreWithoutIndex) await restoreIndex.uncheck();
-    await restoreDialog.getByRole("button", { name: "确认恢复", exact: true }).click();
+    await restoreDialog.getByRole("button", { name: "确认应用", exact: true }).click();
     await restoreDialog.waitFor({ state: "hidden" });
-    await page.waitForFunction(() => document.querySelector(".git-stash-list button")?.disabled === true);
+    await page.waitForFunction(() => Array.from(document.querySelectorAll(".git-stash-list button")).find((button) => button.textContent.includes("apply"))?.disabled === true);
     assert.equal(stashes.length, 1);
     assert.deepEqual(writes.map((write) => write.suffix), ["stashes", "stashes/apply"]);
     if (restoreConflict) await page.locator("#errors").getByText("Stash 恢复未完成，备份仍然保留", { exact: true }).waitFor();
@@ -182,6 +242,12 @@ try {
   browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined });
   await verify();
   await verify({ mobile: true });
+  for (const operation of ["pop", "drop", "clear", "branch"]) {
+    await verify({ operation });
+    await verify({ operation, mobile: true });
+  }
+  await verify({ operation: "clear", clearChanged: true });
+  await verify({ storageOptions: true });
   await verify({ restoreWithoutIndex: true });
   await verify({ mobile: true, restoreWithoutIndex: true });
   await verify({ staleState: true });

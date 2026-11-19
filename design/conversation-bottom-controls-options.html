@@ -1,0 +1,767 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>移动端对话页 · 底部控制区改版 · 6 方案对比台</title>
+<style>
+  :root {
+    --accent: #2c7567;
+    --accent-hover: #245d52;
+    --accent-soft: #e5f4ea;
+    --ink: #19332c;
+    --ink-2: #4c6b60;
+    --ink-3: #748b81;
+    --bg: #f3f8f4;
+    --mint: #9fd8c4;
+    --lime: #c8e85a;
+    --danger: #d4523e;
+    --amber: #b97f1f;
+    --chrome-bg: #101815;
+    --chrome-card: #182420;
+    --chrome-line: #26352f;
+    --chrome-text: #d8e6de;
+    --chrome-dim: #8ba398;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Avenir Next", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+    background: var(--chrome-bg);
+    color: var(--chrome-text);
+    padding: 36px 28px 80px;
+  }
+  .page-head { max-width: 1720px; margin: 0 auto 8px; }
+  .page-head h1 { font-size: 22px; font-weight: 700; color: #eef6f1; letter-spacing: 0.4px; }
+  .page-head p { margin-top: 8px; font-size: 13px; line-height: 1.8; color: var(--chrome-dim); max-width: 960px; }
+  .page-head .hint { margin-top: 10px; font-size: 12.5px; color: #a9c2b5; }
+  .page-head .hint b { color: var(--lime); }
+
+  .act { max-width: 1720px; margin: 44px auto 0; display: flex; align-items: center; gap: 12px; }
+  .act::after { content: ""; flex: 1; height: 1px; background: var(--chrome-line); }
+  .act h2 { font-size: 15px; font-weight: 700; color: #eef6f1; letter-spacing: 1px; white-space: nowrap; }
+  .act .num {
+    width: 24px; height: 24px; border-radius: 50%; flex: none;
+    display: flex; align-items: center; justify-content: center;
+    background: #c8e85a14; border: 1px solid #c8e85a33;
+    color: var(--lime); font-size: 12px; font-weight: 800;
+  }
+
+  .grid {
+    max-width: 1720px;
+    margin: 24px auto 0;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(400px, 100%), 1fr));
+    gap: 26px;
+  }
+  .option {
+    background: var(--chrome-card);
+    border: 1px solid var(--chrome-line);
+    border-radius: 18px;
+    padding: 22px 22px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .option-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .option-head .tag {
+    font-size: 11px; font-weight: 700; letter-spacing: 1px;
+    color: var(--lime); background: #c8e85a14;
+    border: 1px solid #c8e85a33; border-radius: 99px; padding: 3px 10px;
+  }
+  .option-head .pair { font-size: 11px; color: var(--chrome-dim); }
+  .option-head h2 { font-size: 16.5px; font-weight: 700; color: #eef6f1; }
+  .option-notes { font-size: 12.5px; line-height: 1.85; color: var(--chrome-dim); }
+  .option-notes li { margin-left: 18px; margin-top: 4px; }
+  .option-notes b.good { color: #8fd4b5; font-weight: 700; }
+  .option-notes b.cost { color: #e0a75c; font-weight: 700; }
+  .option.reco { border-color: #c8e85a4d; box-shadow: 0 0 0 1px #c8e85a22; }
+  .option .reco-flag {
+    font-size: 10.5px; font-weight: 800; color: #101815;
+    background: var(--lime); border-radius: 99px; padding: 2px 10px; letter-spacing: 1px;
+  }
+  .option.baseline { opacity: .82; }
+  .option.baseline .option-head h2 { color: var(--chrome-dim); }
+
+  /* ── 手机壳 ── */
+  .phone {
+    width: min(312px, 100%);
+    height: 620px;
+    margin: 0 auto;
+    background: var(--bg);
+    border-radius: 26px;
+    border: 6px solid #2a2a2e;
+    box-shadow: 0 18px 44px #00000066;
+    position: relative;
+    overflow: hidden;
+    color: var(--ink);
+    flex: none;
+  }
+  .phone::after {
+    content: ""; position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
+    width: 84px; height: 5px; border-radius: 99px; background: #00000030; z-index: 60;
+    pointer-events: none;
+  }
+  .app { position: absolute; inset: 0; display: flex; flex-direction: column; font-family: inherit; }
+
+  /* ── 纯 CSS 开关：隐藏 checkbox，sibling 选择器控制开合（零脚本，预览容器禁 JS 也能用）── */
+  .phone > input[type="checkbox"] { display: none; }
+  .st-menu:checked ~ .app .menu-sheet { display: grid; }
+  .st-menu:checked ~ .app .dots { border-color: #2c7567; color: #1d5b4e; background: #dcefe4; }
+  .st-menu:checked ~ .app .veil-menu { display: block; }
+  .st-drawer:checked ~ .app .drawer { display: block; }
+  .st-drawer:checked ~ .app .veil-drawer { display: block; }
+
+  /* 遮罩（也是关闭热区）：菜单的低于菜单面板，抽屉的低于抽屉面板 */
+  .veil { position: absolute; inset: 0; display: none; z-index: 35; background: rgba(16, 24, 21, .22); cursor: default; }
+  .veil-drawer { z-index: 45; background: rgba(16, 24, 21, .35); }
+
+  /* ── 应用头部 ── */
+  .app-header {
+    flex: none; display: flex; align-items: center; gap: 8px;
+    padding: 26px 12px 8px; background: #ffffff; border-bottom: 1px solid #e3ede7;
+  }
+  .app-header .back {
+    width: 30px; height: 30px; flex: none; display: grid; place-items: center;
+    border: 0; background: transparent; color: #19332c; font-size: 17px;
+  }
+  .app-header .htitle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 800; color: #19332c; }
+  .app-header .htitle .state {
+    flex: none; font-size: 9.5px; font-weight: 800; color: #20614e;
+    background: #e2f3e9; border-radius: 99px; padding: 2px 7px;
+  }
+  .menuwrap { position: relative; flex: none; }
+  .dots {
+    display: grid; width: 34px; height: 34px; place-items: center; position: relative;
+    border: 1px solid #cfe4da; border-radius: 999px; padding: 0;
+    color: #256a5b; background: #eaf4ef; font-size: 17px; font-weight: 700; line-height: 1; cursor: pointer;
+  }
+  .dots .dot-badge {
+    position: absolute; top: -4px; right: -3px; display: grid; min-width: 16px; height: 16px;
+    place-items: center; border: 2px solid #fff; border-radius: 999px; padding: 0 4px;
+    color: #fff; background: #2c7567; font-size: 10px; font-weight: 800; line-height: 1;
+  }
+  .menu-sheet {
+    position: absolute; z-index: 40; top: calc(100% + 8px); right: 0;
+    display: none; min-width: min(236px, calc(100vw - 60px)); gap: 1px;
+    border: 1px solid #dfeae4; border-radius: 16px; padding: 6px 6px 8px;
+    background: #fff; box-shadow: 0 12px 30px rgba(25, 51, 44, .16);
+  }
+  .menu-label { padding: 8px 10px 4px; color: #63776e; font-size: 10.5px; font-weight: 800; letter-spacing: .08em; text-align: left; }
+  .menu-sheet .mrow {
+    display: flex; min-height: 40px; align-items: center; gap: 9px; width: 100%;
+    border: 0; border-radius: 10px; padding: 0 10px; color: #1d4b40;
+    background: transparent; font: inherit; font-size: 13px; font-weight: 700; text-align: left;
+  }
+  .menu-sheet label.mrow { cursor: pointer; }
+  .menu-sheet .mrow:hover { background: #eef7f2; }
+  .menu-sheet .mi { width: 19px; height: 19px; flex: none; color: #31594f; }
+  .menu-sheet .chev { width: 12px; height: 12px; flex: none; color: #a9bcb3; margin-left: auto; }
+  .menu-sheet .count {
+    display: grid; min-width: 19px; height: 18px; place-items: center; border-radius: 999px;
+    padding: 0 6px; color: #fff; background: #2c7567; font-size: 10.5px; font-weight: 800; margin-left: auto;
+  }
+  .menu-sheet .count.dim { color: #4c6b60; background: #f2f5f3; }
+  .menu-sheet .aside { margin-left: auto; font-size: 10.5px; font-weight: 600; color: #587568; }
+  .menu-sheet .sep { height: 1px; margin: 2px 0 2px 39px; background: #eef4f0; }
+
+  /* ── 消息流 ── */
+  .chat { flex: 1; overflow: hidden; padding: 14px 14px 8px; display: flex; flex-direction: column; gap: 10px; }
+  .bubble { max-width: 82%; padding: 8px 12px; border-radius: 14px; font-size: 12px; line-height: 1.6; }
+  .bubble.agent { align-self: flex-start; background: #fff; border: 1px solid #e3ede7; color: #2b4a41; border-top-left-radius: 4px; }
+  .bubble.user { align-self: flex-end; background: #dcefe4; color: #1d4b40; border-top-right-radius: 4px; }
+  .bubble .runline { display: flex; gap: 5px; align-items: center; margin-top: 6px; font-size: 10px; color: #64857a; }
+  .bubble .runline i { width: 5px; height: 5px; border-radius: 50%; background: #2c7567; }
+
+  /* ── 底部区 ── */
+  .bottom { flex: none; padding: 0 12px 10px; display: flex; flex-direction: column; gap: 7px; }
+
+  .meta-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px; min-height: 30px;
+    border: 1px solid #cfe0d7; border-radius: 999px; padding: 0 11px;
+    color: #24584c; background: #fff; font-size: 11.5px; font-weight: 700; cursor: pointer;
+  }
+  .pill:hover { background: #eef7f2; }
+  .pill .ic { width: 13px; height: 13px; color: #31594f; }
+  .ctx-label { margin-left: auto; color: #5d6d7c; font-size: 10.5px; }
+  .ctx-meter { display: flex; align-items: center; gap: 7px; margin-left: auto; }
+  .ctx-meter .bar { width: 40px; height: 5px; border-radius: 99px; background: #dcebe2; overflow: hidden; position: relative; }
+  .ctx-meter .bar i { position: absolute; inset: 0 auto 0 0; width: 42%; border-radius: 99px; background: #2c7567; }
+  .ctx-meter b { font-size: 10.5px; font-weight: 800; color: #24584c; }
+
+  /* 输入条（对齐真机 .mobile-composer-box：22px 圆角 / #cfe0d7 边） */
+  .composer {
+    display: flex; align-items: flex-end; gap: 6px;
+    background: #fff; border: 1px solid #cfe0d7; border-radius: 22px; padding: 6px;
+    box-shadow: 0 4px 14px rgba(25, 51, 44, .1);
+  }
+  .composer .plus {
+    width: 32px; height: 32px; flex: none; display: grid; place-items: center;
+    border: 0; border-radius: 10px; background: #eaf4ef; color: #256a5b; font-size: 16px; font-weight: 700;
+  }
+  .composer .ta {
+    flex: 1; min-width: 0; border: 0; outline: none; resize: none; background: transparent;
+    font: inherit; font-size: 12.5px; color: #19332c; padding: 7px 0;
+  }
+  .composer .ta::placeholder { color: #9db3a9; }
+  .composer .send {
+    width: 32px; height: 32px; flex: none; display: grid; place-items: center;
+    border: 0; border-radius: 10px; background: #2c7567; color: #fff; font-size: 14px;
+  }
+
+  /* 悬浮优化建议胶囊（现状） */
+  .opt-capsule {
+    position: absolute; right: 12px; bottom: 96px; z-index: 12;
+    display: inline-flex; align-items: center; gap: 5px; min-height: 32px;
+    padding: 0 12px; border: 1px solid #b9d9ca; border-radius: 999px;
+    color: #20614e; background: #f1faf5; box-shadow: 0 5px 18px #1b4d3b22;
+    font-size: 11.5px; font-weight: 750; cursor: pointer;
+  }
+  .opt-capsule .ic { width: 13px; height: 13px; }
+
+  /* 方案 B：状态条 */
+  .status-strip {
+    display: flex; align-items: center; gap: 8px; width: 100%; cursor: pointer;
+    border: 1px solid #dfeae4; border-radius: 12px; padding: 6px 11px;
+    background: #fff; font-size: 11.5px; font-weight: 700; color: #24584c;
+  }
+  .status-strip:hover { background: #f6fbf8; }
+  .status-strip .model { display: inline-flex; align-items: center; gap: 5px; }
+  .status-strip .div { width: 1px; height: 12px; background: #dbe7e0; }
+  .status-strip .perm { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: #4c6b60; }
+  .status-strip .perm i { width: 6px; height: 6px; border-radius: 50%; background: #b97f1f; }
+  .status-strip .ring { margin-left: auto; width: 22px; height: 22px; flex: none; display: grid; place-items: center; position: relative; }
+  .status-strip .ring svg { position: absolute; inset: 0; }
+  .status-strip .ring b { font-size: 8px; font-weight: 800; color: #24584c; }
+  .status-strip .chev { width: 11px; height: 11px; color: #a9bcb3; }
+
+  /* 方案 C：composer 工具行 */
+  .comp-tools { display: flex; align-items: center; gap: 6px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 4px; min-height: 28px;
+    border: 1px solid #d5e5dc; border-radius: 999px; padding: 0 10px;
+    background: #fff; color: #24584c; font-size: 11px; font-weight: 700; cursor: pointer;
+  }
+  .chip:hover { background: #eef7f2; }
+  .chip .ic { width: 12px; height: 12px; color: #31594f; }
+  .chip .ca { width: 8px; height: 8px; color: #a9bcb3; }
+  .chip.ringchip { padding: 0 7px; gap: 5px; }
+  .chip.ringchip .ring { width: 16px; height: 16px; position: relative; display: grid; place-items: center; }
+  .chip.ringchip .ring svg { position: absolute; inset: 0; }
+  .chip.ringchip .ring b { font-size: 6.5px; font-weight: 800; color: #24584c; }
+
+  /* 方案 D：悬浮球 */
+  .opt-ball {
+    position: absolute; right: 12px; bottom: 96px; z-index: 12;
+    width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center;
+    border: 1px solid #b9d9ca; color: #20614e; background: #f1faf5;
+    box-shadow: 0 6px 20px #1b4d3b30; cursor: pointer;
+  }
+  .opt-ball .ic { width: 19px; height: 19px; }
+  .opt-ball .badge {
+    position: absolute; top: -4px; right: -3px; display: grid; min-width: 17px; height: 17px;
+    place-items: center; border: 2px solid #f3f8f4; border-radius: 999px; padding: 0 4px;
+    color: #fff; background: #2c7567; font-size: 10px; font-weight: 800; line-height: 1;
+  }
+
+  /* 方案 E：一体化信息条 */
+  .session-strip {
+    display: flex; align-items: center; gap: 7px; width: 100%; min-height: 36px;
+    border: 1px solid #cfe4da; border-radius: 999px; padding: 0 12px 0 5px;
+    background: linear-gradient(90deg, #eef7f2, #f6fbf8);
+  }
+  .session-strip .modelchip {
+    display: inline-flex; align-items: center; gap: 5px; min-height: 26px; flex: none;
+    border-radius: 999px; padding: 0 10px; background: #2c7567; color: #fff;
+    font-size: 11px; font-weight: 800; cursor: pointer;
+  }
+  .session-strip .modelchip:hover { background: #245d52; }
+  .session-strip .icochip {
+    display: inline-flex; align-items: center; gap: 4px; min-height: 26px;
+    border-radius: 999px; padding: 0 8px; border: 1px solid #d5e5dc;
+    background: #fff; color: #24584c; font-size: 10.5px; font-weight: 700; cursor: pointer;
+  }
+  .session-strip .icochip:hover { background: #eef7f2; }
+  .session-strip .icochip .ic { width: 12px; height: 12px; color: #31594f; }
+  .session-strip .ctx { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+  .session-strip .ctx .bar { width: 44px; height: 5px; border-radius: 99px; background: #dcebe2; overflow: hidden; position: relative; }
+  .session-strip .ctx .bar i { position: absolute; inset: 0 auto 0 0; width: 42%; border-radius: 99px; background: #2c7567; }
+  .session-strip .ctx b { font-size: 10px; font-weight: 800; color: #24584c; }
+
+  /* 示意抽屉（每台壳一个，点底部控件 / 菜单里的优化建议行拉出） */
+  .drawer { position: absolute; inset: 0; z-index: 50; display: none; }
+  .drawer .panel {
+    position: absolute; left: 10px; right: 10px; bottom: 10px;
+    background: #fff; border-radius: 18px; padding: 8px 8px 12px;
+    box-shadow: 0 -8px 30px rgba(25, 51, 44, .2);
+  }
+  .drawer .grab { width: 44px; height: 4px; border-radius: 99px; background: #dbe7e0; margin: 6px auto 8px; }
+  .drawer .qrow {
+    display: flex; width: 100%; min-height: 42px; align-items: center; gap: 10px;
+    border-radius: 11px; padding: 0 12px; color: #1d4b40;
+    font-size: 13px; font-weight: 700; text-align: left;
+  }
+  .drawer .qrow:hover { background: #eef7f2; }
+  .drawer .mi { width: 19px; height: 19px; color: #31594f; }
+  .drawer small { margin-left: auto; font-size: 10.5px; font-weight: 600; color: #587568; }
+  .drawer .cap { padding: 0 12px 6px; font-size: 10px; color: #8aa398; font-weight: 600; }
+
+  /* ── 对比表 ── */
+  .tbl-wrap { max-width: 1720px; margin: 24px auto 0; overflow-x: auto; }
+  table.cmp {
+    min-width: 640px; margin: 0 auto; width: 100%;
+    border-collapse: collapse; font-size: 12.5px; line-height: 1.7;
+  }
+  table.cmp th, table.cmp td { border: 1px solid var(--chrome-line); padding: 10px 14px; text-align: left; vertical-align: top; }
+  table.cmp th { color: #eef6f1; background: #1d2b26; font-size: 12px; letter-spacing: .06em; }
+  table.cmp td { color: var(--chrome-dim); }
+  table.cmp td b { color: #d8e6de; }
+  table.cmp tr.reco-row td { background: #c8e85a0d; }
+</style>
+</head>
+<body>
+  <div class="page-head">
+    <h1>移动端对话页 · 底部控制区改版 · 6 方案</h1>
+    <p>对象：输入条上方那一行「模型 / 执行权限 / 交接上下文 / 上下文用量」+ 悬浮的「优化建议」胶囊。所有方案都回答了你的第二个问题——<b style="color:var(--lime)">优化建议进右上角 ⋯ 菜单</b>（方案 D 保留直达悬浮球作为对照）。</p>
+    <p class="hint">手机壳里的东西<b>都可以点</b>（纯 CSS 实现，不依赖脚本，任何预览环境都能用）：⋯ 打开菜单、底部控件拉出示意抽屉、点壳内空白处收起。抽屉内容为示意 —— 真机里每一行会打开各自的弹层。</p>
+  </div>
+
+  <!-- ============ 现状 ============ -->
+  <div class="act"><span class="num">0</span><h2>现状（对照基准）</h2></div>
+  <div class="grid">
+    <div class="option baseline">
+      <div class="option-head"><span class="tag">BASELINE</span><h2>现状：药丸行 + 悬浮胶囊</h2><span class="pair">MobileRemotePage.tsx L5839 / L5857</span></div>
+      <div class="phone">
+        <input type="checkbox" id="s0menu" class="st-menu" /><input type="checkbox" id="s0drawer" class="st-drawer" />
+        <div class="app">
+          <div class="app-header">
+            <div class="back">←</div>
+            <div class="htitle">milevia <span class="state">运行中</span></div>
+            <div class="menuwrap">
+              <label class="dots" for="s0menu">⋯</label>
+              <div class="menu-sheet">
+                <div class="menu-label">项目</div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 8A2.5 2.5 0 0 1 6 5.5h3.2c.5 0 1 .22 1.33.6l1.2 1.4H18A2.5 2.5 0 0 1 20.5 10v7A2.5 2.5 0 0 1 18 19.5H6A2.5 2.5 0 0 1 3.5 17Z"/></svg>项目文件<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="6" cy="6.3" r="2.3"/><circle cx="6" cy="17.7" r="2.3"/><circle cx="18" cy="8.3" r="2.3"/><path d="M6 8.6v6.8"/><path d="M18 10.6c0 2.7-2.4 4-5.2 4.3-1.7.2-3 .6-3.9 1.3"/></svg>Git 工作台<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4.6 5.6V10h4.2"/><path d="M4.9 10a8 8 0 1 1-.9 3.4"/><path d="M12 8.2V13l3.1 1.9"/></svg>历史会话<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 6.5h11"/><path d="M9 12h11"/><path d="M9 17.5h11"/><path d="M4.2 6.5h.01"/><path d="M4.2 12h.01"/><path d="M4.2 17.5h.01"/></svg>任务队列<span class="count dim">2</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="chat">
+            <div class="bubble agent">已读完 src/pages 下 3 个文件，正在整理重构方案。<div class="runline"><i></i>运行中 · claude-opus-4</div></div>
+            <div class="bubble user">重点看移动端的 composer 部分。</div>
+          </div>
+          <label class="opt-capsule" for="s0drawer"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 3.5v2M3.5 12h2M18.5 12h2M12 18.5v2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></svg>优化建议</label>
+          <div class="bottom">
+            <div class="meta-row">
+              <label class="pill" for="s0drawer">模型</label>
+              <label class="pill" for="s0drawer">执行权限</label>
+              <span class="ctx-label">上下文 42%</span>
+            </div>
+            <div class="composer">
+              <div class="plus">＋</div>
+              <input class="ta" placeholder="输入消息..." disabled />
+              <div class="send">↑</div>
+            </div>
+          </div>
+          <label class="veil veil-menu" for="s0menu"></label>
+          <div class="drawer"><label class="veil veil-drawer" for="s0drawer"></label>
+            <div class="panel">
+              <div class="grab"></div>
+              <div class="cap">现状示意弹层（示意内容）</div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="5" y="7" width="14" height="11" rx="2.5"/><path d="M12 3.5V7"/><circle cx="9.5" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="12" r="1.1" fill="currentColor" stroke="none"/></svg>切换模型<small>claude-opus-4</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5 5 6v6c0 4.4 3 7.6 7 9 4-1.4 7-4.6 7-9V6Z"/></svg>执行权限<small>确认后执行</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 12h13"/><path d="m13 8 4 4-4 4"/></svg>交接上下文<small>仅 codex</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5v2M3.5 12h2M18.5 12h2M12 18.5v2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></svg>优化建议<small>3 条待处理</small></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <ul class="option-notes">
+        <li><b class="cost">药丸行窄屏折行</b>：codex 会话三颗药丸 + 右侧上下文文字挤一行，375px 屏上「交接上下文」经常被挤到第二行，还和预约发送提示、提问卡抢同一块地皮。</li>
+        <li><b class="cost">悬浮胶囊压消息流</b>：固定在输入条右上方，长消息滚到底部时正好盖在最后一行字上，且视觉上是全页唯一的绿色悬浮物，存在感大于信息量。</li>
+        <li><b class="cost">上下文用量只是灰字</b>：临近爆的时候才变黄变红，平时没人看它一眼。</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- ============ 方案 A ============ -->
+  <div class="act"><span class="num">A</span><h2>⋯ 收纳优化建议 + 图标药丸行</h2></div>
+  <div class="grid">
+    <div class="option reco">
+      <div class="option-head"><span class="reco-flag">推荐</span><span class="tag">方案 A</span><h2>优化建议进 ⋯ 菜单，药丸行加图标 + 上下文细条</h2></div>
+      <div class="phone">
+        <input type="checkbox" id="s1menu" class="st-menu" /><input type="checkbox" id="s1drawer" class="st-drawer" />
+        <div class="app">
+          <div class="app-header">
+            <div class="back">←</div>
+            <div class="htitle">milevia <span class="state">运行中</span></div>
+            <div class="menuwrap">
+              <label class="dots" for="s1menu">⋯<span class="dot-badge">3</span></label>
+              <div class="menu-sheet">
+                <div class="menu-label">项目</div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 8A2.5 2.5 0 0 1 6 5.5h3.2c.5 0 1 .22 1.33.6l1.2 1.4H18A2.5 2.5 0 0 1 20.5 10v7A2.5 2.5 0 0 1 18 19.5H6A2.5 2.5 0 0 1 3.5 17Z"/></svg>项目文件<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="6" cy="6.3" r="2.3"/><circle cx="6" cy="17.7" r="2.3"/><circle cx="18" cy="8.3" r="2.3"/><path d="M6 8.6v6.8"/><path d="M18 10.6c0 2.7-2.4 4-5.2 4.3-1.7.2-3 .6-3.9 1.3"/></svg>Git 工作台<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4.6 5.6V10h4.2"/><path d="M4.9 10a8 8 0 1 1-.9 3.4"/><path d="M12 8.2V13l3.1 1.9"/></svg>历史会话<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 6.5h11"/><path d="M9 12h11"/><path d="M9 17.5h11"/><path d="M4.2 6.5h.01"/><path d="M4.2 12h.01"/><path d="M4.2 17.5h.01"/></svg>任务队列<span class="count dim">2</span></div>
+                <div class="sep"></div>
+                <div class="menu-label">会话</div>
+                <label class="mrow" for="s1drawer"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5v2M3.5 12h2M18.5 12h2M12 18.5v2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></svg>优化建议<span class="count">3</span><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></label>
+              </div>
+            </div>
+          </div>
+          <div class="chat">
+            <div class="bubble agent">已读完 src/pages 下 3 个文件，正在整理重构方案。<div class="runline"><i></i>运行中 · claude-opus-4</div></div>
+            <div class="bubble user">重点看移动端的 composer 部分。</div>
+          </div>
+          <div class="bottom">
+            <div class="meta-row">
+              <label class="pill" for="s1drawer"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="5" y="7" width="14" height="11" rx="2.5"/><path d="M12 3.5V7"/><circle cx="9.5" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="12" r="1.1" fill="currentColor" stroke="none"/></svg>claude-opus-4</label>
+              <label class="pill" for="s1drawer"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5 5 6v6c0 4.4 3 7.6 7 9 4-1.4 7-4.6 7-9V6Z"/></svg>确认后执行</label>
+              <span class="ctx-meter"><span class="bar"><i></i></span><b>42%</b></span>
+            </div>
+            <div class="composer">
+              <div class="plus">＋</div>
+              <input class="ta" placeholder="输入消息..." disabled />
+              <div class="send">↑</div>
+            </div>
+          </div>
+          <label class="veil veil-menu" for="s1menu"></label>
+          <div class="drawer"><label class="veil veil-drawer" for="s1drawer"></label>
+            <div class="panel">
+              <div class="grab"></div>
+              <div class="cap">真机中：模型 / 权限 pill 直接弹各自的列表，这里合并示意</div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="5" y="7" width="14" height="11" rx="2.5"/><path d="M12 3.5V7"/><circle cx="9.5" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="12" r="1.1" fill="currentColor" stroke="none"/></svg>切换模型<small>claude-opus-4</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5 5 6v6c0 4.4 3 7.6 7 9 4-1.4 7-4.6 7-9V6Z"/></svg>执行权限<small>确认后执行</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 12h13"/><path d="m13 8 4 4-4 4"/></svg>交接上下文<small>仅 codex</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5v2M3.5 12h2M18.5 12h2M12 18.5v2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></svg>优化建议<small>3 条待处理</small></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <ul class="option-notes">
+        <li><b class="good">优化建议进 ⋯ 菜单</b>「会话」分组下，带待处理条数角标；⋯ 按钮头上也有小角标（复用任务队列已有的 badge 形态）。</li>
+        <li><b class="good">药丸加图标 + 显示真实值</b>：「模型」直接显示当前模型名、「执行权限」显示当前档位，一眼读懂现状。codex 会话才追加「交接」药丸（同现状条件）。</li>
+        <li><b class="good">上下文变细条</b>：灰字换成 40px 迷你进度条 + 百分比，临近阈值时细条变琥珀/红，消息流不再被任何悬浮物遮挡。</li>
+        <li><b class="cost">代价</b>：优化建议从「一步直达」变成「⋯ → 优化建议」两步；角标需要面板未开时预取一次轻量摘要，否则只能做无角标的纯入口。</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- ============ 方案 B ============ -->
+  <div class="act"><span class="num">B</span><h2>极简状态条 + 快捷抽屉</h2></div>
+  <div class="grid">
+    <div class="option">
+      <div class="option-head"><span class="tag">方案 B</span><h2>底部只留一根可点状态条，动作全部进抽屉</h2></div>
+      <div class="phone">
+        <input type="checkbox" id="s2menu" class="st-menu" /><input type="checkbox" id="s2drawer" class="st-drawer" />
+        <div class="app">
+          <div class="app-header">
+            <div class="back">←</div>
+            <div class="htitle">milevia <span class="state">运行中</span></div>
+            <div class="menuwrap">
+              <label class="dots" for="s2menu">⋯<span class="dot-badge">3</span></label>
+              <div class="menu-sheet">
+                <div class="menu-label">项目</div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 8A2.5 2.5 0 0 1 6 5.5h3.2c.5 0 1 .22 1.33.6l1.2 1.4H18A2.5 2.5 0 0 1 20.5 10v7A2.5 2.5 0 0 1 18 19.5H6A2.5 2.5 0 0 1 3.5 17Z"/></svg>项目文件<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="6" cy="6.3" r="2.3"/><circle cx="6" cy="17.7" r="2.3"/><circle cx="18" cy="8.3" r="2.3"/><path d="M6 8.6v6.8"/><path d="M18 10.6c0 2.7-2.4 4-5.2 4.3-1.7.2-3 .6-3.9 1.3"/></svg>Git 工作台<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4.6 5.6V10h4.2"/><path d="M4.9 10a8 8 0 1 1-.9 3.4"/><path d="M12 8.2V13l3.1 1.9"/></svg>历史会话<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 6.5h11"/><path d="M9 12h11"/><path d="M9 17.5h11"/><path d="M4.2 6.5h.01"/><path d="M4.2 12h.01"/><path d="M4.2 17.5h.01"/></svg>任务队列<span class="count dim">2</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="chat">
+            <div class="bubble agent">已读完 src/pages 下 3 个文件，正在整理重构方案。<div class="runline"><i></i>运行中 · claude-opus-4</div></div>
+            <div class="bubble user">重点看移动端的 composer 部分。</div>
+          </div>
+          <div class="bottom">
+            <label class="status-strip" for="s2drawer">
+              <span class="model"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#31594f" stroke-width="1.9" stroke-linecap="round"><rect x="5" y="7" width="14" height="11" rx="2.5"/><path d="M12 3.5V7"/><circle cx="9.5" cy="12" r="1.1" fill="#31594f" stroke="none"/><circle cx="14.5" cy="12" r="1.1" fill="#31594f" stroke="none"/></svg>claude-opus-4</span>
+              <span class="div"></span>
+              <span class="perm"><i></i>确认后执行</span>
+              <span class="ring"><svg viewBox="0 0 22 22" width="22" height="22"><circle cx="11" cy="11" r="8.5" fill="none" stroke="#dcebe2" stroke-width="3"/><circle cx="11" cy="11" r="8.5" fill="none" stroke="#2c7567" stroke-width="3" stroke-dasharray="53.4" stroke-dashoffset="31" stroke-linecap="round" transform="rotate(-90 11 11)"/></svg><b>42</b></span>
+              <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg>
+            </label>
+            <div class="composer">
+              <div class="plus">＋</div>
+              <input class="ta" placeholder="输入消息..." disabled />
+              <div class="send">↑</div>
+            </div>
+          </div>
+          <label class="veil veil-menu" for="s2menu"></label>
+          <div class="drawer"><label class="veil veil-drawer" for="s2drawer"></label>
+            <div class="panel">
+              <div class="grab"></div>
+              <div class="cap">方案 B 的快捷抽屉：点状态条整条拉出</div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="5" y="7" width="14" height="11" rx="2.5"/><path d="M12 3.5V7"/><circle cx="9.5" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="12" r="1.1" fill="currentColor" stroke="none"/></svg>切换模型<small>claude-opus-4</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5 5 6v6c0 4.4 3 7.6 7 9 4-1.4 7-4.6 7-9V6Z"/></svg>执行权限<small>确认后执行</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 12h13"/><path d="m13 8 4 4-4 4"/></svg>交接上下文<small>仅 codex</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5v2M3.5 12h2M18.5 12h2M12 18.5v2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></svg>优化建议<small>3 条待处理</small></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <ul class="option-notes">
+        <li><b class="good">最省纵向空间</b>：药丸行整行消失，换成一排 32px 的状态条（模型 · 权限 · 上下文环），消息可视高度全方案最大。</li>
+        <li><b class="good">一次点按拿到全部动作</b>：点状态条拉出快捷抽屉，模型 / 权限 / 交接 / 优化建议四行全在，抽屉是现有 bottom-sheet 形态，不引入新组件类型。</li>
+        <li><b class="cost">代价</b>：切换模型从一步变两步（条 → 抽屉 → 模型）；高频操作被收深了一层，对「经常切模型」的人不如方案 A 直接。</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- ============ 方案 C ============ -->
+  <div class="act"><span class="num">C</span><h2>Composer 工具行（ChatGPT 式）</h2></div>
+  <div class="grid">
+    <div class="option">
+      <div class="option-head"><span class="tag">方案 C</span><h2>会话控制收进输入框上方工具行，底部只有 composer</h2></div>
+      <div class="phone">
+        <input type="checkbox" id="s3menu" class="st-menu" /><input type="checkbox" id="s3drawer" class="st-drawer" />
+        <div class="app">
+          <div class="app-header">
+            <div class="back">←</div>
+            <div class="htitle">milevia <span class="state">运行中</span></div>
+            <div class="menuwrap">
+              <label class="dots" for="s3menu">⋯<span class="dot-badge">3</span></label>
+              <div class="menu-sheet">
+                <div class="menu-label">项目</div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 8A2.5 2.5 0 0 1 6 5.5h3.2c.5 0 1 .22 1.33.6l1.2 1.4H18A2.5 2.5 0 0 1 20.5 10v7A2.5 2.5 0 0 1 18 19.5H6A2.5 2.5 0 0 1 3.5 17Z"/></svg>项目文件<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="6" cy="6.3" r="2.3"/><circle cx="6" cy="17.7" r="2.3"/><circle cx="18" cy="8.3" r="2.3"/><path d="M6 8.6v6.8"/><path d="M18 10.6c0 2.7-2.4 4-5.2 4.3-1.7.2-3 .6-3.9 1.3"/></svg>Git 工作台<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4.6 5.6V10h4.2"/><path d="M4.9 10a8 8 0 1 1-.9 3.4"/><path d="M12 8.2V13l3.1 1.9"/></svg>历史会话<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 6.5h11"/><path d="M9 12h11"/><path d="M9 17.5h11"/><path d="M4.2 6.5h.01"/><path d="M4.2 12h.01"/><path d="M4.2 17.5h.01"/></svg>任务队列<span class="count dim">2</span></div>
+                <div class="sep"></div>
+                <div class="menu-label">会话</div>
+                <label class="mrow" for="s3drawer"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5v2M3.5 12h2M18.5 12h2M12 18.5v2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></svg>优化建议<span class="count">3</span><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></label>
+              </div>
+            </div>
+          </div>
+          <div class="chat">
+            <div class="bubble agent">已读完 src/pages 下 3 个文件，正在整理重构方案。<div class="runline"><i></i>运行中 · claude-opus-4</div></div>
+            <div class="bubble user">重点看移动端的 composer 部分。</div>
+          </div>
+          <div class="bottom">
+            <div class="comp-tools">
+              <label class="chip" for="s3drawer">claude-opus-4<svg class="ca" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6"><path d="m6 9 6 6 6-6"/></svg></label>
+              <label class="chip" for="s3drawer"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5 5 6v6c0 4.4 3 7.6 7 9 4-1.4 7-4.6 7-9V6Z"/></svg>确认后执行<svg class="ca" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6"><path d="m6 9 6 6 6-6"/></svg></label>
+              <span class="chip ringchip"><span class="ring"><svg viewBox="0 0 16 16" width="16" height="16"><circle cx="8" cy="8" r="6" fill="none" stroke="#dcebe2" stroke-width="2.4"/><circle cx="8" cy="8" r="6" fill="none" stroke="#2c7567" stroke-width="2.4" stroke-dasharray="37.7" stroke-dashoffset="21.9" stroke-linecap="round" transform="rotate(-90 8 8)"/></svg><b>42</b></span></span>
+            </div>
+            <div class="composer">
+              <div class="plus">＋</div>
+              <input class="ta" placeholder="输入消息..." disabled />
+              <div class="send">↑</div>
+            </div>
+          </div>
+          <label class="veil veil-menu" for="s3menu"></label>
+          <div class="drawer"><label class="veil veil-drawer" for="s3drawer"></label>
+            <div class="panel">
+              <div class="grab"></div>
+              <div class="cap">真机中：工具行的 chip 直接弹对应列表，这里合并示意</div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="5" y="7" width="14" height="11" rx="2.5"/><path d="M12 3.5V7"/><circle cx="9.5" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="12" r="1.1" fill="currentColor" stroke="none"/></svg>切换模型<small>claude-opus-4</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5 5 6v6c0 4.4 3 7.6 7 9 4-1.4 7-4.6 7-9V6Z"/></svg>执行权限<small>确认后执行</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 12h13"/><path d="m13 8 4 4-4 4"/></svg>交接上下文<small>仅 codex</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5v2M3.5 12h2M18.5 12h2M12 18.5v2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></svg>优化建议<small>3 条待处理</small></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <ul class="option-notes">
+        <li><b class="good">信息-动作同位</b>：模型和权限的「当前值」直接长在输入框边上——发消息前视线正好扫过它们，改完立刻回来打字，动线最短。</li>
+        <li><b class="good">形态主流</b>：ChatGPT / Claude App 都是这个骨架（工具行 + 输入框），学习成本为零。</li>
+        <li><b class="cost">代价</b>：composer 结构要动——现有 mobile-composer 是纯发送区，要在它上方加一条常驻工具行；运行中还要和「停止 / 预约」按钮共存，宽度冲突需要设计好降级。</li>
+        <li><b class="cost">交接上下文</b>是低频动作，不进工具行，走 ⋯ 菜单或抽屉。</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- ============ 方案 D ============ -->
+  <div class="act"><span class="num">D</span><h2>悬浮球对照方案（优化建议不进 ⋯）</h2></div>
+  <div class="grid">
+    <div class="option">
+      <div class="option-head"><span class="tag">方案 D</span><h2>优化建议保留直达，但胶囊改 44px 悬浮球</h2></div>
+      <div class="phone">
+        <input type="checkbox" id="s4menu" class="st-menu" /><input type="checkbox" id="s4drawer" class="st-drawer" />
+        <div class="app">
+          <div class="app-header">
+            <div class="back">←</div>
+            <div class="htitle">milevia <span class="state">运行中</span></div>
+            <div class="menuwrap">
+              <label class="dots" for="s4menu">⋯</label>
+              <div class="menu-sheet">
+                <div class="menu-label">项目</div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 8A2.5 2.5 0 0 1 6 5.5h3.2c.5 0 1 .22 1.33.6l1.2 1.4H18A2.5 2.5 0 0 1 20.5 10v7A2.5 2.5 0 0 1 18 19.5H6A2.5 2.5 0 0 1 3.5 17Z"/></svg>项目文件<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="6" cy="6.3" r="2.3"/><circle cx="6" cy="17.7" r="2.3"/><circle cx="18" cy="8.3" r="2.3"/><path d="M6 8.6v6.8"/><path d="M18 10.6c0 2.7-2.4 4-5.2 4.3-1.7.2-3 .6-3.9 1.3"/></svg>Git 工作台<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4.6 5.6V10h4.2"/><path d="M4.9 10a8 8 0 1 1-.9 3.4"/><path d="M12 8.2V13l3.1 1.9"/></svg>历史会话<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 6.5h11"/><path d="M9 12h11"/><path d="M9 17.5h11"/><path d="M4.2 6.5h.01"/><path d="M4.2 12h.01"/><path d="M4.2 17.5h.01"/></svg>任务队列<span class="count dim">2</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="chat">
+            <div class="bubble agent">已读完 src/pages 下 3 个文件，正在整理重构方案。<div class="runline"><i></i>运行中 · claude-opus-4</div></div>
+            <div class="bubble user">重点看移动端的 composer 部分。悬浮球压到这条消息尾部了吗？比胶囊小很多，且可做成滚动到底才浮现。</div>
+          </div>
+          <label class="opt-ball" for="s4drawer"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3.5v2M3.5 12h2M18.5 12h2M12 18.5v2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></svg><span class="badge">3</span></label>
+          <div class="bottom">
+            <div class="meta-row">
+              <label class="pill" for="s4drawer"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="5" y="7" width="14" height="11" rx="2.5"/><path d="M12 3.5V7"/><circle cx="9.5" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="12" r="1.1" fill="currentColor" stroke="none"/></svg>claude-opus-4</label>
+              <label class="pill" for="s4drawer"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5 5 6v6c0 4.4 3 7.6 7 9 4-1.4 7-4.6 7-9V6Z"/></svg>确认后执行</label>
+              <span class="ctx-meter"><span class="bar"><i></i></span><b>42%</b></span>
+            </div>
+            <div class="composer">
+              <div class="plus">＋</div>
+              <input class="ta" placeholder="输入消息..." disabled />
+              <div class="send">↑</div>
+            </div>
+          </div>
+          <label class="veil veil-menu" for="s4menu"></label>
+          <div class="drawer"><label class="veil veil-drawer" for="s4drawer"></label>
+            <div class="panel">
+              <div class="grab"></div>
+              <div class="cap">真机中：模型 / 权限 pill 直接弹各自的列表，这里合并示意</div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="5" y="7" width="14" height="11" rx="2.5"/><path d="M12 3.5V7"/><circle cx="9.5" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="12" r="1.1" fill="currentColor" stroke="none"/></svg>切换模型<small>claude-opus-4</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5 5 6v6c0 4.4 3 7.6 7 9 4-1.4 7-4.6 7-9V6Z"/></svg>执行权限<small>确认后执行</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 12h13"/><path d="m13 8 4 4-4 4"/></svg>交接上下文<small>仅 codex</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5v2M3.5 12h2M18.5 12h2M12 18.5v2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></svg>优化建议<small>3 条待处理</small></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <ul class="option-notes">
+        <li><b class="good">直达一步不丢</b>：如果你只是嫌胶囊「太吵」而不是嫌它「悬浮」，这版把 90px 宽的文字胶囊换成 44px 圆球 + 待处理角标，遮挡减半，点击热区反而更大。</li>
+        <li><b class="good">可加浮现条件</b>：仅当有未处理建议、或消息流滚到底时才浮现，平时完全让位给内容。</li>
+        <li><b class="cost">代价</b>：仍是全页唯一的悬浮物，遮挡问题只是减轻不是消除；其它方案都把它收进了 ⋯，这版作为「不收」的对照保留。</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- ============ 方案 E ============ -->
+  <div class="act"><span class="num">E</span><h2>一体化会话信息条</h2></div>
+  <div class="grid">
+    <div class="option">
+      <div class="option-head"><span class="tag">方案 E</span><h2>一行胶囊条装下全部：模型 / 权限 / 交接 / 上下文</h2></div>
+      <div class="phone">
+        <input type="checkbox" id="s5menu" class="st-menu" /><input type="checkbox" id="s5drawer" class="st-drawer" />
+        <div class="app">
+          <div class="app-header">
+            <div class="back">←</div>
+            <div class="htitle">milevia <span class="state">运行中</span></div>
+            <div class="menuwrap">
+              <label class="dots" for="s5menu">⋯<span class="dot-badge">3</span></label>
+              <div class="menu-sheet">
+                <div class="menu-label">项目</div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 8A2.5 2.5 0 0 1 6 5.5h3.2c.5 0 1 .22 1.33.6l1.2 1.4H18A2.5 2.5 0 0 1 20.5 10v7A2.5 2.5 0 0 1 18 19.5H6A2.5 2.5 0 0 1 3.5 17Z"/></svg>项目文件<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="6" cy="6.3" r="2.3"/><circle cx="6" cy="17.7" r="2.3"/><circle cx="18" cy="8.3" r="2.3"/><path d="M6 8.6v6.8"/><path d="M18 10.6c0 2.7-2.4 4-5.2 4.3-1.7.2-3 .6-3.9 1.3"/></svg>Git 工作台<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4.6 5.6V10h4.2"/><path d="M4.9 10a8 8 0 1 1-.9 3.4"/><path d="M12 8.2V13l3.1 1.9"/></svg>历史会话<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 6.5h11"/><path d="M9 12h11"/><path d="M9 17.5h11"/><path d="M4.2 6.5h.01"/><path d="M4.2 12h.01"/><path d="M4.2 17.5h.01"/></svg>任务队列<span class="count dim">2</span></div>
+                <div class="sep"></div>
+                <div class="menu-label">会话</div>
+                <label class="mrow" for="s5drawer"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5v2M3.5 12h2M18.5 12h2M12 18.5v2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></svg>优化建议<span class="count">3</span><svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></label>
+              </div>
+            </div>
+          </div>
+          <div class="chat">
+            <div class="bubble agent">已读完 src/pages 下 3 个文件，正在整理重构方案。<div class="runline"><i></i>运行中 · claude-opus-4</div></div>
+            <div class="bubble user">重点看移动端的 composer 部分。</div>
+          </div>
+          <div class="bottom">
+            <div class="session-strip">
+              <label class="modelchip" for="s5drawer">claude-opus-4</label>
+              <label class="icochip" for="s5drawer"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5 5 6v6c0 4.4 3 7.6 7 9 4-1.4 7-4.6 7-9V6Z"/></svg>确认后执行</label>
+              <span class="ctx"><span class="bar"><i></i></span><b>42%</b></span>
+            </div>
+            <div class="composer">
+              <div class="plus">＋</div>
+              <input class="ta" placeholder="输入消息..." disabled />
+              <div class="send">↑</div>
+            </div>
+          </div>
+          <label class="veil veil-menu" for="s5menu"></label>
+          <div class="drawer"><label class="veil veil-drawer" for="s5drawer"></label>
+            <div class="panel">
+              <div class="grab"></div>
+              <div class="cap">真机中：信息条上的胶囊直接弹对应列表，这里合并示意</div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="5" y="7" width="14" height="11" rx="2.5"/><path d="M12 3.5V7"/><circle cx="9.5" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="12" r="1.1" fill="currentColor" stroke="none"/></svg>切换模型<small>claude-opus-4</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5 5 6v6c0 4.4 3 7.6 7 9 4-1.4 7-4.6 7-9V6Z"/></svg>执行权限<small>确认后执行</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 12h13"/><path d="m13 8 4 4-4 4"/></svg>交接上下文<small>仅 codex</small></div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5v2M3.5 12h2M18.5 12h2M12 18.5v2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></svg>优化建议<small>3 条待处理</small></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <ul class="option-notes">
+        <li><b class="good">视觉最整</b>：一根圆角条把所有会话级信息收拢，模型用深绿主胶囊、权限用白胶囊、上下文用细条收尾，层次清楚且不会折行（模型名过长时截中段）。</li>
+        <li><b class="good">交接上下文可扩展</b>：codex 会话时在权限胶囊右侧追加一枚「⇄」图标胶囊，条内还有余量。</li>
+        <li><b class="cost">代价</b>：和方案 A 信息量相同，但每颗胶囊比 A 的独立药丸小，点击热区偏小（A 每颗 30px 高、E 只有 26px）；样式工作量三者里最大。</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- ============ 方案 F ============ -->
+  <div class="act"><span class="num">F</span><h2>全部进 ⋯ + 底部零控件</h2></div>
+  <div class="grid">
+    <div class="option">
+      <div class="option-head"><span class="tag">方案 F</span><h2>最激进：模型 / 权限 / 交接 / 优化建议全收 ⋯，底部只剩输入条</h2></div>
+      <div class="phone">
+        <input type="checkbox" id="s6menu" class="st-menu" /><input type="checkbox" id="s6drawer" class="st-drawer" />
+        <div class="app">
+          <div class="app-header">
+            <div class="back">←</div>
+            <div class="htitle">milevia <span class="state">运行中</span></div>
+            <div class="menuwrap">
+              <label class="dots" for="s6menu">⋯<span class="dot-badge">3</span></label>
+              <div class="menu-sheet">
+                <div class="menu-label">项目</div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 8A2.5 2.5 0 0 1 6 5.5h3.2c.5 0 1 .22 1.33.6l1.2 1.4H18A2.5 2.5 0 0 1 20.5 10v7A2.5 2.5 0 0 1 18 19.5H6A2.5 2.5 0 0 1 3.5 17Z"/></svg>项目文件<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="6" cy="6.3" r="2.3"/><circle cx="6" cy="17.7" r="2.3"/><circle cx="18" cy="8.3" r="2.3"/><path d="M6 8.6v6.8"/><path d="M18 10.6c0 2.7-2.4 4-5.2 4.3-1.7.2-3 .6-3.9 1.3"/></svg>Git 工作台<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4.6 5.6V10h4.2"/><path d="M4.9 10a8 8 0 1 1-.9 3.4"/><path d="M12 8.2V13l3.1 1.9"/></svg>历史会话<svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m9 5 7 7-7 7"/></svg></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 6.5h11"/><path d="M9 12h11"/><path d="M9 17.5h11"/><path d="M4.2 6.5h.01"/><path d="M4.2 12h.01"/><path d="M4.2 17.5h.01"/></svg>任务队列<span class="count dim">2</span></div>
+                <div class="sep"></div>
+                <div class="menu-label">会话</div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="5" y="7" width="14" height="11" rx="2.5"/><path d="M12 3.5V7"/><circle cx="9.5" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="12" r="1.1" fill="currentColor" stroke="none"/></svg>切换模型<span class="aside">claude-opus-4</span></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5 5 6v6c0 4.4 3 7.6 7 9 4-1.4 7-4.6 7-9V6Z"/></svg>执行权限<span class="aside">确认后执行</span></div>
+                <div class="mrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 12h13"/><path d="m13 8 4 4-4 4"/></svg>交接上下文<span class="aside">仅 codex</span></div>
+                <label class="mrow" for="s6drawer"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5v2M3.5 12h2M18.5 12h2M12 18.5v2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></svg>优化建议<span class="count">3</span></label>
+              </div>
+            </div>
+          </div>
+          <div class="chat">
+            <div class="bubble agent">已读完 src/pages 下 3 个文件，正在整理重构方案。<div class="runline"><i></i>运行中 · claude-opus-4</div></div>
+            <div class="bubble user">重点看移动端的 composer 部分。底部只剩输入条了，消息空间最大化。</div>
+          </div>
+          <div class="bottom">
+            <div class="composer">
+              <div class="plus">＋</div>
+              <input class="ta" placeholder="输入消息..." disabled />
+              <div class="send">↑</div>
+            </div>
+          </div>
+          <label class="veil veil-menu" for="s6menu"></label>
+          <div class="drawer"><label class="veil veil-drawer" for="s6drawer"></label>
+            <div class="panel">
+              <div class="grab"></div>
+              <div class="cap">方案 F 里「优化建议」的落点示意</div>
+              <div class="qrow"><svg class="mi" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3.5v2M3.5 12h2M18.5 12h2M12 18.5v2M5.6 5.6 7 7M17 17l1.4 1.4M5.6 18.4 7 17M17 7l1.4-1.4"/></svg>优化建议<small>3 条待处理</small></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <ul class="option-notes">
+        <li><b class="good">消息空间全方案最大</b>：底部除输入条外零控件，实现也最简单（只删不加）。</li>
+        <li><b class="cost">代价大</b>：上下文用量在界面上没有常驻读数了（爆掉前完全无感知）；切模型 / 换权限全部两步起；⋯ 菜单从 4 项涨到 8 项，接近拇指盲区上限。适合「这些设置配完就不动」的使用习惯，不适合调试期。</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- ============ 对比表 ============ -->
+  <div class="act"><span class="num">✦</span><h2>横向对比</h2></div>
+  <div class="tbl-wrap"><table class="cmp">
+    <tr><th>方案</th><th>底部纵向占用</th><th>切模型步数</th><th>优化建议入口</th><th>上下文可感知度</th><th>实现成本</th></tr>
+    <tr><td><b>现状</b></td><td>药丸行 38px + 悬浮胶囊压内容</td><td>1 步</td><td>悬浮胶囊（压消息）</td><td>灰字，弱</td><td>—</td></tr>
+    <tr class="reco-row"><td><b>方案 A（推荐）</b></td><td>药丸行 30px（加图标不变高）</td><td>1 步</td><td>⋯ 菜单 + 角标，2 步</td><td>迷你条 + 百分比</td><td>低：改 meta 行样式 + 菜单加一行，删悬浮胶囊</td></tr>
+    <tr><td><b>方案 B</b></td><td>状态条 32px</td><td>2 步（条→抽屉）</td><td>抽屉内一行</td><td>圆环，中</td><td>中：新状态条 + 快捷抽屉</td></tr>
+    <tr><td><b>方案 C</b></td><td>工具行 28px（贴输入框）</td><td>1 步</td><td>⋯ 菜单 + 角标</td><td>迷你圆环</td><td>高：composer 结构重排，与停止/预约共存要处理</td></tr>
+    <tr><td><b>方案 D</b></td><td>药丸行 30px + 悬浮球</td><td>1 步</td><td>悬浮球直达 1 步</td><td>迷你条 + 百分比</td><td>低：胶囊改球 + 角标，其余同 A</td></tr>
+    <tr><td><b>方案 E</b></td><td>信息条 36px</td><td>1 步</td><td>⋯ 菜单 + 角标</td><td>细条 + 百分比</td><td>中高：一体条样式工作量最大，热区偏小</td></tr>
+    <tr><td><b>方案 F</b></td><td>0（只剩输入条）</td><td>2 步</td><td>⋯ 菜单 + 角标</td><td>无常驻读数，弱</td><td>最低：只删不加，但牺牲感知</td></tr>
+  </table></div>
+</body>
+</html>

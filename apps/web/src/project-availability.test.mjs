@@ -30,7 +30,7 @@ test("加载项目不再被环境就绪度阻塞（空目录/无环境也能加�
 });
 
 test("项目总览页保持事件驱动刷新 + 30 秒兜底轮询", () => {
-  assert.match(dashboardPage, /useLiveStateEventsFor\("projects", undefined, onRealtime\)/);
+  assert.doesNotMatch(dashboardPage, /useLiveStateEventsFor\("projects", undefined, onRealtime\)/);
   assert.match(dashboardPage, /useLiveStateEventsFor\("all", undefined, onRealtime\)/);
   assert.match(dashboardPage, /30_000/);
 });

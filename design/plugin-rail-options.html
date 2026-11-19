@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>对话页左栏 · 插件区改版方案对比台</title>
+<style>
+:root {
+  --rail-bg: #f8fcf9;
+  --block-skill: #e3f1ec;
+  --title-teal: #1f7a6b;
+  --ink: #243b33;
+  --muted: #5f7a6e;
+  --faint: #8aa096;
+  --line: #cfe1d7;
+  --ok: #2b7b68;
+  --ok-bg: #e7f4ef;
+  --off: #93a69d;
+  --off-bg: #eef1ef;
+  --unknown: #b3821c;
+  --unknown-bg: #faf3e0;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --panel-w: 252px;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  background: #e9efe9;
+  color: var(--ink);
+  padding: 28px 24px 60px;
+}
+.page-head { max-width: 1200px; margin: 0 auto 6px; }
+.page-head h1 { font-size: 18px; letter-spacing: .02em; }
+.page-head p { color: var(--muted); font-size: 13px; margin-top: 6px; line-height: 1.7; }
+.toolbar {
+  max-width: 1200px; margin: 14px auto 0;
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  font-size: 12.5px; color: var(--muted);
+}
+.toolbar label { display: inline-flex; align-items: center; gap: 8px; }
+.toolbar input[type="range"] { accent-color: var(--ok); width: 160px; }
+.toolbar .wval { font-family: var(--mono); font-size: 12px; color: var(--ink); min-width: 46px; }
+.cols {
+  max-width: 1200px; margin: 20px auto 0;
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px;
+  align-items: start;
+}
+@media (max-width: 1180px) { .cols { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 640px) { .cols { grid-template-columns: 1fr; } }
+.opt {
+  background: #fff; border: 1px solid #dbe7df; border-radius: 14px;
+  padding: 14px 14px 16px;
+  box-shadow: 0 1px 3px rgba(31, 74, 60, .06);
+}
+.opt h2 { font-size: 14.5px; color: var(--ink); }
+.opt h2 .tag {
+  display: inline-block; margin-left: 6px; padding: 1px 7px;
+  border-radius: 999px; font-size: 10.5px; font-weight: 700; letter-spacing: .04em;
+  background: var(--ok-bg); color: var(--ok); vertical-align: 2px;
+}
+.opt .why { font-size: 12px; color: var(--muted); line-height: 1.65; margin: 6px 0 12px; }
+.stage {
+  width: var(--panel-w); max-width: 100%;
+  margin: 0 auto;
+  background: var(--rail-bg);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px;
+  transition: width .18s ease;
+}
+/* ---- 与真实应用同款：quick-block 色块分区 ---- */
+.qb { border-radius: 12px; padding: 10px; background: var(--block-skill); display: grid; gap: 8px; }
+.qb-head { display: flex; min-height: 22px; align-items: center; gap: 4px; }
+.qb-title {
+  display: inline-flex; flex: 1; min-width: 0; align-items: center; gap: 3px;
+  border: 0; background: transparent; padding: 2px 4px; border-radius: 6px;
+  font: 700 11px/1.4 inherit; letter-spacing: .02em; color: var(--title-teal);
+  text-align: left; cursor: pointer; transition: background .16s ease;
+}
+.qb-title:hover { background: rgba(23, 61, 50, .07); }
+.qb-count { flex: none; color: inherit; opacity: .7; font: 700 9px/1 var(--mono); margin-left: auto; }
+.chev {
+  width: 8px; height: 8px; flex: none; opacity: .7;
+  border-right: 1.6px solid currentColor; border-bottom: 1.6px solid currentColor;
+  transform: rotate(45deg); margin-top: -3px;
+  transition: transform .16s ease;
+}
+.collapsed .chev, .src-head:not(.open) .chev { transform: rotate(-135deg); margin-top: 3px; }
+/* 来源组（用户 / 项目 / 插件）同构骨架 */
+.src-group { display: grid; gap: 6px; }
+.src-group.closed .src-list { display: none; }
+.src-head {
+  display: flex; width: 100%; align-items: center; gap: 6px;
+  border: 0; background: transparent; padding: 4px 6px; border-radius: 8px;
+  font: inherit; cursor: pointer; transition: background .16s ease;
+}
+.src-head:hover { background: rgba(23, 61, 50, .05); }
+.chip {
+  display: inline-flex; align-items: center; gap: 5px; flex: none;
+  font: 700 10px/1.3 inherit; letter-spacing: .03em;
+}
+.chip::before { content: ""; width: 6px; height: 6px; border-radius: 50%; }
+.chip.user { color: #2a6a5a; }   .chip.user::before { background: #3f9c85; }
+.chip.project { color: #556b29; } .chip.project::before { background: #9ab04f; }
+.chip.plugin { color: #6b4fa0; }  .chip.plugin::before { background: #a184d6; }
+.src-n { font: 700 9px/1 var(--mono); color: var(--muted); opacity: .8; }
+.src-chev { margin-left: auto; color: var(--muted); }
+/* 技能胶囊（上下文用，静态） */
+.ctx-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.ctx-tag {
+  background: #fff; border-radius: 999px; padding: 3px 9px;
+  font-size: 11px; color: var(--ink); box-shadow: 0 1px 2px rgba(31,74,60,.08);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 108px;
+}
+/* ================= 方案 A：来源同构 ================= */
+.a-list { display: grid; gap: 4px; }
+.a-row {
+  display: flex; align-items: center; gap: 7px; width: 100%;
+  border: 0; background: #fff; border-radius: 999px; padding: 5px 10px;
+  font: inherit; font-size: 11.5px; color: var(--ink); cursor: pointer;
+  box-shadow: 0 1px 2px rgba(31,74,60,.08);
+  transition: box-shadow .15s ease, transform .15s ease;
+}
+.a-row:hover { box-shadow: 0 2px 5px rgba(31,74,60,.14); transform: translateY(-1px); }
+.dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
+.dot.ok { background: var(--ok); }
+.dot.off { background: var(--off); }
+.dot.unknown { background: transparent; border: 1.5px solid var(--unknown); width: 5px; height: 5px; }
+.a-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.a-ver { margin-left: auto; font: 600 9.5px/1 var(--mono); color: var(--faint); flex: none; }
+.a-row.off-row { opacity: .55; }
+.a-manage { margin-top: 2px; font-size: 10.5px; }
+.a-manage button { border: 0; background: transparent; color: var(--ok); font: 700 10.5px inherit; cursor: pointer; padding: 2px 6px; }
+.a-manage button:hover { text-decoration: underline; }
+/* ================= 方案 B：状态摘要条 ================= */
+.b-sum {
+  display: flex; width: 100%; align-items: center; gap: 7px;
+  border: 0; background: #fff; border-radius: 10px; padding: 7px 10px;
+  font: inherit; cursor: pointer; box-shadow: 0 1px 2px rgba(31,74,60,.08);
+  transition: box-shadow .15s ease;
+}
+.b-sum:hover { box-shadow: 0 2px 5px rgba(31,74,60,.14); }
+.b-label { font-size: 11.5px; font-weight: 700; color: var(--ink); }
+.b-stat { display: inline-flex; align-items: center; gap: 3px; font: 600 10px/1 var(--mono); }
+.b-stat.ok { color: var(--ok); } .b-stat.off { color: var(--off); } .b-stat.unknown { color: var(--unknown); }
+.b-stat .dot { width: 5px; height: 5px; }
+.b-body { display: grid; gap: 4px; }
+.b-row {
+  display: flex; align-items: center; gap: 7px;
+  background: #fff; border-radius: 9px; padding: 6px 9px;
+  font-size: 11.5px; box-shadow: 0 1px 2px rgba(31,74,60,.07);
+  cursor: default;
+}
+.b-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.b-badge {
+  margin-left: auto; flex: none; border-radius: 999px; padding: 2px 7px;
+  font: 700 9.5px/1.3 inherit; letter-spacing: .02em;
+}
+.b-badge.ok { background: var(--ok-bg); color: var(--ok); }
+.b-badge.off { background: var(--off-bg); color: #6d7f76; }
+.b-badge.unknown { background: var(--unknown-bg); color: var(--unknown); }
+.b-foot { display: flex; justify-content: space-between; align-items: center; padding: 2px 4px 0; }
+.b-foot small { color: var(--faint); font-size: 10px; }
+.b-foot button { border: 0; background: transparent; color: var(--ok); font: 700 10.5px inherit; cursor: pointer; }
+.b-foot button:hover { text-decoration: underline; }
+/* ================= 方案 C：双列迷你卡 ================= */
+.c-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+.c-card {
+  background: #fff; border-radius: 9px; padding: 7px 8px 6px;
+  box-shadow: 0 1px 2px rgba(31,74,60,.08); cursor: pointer;
+  transition: box-shadow .15s ease, transform .15s ease;
+  display: grid; gap: 4px; min-width: 0;
+}
+.c-card:hover { box-shadow: 0 2px 6px rgba(31,74,60,.15); transform: translateY(-1px); }
+.c-top { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.c-name { font-size: 11px; font-weight: 700; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.c-ver { font: 600 9px/1 var(--mono); color: var(--faint); }
+.c-card.off-card { opacity: .55; }
+.c-manage { grid-column: 1 / -1; text-align: right; font-size: 10.5px; }
+.c-manage button { border: 0; background: transparent; color: var(--ok); font: 700 10.5px inherit; cursor: pointer; }
+.c-manage button:hover { text-decoration: underline; }
+/* ================= 方案 D：详情行卡 ================= */
+.d-list { display: grid; gap: 5px; }
+.d-row {
+  display: flex; align-items: center; gap: 8px;
+  background: #fff; border-radius: 10px; padding: 6px 9px;
+  box-shadow: 0 1px 2px rgba(31,74,60,.08); cursor: pointer;
+  transition: box-shadow .15s ease;
+}
+.d-row:hover { box-shadow: 0 2px 6px rgba(31,74,60,.15); }
+.d-ic {
+  width: 22px; height: 22px; flex: none; border-radius: 7px;
+  display: grid; place-items: center;
+}
+.d-ic svg { width: 12px; height: 12px; }
+.d-ic.ok { background: var(--ok-bg); color: var(--ok); }
+.d-ic.off { background: var(--off-bg); color: var(--off); }
+.d-ic.unknown { background: var(--unknown-bg); color: var(--unknown); }
+.d-main { min-width: 0; flex: 1; display: grid; gap: 1px; }
+.d-name { font-size: 11.5px; font-weight: 700; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.d-sub { font-size: 9.5px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.d-sub .v { font-family: var(--mono); }
+.d-state { flex: none; font: 700 9.5px/1.3 inherit; }
+.d-state.ok { color: var(--ok); } .d-state.off { color: #8b9a92; } .d-state.unknown { color: var(--unknown); }
+.d-row.off-row { opacity: .6; }
+.d-head-note { font-size: 10px; color: var(--faint); padding: 0 4px; }
+.trade { margin-top: 12px; font-size: 11.5px; line-height: 1.7; color: var(--muted); border-top: 1px dashed #d7e4dc; padding-top: 10px; }
+.trade b { color: var(--ink); }
+.trade .pro::before { content: "＋ "; color: var(--ok); font-weight: 700; }
+.trade .con::before { content: "－ "; color: #b06a4d; font-weight: 700; }
+.hint { margin-top: 26px; max-width: 1200px; margin-left: auto; margin-right: auto; color: var(--muted); font-size: 12px; line-height: 1.8; }
+.hint code { background: #fff; border: 1px solid #dbe7df; border-radius: 5px; padding: 1px 6px; font-family: var(--mono); font-size: 11px; }
+</style>
+</head>
+<body>
+
+<div class="page-head">
+  <h1>对话页左栏 · 插件区改版 — 4 个方案</h1>
+  <p>现状：插件挂在技能块底部，是一个<b>完全没写样式的原生 &lt;details&gt;</b> —— 粗体 summary「插件（6）」+ 一行行纯文本，和「方案 F 色块分区」的白胶囊语言完全脱节。以下四个方案都在技能块内部解决，宽度用滑杆模拟真实左栏（可拖动测试 220–340px）。</p>
+</div>
+
+<div class="toolbar">
+  <label>左栏宽度 <input type="range" id="wslider" min="220" max="340" value="252" step="2"> <span class="wval" id="wval">252px</span></label>
+  <label><input type="checkbox" id="toggleCtx" checked> 显示「用户 / 项目」上下文组</label>
+  <span>悬停胶囊可看描述（title 提示），组头可点折叠</span>
+</div>
+
+<div class="cols" id="cols">
+
+  <!-- ================= 方案 A ================= -->
+  <div class="opt">
+    <h2>方案 A · 来源同构<span class="tag">最小改动</span></h2>
+    <p class="why">把插件当成技能的第三个来源组，和「用户 / 项目」完全同构：紫色来源点 + 数量 + 折叠箭头，展开后是白胶囊行，行内右侧缀版本号。</p>
+    <div class="stage">
+      <div class="qb">
+        <div class="qb-head">
+          <button class="qb-title" type="button"><span>技能 Skill</span><i class="chev"></i></button>
+          <b class="qb-count">8</b>
+        </div>
+        <div class="src-group closed ctx-group">
+          <button class="src-head" type="button"><em class="chip user">用户</em><span class="src-n">6</span><span class="chev src-chev"></span></button>
+          <div class="ctx-tags src-list"><span class="ctx-tag" title="commit-message-generator">commit-message…</span><span class="ctx-tag">release-notes</span></div>
+        </div>
+        <div class="src-group closed ctx-group">
+          <button class="src-head" type="button"><em class="chip project">项目</em><span class="src-n">2</span><span class="chev src-chev"></span></button>
+          <div class="ctx-tags src-list"><span class="ctx-tag">milevia-release</span></div>
+        </div>
+        <div class="src-group" id="aGroup">
+          <button class="src-head open" type="button" data-toggle="aGroup"><em class="chip plugin">插件</em><span class="src-n">6</span><span class="chev src-chev"></span></button>
+          <div class="a-list src-list">
+            <button class="a-row" type="button" title="WorkBuddy 桌面端桥接：消息、文件与支付能力"><i class="dot ok"></i><span class="a-name">workbuddy-bridge</span><span class="a-ver">1.4.2</span></button>
+            <button class="a-row" type="button" title="多角色代码评审：架构 / 安全 / 性能三路并审"><i class="dot ok"></i><span class="a-name">code-review-pack</span><span class="a-ver">2.0.1</span></button>
+            <button class="a-row" type="button" title="网页检索与内容抽取，供引用溯源"><i class="dot ok"></i><span class="a-name">web-research</span><span class="a-ver">0.9.3</span></button>
+            <button class="a-row off-row" type="button" title="PDF 解析、表格抽取与批注（已禁用）"><i class="dot off"></i><span class="a-name">pdf-toolkit</span><span class="a-ver">1.1.0</span></button>
+            <button class="a-row" type="button" title="Git 分支工作流辅助"><i class="dot ok"></i><span class="a-name">git-flow</span><span class="a-ver">2.2.0</span></button>
+            <button class="a-row" type="button" title="旧版 lint 流水线（清单来自磁盘扫描，状态未知）"><i class="dot unknown"></i><span class="a-name">legacy-lint</span><span class="a-ver">0.3.0</span></button>
+            <div class="a-manage"><button type="button">管理插件 →</button></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="trade">
+      <div class="pro">与现有语言零摩擦，用户/项目/插件三个来源组终于长一个样</div>
+      <div class="pro">折叠后只占一行，默认可收起</div>
+      <div class="con">启用/禁用只靠小圆点，色弱或不注意时不易分辨</div>
+      <div class="con">没有描述文字的露出位，全靠悬停 title</div>
+    </div>
+  </div>
+
+  <!-- ================= 方案 B ================= -->
+  <div class="opt">
+    <h2>方案 B · 健康度摘要条<span class="tag">最省空间</span></h2>
+    <p class="why">不逐条铺开。默认一条摘要：三个状态色点 + 各自计数，一眼看出「几个能用、几个坏了」。点击才展开完整清单，行尾挂状态徽章。</p>
+    <div class="stage">
+      <div class="qb">
+        <div class="qb-head">
+          <button class="qb-title" type="button"><span>技能 Skill</span><i class="chev"></i></button>
+          <b class="qb-count">8</b>
+        </div>
+        <div class="src-group closed ctx-group">
+          <button class="src-head" type="button"><em class="chip user">用户</em><span class="src-n">6</span><span class="chev src-chev"></span></button>
+          <div class="ctx-tags src-list"><span class="ctx-tag">commit-message…</span></div>
+        </div>
+        <div class="src-group closed ctx-group">
+          <button class="src-head" type="button"><em class="chip project">项目</em><span class="src-n">2</span><span class="chev src-chev"></span></button>
+          <div class="ctx-tags src-list"><span class="ctx-tag">milevia-release</span></div>
+        </div>
+        <div class="src-group" id="bGroup">
+          <button class="b-sum" type="button" data-toggle="bGroup" aria-expanded="true">
+            <em class="chip plugin">插件</em>
+            <span class="b-stat ok"><i class="dot ok"></i>4</span>
+            <span class="b-stat off"><i class="dot off"></i>1</span>
+            <span class="b-stat unknown"><i class="dot unknown"></i>1</span>
+            <span class="chev src-chev"></span>
+          </button>
+          <div class="b-body src-list">
+            <div class="b-row" title="WorkBuddy 桌面端桥接：消息、文件与支付能力"><i class="dot ok"></i><span class="b-name">workbuddy-bridge</span><span class="b-badge ok">已启用</span></div>
+            <div class="b-row" title="多角色代码评审：架构 / 安全 / 性能三路并审"><i class="dot ok"></i><span class="b-name">code-review-pack</span><span class="b-badge ok">已启用</span></div>
+            <div class="b-row" title="网页检索与内容抽取，供引用溯源"><i class="dot ok"></i><span class="b-name">web-research</span><span class="b-badge ok">已启用</span></div>
+            <div class="b-row" title="Git 分支工作流辅助"><i class="dot ok"></i><span class="b-name">git-flow</span><span class="b-badge ok">已启用</span></div>
+            <div class="b-row" title="PDF 解析、表格抽取与批注"><i class="dot off"></i><span class="b-name">pdf-toolkit</span><span class="b-badge off">已禁用</span></div>
+            <div class="b-row" title="旧版 lint 流水线（状态未知）"><i class="dot unknown"></i><span class="b-name">legacy-lint</span><span class="b-badge unknown">未知</span></div>
+            <div class="b-foot"><small>状态来自 CLI</small><button type="button">管理插件 →</button></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="trade">
+      <div class="pro">默认态一行搞定，左栏再挤也不怕；健康度一眼可见</div>
+      <div class="pro">状态语义最明确：徽章直接写「已启用 / 已禁用 / 未知」</div>
+      <div class="con">想看某个插件要多半次点击</div>
+      <div class="con">摘要条里塞了「chip + 3 组计数」，行内容纳信息最多，窄栏下最容易被压</div>
+    </div>
+  </div>
+
+  <!-- ================= 方案 C ================= -->
+  <div class="opt">
+    <h2>方案 C · 双列迷你卡<span class="tag">最紧凑</span></h2>
+    <p class="why">白卡双列网格：一张卡一个插件，上排状态点 + 名字，下排版本号。禁用的整卡降透明。适合插件数量多的场景，纵向最省。</p>
+    <div class="stage">
+      <div class="qb">
+        <div class="qb-head">
+          <button class="qb-title" type="button"><span>技能 Skill</span><i class="chev"></i></button>
+          <b class="qb-count">8</b>
+        </div>
+        <div class="src-group closed ctx-group">
+          <button class="src-head" type="button"><em class="chip user">用户</em><span class="src-n">6</span><span class="chev src-chev"></span></button>
+          <div class="ctx-tags src-list"><span class="ctx-tag">commit-message…</span></div>
+        </div>
+        <div class="src-group closed ctx-group">
+          <button class="src-head" type="button"><em class="chip project">项目</em><span class="src-n">2</span><span class="chev src-chev"></span></button>
+          <div class="ctx-tags src-list"><span class="ctx-tag">milevia-release</span></div>
+        </div>
+        <div class="src-group" id="cGroup">
+          <button class="src-head open" type="button" data-toggle="cGroup"><em class="chip plugin">插件</em><span class="src-n">6</span><span class="chev src-chev"></span></button>
+          <div class="c-grid src-list">
+            <div class="c-card" title="WorkBuddy 桌面端桥接：消息、文件与支付能力">
+              <span class="c-top"><i class="dot ok"></i><span class="c-name">workbuddy-bridge</span></span>
+              <span class="c-ver">v1.4.2</span>
+            </div>
+            <div class="c-card" title="多角色代码评审：架构 / 安全 / 性能三路并审">
+              <span class="c-top"><i class="dot ok"></i><span class="c-name">code-review-pack</span></span>
+              <span class="c-ver">v2.0.1</span>
+            </div>
+            <div class="c-card" title="网页检索与内容抽取，供引用溯源">
+              <span class="c-top"><i class="dot ok"></i><span class="c-name">web-research</span></span>
+              <span class="c-ver">v0.9.3</span>
+            </div>
+            <div class="c-card off-card" title="PDF 解析、表格抽取与批注（已禁用）">
+              <span class="c-top"><i class="dot off"></i><span class="c-name">pdf-toolkit</span></span>
+              <span class="c-ver">v1.1.0</span>
+            </div>
+            <div class="c-card" title="Git 分支工作流辅助">
+              <span class="c-top"><i class="dot ok"></i><span class="c-name">git-flow</span></span>
+              <span class="c-ver">v2.2.0</span>
+            </div>
+            <div class="c-card" title="旧版 lint 流水线（状态未知）">
+              <span class="c-top"><i class="dot unknown"></i><span class="c-name">legacy-lint</span></span>
+              <span class="c-ver">v0.3.0</span>
+            </div>
+            <div class="c-manage"><button type="button">管理插件 →</button></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="trade">
+      <div class="pro">纵向高度约为行卡方案的一半，插件 10+ 个时优势明显</div>
+      <div class="pro">卡片形态和技能胶囊同属白底浮块，视觉仍是一家</div>
+      <div class="con">长名字在半宽卡片里截断更狠（code-review-pack 已见挤压）</div>
+      <div class="con">双列小卡信息密度高，扫读性不如整行</div>
+    </div>
+  </div>
+
+  <!-- ================= 方案 D ================= -->
+  <div class="opt">
+    <h2>方案 D · 图标行卡<span class="tag">信息最全</span></h2>
+    <p class="why">每个插件一张全宽行卡：左侧插头图标按状态着色（绿=启用 / 灰=禁用 / 黄=未知），名称 + 描述一行截断 + 版本，右端状态文字。把「这是什么、能不能用」一次说清。</p>
+    <div class="stage">
+      <div class="qb">
+        <div class="qb-head">
+          <button class="qb-title" type="button"><span>技能 Skill</span><i class="chev"></i></button>
+          <b class="qb-count">8</b>
+        </div>
+        <div class="src-group closed ctx-group">
+          <button class="src-head" type="button"><em class="chip user">用户</em><span class="src-n">6</span><span class="chev src-chev"></span></button>
+          <div class="ctx-tags src-list"><span class="ctx-tag">commit-message…</span></div>
+        </div>
+        <div class="src-group closed ctx-group">
+          <button class="src-head" type="button"><em class="chip project">项目</em><span class="src-n">2</span><span class="chev src-chev"></span></button>
+          <div class="ctx-tags src-list"><span class="ctx-tag">milevia-release</span></div>
+        </div>
+        <div class="src-group" id="dGroup">
+          <button class="src-head open" type="button" data-toggle="dGroup"><em class="chip plugin">插件</em><span class="src-n">6</span><span class="chev src-chev"></span></button>
+          <div class="d-list src-list">
+            <div class="d-row" title="WorkBuddy 桌面端桥接：消息、文件与支付能力">
+              <span class="d-ic ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M9 7v4M15 7v4M7 11h10v3a5 5 0 0 1-5 5v0a5 5 0 0 1-5-5v-3zM12 19v3"/></svg></span>
+              <span class="d-main"><span class="d-name">workbuddy-bridge</span><span class="d-sub"><span class="v">v1.4.2</span> · 桌面端桥接：消息 / 文件 / 支付</span></span>
+              <span class="d-state ok">启用</span>
+            </div>
+            <div class="d-row" title="多角色代码评审：架构 / 安全 / 性能三路并审">
+              <span class="d-ic ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M9 7v4M15 7v4M7 11h10v3a5 5 0 0 1-5 5v0a5 5 0 0 1-5-5v-3zM12 19v3"/></svg></span>
+              <span class="d-main"><span class="d-name">code-review-pack</span><span class="d-sub"><span class="v">v2.0.1</span> · 架构 / 安全 / 性能三路评审</span></span>
+              <span class="d-state ok">启用</span>
+            </div>
+            <div class="d-row" title="网页检索与内容抽取，供引用溯源">
+              <span class="d-ic ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M9 7v4M15 7v4M7 11h10v3a5 5 0 0 1-5 5v0a5 5 0 0 1-5-5v-3zM12 19v3"/></svg></span>
+              <span class="d-main"><span class="d-name">web-research</span><span class="d-sub"><span class="v">v0.9.3</span> · 网页检索与内容抽取</span></span>
+              <span class="d-state ok">启用</span>
+            </div>
+            <div class="d-row off-row" title="PDF 解析、表格抽取与批注">
+              <span class="d-ic off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M9 7v4M15 7v4M7 11h10v3a5 5 0 0 1-5 5v0a5 5 0 0 1-5-5v-3zM12 19v3"/></svg></span>
+              <span class="d-main"><span class="d-name">pdf-toolkit</span><span class="d-sub"><span class="v">v1.1.0</span> · PDF 解析与表格抽取</span></span>
+              <span class="d-state off">禁用</span>
+            </div>
+            <div class="d-row" title="Git 分支工作流辅助">
+              <span class="d-ic ok"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M9 7v4M15 7v4M7 11h10v3a5 5 0 0 1-5 5v0a5 5 0 0 1-5-5v-3zM12 19v3"/></svg></span>
+              <span class="d-main"><span class="d-name">git-flow</span><span class="d-sub"><span class="v">v2.2.0</span> · Git 分支工作流辅助</span></span>
+              <span class="d-state ok">启用</span>
+            </div>
+            <div class="d-row" title="旧版 lint 流水线（清单来自磁盘扫描，状态未知）">
+              <span class="d-ic unknown"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 8v5M12 16.5v.5"/><circle cx="12" cy="12" r="9"/></svg></span>
+              <span class="d-main"><span class="d-name">legacy-lint</span><span class="d-sub"><span class="v">v0.3.0</span> · 状态未知（磁盘扫描发现）</span></span>
+              <span class="d-state unknown">未知</span>
+            </div>
+            <div class="b-foot"><small>状态来自 CLI</small><button type="button">管理插件 →</button></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="trade">
+      <div class="pro">描述有了露出位，不用悬停就能知道插件是干嘛的</div>
+      <div class="pro">插头图形 + 状态文字双重编码，三种状态最不易误读</div>
+      <div class="con">纵向最高：6 个插件约占满大半屏</div>
+      <div class="con">行卡比胶囊「重」，和技能胶囊放在同一块里视觉层级略跳</div>
+    </div>
+  </div>
+
+</div>
+
+<div class="hint">
+  <p><b>共同的底座</b>：四个方案都保留现有结构 —— 插件区仍在技能块（<code>.quick-block.skill-block</code>）内部，数据仍来自 <code>/api/projects/:id/plugins</code>（name / version / description / enabled / stateKnown），「管理插件」仍跳 <code>/plugins</code> 页。差别只在插件区的呈现形态。</p>
+  <p><b>状态三色语义</b>（四个方案统一）：绿点 = 已启用（CLI 确认）；灰点 = 已禁用（CLI 确认）；黄空心点 = 状态未知（磁盘扫描兜底，StateKnown=false，不能画成禁用 —— 这是现有代码里明确要求过的）。</p>
+  <p>挑一个（或者说怎么混搭，比如「A 的骨架 + B 的徽章」），我再动真实代码。</p>
+</div>
+
+<script>
+// 组折叠（上下文组默认收起；插件组默认展开，可点组头折叠）
+document.addEventListener("click", (e) => {
+  const t = e.target.closest("[data-toggle]");
+  if (!t) return;
+  const g = document.getElementById(t.dataset.toggle);
+  if (!g) return;
+  g.classList.toggle("closed");
+  const head = t.classList.contains("src-head") ? t : null;
+  if (head) head.classList.toggle("open");
+  const sum = t.classList.contains("b-sum");
+  if (sum) t.setAttribute("aria-expanded", String(!g.classList.contains("closed")));
+});
+// 宽度滑杆
+const slider = document.getElementById("wslider");
+const wval = document.getElementById("wval");
+slider.addEventListener("input", () => {
+  document.documentElement.style.setProperty("--panel-w", slider.value + "px");
+  wval.textContent = slider.value + "px";
+});
+// 上下文组显隐
+document.getElementById("toggleCtx").addEventListener("change", (e) => {
+  document.querySelectorAll(".ctx-group").forEach((g) => { g.style.display = e.target.checked ? "" : "none"; });
+});
+</script>
+</body>
+</html>

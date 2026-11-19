@@ -10,15 +10,18 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 )
 
 const supervisionCodebuddyContract = "codebuddy-controlled-input-v1"
 
-// CodeBuddy 2.177.0 的 --tools "" 会回退默认工具。使用不匹配的显式工具
-// 范围，并逐项 deny 已安装版本的全部内置工具；init 仍必须报告空清单。
-var supervisionCodebuddyDeniedTools = strings.Fields(`Agent Read Write Edit Bash PowerShell Glob Grep EnterPlanMode ExitPlanMode TaskCreate TaskGet TaskUpdate TaskList WebFetch WebSearch TaskStop TaskOutput Skill SkillManage Component Mods AskUserQuestion AskUserForStructuredInput StructuredOutput ToolSearch DeferExecuteTool SendMessage SendUserMessage TeamCreate TeamDelete NotebookEdit LSP ImageGen ImageEdit ViewImage LibraryUpload VideoGen AudioTranscribe Artifact ArtifactControl EnterWorktree LeaveWorktree CronCreate CronDelete CronList WeChatReply WeComReply PushNotification ReportFindings ComputerUse ListMcpResources ReadMcpResource WaitForMcpServers Workflow Monitor REPL A2AGetAgentCard A2ASendMessage A2AGetTask A2ACancelTask MessageColleague SpeakInChannel ChannelTasks CreateColleague CreateChannel ListColleagues`)
+var supervisionCodebuddyVersions = []string{"2.177.0", "2.181.0"}
+
+// CodeBuddy 的 --tools "" 会回退默认工具。使用不匹配的显式工具范围，
+// 并保留已知内置工具的拒绝列表；init 仍必须报告空清单。
+var supervisionCodebuddyDeniedTools = strings.Fields(`Agent Read Write Edit Bash PowerShell Glob Grep EnterPlanMode ExitPlanMode TaskCreate TaskGet TaskUpdate TaskList WebFetch WebSearch TaskStop TaskOutput Skill SkillManage Component Mods AskUserQuestion AskUserForStructuredInput StructuredOutput ToolSearch DeferExecuteTool SendMessage SendUserMessage TeamCreate TeamDelete NotebookEdit LSP ImageGen ImageEdit ViewImage LibraryUpload VideoGen AudioTranscribe Artifact ArtifactControl EnterWorktree LeaveWorktree CronCreate CronDelete CronList WeChatReply WeComReply PushNotification ReportFindings ComputerUse ListMcpResources ReadMcpResource WaitForMcpServers Workflow Monitor REPL A2AGetAgentCard A2ASendMessage A2AGetTask A2ACancelTask MessageColleague SpeakInChannel ChannelTasks CreateColleague CreateChannel ListColleagues ManageChannel DeleteColleague ManageColleague`)
 
 func supervisionCodebuddyNode(binary string) (supervisionCLIInfo, error) {
 	info := supervisionCLIInfo{AgentID: "codebuddy", Contract: supervisionCodebuddyContract}
@@ -81,8 +84,11 @@ func supervisionCodebuddyNode(binary string) (supervisionCLIInfo, error) {
 		Name, Version string
 		Bin           map[string]string
 	}
-	if json.Unmarshal(meta, &pkg) != nil || pkg.Name != "@tencent-ai/codebuddy-code" || pkg.Version != "2.177.0" || strings.TrimPrefix(pkg.Bin["codebuddy"], "./") != "bin/codebuddy" || filepath.Clean(entry) != filepath.Join(root, "bin", "codebuddy") {
-		return info, errors.New("该 CodeBuddy 安装或版本尚未通过托管权限协议验证（要求 2.177.0）")
+	if json.Unmarshal(meta, &pkg) != nil || pkg.Name != "@tencent-ai/codebuddy-code" || strings.TrimPrefix(pkg.Bin["codebuddy"], "./") != "bin/codebuddy" || filepath.Clean(entry) != filepath.Join(root, "bin", "codebuddy") {
+		return info, errors.New("该 CodeBuddy 安装入口无法通过托管协议核对")
+	}
+	if !slices.Contains(supervisionCodebuddyVersions, pkg.Version) {
+		return info, fmt.Errorf("该 CodeBuddy 版本尚未通过托管权限协议验证。已验证版本：%s", strings.Join(supervisionCodebuddyVersions, "、"))
 	}
 	raw, err := os.ReadFile(entry)
 	if err != nil || len(raw) > 4<<20 {

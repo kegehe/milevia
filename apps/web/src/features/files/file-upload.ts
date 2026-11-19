@@ -7,11 +7,13 @@ export const MOBILE_FILE_UPLOAD_LIMIT = 256 * 1024;
 export interface UploadResult {
   uploaded: string[];
   failures: { name: string; message: string }[];
+  workspaceChanged?: boolean;
 }
 
 interface UploadOptions {
   files: readonly File[];
   dirPath: string;
+  workspaceId?: string;
   endpoint: string;
   request: <T>(path: string, init?: RequestInit) => Promise<T>;
   mobile?: boolean;
@@ -19,7 +21,7 @@ interface UploadOptions {
   onProgress?: (completed: number) => void;
 }
 
-export async function uploadFiles({ files, dirPath, endpoint, request, mobile, signal, onProgress }: UploadOptions): Promise<UploadResult> {
+export async function uploadFiles({ files, dirPath, workspaceId, endpoint, request, mobile, signal, onProgress }: UploadOptions): Promise<UploadResult> {
   const result: UploadResult = { uploaded: [], failures: [] };
   const limit = mobile ? MOBILE_FILE_UPLOAD_LIMIT : FILE_UPLOAD_LIMIT;
   // 逐个读取和写入，避免多份 base64 常驻内存，也不争抢工作区锁。
@@ -41,13 +43,20 @@ export async function uploadFiles({ files, dirPath, endpoint, request, mobile, s
       await request(endpoint, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path, content: btoa(chunks.join("")), encoding: "base64", createOnly: true }),
+        body: JSON.stringify({ path, workspaceId, content: btoa(chunks.join("")), encoding: "base64", createOnly: true }),
         signal,
       });
       result.uploaded.push(path);
     } catch (error) {
       signal.throwIfAborted();
-      result.failures.push({ name: file.name, message: error instanceof Error ? error.message : "上传失败" });
+      const message = error instanceof Error ? error.message : "上传失败";
+      if (error instanceof Error && "code" in error && error.code === "workspace_changed") {
+        result.workspaceChanged = true;
+        for (const pending of files.slice(index)) result.failures.push({ name: pending.name, message });
+        onProgress?.(files.length);
+        break;
+      }
+      result.failures.push({ name: file.name, message });
     }
     onProgress?.(index + 1);
   }

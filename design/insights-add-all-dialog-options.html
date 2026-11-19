@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>「全部添加为任务」弹窗重设计 · 5 方案对比台</title>
+<style>
+  :root {
+    --accent: #2c7567;
+    --accent-hover: #245d52;
+    --accent-soft: #e5f4ea;
+    --ink: #19332c;
+    --ink-2: #4c6b60;
+    --ink-3: #748b81;
+    --bg: #f3f8f4;
+    --mint: #9fd8c4;
+    --lime: #c8e85a;
+    --danger: #d4523e;
+    --amber: #b97f1f;
+    --chrome-bg: #101815;
+    --chrome-card: #182420;
+    --chrome-line: #26352f;
+    --chrome-text: #d8e6de;
+    --chrome-dim: #8ba398;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Avenir Next", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+    background: var(--chrome-bg);
+    color: var(--chrome-text);
+    padding: 36px 28px 80px;
+  }
+  .page-head { max-width: 1720px; margin: 0 auto 8px; }
+  .page-head h1 { font-size: 22px; font-weight: 700; color: #eef6f1; letter-spacing: 0.4px; }
+  .page-head p { margin-top: 8px; font-size: 13px; line-height: 1.8; color: var(--chrome-dim); max-width: 860px; }
+  .page-head .hint { margin-top: 10px; font-size: 12.5px; color: #a9c2b5; }
+  .page-head .hint b { color: var(--lime); }
+
+  /* ── 方案网格 ── */
+  .grid {
+    max-width: 1720px;
+    margin: 30px auto 0;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+    gap: 26px;
+  }
+  .option {
+    background: var(--chrome-card);
+    border: 1px solid var(--chrome-line);
+    border-radius: 18px;
+    padding: 22px 22px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .option-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .option-head .tag {
+    font-size: 11px; font-weight: 700; letter-spacing: 1px;
+    color: var(--lime); background: #c8e85a14;
+    border: 1px solid #c8e85a33; border-radius: 99px; padding: 3px 10px;
+  }
+  .option-head h2 { font-size: 16.5px; font-weight: 700; color: #eef6f1; }
+  .option-notes { font-size: 12.5px; line-height: 1.85; color: var(--chrome-dim); }
+  .option-notes li { margin-left: 18px; margin-top: 4px; }
+  .option-notes b.good { color: #8fd4b5; font-weight: 700; }
+  .option-notes b.cost { color: #e0a75c; font-weight: 700; }
+
+  /* ── 手机壳 ── */
+  .phone {
+    width: 312px;
+    height: 600px;
+    margin: 0 auto;
+    background: var(--bg);
+    border-radius: 26px;
+    border: 6px solid #2a2a2e;
+    box-shadow: 0 18px 44px #00000066;
+    position: relative;
+    overflow: hidden;
+    color: var(--ink);
+    flex: none;
+  }
+  .phone::after {
+    content: ""; position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
+    width: 84px; height: 5px; border-radius: 99px; background: #00000030; z-index: 60;
+  }
+
+  /* ── 手机内迷你页面（模拟 insights 页） ── */
+  .mini-banner {
+    background: linear-gradient(120deg, #132e26 0%, #1d4a3e 55%, #2c7567 130%);
+    padding: 30px 18px 30px;
+    color: #f3f8f4;
+  }
+  .mini-banner h3 { font-size: 17px; font-weight: 700; letter-spacing: 0.3px; }
+  .mini-banner p { margin-top: 4px; font-size: 10.5px; color: #ffffffa8; }
+  .mini-stats { display: flex; gap: 6px; margin-top: 12px; flex-wrap: wrap; }
+  .mini-chip {
+    border: 1px solid #ffffff2b; border-radius: 99px; padding: 3px 9px;
+    background: #ffffff14; font-size: 10px; font-weight: 700; color: #eaf4ee;
+  }
+  .mini-chip b { color: var(--mint); }
+  .mini-panel { padding: 14px 14px 0; }
+  .mini-summary {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .mini-summary .count { font-size: 11.5px; color: var(--ink-2); font-weight: 600; }
+  .mini-trigger {
+    border: none; border-radius: 7px; padding: 7px 11px;
+    background: var(--accent); color: #fff; font-size: 11px; font-weight: 700;
+    white-space: nowrap;
+  }
+  .mini-trigger:active { background: var(--accent-hover); }
+  .mini-card {
+    margin-top: 12px; background: #fff; border: 1px solid #e3ece7; border-radius: 10px;
+    padding: 11px 12px; box-shadow: 0 1px 3px #19332c0d;
+  }
+  .mini-card .trow { display: flex; align-items: center; gap: 6px; }
+  .mini-card .type {
+    font-size: 9px; font-weight: 700; color: var(--accent);
+    background: var(--accent-soft); border-radius: 99px; padding: 2px 8px;
+  }
+  .mini-card .sev { font-size: 9px; font-weight: 700; color: var(--danger); }
+  .mini-card .sev.normal { color: var(--ink-3); }
+  .mini-card b { display: block; margin-top: 6px; font-size: 12px; color: var(--ink); }
+  .mini-card p { margin-top: 4px; font-size: 10.5px; line-height: 1.6; color: var(--ink-3); }
+
+  /* ── 通用遮罩 ── */
+  .veil {
+    position: absolute; inset: 0; background: #132e2666; backdrop-filter: blur(1.5px);
+    opacity: 0; pointer-events: none; transition: opacity 0.25s ease; z-index: 40;
+  }
+  .phone.open .veil { opacity: 1; pointer-events: auto; }
+
+  /* ══ 方案 A · 底部速览面板 ══ */
+  .sheet {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 50;
+    background: #fff; border-radius: 20px 20px 0 0;
+    box-shadow: 0 -12px 40px #132e2640;
+    transform: translateY(105%); transition: transform 0.32s cubic-bezier(0.32, 0.72, 0.24, 1);
+    padding: 10px 18px calc(16px + 10px);
+  }
+  .phone.open .sheet { transform: translateY(0); }
+  .sheet .grab { width: 40px; height: 4px; border-radius: 99px; background: #d5e2db; margin: 0 auto 14px; }
+  .sheet-a .kicker { font-size: 10px; font-weight: 700; letter-spacing: 1.5px; color: var(--accent); }
+  .sheet-a h4 { margin-top: 5px; font-size: 17px; font-weight: 700; color: var(--ink); }
+  .stat-trio { display: flex; gap: 8px; margin-top: 14px; }
+  .stat-box { flex: 1; border-radius: 12px; padding: 10px 6px 9px; text-align: center; }
+  .stat-box .n { font-size: 22px; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; }
+  .stat-box .l { display: block; margin-top: 5px; font-size: 9.5px; font-weight: 600; color: var(--ink-3); }
+  .stat-box.ok { background: var(--accent-soft); }
+  .stat-box.ok .n { color: var(--accent); }
+  .stat-box.skip { background: #f6f1e4; }
+  .stat-box.skip .n { color: var(--amber); }
+  .stat-box.high { background: #fdeee9; }
+  .stat-box.high .n { color: var(--danger); }
+  .sheet-a .desc { margin-top: 12px; font-size: 11.5px; line-height: 1.75; color: var(--ink-2); }
+  .sheet-btns { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
+  .btn-primary {
+    width: 100%; border: none; border-radius: 12px; padding: 13px;
+    background: var(--accent); color: #fff; font-size: 14px; font-weight: 700;
+  }
+  .btn-primary:active { background: var(--accent-hover); }
+  .btn-ghost {
+    width: 100%; border: none; border-radius: 12px; padding: 12px;
+    background: transparent; color: var(--ink-3); font-size: 13px; font-weight: 600;
+  }
+
+  /* ══ 方案 B · 转换预览清单 ══ */
+  .sheet-b { display: flex; flex-direction: column; max-height: 88%; }
+  .sheet-b .grab { flex: none; }
+  .sheet-b .head { flex: none; display: flex; align-items: baseline; justify-content: space-between; }
+  .sheet-b h4 { font-size: 15.5px; font-weight: 700; color: var(--ink); }
+  .sheet-b .head small { font-size: 10.5px; color: var(--ink-3); }
+  .preview-list { flex: 1; min-height: 0; overflow-y: auto; margin-top: 12px; display: flex; flex-direction: column; gap: 7px; }
+  .preview-item {
+    display: flex; align-items: center; gap: 9px;
+    background: var(--bg); border: 1px solid #e3ece7; border-radius: 10px; padding: 8px 10px;
+  }
+  .preview-item .stamp {
+    flex: none; width: 24px; height: 24px; border-radius: 8px;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--accent-soft); color: var(--accent); font-size: 12px;
+  }
+  .preview-item.warn .stamp { background: #fdeee9; color: var(--danger); }
+  .preview-item .pt { min-width: 0; }
+  .preview-item .pt b { display: block; font-size: 11.5px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .preview-item .pt small { font-size: 9.5px; color: var(--ink-3); }
+  .preview-item .tick { flex: none; margin-left: auto; color: var(--accent); font-size: 12px; font-weight: 700; }
+  .preview-more { text-align: center; font-size: 10.5px; color: var(--ink-3); padding: 4px 0 2px; }
+  .sheet-b .btns { flex: none; margin-top: 12px; display: flex; gap: 9px; }
+  .btn-secondary {
+    flex: none; border: 1px solid #d5e2db; border-radius: 12px; padding: 12px 18px;
+    background: #fff; color: var(--ink-2); font-size: 13px; font-weight: 700;
+  }
+  .sheet-b .btn-primary { flex: 1; }
+
+  /* ══ 方案 C · 居中数字英雄 ══ */
+  .dialog-c {
+    position: absolute; left: 22px; right: 22px; top: 50%; z-index: 50;
+    background: #fff; border-radius: 18px;
+    box-shadow: 0 18px 50px #132e2659;
+    padding: 24px 20px 18px; text-align: center;
+    opacity: 0; transform: translateY(-46%) scale(0.92); transition: opacity 0.22s ease, transform 0.24s cubic-bezier(0.32, 0.72, 0.24, 1);
+    pointer-events: none;
+  }
+  .phone.open .dialog-c { opacity: 1; transform: translateY(-50%) scale(1); pointer-events: auto; }
+  .dialog-c .ring {
+    width: 92px; height: 92px; margin: 0 auto; border-radius: 50%;
+    background: radial-gradient(circle, var(--accent-soft) 62%, transparent 64%);
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    position: relative;
+  }
+  .dialog-c .ring::before {
+    content: ""; position: absolute; inset: 0; border-radius: 50%;
+    border: 3px solid var(--accent-soft); border-top-color: var(--accent); transform: rotate(-40deg);
+  }
+  .dialog-c .ring .n { font-size: 30px; font-weight: 800; color: var(--accent); line-height: 1; font-variant-numeric: tabular-nums; }
+  .dialog-c .ring .u { font-size: 9px; font-weight: 700; color: var(--ink-3); margin-top: 2px; }
+  .dialog-c h4 { margin-top: 12px; font-size: 15.5px; font-weight: 700; color: var(--ink); }
+  .dialog-c .desc { margin-top: 8px; font-size: 11.5px; line-height: 1.75; color: var(--ink-2); }
+  .dialog-c .meta-row { margin-top: 10px; display: flex; justify-content: center; gap: 6px; flex-wrap: wrap; }
+  .dialog-c .meta-pill {
+    font-size: 10px; font-weight: 700; border-radius: 99px; padding: 3px 10px;
+    background: var(--bg); border: 1px solid #e3ece7; color: var(--ink-2);
+  }
+  .dialog-c .meta-pill.hot { color: var(--danger); border-color: #f3cdc2; background: #fdeee9; }
+  .dialog-c .btns { margin-top: 16px; display: flex; gap: 9px; }
+  .dialog-c .btn-secondary { flex: 1; }
+  .dialog-c .btn-primary { flex: 1.4; }
+
+  /* ══ 方案 D · 深绿品牌横幅弹层 ══ */
+  .sheet-d { padding: 0; overflow: hidden; }
+  .sheet-d .brand-head {
+    position: relative; overflow: hidden;
+    background: linear-gradient(120deg, #132e26 0%, #1d4a3e 70%, #2c7567 130%);
+    padding: 20px 18px 26px; color: #f3f8f4;
+  }
+  .sheet-d .brand-head::before {
+    content: ""; position: absolute; right: -70px; top: -90px; width: 220px; height: 220px;
+    border-radius: 50%; background: radial-gradient(circle, #ffffff14 0%, transparent 62%);
+  }
+  .sheet-d .grab-d { width: 40px; height: 4px; border-radius: 99px; background: #ffffff45; margin: 0 auto 14px; position: relative; z-index: 1; }
+  .sheet-d .brand-head .kicker { position: relative; z-index: 1; font-size: 10px; font-weight: 700; letter-spacing: 1.5px; color: var(--mint); }
+  .sheet-d .brand-head .big {
+    position: relative; z-index: 1; margin-top: 8px;
+    display: flex; align-items: baseline; gap: 8px;
+  }
+  .sheet-d .brand-head .big .n { font-size: 40px; font-weight: 800; line-height: 1; color: #fff; font-variant-numeric: tabular-nums; }
+  .sheet-d .brand-head .big .t { font-size: 13px; font-weight: 700; color: #cfe4d8; }
+  .sheet-d .brand-head .sub { position: relative; z-index: 1; margin-top: 8px; font-size: 10.5px; color: #ffffffa8; line-height: 1.6; }
+  .sheet-d .body { padding: 14px 18px calc(16px + 10px); }
+  .sheet-d .facts { display: flex; flex-direction: column; gap: 7px; }
+  .fact {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 11.5px; color: var(--ink-2); line-height: 1.5;
+  }
+  .fact .dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+  .fact.warn .dot { background: var(--amber); }
+  .fact b { color: var(--ink); }
+  .sheet-d .btns { margin-top: 15px; display: flex; flex-direction: column; gap: 8px; }
+
+  /* ══ 方案 E · 零弹层 · 按钮二次确认 ══ */
+  .armed-wrap { position: relative; z-index: 50; }
+  .armed {
+    display: inline-flex; align-items: center; gap: 8px;
+    border: 1.5px solid var(--amber); background: #fdf6e8; color: var(--amber);
+    border-radius: 9px; padding: 6px 10px; font-size: 11px; font-weight: 700; white-space: nowrap;
+    animation: armed-in 0.22s cubic-bezier(0.32, 0.72, 0.24, 1);
+  }
+  @keyframes armed-in { from { transform: scale(0.94); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+  .armed .sec { font-variant-numeric: tabular-nums; background: #ffffffa8; border-radius: 99px; padding: 1px 7px; font-size: 10.5px; }
+  .armed-cancel { border: none; background: transparent; color: var(--ink-3); font-size: 11px; font-weight: 700; padding: 2px; }
+  .e-note {
+    position: absolute; left: 14px; right: 14px; bottom: 18px; z-index: 50;
+    background: #fff; border: 1px solid #e3ece7; border-radius: 12px; padding: 10px 12px;
+    font-size: 10.5px; line-height: 1.65; color: var(--ink-2);
+    box-shadow: 0 8px 24px #132e2626;
+    opacity: 0; transform: translateY(8px); transition: opacity 0.25s ease, transform 0.25s ease;
+    pointer-events: none;
+  }
+  .phone.e-armed .e-note { opacity: 1; transform: translateY(0); }
+
+  /* ── 底部说明 ── */
+  .foot { max-width: 1720px; margin: 44px auto 0; font-size: 12.5px; line-height: 1.9; color: var(--chrome-dim); border-top: 1px solid var(--chrome-line); padding-top: 20px; }
+  .foot b { color: #cfe4d8; }
+</style>
+</head>
+<body>
+
+<div class="page-head">
+  <h1>「全部添加为任务」弹窗重设计 · 5 方案对比台</h1>
+  <p>现状是一个通用居中确认框：只有一段文字 + 取消/全部添加。它没有回答三个问题——<b>到底会转多少条</b>、<b>哪些会被跳过</b>、<b>转完之后列表会发生什么</b>。以下 5 个方案在「信息量 / 打断感 / 实现代价」三个轴上拉开了差异，不只是换皮。</p>
+  <p class="hint">点每台手机里的 <b>「全部添加为任务」</b> 按钮体验弹层，点遮罩或取消收起。示例数据：12 条有效 = 9 条可转换 + 3 条复核中跳过，其中 2 条高严重度。</p>
+</div>
+
+<div class="grid">
+
+  <!-- ═══ 方案 A ═══ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">方案 A</span><h2>底部速览面板 · 三格读数</h2></div>
+    <div class="phone" data-opt="a">
+      <div class="mini-banner">
+        <h3>优化建议</h3>
+        <p>使用 AI 分析项目并给出改进建议。</p>
+        <div class="mini-stats">
+          <span class="mini-chip"><b>12</b> 条有效</span>
+          <span class="mini-chip"><b>2</b> 条高严重度</span>
+        </div>
+      </div>
+      <div class="mini-panel">
+        <div class="mini-summary">
+          <span class="count">共 12 条有效建议</span>
+          <button class="mini-trigger" data-open>全部添加为任务</button>
+        </div>
+        <div class="mini-card">
+          <div class="trow"><span class="type">优化</span><span class="sev">高</span></div>
+          <b>合并重复的轮询定时器</b>
+          <p>InsightsPanel 与 TaskBoard 各自维护 2s 轮询…</p>
+        </div>
+        <div class="mini-card">
+          <div class="trow"><span class="type">缺陷</span><span class="sev normal">普通</span></div>
+          <b>文件页空态缺少重试入口</b>
+          <p>加载失败后仅展示文案，用户只能刷新页面…</p>
+        </div>
+      </div>
+      <div class="veil" data-close></div>
+      <div class="sheet sheet-a">
+        <div class="grab"></div>
+        <div class="kicker">批量转换</div>
+        <h4>全部添加为任务</h4>
+        <div class="stat-trio">
+          <div class="stat-box ok"><span class="n">9</span><span class="l">将转为任务</span></div>
+          <div class="stat-box skip"><span class="n">3</span><span class="l">复核中·跳过</span></div>
+          <div class="stat-box high"><span class="n">2</span><span class="l">高严重度</span></div>
+        </div>
+        <p class="desc">添加后这 9 条建议会<b>从列表消失</b>（可在任务板查看）；复核中的 3 条自动跳过，等结果出来再处理。</p>
+        <div class="sheet-btns">
+          <button class="btn-primary" data-close>全部添加（9 条任务）</button>
+          <button class="btn-ghost" data-close>取消</button>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>移动端最顺手（拇指可达）；三格读数一次回答"转多少 / 跳多少 / 有多急"；主按钮带数量，误触前心里有数。</li>
+      <li><b class="cost">代价：</b>中。纯前端改动，跳过数从 findings 的 verificationResult 就能算出来。</li>
+    </ul>
+  </div>
+
+  <!-- ═══ 方案 B ═══ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">方案 B</span><h2>转换预览清单 · 看得见转什么</h2></div>
+    <div class="phone" data-opt="b">
+      <div class="mini-banner">
+        <h3>优化建议</h3>
+        <p>使用 AI 分析项目并给出改进建议。</p>
+        <div class="mini-stats">
+          <span class="mini-chip"><b>12</b> 条有效</span>
+          <span class="mini-chip"><b>2</b> 条高严重度</span>
+        </div>
+      </div>
+      <div class="mini-panel">
+        <div class="mini-summary">
+          <span class="count">共 12 条有效建议</span>
+          <button class="mini-trigger" data-open>全部添加为任务</button>
+        </div>
+        <div class="mini-card">
+          <div class="trow"><span class="type">优化</span><span class="sev">高</span></div>
+          <b>合并重复的轮询定时器</b>
+          <p>InsightsPanel 与 TaskBoard 各自维护 2s 轮询…</p>
+        </div>
+        <div class="mini-card">
+          <div class="trow"><span class="type">缺陷</span><span class="sev normal">普通</span></div>
+          <b>文件页空态缺少重试入口</b>
+          <p>加载失败后仅展示文案，用户只能刷新页面…</p>
+        </div>
+      </div>
+      <div class="veil" data-close></div>
+      <div class="sheet sheet-b">
+        <div class="grab"></div>
+        <div class="head"><h4>将转换为任务</h4><small>9 条 · 复核中 3 条跳过</small></div>
+        <div class="preview-list">
+          <div class="preview-item warn">
+            <span class="stamp">⚡</span>
+            <span class="pt"><b>合并重复的轮询定时器</b><small>优化 · 高严重度</small></span>
+            <span class="tick">✓</span>
+          </div>
+          <div class="preview-item">
+            <span class="stamp">✚</span>
+            <span class="pt"><b>文件页空态缺少重试入口</b><small>缺陷 · 普通</small></span>
+            <span class="tick">✓</span>
+          </div>
+          <div class="preview-item">
+            <span class="stamp">✚</span>
+            <span class="pt"><b>导出报告的文件名含非法字符</b><small>缺陷 · 普通</small></span>
+            <span class="tick">✓</span>
+          </div>
+          <div class="preview-item">
+            <span class="stamp">✚</span>
+            <span class="pt"><b>清理已弃用的 CLI 兼容分支</b><small>清理 · 低</small></span>
+            <span class="tick">✓</span>
+          </div>
+          <div class="preview-more">… 还有 5 条</div>
+        </div>
+        <div class="btns">
+          <button class="btn-secondary" data-close>取消</button>
+          <button class="btn-primary" data-close>全部添加（9）</button>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>透明度最高——转换前能看到具体条目，"全部"不再是黑箱；列表可滚动，数据多也不怕。</li>
+      <li><b class="cost">代价：</b>最高。需要把 findings 标题传进弹层、渲染预览列表；弹层高度管理也最复杂。</li>
+    </ul>
+  </div>
+
+  <!-- ═══ 方案 C ═══ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">方案 C</span><h2>居中数字英雄 · 最贴现状</h2></div>
+    <div class="phone" data-opt="c">
+      <div class="mini-banner">
+        <h3>优化建议</h3>
+        <p>使用 AI 分析项目并给出改进建议。</p>
+        <div class="mini-stats">
+          <span class="mini-chip"><b>12</b> 条有效</span>
+          <span class="mini-chip"><b>2</b> 条高严重度</span>
+        </div>
+      </div>
+      <div class="mini-panel">
+        <div class="mini-summary">
+          <span class="count">共 12 条有效建议</span>
+          <button class="mini-trigger" data-open>全部添加为任务</button>
+        </div>
+        <div class="mini-card">
+          <div class="trow"><span class="type">优化</span><span class="sev">高</span></div>
+          <b>合并重复的轮询定时器</b>
+          <p>InsightsPanel 与 TaskBoard 各自维护 2s 轮询…</p>
+        </div>
+        <div class="mini-card">
+          <div class="trow"><span class="type">缺陷</span><span class="sev normal">普通</span></div>
+          <b>文件页空态缺少重试入口</b>
+          <p>加载失败后仅展示文案，用户只能刷新页面…</p>
+        </div>
+      </div>
+      <div class="veil" data-close></div>
+      <div class="dialog-c">
+        <div class="ring"><span class="n">9</span><span class="u">条将转换</span></div>
+        <h4>全部添加为任务</h4>
+        <p class="desc">添加后这些任务可在任务板查看，对应建议从列表消失。</p>
+        <div class="meta-row">
+          <span class="meta-pill">复核中 3 条自动跳过</span>
+          <span class="meta-pill hot">含 2 条高严重度</span>
+        </div>
+        <div class="btns">
+          <button class="btn-secondary" data-close>取消</button>
+          <button class="btn-primary" data-close>全部添加（9）</button>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>改动最小——沿用现有 ConfirmDialog 的 centered 版式，只加数字环与统计 pill；焦点管理、Esc、遮罩点击都已就绪。</li>
+      <li><b class="cost">代价：</b>居中弹层在手机上打断感仍偏"桌面思维"，但信息量已补齐。</li>
+    </ul>
+  </div>
+
+  <!-- ═══ 方案 D ═══ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">方案 D</span><h2>深绿品牌横幅弹层 · 与方案 F 同源</h2></div>
+    <div class="phone" data-opt="d">
+      <div class="mini-banner">
+        <h3>优化建议</h3>
+        <p>使用 AI 分析项目并给出改进建议。</p>
+        <div class="mini-stats">
+          <span class="mini-chip"><b>12</b> 条有效</span>
+          <span class="mini-chip"><b>2</b> 条高严重度</span>
+        </div>
+      </div>
+      <div class="mini-panel">
+        <div class="mini-summary">
+          <span class="count">共 12 条有效建议</span>
+          <button class="mini-trigger" data-open>全部添加为任务</button>
+        </div>
+        <div class="mini-card">
+          <div class="trow"><span class="type">优化</span><span class="sev">高</span></div>
+          <b>合并重复的轮询定时器</b>
+          <p>InsightsPanel 与 TaskBoard 各自维护 2s 轮询…</p>
+        </div>
+        <div class="mini-card">
+          <div class="trow"><span class="type">缺陷</span><span class="sev normal">普通</span></div>
+          <b>文件页空态缺少重试入口</b>
+          <p>加载失败后仅展示文案，用户只能刷新页面…</p>
+        </div>
+      </div>
+      <div class="veil" data-close></div>
+      <div class="sheet sheet-d">
+        <div class="brand-head">
+          <div class="grab-d"></div>
+          <div class="kicker">批量转换</div>
+          <div class="big"><span class="n">9</span><span class="t">条建议将转为任务</span></div>
+          <p class="sub">任务板可直接查看 · 复核中的建议不参与本次转换</p>
+        </div>
+        <div class="body">
+          <div class="facts">
+            <div class="fact"><span class="dot"></span><span>添加后这 <b>9 条</b>建议从列表消失，对应问题交由任务下发执行</span></div>
+            <div class="fact warn"><span class="dot"></span><span><b>3 条</b>复核中的建议自动跳过，结果出来后可单独转换</span></div>
+            <div class="fact"><span class="dot"></span><span>其中包含 <b>2 条</b>高严重度建议，将一并进入任务队列</span></div>
+          </div>
+          <div class="btns">
+            <button class="btn-primary" data-close>全部添加为任务（9 条）</button>
+            <button class="btn-ghost" data-close>取消</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>视觉上与优化建议页的深绿横幅一脉相承，品牌感最强；大数字 + 事实清单的层级清晰，读起来不费力。</li>
+      <li><b class="cost">代价：</b>中低。结构与方案 A 相同，只是头部换成熟悉的深绿渐变 token。</li>
+    </ul>
+  </div>
+
+  <!-- ═══ 方案 E ═══ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">方案 E</span><h2>零弹层 · 按钮二次点击确认</h2></div>
+    <div class="phone e-armed" data-opt="e">
+      <div class="mini-banner">
+        <h3>优化建议</h3>
+        <p>使用 AI 分析项目并给出改进建议。</p>
+        <div class="mini-stats">
+          <span class="mini-chip"><b>12</b> 条有效</span>
+          <span class="mini-chip"><b>2</b> 条高严重度</span>
+        </div>
+      </div>
+      <div class="mini-panel">
+        <div class="mini-summary">
+          <span class="count">共 12 条有效建议</span>
+          <span class="armed-wrap">
+            <span class="armed">再点一次确认转换 9 条 <span class="sec" id="countdown-e">5s</span><button class="armed-cancel" data-e-cancel>×</button></span>
+          </span>
+        </div>
+        <div class="mini-card">
+          <div class="trow"><span class="type">优化</span><span class="sev">高</span></div>
+          <b>合并重复的轮询定时器</b>
+          <p>InsightsPanel 与 TaskBoard 各自维护 2s 轮询…</p>
+        </div>
+        <div class="mini-card">
+          <div class="trow"><span class="type">缺陷</span><span class="sev normal">普通</span></div>
+          <b>文件页空态缺少重试入口</b>
+          <p>加载失败后仅展示文案，用户只能刷新页面…</p>
+        </div>
+      </div>
+      <div class="e-note">⚠️ 零弹层方案：按钮变为琥珀色确认态（5 秒倒计时自动复位），底部同时浮出一条说明。没有任何遮挡——列表、读数全程可见。</div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>零打断，最快路径；倒计时给误触留了自然退路；列表全程可见。</li>
+      <li><b class="cost">代价：</b>解释空间小，"复核中会跳过"这类细节只能进底部说明条；"二次点击确认"模式用户可能不熟悉；**删除类批量操作不建议套用此模式**（它默认动作是可逆倾向的）。</li>
+    </ul>
+  </div>
+
+</div>
+
+<div class="foot">
+  <p><b>怎么选：</b>想要"最像手机原生、信息刚好够"选 <b>A</b>；想要"转换前看得见每一条"选 <b>B</b>；想最小改动快速落地选 <b>C</b>；想和优化建议页的深绿气质完全统一选 <b>D</b>；想彻底去掉弹层选 <b>E</b>（但建议只给"添加为任务"用，删除类确认仍保留弹层）。</p>
+  <p><b>实现备注（对所有方案通用）：</b>① "复核中跳过数"前端可算：findings 里 verificationResult === "pending" 的条数；② 高严重度数沿用横幅 chip 的同款统计；③ 若选 A/D/E，ConfirmDialog 不动，另做一个专用弹层组件挂 insights.css；④ 所有方案主按钮都带数量（"全部添加（9）"），替代现在不带数量的"全部添加"。</p>
+</div>
+
+<script>
+  document.querySelectorAll(".phone").forEach(function (phone) {
+    phone.querySelectorAll("[data-open]").forEach(function (btn) {
+      btn.addEventListener("click", function (e) {
+        e.stopPropagation();
+        if (phone.dataset.opt === "e") return;
+        phone.classList.add("open");
+      });
+    });
+    phone.querySelectorAll("[data-close]").forEach(function (el) {
+      el.addEventListener("click", function () { phone.classList.remove("open"); });
+    });
+  });
+
+  // 方案 E：演示倒计时 + 复位
+  var ePhone = document.querySelector('.phone[data-opt="e"]');
+  var secEl = document.getElementById("countdown-e");
+  var armed = true, left = 5, timer = null;
+  function resetE() {
+    armed = false; left = 5; secEl.textContent = "5s";
+    ePhone.classList.remove("e-armed");
+    clearInterval(timer); timer = null;
+    setTimeout(function () {
+      var wrap = ePhone.querySelector(".armed-wrap");
+      wrap.innerHTML = '<button class="mini-trigger" data-open>全部添加为任务</button>';
+      var btn = wrap.querySelector("button");
+      btn.addEventListener("click", function () {
+        armed = true; ePhone.classList.add("e-armed");
+        wrap.innerHTML = '<span class="armed">再点一次确认转换 9 条 <span class="sec" id="countdown-e">5s</span><button class="armed-cancel" data-e-cancel>×</button></span>';
+        bindE(); startTimer();
+      });
+    }, 250);
+  }
+  function startTimer() {
+    clearInterval(timer);
+    timer = setInterval(function () {
+      left -= 1; var el = document.getElementById("countdown-e");
+      if (el) el.textContent = left + "s";
+      if (left <= 0) resetE();
+    }, 1000);
+  }
+  function bindE() {
+    var cancel = ePhone.querySelector("[data-e-cancel]");
+    if (cancel) cancel.addEventListener("click", function (e) { e.stopPropagation(); resetE(); });
+  }
+  bindE(); startTimer();
+</script>
+</body>
+</html>

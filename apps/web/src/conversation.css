@@ -142,63 +142,133 @@
 }
 .message.user .message-avatar { color: #245d52; background: var(--accent-soft); }
 .message.user > header { justify-content: flex-end; }
-/* ---- 消息动作行（复制 + 回退，2026-10-23 改版）----------------------------
-   两颗按钮同住气泡下方的 .message-actions 行，共用同一套 28px ghost 观感与同一支
-   SVG 描边图标语言（.message-action-icon）。变体一律走 data-* / 静态类，不拼动态类名。 */
-.message-copy,
-.message-rewind {
-  display: grid;
-  width: 28px;
-  height: 28px;
-  place-items: center;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  padding: 0;
-  color: #56776d;
-  background: transparent;
-  cursor: pointer;
-  font-family: inherit;
-}
-.message-copy:hover:not(:disabled),
-.message-rewind:hover:not(:disabled) { border-color: #cae1d5; color: #1e6657; background: #eff8f2; }
-.message-copy:focus-visible,
-.message-rewind:focus-visible {  outline: 2px solid #2b7b68; outline-offset: 2px;  }
-/* 复制成功后直接替换为勾选图标并常显（显形策略压不过它，见下方 reveal 规则），
-   不能只换颜色，否则用户难以确认复制是否完成。 */
-.message-copy.copied { color: #287a48; background: #e2f4e8; }
-/* 回退不可用（跑着 / 清空中 / 正在停止 / 交接 / 只读）时如实降灰，不留"看着能点"的按钮。 */
-.message-rewind:disabled { color: #9aa9a3; background: transparent; }
-.message-action-icon { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-/* 「已复制」小字反馈：按钮换勾之外再给一行文字，1.5s 后随 copied 态一起消失。 */
-.copy-feedback { color: #287a48; font-size: 11px; font-weight: 600; }
-
-/* ---- 回合回退入口（动作行，2026-10-23 上卡片）------------------------------
-   回退与复制同住 .message-actions 行，挂在产生它的那条用户消息下面（用户消息右对齐、
-   AI 消息左对齐，跟随 .message 的 align-items）。头部「节点」列表已撤除。 */
+/* ---- 消息动作行（2026-11-17 改版 · F′ 常驻琉璃座）------------------------
+   磨砂玻璃条常驻坐在气泡下方：按钮一直可见，不再有 hover 显形策略（reveal /
+   data-keep 规则已死）。轮数小字与跑动轮次的状态文字一并撤除 —— 回退代价只留在
+   悬浮提示卡（data-tip）与确认框里，跑动中的轮次没有任何回退预告。 */
 .message-actions {
   display: flex;
   align-items: center;
-  gap: 5px;
-  margin-top: 6px;
+  gap: 2px;
+  margin-top: 8px;
+  padding: 3px 5px;
+  border-radius: 10px;
+  width: fit-content;
+  background: rgba(255, 255, 255, .66);
+  backdrop-filter: blur(14px) saturate(1.5);
+  -webkit-backdrop-filter: blur(14px) saturate(1.5);
+  border: 1px solid rgba(255, 255, 255, .75);
+  box-shadow: 0 1px 2px rgba(23, 54, 44, .08), 0 6px 18px rgba(23, 54, 44, .12), inset 0 1px 0 rgba(255, 255, 255, .85);
 }
 .message:not(.user) .message-actions { justify-content: flex-start; }
 /* 用户消息的动作行右侧留出 18px：消息圆点轨道钉在 right:3px（z-index 10），按钮贴边
-   会被它压住点不中 —— 旧胶囊行的同一让位，2026-10-23 上卡片时继承（窄屏轨道隐藏，让位仍在，与旧版一致）。 */
+   会被它压住点不中（窄屏轨道隐藏，让位仍在，与旧版一致）。 */
 .message.user .message-actions { justify-content: flex-end; margin-right: 18px; }
-.message-actions small { color: #7b8f88; font-size: 11px; }
-/* 这一轮还在跑：节点要等 run 成功结束才生成，先如实说一句，而不是让按钮凭空消失。 */
-.checkpoint-pending { color: #93a49d; font-size: 11px; }
-/* 显形策略：精确指针设备上默认隐藏，hover / focus 该消息时显形；
-   时间线上最后一条用户消息（data-keep）与「已复制」态常显 —— 回退与复制反馈
-   都不能依赖 hover 才看得见。触屏没有 hover，保持常显。 */
-.message-actions .reveal { opacity: 1; }
-@media (hover: hover) and (pointer: fine) {
-  .message-actions .reveal { opacity: 0; }
-  .message:hover .message-actions .reveal,
-  .message:focus-within .message-actions .reveal,
-  .message-actions[data-keep] .reveal { opacity: 1; }
-  /* 「已复制」反馈必须压过显形策略：三条 (0,3,0) 都不够稳，显式写满类名。 */
-  .message-actions .message-copy.copied { opacity: 1; }
+/* 复制与回退之间的细分隔线：两颗钮读起来是一组动作。 */
+.message-actions-sep { width: 1px; height: 15px; margin: 0 3px; background: rgba(23, 54, 44, .14); flex: none; }
+/* 图标钮：26px ghost，常驻 82% 墨色，hover 提亮 + 轻抬，按下轻压。 */
+.message-copy,
+.message-rewind {
+  position: relative;
+  display: grid;
+  width: 26px;
+  height: 26px;
+  place-items: center;
+  border: 0;
+  border-radius: 7px;
+  padding: 0;
+  color: #52705f;
+  background: transparent;
+  opacity: .82;
+  cursor: pointer;
+  font-family: inherit;
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms ease, color 150ms ease, opacity 150ms ease;
+}
+.message-copy:hover:not(:disabled),
+.message-rewind:hover:not(:disabled) { opacity: 1; color: #1e6657; background: rgba(44, 117, 103, .08); transform: translateY(-1px); }
+.message-copy:active:not(:disabled),
+.message-rewind:active:not(:disabled) { transform: scale(.92); transition-duration: 80ms; }
+.message-copy:focus-visible,
+.message-rewind:focus-visible { outline: 2px solid #2b7b68; outline-offset: 2px; }
+/* 复制成功后整颗换成勾并常显（1.5s 后随 copied 态一起复原）。 */
+.message-copy.copied { opacity: 1; color: #287a48; }
+/* 回退不可用（跑着 / 清空中 / 正在停止 / 交接 / 只读）时如实降灰，不留"看着能点"的按钮。 */
+.message-rewind:disabled { opacity: .45; color: #9aa9a3; background: transparent; cursor: default; transform: none; }
+.message-action-icon { width: 15px; height: 15px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+/* 勾「画出来」：stroke-dashoffset 从满到空，280ms。 */
+.message-copy-check path { stroke-dasharray: 26; stroke-dashoffset: 26; }
+.message-copy.copied .message-copy-check path { animation: message-check-draw 280ms cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+@keyframes message-check-draw { to { stroke-dashoffset: 0; } }
+/* 「已复制」小签：挂在按钮内、绝对定位到按钮上方，1.5s 后随 copied 态一起消失。 */
+.copy-toast {
+  position: absolute;
+  z-index: 31;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translate(-50%, 0);
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #287a48;
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px #17362c30;
+  pointer-events: none;
+  animation: message-toast-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes message-toast-in { from { opacity: 0; transform: translate(-50%, 4px); } to { opacity: 1; transform: translate(-50%, 0); } }
+
+/* 悬浮提示卡（data-tip）：深墨底 + 小箭头，替代原生 title。按钮按消息角色贴边锚定 ——
+   用户消息（右侧）向左展开、AI 消息（左侧）向右展开，避免溢出对话区被裁掉。 */
+[data-tip] { position: relative; }
+.message-actions [data-tip]::after {
+  content: attr(data-tip);
+  position: absolute;
+  z-index: 30;
+  bottom: calc(100% + 8px);
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: #22332c;
+  color: #f2f7f4;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  text-align: left;
+  width: max-content;
+  max-width: 260px;
+  box-shadow: 0 4px 14px #10201a40;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1), transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.message:not(.user) .message-actions [data-tip]::after { left: 0; transform: translateY(3px); }
+.message.user .message-actions [data-tip]::after { right: 0; transform: translateY(3px); }
+.message-actions [data-tip]::before {
+  content: "";
+  position: absolute;
+  z-index: 30;
+  bottom: calc(100% + 4px);
+  border: 4px solid transparent;
+  border-top-color: #22332c;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1), transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.message:not(.user) .message-actions [data-tip]::before { left: 12px; transform: translateY(3px); }
+.message.user .message-actions [data-tip]::before { right: 12px; transform: translateY(3px); }
+.message-actions [data-tip]:hover::after,
+.message-actions [data-tip]:focus-visible::after,
+.message-actions [data-tip]:hover::before,
+.message-actions [data-tip]:focus-visible::before { opacity: 1; transform: translateY(0); }
+
+@media (prefers-reduced-motion: reduce) {
+  .message-copy,
+  .message-rewind { transition-duration: 1ms; }
+  .message-copy.copied .message-copy-check path,
+  .copy-toast { animation-duration: 1ms; }
+  .message-actions [data-tip]::after,
+  .message-actions [data-tip]::before { transition-duration: 1ms; }
 }
 
 /* ---- 工具卡片 ------------------------------------------------------------ */
@@ -1365,36 +1435,46 @@
   background: #2b7b68;
 }
 .pane-splitter:focus-visible { outline: none; }
+/* 方案 A2 悬浮胶囊：折叠后栏退成一根线，把手是贴顶的白色胶囊。
+   锚点固定在顶部 14px（位置可肌肉记忆），hover 向对话区滑出 3px（拉拽感）。 */
 .pane-rail-expand {
   display: none;
-  width: 100%;
-  min-height: 72px;
+  position: absolute;
+  top: 14px;
+  left: 7px;
+  width: 26px;
+  height: 100px;
+  min-height: 0;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 8px;
   box-sizing: border-box;
   border: 1px solid #cfe0d6;
-  border-radius: 7px;
-  padding: 10px 0;
+  border-radius: 13px;
+  padding: 0;
   color: #315e50;
-  background: #f8fcf9;
-  font-size: 12px;
+  background: #fff;
+  box-shadow: 0 2px 8px #17362c1a;
+  font-size: 11.5px;
   font-weight: 700;
   line-height: 1;
   cursor: pointer;
+  transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease, color .18s ease;
 }
-.pane-rail-expand:hover { border-color: #8fbca9; color: #1f5d4e; background: #eaf6ee; }
+.pane-rail-expand:hover { transform: translateX(3px); border-color: #8fbca9; color: #1f5d4e; box-shadow: 0 4px 14px #17362c2b; }
 .pane-rail-expand:focus-visible { outline: 2px solid #2b7b68; outline-offset: 2px; }
 .pane-rail-expand-icon {
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
+  flex: none;
   fill: none;
   stroke: currentColor;
-  stroke-width: 2;
+  stroke-width: 2.2;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-.pane-rail-expand span { writing-mode: vertical-rl; letter-spacing: .12em; }
+.pane-rail-expand span { writing-mode: vertical-rl; letter-spacing: .14em; }
 body.conversation-pane-dragging,
 body.conversation-pane-dragging * {
   cursor: col-resize !important;
@@ -1458,10 +1538,9 @@ body.conversation-pane-dragging * {
   }
   .conversation-canvas > .pane-splitter { display: flex; }
   .conversation-canvas[data-left-collapsed="true"] > .quick-tag-rail {
-    padding: 12px 4px;
+    position: relative;
+    padding: 0;
     overflow: hidden;
-    align-content: start;
-    justify-items: center;
   }
   .conversation-canvas[data-left-collapsed="true"] > .quick-tag-rail .quick-actions-row { display: none; }
   .conversation-canvas[data-left-collapsed="true"] > .quick-tag-rail .pane-rail-expand { display: flex; }
@@ -1950,9 +2029,7 @@ body.conversation-pane-dragging * {
 .message.user .markdown th, .message.user .markdown td { border-color: #ffffff2e; }
 .message.user .markdown th { color: #ffffff; background: #ffffff17; }
 .message.user .markdown-image-reference { border-color: #ffffff33; color: #dcefe5; background: #ffffff14; }
-.message-copy, .message-rewind {
-  color: #66857a;
-}
+/* 动作行按钮的墨色已并入上方 F′ 常驻琉璃座的主规则，这里不再覆盖。 */
 
 /* 交互反馈只在可悬浮的精确指针设备上启用，避免触屏滚动时闪动。 */
 .message,
@@ -3344,9 +3421,9 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
 }
 .skill-source-heading:hover { background: rgba(23, 61, 50, .05); }
 .skill-source-heading:focus-visible {  outline: 2px solid #2b7b68; outline-offset: 1px;  }
-/* 插件块里的「管理插件」：与说明文字同处一行，样式上退到链接位。 */
-.plugin-discovery-manage { border: 0; padding: 0; color: #2b7b68; background: transparent; font: inherit; font-weight: 700; cursor: pointer; }
-.plugin-discovery-manage:hover { text-decoration: underline; }
+/* 插件包组（技能块底部）：与技能来源组同构的组头 + 白底行卡列表。
+   旧版是零样式原生 <details>（粗体 summary + <p> 纯文本），与方案 F 色块语言脱节，
+   2026-11-17 按方案 A 改版为 .skill-source-group 骨架（design/plugin-rail-fullpage-preview.html）。 */
 /* 来源徽章 → 来源色点：小圆点区分来源，名称保持普通文字，弱化到接近图例。 */
 .skill-source-chip {
   flex: none;
@@ -3400,6 +3477,109 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   transition: transform .16s ease;
 }
 .skill-source-chevron.open { transform: rotate(45deg) translateY(2px); }
+
+/* ---- 插件包组行卡：状态圆点 + 插件名 + 版本号。 ----
+   圆点三色语义：绿实心=已启用（CLI 确认）；灰实心=已禁用（CLI 确认）；
+   琥珀空心=状态未知（磁盘扫描兜底，stateKnown=false，不能伪装成禁用）。
+   折叠态组头缀健康度摘要（「4 启用 · 1 禁用」），展开后摘要让位给列表本身。 */
+.plugin-package-list {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.plugin-package-item { min-width: 0; }
+.plugin-package-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  border-radius: 9px;
+  padding: 5px 9px;
+  color: #1f604f;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(23, 55, 44, .06);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-align: left;
+  cursor: default;
+  transition: box-shadow .16s ease, transform .16s ease;
+}
+.plugin-package-row:hover { box-shadow: 0 2px 5px rgba(23, 55, 44, .12); transform: translateY(-1px); }
+.plugin-package-row.off { opacity: .58; }
+.plugin-state-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 99px;
+  background: #9db1a8;
+}
+.plugin-state-dot.ok { background: #2b7b68; box-shadow: 0 0 0 2px rgba(43, 123, 104, .14); }
+.plugin-state-dot.off { background: #9db1a8; box-shadow: none; }
+.plugin-state-dot.unknown { width: 5px; height: 5px; background: transparent; border: 1.5px solid #d9a92c; }
+.plugin-package-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plugin-package-ver {
+  flex: none;
+  margin-left: auto;
+  color: #7b9489;
+  font: 600 9px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+/* 折叠态组头的健康度摘要：等宽字体与 .skill-source-count 同套；展开后隐藏。 */
+.plugin-package-glimpse {
+  flex: none;
+  color: #7b9489;
+  font: 700 9px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: nowrap;
+}
+.plugin-package-group:not(.collapsed) .plugin-package-glimpse { display: none; }
+/* 组底注脚：异常提示（可截断）+「管理插件」链接。默认说明已被前端滤掉（见
+   ConversationPage pluginExceptionNote），无提示时注脚只剩链接、右对齐。 */
+.plugin-package-foot {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 4px;
+}
+.plugin-package-foot small {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #6f8f83;
+  font-size: 10px;
+}
+.plugin-package-manage {
+  flex: none;
+  border: 0;
+  padding: 0;
+  color: #2b7b68;
+  background: transparent;
+  font: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.plugin-package-manage:hover { text-decoration: underline; }
+/* 行内 sr-only 状态播报：圆点是纯视觉编码（绿/灰/琥珀），读屏用户拿不到启用状态。
+   沿用项目惯例（.git-skeleton-sr 同款 clip 方案，不能用 display:none——会把节点移出无障碍树）。 */
+.plugin-package-status-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
 
 .skill-empty, .skill-loading {
   border: 1px dashed rgba(23, 61, 50, .25);
@@ -4285,15 +4465,18 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   transition: transform .16s ease, opacity .16s ease;
 }
 
-/* ---- 任务队列栏折叠（宽屏桌面） ------------------------------------------ */
+/* ---- 任务队列栏折叠（宽屏桌面 · 方案 A2 悬浮胶囊）------------------------
+   折叠后栏内只留 .task-rail-handle 胶囊（样式在 tasks.css）；
+   运行中（有活动任务）时栏外缘出现 3px 呼吸状态灯，把手徽标同步呼吸。 */
 @media (min-width: 1200px) {
   .task-queue-rail[data-collapsed="true"] {
     display: flex;
+    position: relative;
     min-width: 0;
     min-height: 0;
     align-items: flex-start;
     justify-content: center;
-    padding: 12px 4px;
+    padding: 0;
     overflow: hidden;
   }
   .task-queue-rail[data-collapsed="true"] .task-queue {
@@ -4306,7 +4489,22 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
     overflow: hidden;
   }
   .task-queue-rail[data-collapsed="true"] .task-queue-panel { display: none; }
-  .task-queue-rail[data-collapsed="true"] .task-queue-mobile-toggle { display: flex; }
+  .task-queue-rail[data-collapsed="true"] .task-queue-mobile-toggle { display: none; }
+  .task-queue-rail[data-collapsed="true"]:has(.task-rail-handle.running)::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    width: 3px;
+    background: #2b7b68;
+    animation: task-rail-strip-breathe 2.2s ease-in-out infinite;
+  }
+}
+@keyframes task-rail-strip-breathe { 0%,100% { opacity: .35; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .task-rail-handle.running .task-rail-badge,
+  .task-queue-rail[data-collapsed="true"]:has(.task-rail-handle.running)::after { animation: none; }
 }
 
 /* 标题行内切换钮与右侧新增按钮之间留出间距（折叠图标贴紧 + 号）。 */

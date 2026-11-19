@@ -284,6 +284,7 @@ type RunStatusResponse struct {
 }
 
 type Server struct {
+	fileMoveReceipts   fileMoveReceipts
 	db                 *sql.DB
 	config             Config
 	remoteCredentialMu sync.RWMutex
@@ -397,7 +398,11 @@ type Server struct {
 	pluginCaps         map[string]pluginCapabilitiesCache
 	projectLifecycleMu sync.Mutex
 	// checkpointLocks 串行化同一会话上的快照类 git 操作（见 checkpoint.go 的 checkpointLockSet）。
-	checkpointLocks        checkpointLockSet
+	checkpointLocks checkpointLockSet
+	// runFinalizations records checkpoint work after the execution has finished.
+	// A separate mutex avoids taking mu while a finalization transaction is open.
+	runFinalizationMu      sync.Mutex
+	runFinalizations       map[string]string
 	sshMu                  sync.Mutex
 	sshPrepare             func(context.Context, SSHConnection) (*sshRunner, RunnerMeta, error)
 	runtimeCtx             context.Context
@@ -432,6 +437,7 @@ type Server struct {
 	gitIndexActive         map[string]bool
 	runWorkspaceReleases   map[string]func()
 	nonStreamingLaunches   map[string]*nonStreamingRunLaunch
+	stoppingQueuedRuns     map[string]struct{} // queued runs claimed by force-stop, protected by mu
 	// stopDeadlines 是每轮"已经受理停止、但还没进终态"的兜底计时器（见 armStopDeadline）。
 	// 它不是主路径：正常停止由终结事件 / 进程退出收尾；只有两者都没发生时才会到点强制收尾。
 	stopDeadlines map[string]*time.Timer
@@ -1534,6 +1540,11 @@ func (s *Server) routes() http.Handler {
 	r.Get("/api/projects/{projectID}/git/stashes", s.gitStashes)
 	r.Post("/api/projects/{projectID}/git/stashes", s.gitStashCreate)
 	r.Post("/api/projects/{projectID}/git/stashes/apply", s.gitStashApply)
+	r.Get("/api/projects/{projectID}/git/stashes/show", s.gitStashShow)
+	r.Post("/api/projects/{projectID}/git/stashes/pop", s.gitStashPop)
+	r.Post("/api/projects/{projectID}/git/stashes/drop", s.gitStashDrop)
+	r.Post("/api/projects/{projectID}/git/stashes/clear", s.gitStashClear)
+	r.Post("/api/projects/{projectID}/git/stashes/branch", s.gitStashBranch)
 	r.Get("/api/projects/{projectID}/git/conflicts", s.gitConflicts)
 	r.Get("/api/projects/{projectID}/git/conflicts/content", s.gitConflictContent)
 	r.Post("/api/projects/{projectID}/git/conflicts/resolve", s.gitConflictResolve)
@@ -1694,7 +1705,7 @@ func (s *Server) cors(next http.Handler) http.Handler {
 		if origin := r.Header.Get("Origin"); s.allowedOrigin(origin) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 		}
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Milevia-Session")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Milevia-Session, "+supervisionIdempotencyHeader)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -1984,6 +1995,8 @@ func (s *Server) migrateRunWorkspaceColumns(ctx context.Context) error {
 		{"workspace_branch", "text not null default ''"},
 		{"workspace_base_revision", "text not null default ''"},
 		{"agent_run_id", "text not null default ''"},
+		// 会话用量索引也需兼容尚无完成时间列的旧 runs 表。
+		{"completed_at", "datetime"},
 	} {
 		if err := ensureColumn(ctx, s.db, "runs", column.name, column.definition); err != nil {
 			return fmt.Errorf("add run %s: %w", column.name, err)
@@ -1991,6 +2004,10 @@ func (s *Server) migrateRunWorkspaceColumns(ctx context.Context) error {
 	}
 	if _, err := s.db.ExecContext(ctx, `create index if not exists runs_workspace on runs(workspace_id,created_at desc)`); err != nil {
 		return fmt.Errorf("index runs by workspace: %w", err)
+	}
+	// 用量汇总按会话筛选，最近完成回合还需要按完成时间排序。
+	if _, err := s.db.ExecContext(ctx, `create index if not exists runs_conversation_completed on runs(conversation_id,completed_at desc)`); err != nil {
+		return fmt.Errorf("index runs by conversation: %w", err)
 	}
 	// 活跃 run 的计数（启动维护、checkpoint 转换期间每 2 秒一次）必须走索引：
 	// runs 只随会话级联删除，大库里历史行很多，`status in (...)` 全表扫会独占那条
@@ -4498,6 +4515,9 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 				activeRunID = &runID
 			}
 		}
+		if runID := s.finalizingRunIDForConversation(id); runID != "" {
+			activeRunID = &runID
+		}
 		nextCursor := conversationPageCursor{}
 		if hasMoreMessages && len(messages) > 0 {
 			oldest := messages[0]
@@ -4571,6 +4591,9 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	// hasMore 的语义是"还有更早的**内容**可以翻"，两端都按这个口径算：messages 取不到更多、
 	// 可回放事件也取不到更多时它才是 false。客户端据此显示"加载更早记录"按钮。
+	if runID := s.finalizingRunIDForConversation(id); runID != "" {
+		activeRunID = &runID
+	}
 	hasMore := hasMoreMessages || hasMoreEvents
 	if !hasMore {
 		nextCursor = conversationPageCursor{}
@@ -5837,8 +5860,21 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	if err != nil {
 		return Message{}, "", nil, http.StatusInternalServerError, err
 	}
-	// Do not hold a database transaction while waiting for either of these
-	// locks. updateAgent takes the maintenance lock before querying SQLite.
+	// Admission gates survive the readiness phase, where the lifecycle lock is
+	// released and reacquired. Always take them first: otherwise another sender
+	// can hold the lifecycle lock while waiting for this sender's gate.
+	needsMaintenanceGate := admission.agentID == "claude-code" || admission.agentID == "codex" || admission.agentID == "opencode" || admission.agentID == "cursor"
+	if needsMaintenanceGate {
+		s.runnerMaintenanceMu.Lock()
+		defer s.runnerMaintenanceMu.Unlock()
+	}
+	var profileGate *sync.RWMutex
+	if admission.profileRevisionID != "" {
+		profileGate = s.profileAdmissions.gate(admission.profileRevisionID)
+		profileGate.RLock()
+		defer profileGate.RUnlock()
+	}
+	// No database transaction is held while waiting for these locks.
 	s.projectLifecycleMu.Lock()
 	lifecycleLocked := true
 	defer func() {
@@ -5900,20 +5936,11 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	if waitingForForcedStop {
 		return Message{}, "", nil, http.StatusConflict, errors.New("上一轮运行还没有完全退出，请稍后重试")
 	}
-	if admission.agentID == "claude-code" || admission.agentID == "codex" || admission.agentID == "opencode" || admission.agentID == "cursor" {
-		s.runnerMaintenanceMu.Lock()
-		defer s.runnerMaintenanceMu.Unlock()
+	if needsMaintenanceGate {
 		if s.runnerUpdating[runnerAgentKey{runnerID: admission.runnerID, agentID: admission.agentID}] {
 			return Message{}, "", nil, http.StatusConflict, errors.New("this AI CLI is being updated on this runner")
 		}
 	}
-	var profileGate *sync.RWMutex
-	if admission.profileRevisionID != "" {
-		profileGate = s.profileAdmissions.gate(admission.profileRevisionID)
-		profileGate.RLock()
-		defer profileGate.RUnlock()
-	}
-
 	runID := uuid.NewString()
 	m := Message{ID: uuid.NewString(), ConversationID: conversationID, RunID: runID, Role: "user", Content: content, Attachments: attachments, ClientRequestID: clientRequestID, CreatedAt: time.Now().UTC()}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -6177,7 +6204,7 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 		streaming = false
 		streamingRunner = nil
 	}
-	queuedNonStreaming := !streaming && conversation.Status != "idle"
+	queuedNonStreaming := false
 	if streaming {
 		s.streamMu.Lock()
 		defer s.streamMu.Unlock()
@@ -6198,6 +6225,16 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 		return Message{}, "", nil, http.StatusInternalServerError, err
 	}
 	defer tx.Rollback()
+	if !streaming {
+		// Readiness and the database connection can both take time. Decide from
+		// the state protected by this admission transaction, not the earlier
+		// conversation snapshot or a finalization check made before waiting.
+		var currentStatus string
+		if err := tx.QueryRowContext(ctx, `select status from conversations where id=?`, conversationID).Scan(&currentStatus); err != nil {
+			return Message{}, "", nil, http.StatusInternalServerError, err
+		}
+		queuedNonStreaming = currentStatus != "idle" || s.finalizingRunIDForConversation(conversationID) != ""
+	}
 	if record != nil && record.Task != nil {
 		if err := s.validateTaskDispatchTx(ctx, tx, *record.Task, conversation, record.ExecutionSource == taskSourceOrchestration); err != nil {
 			return Message{}, "", nil, http.StatusConflict, err
@@ -6808,7 +6845,7 @@ func (s *Server) streamingSession(ctx context.Context, runner StreamingAgentRunn
 // 等待有上限：只有会话被要求停止之后才开始计时（见 waitForStreamingSessionExit），
 // 到点可结束会话的逻辑等待，但保留共享目录保护，不能据此证明目标静默。
 func (s *Server) watchStreamingSession(conversationID string, managed *activeAgentSession) {
-	exitConfirmed := s.waitForStreamingSessionExit(managed)
+	exitConfirmed, exitErr := s.waitForStreamingSessionExit(managed)
 	if !exitConfirmed {
 		log.Printf("conversation %s: native agent exit remains unconfirmed after %s; retaining shared workspace protection", conversationID, s.sessionManager.exitGrace())
 	}
@@ -6853,6 +6890,10 @@ func (s *Server) watchStreamingSession(conversationID string, managed *activeAge
 	if stopping {
 		status = "stopped"
 		runErr = errors.New("streaming agent session stopped")
+	} else if exitErr != nil {
+		// Startup can fail before Send installs a turn sink. In that case this
+		// fallback is the only finalizer: retain the native failure from Done.
+		runErr = exitErr
 	}
 	for _, runID := range runIDs {
 		s.unregisterProfileRunCancel(runID)
@@ -6875,7 +6916,7 @@ const (
 	conversationSessionExitPollCeil  = 5 * time.Second
 )
 
-// waitForStreamingSessionExit 等到会话进程真正退出，返回"是否等到了"。
+// waitForStreamingSessionExit 返回是否确认进程退出，以及 Done 中的原始退出错误。
 //
 // 会话还没被要求停止时这里无限期等待：正常运行的进程本来就不该被回收。一旦它被
 // 标记 stopping，等待就有了上限——一个杀不掉的进程曾让会话永久停在 stopping，
@@ -6883,7 +6924,7 @@ const (
 // （Windows 侧 taskkill 曾被 3 秒上限掐断，详见 process_windows.go）。到达上限仍
 // 不退出时放弃等待：宁可承担"疑似仍活着的进程"继续占着工作区的风险，也不能让整条
 // 会话永久不可用。两种情况都在调用方留下日志。
-func (s *Server) waitForStreamingSessionExit(managed *activeAgentSession) bool {
+func (s *Server) waitForStreamingSessionExit(managed *activeAgentSession) (bool, error) {
 	grace := s.sessionManager.exitGrace()
 	poll := grace / 4
 	if poll < conversationSessionExitPollFloor {
@@ -6897,15 +6938,15 @@ func (s *Server) waitForStreamingSessionExit(managed *activeAgentSession) bool {
 	done := managed.agent.Done()
 	for {
 		select {
-		case <-done:
-			return true
+		case err := <-done:
+			return true, err
 		case <-ticker.C:
 			// 进程可能恰好在 ticker 触发前退出，而 select 在两个 case 同时就绪时
 			// 随机选取；这里先无阻塞确认一次，免得明明已经退出却走"超时释放"分支，
 			// 留下一条误导性的日志。
 			select {
-			case <-done:
-				return true
+			case err := <-done:
+				return true, err
 			default:
 			}
 			s.mu.Lock()
@@ -6918,7 +6959,7 @@ func (s *Server) waitForStreamingSessionExit(managed *activeAgentSession) bool {
 			elapsed := time.Since(managed.stoppingSince)
 			s.mu.Unlock()
 			if stopping && elapsed >= grace {
-				return false
+				return false, nil
 			}
 		}
 	}
@@ -7048,7 +7089,7 @@ func (s *Server) runAgent(ctx context.Context, runner AgentRunner, runID, runTok
 // attempting to recreate a CLI invocation with stale credentials.
 func (s *Server) startNextNonStreamingRun(conversationID string) {
 	s.mu.Lock()
-	if s.closing {
+	if s.closing || s.finalizingRunIDForConversation(conversationID) != "" {
 		s.mu.Unlock()
 		return
 	}
@@ -7071,23 +7112,34 @@ func (s *Server) startNextNonStreamingRun(conversationID string) {
 		s.mu.Unlock()
 		return
 	}
+	tx, err := s.db.BeginTx(s.runtimeCtx, nil)
+	if err != nil {
+		s.mu.Unlock()
+		return
+	}
+	defer tx.Rollback()
+	// finishRun publishes the owner while holding its transaction. Recheck
+	// after acquiring the single DB connection, then claim the queue atomically.
+	if s.finalizingRunIDForConversation(conversationID) != "" {
+		s.mu.Unlock()
+		return
+	}
 	var running int
-	if err := s.db.QueryRowContext(s.runtimeCtx, `select count(*) from runs where conversation_id=? and status='running'`, conversationID).Scan(&running); err != nil || running != 0 {
+	if err := tx.QueryRowContext(s.runtimeCtx, `select count(*) from runs where conversation_id=? and status='running'`, conversationID).Scan(&running); err != nil || running != 0 {
 		s.mu.Unlock()
 		return
 	}
 	var runID string
-	if err := s.db.QueryRowContext(s.runtimeCtx, `select id from runs where conversation_id=? and status='queued' order by created_at,id limit 1`, conversationID).Scan(&runID); err != nil {
+	if err := tx.QueryRowContext(s.runtimeCtx, `select id from runs where conversation_id=? and status='queued' order by created_at,id limit 1`, conversationID).Scan(&runID); err != nil {
+		s.mu.Unlock()
+		return
+	}
+	if _, stopping := s.stoppingQueuedRuns[runID]; stopping {
 		s.mu.Unlock()
 		return
 	}
 	launch := s.nonStreamingLaunches[runID]
 	if launch == nil {
-		s.mu.Unlock()
-		return
-	}
-	tx, err := s.db.BeginTx(s.runtimeCtx, nil)
-	if err != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -7344,6 +7396,7 @@ func (s *Server) finishStreamingRun(runID, conversationID string, runErr error) 
 }
 func (s *Server) finishRun(runID, conversationID, status string, runErr error) {
 	s.stopQuotaLeaseHeartbeat(runID)
+	var finishFinalization func()
 	tx, err := s.db.BeginTx(context.Background(), nil)
 	committed := false
 	if err == nil {
@@ -7354,10 +7407,18 @@ func (s *Server) finishRun(runID, conversationID, status string, runErr error) {
 			changed, err = result.RowsAffected()
 			if err == nil && changed == 0 {
 				// 已经有别的路径把它落成终态：兜底计时器与失败重试都不再需要。
+				// Release the DB before taking s.mu in the cleanup helpers: queue
+				// admission can already hold s.mu while waiting for this connection.
+				tx.Rollback()
 				s.disarmStopDeadline(runID)
 				s.clearFinishRetry(runID)
-				tx.Rollback()
 				return
+			}
+			if err == nil && status == "completed" && runErr == nil {
+				// Keep admission busy before committing the execution's terminal
+				// status, through snapshot creation and the terminal event.
+				finishFinalization = s.beginRunFinalization(runID, conversationID)
+				defer finishFinalization()
 			}
 		}
 		if err == nil {
@@ -7420,12 +7481,7 @@ func (s *Server) finishRun(runID, conversationID, status string, runErr error) {
 		if committed && status == "completed" && runErr == nil {
 			var prompt string
 			if err := s.db.QueryRowContext(context.Background(), `select content from messages where run_id=? and role='user' order by created_at asc,id asc limit 1`, runID).Scan(&prompt); err == nil {
-				// 快照仍排在终态事件之前：对话页收到 run.<status> 会立刻重拉回退节点列表，
-				// 晚一步就会漏掉"刚跑完的这一轮"（新会话甚至会让回退入口变灰）。工作区租约
-				// 此时还没释放（releaseRunWorkspace 在下面），快照读得到一致的工作树。
-				if err := s.createConversationCheckpoint(context.Background(), conversationID, runID, prompt); err != nil {
-					log.Printf("create conversation checkpoint for run %s: %v", runID, err)
-				}
+				s.finalizeRunCheckpoint(runID, conversationID, prompt)
 			}
 		}
 	}
@@ -7460,6 +7516,9 @@ func (s *Server) finishRun(runID, conversationID, status string, runErr error) {
 	}
 	payloadJSON, _ := json.Marshal(payload)
 	s.appendEvent(runID, conversationID, "run."+status, payloadJSON)
+	if finishFinalization != nil {
+		finishFinalization()
+	}
 	s.releaseRunWorkspace(runID)
 	if committed {
 		s.startNextNonStreamingRun(conversationID)
@@ -7637,6 +7696,11 @@ func (s *Server) stopConversationRuns(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) stopRunByID(ctx context.Context, id string, force bool) (string, int, error) {
+	// A completed execution may still own its checkpoint, or share a persistent
+	// session with a newer turn. A late stop must not cancel either of them.
+	if status, code, err := s.completedRunStopResult(ctx, id); code != 0 {
+		return status, code, err
+	}
 	if force {
 		return s.forceStopConversationRuns(ctx, id)
 	}
@@ -7705,6 +7769,9 @@ func (s *Server) stopRunByID(ctx context.Context, id string, force bool) (string
 	if session != nil {
 		s.streamMu.Lock()
 		defer s.streamMu.Unlock()
+		if status, code, err := s.completedRunStopResult(ctx, id); code != 0 {
+			return status, code, err
+		}
 		s.mu.Lock()
 		session = s.sessions[conversationID]
 		s.mu.Unlock()
@@ -7740,6 +7807,9 @@ func (s *Server) stopRunByID(ctx context.Context, id string, force bool) (string
 		if session != nil {
 			s.streamMu.Lock()
 			defer s.streamMu.Unlock()
+			if status, code, err := s.completedRunStopResult(ctx, id); code != 0 {
+				return status, code, err
+			}
 			s.mu.Lock()
 			session = s.sessions[queuedConversationID]
 			s.mu.Unlock()
@@ -7781,6 +7851,25 @@ func (s *Server) stopRunByID(ctx context.Context, id string, force bool) (string
 	cancel()
 	s.resolveRunApprovals(id, "deny")
 	return "stopping", http.StatusAccepted, nil
+}
+
+// completedRunStopResult returns code zero only while the requested run is
+// active. Call again after waiting for streamMu: admission may have advanced
+// to another turn while the stop request was waiting for the lock. Holding
+// streamMu then prevents new streaming admission until the stop is issued.
+func (s *Server) completedRunStopResult(ctx context.Context, runID string) (string, int, error) {
+	var status string
+	err := s.db.QueryRowContext(ctx, `select status from runs where id=?`, runID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", http.StatusNotFound, errors.New("run not found")
+	}
+	if err != nil {
+		return "", http.StatusInternalServerError, err
+	}
+	if status != "queued" && status != "running" {
+		return status, http.StatusOK, nil
+	}
+	return "", 0, nil
 }
 
 // runStopDeadline 是"停止已受理"到"必须给出终态"之间的上限。
@@ -7874,14 +7963,21 @@ func (s *Server) forceStopDeadline(runID, conversationID string, grace time.Dura
 	}
 	if session != nil && session.agent != nil {
 		s.mu.Lock()
-		if s.sessions[conversationID] == session {
+		// Cancellation and scheduling can let the old turn finish after the
+		// first ownership check. Recheck under the same lock as markStopping,
+		// so a late deadline cannot retire a session now serving another turn.
+		if _, owns := session.runIDs[runID]; !owns {
+			session = nil
+		} else if s.sessions[conversationID] == session {
 			session.markStopping()
 		}
 		s.mu.Unlock()
 		// 兜底路径里 Stop 必须是异步的：SSH 的 Stop 要发一次远端信号，连接半死时
 		// 会阻塞很久，同步等它就等于让"15 秒兜底"自己也被卡住。终态先落库、UI 先收敛，
 		// 进程回收尽力而为。
-		go session.agent.Stop()
+		if session != nil {
+			go session.agent.Stop()
+		}
 	}
 	s.resolveRunApprovals(runID, "deny")
 	s.finishRun(runID, conversationID, "stopped", errStopDeadline)
@@ -7921,10 +8017,12 @@ func (s *Server) scheduleFinishRetry(runID, conversationID, status string, runEr
 	time.AfterFunc(finishRetryDelay, func() { s.finishRun(runID, conversationID, status, runErr) })
 }
 
-// clearFinishRetry 在成功提交或发现已被别的路径收尾时清理重试计数。
+// clearFinishRetry 在终态确认后清理重试计数和强制停止时留下的排队状态。
 func (s *Server) clearFinishRetry(runID string) {
 	s.mu.Lock()
 	delete(s.finishRetries, runID)
+	delete(s.stoppingQueuedRuns, runID)
+	delete(s.nonStreamingLaunches, runID)
 	s.mu.Unlock()
 }
 
@@ -7950,11 +8048,39 @@ func (s *Server) forceStopConversationRuns(ctx context.Context, requestedRunID s
 	s.streamMu.Lock()
 	defer s.streamMu.Unlock()
 
+	// Match queue admission's mu -> DB order. Keeping mu through the stop
+	// snapshot and queue claim prevents a queued run from starting between them.
+	s.mu.Lock()
+	muLocked := true
+	defer func() {
+		if muLocked {
+			s.mu.Unlock()
+		}
+	}()
+
+	// Read the target and the stop set from one DB snapshot. Non-streaming
+	// turns do not take streamMu and can advance while we wait for the DB.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", http.StatusInternalServerError, err
+	}
+	defer tx.Rollback()
+	err = tx.QueryRowContext(ctx, `select status from runs where id=?`, requestedRunID).Scan(&requestedStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", http.StatusNotFound, errors.New("run not found")
+	}
+	if err != nil {
+		return "", http.StatusInternalServerError, err
+	}
+	if requestedStatus != "queued" && requestedStatus != "running" {
+		return requestedStatus, http.StatusOK, nil
+	}
+
 	type activeRun struct {
 		id     string
 		status string
 	}
-	rows, err := s.db.QueryContext(ctx, `select id,status from runs where conversation_id=? and status in ('queued','running')`, conversationID)
+	rows, err := tx.QueryContext(ctx, `select id,status from runs where conversation_id=? and status in ('queued','running')`, conversationID)
 	if err != nil {
 		return "", http.StatusInternalServerError, err
 	}
@@ -7973,10 +8099,12 @@ func (s *Server) forceStopConversationRuns(ctx context.Context, requestedRunID s
 	if err := rows.Err(); err != nil {
 		return "", http.StatusInternalServerError, err
 	}
+	if err := tx.Commit(); err != nil {
+		return "", http.StatusInternalServerError, err
+	}
 
 	cancels := make([]context.CancelFunc, 0, len(activeRuns))
 	var session AgentSession
-	s.mu.Lock()
 	if activeSession := s.sessions[conversationID]; activeSession != nil {
 		activeSession.markStopping()
 		session = activeSession.agent
@@ -7985,8 +8113,16 @@ func (s *Server) forceStopConversationRuns(ctx context.Context, requestedRunID s
 		if cancel := s.cancels[run.id]; cancel != nil {
 			cancels = append(cancels, cancel)
 		}
+		if run.status == "queued" {
+			if s.stoppingQueuedRuns == nil {
+				s.stoppingQueuedRuns = make(map[string]struct{})
+			}
+			s.stoppingQueuedRuns[run.id] = struct{}{}
+			delete(s.nonStreamingLaunches, run.id)
+		}
 	}
 	s.mu.Unlock()
+	muLocked = false
 
 	// 先给每条活跃回合挂兜底，再执行可能阻塞的取消/Stop：强制停止也必须有界。
 	for _, run := range activeRuns {
@@ -7998,21 +8134,6 @@ func (s *Server) forceStopConversationRuns(ctx context.Context, requestedRunID s
 	if session != nil {
 		session.Stop()
 	}
-	// Queued turns have no process to cancel. Remove *all* process-local launch
-	// records before finalizing any one of them: finishRun advances the FIFO
-	// queue, and doing this one at a time would otherwise start the next queued
-	// turn during a force-stop.
-	nonStreamingQueued := make(map[string]bool, len(activeRuns))
-	s.mu.Lock()
-	for _, run := range activeRuns {
-		if run.status == "queued" {
-			if _, ok := s.nonStreamingLaunches[run.id]; ok {
-				nonStreamingQueued[run.id] = true
-				delete(s.nonStreamingLaunches, run.id)
-			}
-		}
-	}
-	s.mu.Unlock()
 	for _, run := range activeRuns {
 		// 所有 queued 回合都不可能有进程在跑：有 launch 记录的已经摘掉，没记录的
 		// （例如重启残留）也永远不会被拉起。强制停止必须把两类一起收尾，不能只处理

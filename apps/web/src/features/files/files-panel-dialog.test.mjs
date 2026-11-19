@@ -33,7 +33,7 @@ test("弹窗卸载时的焦点归还延后一帧", () => {
 
 test("删除提交防重复：连按回车 / 双击不会发两次请求", () => {
   assert.match(source, /const deleteInFlightRef = useRef\(false\);/);
-  assert.match(source, /if \(!showDeleteConfirm \|\| deleteInFlightRef\.current\) return;/);
+  assert.match(source, /if \(!showDeleteConfirm \|\| deleteInFlightRef\.current \|\| !checkFileWorkspace\(showDeleteConfirm\.workspaceId\)\) return;/);
   assert.match(source, /finally \{\s*deleteInFlightRef\.current = false;\s*\}/);
 });
 
@@ -52,7 +52,7 @@ test("「放弃未保存的更改」也纳入 activeDialog，默认焦点给「�
 test("三个提交回调都带上 workspace 参数依赖（不会用旧的 conversationId 发请求）", () => {
   // withWorkspace 必须是稳定的，否则写进依赖列表毫无意义
   assert.match(source, /const withWorkspace = useCallback\([\s\S]*?\[workspaceQuery\]\s*\);/);
-  assert.match(source, /\}, \[showDeleteConfirm, projectId, request, withWorkspace\]\);/);
-  assert.match(source, /\}, \[showNewFileDialog, newFileName, projectId, request, withWorkspace\]\);/);
-  assert.match(source, /\}, \[showRenameDialog, renameValue, projectId, request, withWorkspace\]\);/);
+  assert.match(source, /\}, \[checkFileWorkspace, checkMovePaths, showDeleteConfirm, projectId, request, invalidateFileOpens, setOpenFiles, tabScope, withWorkspace\]\);/);
+  assert.match(source, /\}, \[checkFileWorkspace, showNewFileDialog, newFileName, projectId, request, tabScope, withWorkspace\]\);/);
+  assert.match(source, /\}, \[checkFileWorkspace, checkMovePaths, showRenameDialog, renameValue, projectId, request, applyPathChanges, tabScope, withWorkspace\]\);/);
 });

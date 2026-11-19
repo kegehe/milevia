@@ -157,3 +157,109 @@ func TestRelayFSBinaryUploadUsesConversationWorkspace(t *testing.T) {
 		t.Fatalf("relay did not preserve createOnly: transport=%d result=%v", status, duplicate)
 	}
 }
+
+func TestFSUploadRejectsStaleWorkspaceInSameConversation(t *testing.T) {
+	server, _ := newFSRelayTestServer(t)
+	first, second := t.TempDir(), t.TempDir()
+	now := time.Now().UTC()
+	if _, err := server.db.Exec(`insert into conversations (id,project_id,claude_session_id,status,permission_mode,is_current,created_at) values ('upload-conversation','file-project','upload-session','idle','approval_required',1,?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.db.Exec(`insert into conversation_workspaces (id,conversation_id,generation,mode,path,state,created_at) values ('first','upload-conversation',1,'isolated_worktree',?,'ready',?),('second','upload-conversation',2,'isolated_worktree',?,'ready',?)`, first, now, second, now); err != nil {
+		t.Fatal(err)
+	}
+	router := server.routes()
+	activate := func(id string) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/conversations/upload-conversation/workspaces/"+id+"/activate", nil))
+		if response.Code != http.StatusOK {
+			t.Fatalf("activate %s: %d %s", id, response.Code, response.Body.String())
+		}
+	}
+	const fsURL = "/api/projects/file-project/fs/"
+	const conversation = "?conversationId=upload-conversation"
+	activate("first")
+	listing := httptest.NewRecorder()
+	router.ServeHTTP(listing, httptest.NewRequest(http.MethodGet, fsURL+"tree"+conversation+"&includeWorkspaceId=true", nil))
+	var tree struct {
+		WorkspaceID string      `json:"workspaceId"`
+		Entries     []FileEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(listing.Body.Bytes(), &tree); listing.Code != http.StatusOK || err != nil || tree.WorkspaceID != "first" || len(tree.Entries) != 0 {
+		t.Fatalf("empty tree should identify the workspace: %d %s (%v)", listing.Code, listing.Body.String(), err)
+	}
+	activate("second")
+	write := func(workspaceID string) *httptest.ResponseRecorder {
+		t.Helper()
+		body, err := json.Marshal(map[string]any{
+			"path": "upload.txt", "workspaceId": workspaceID, "content": "eA==", "encoding": "base64", "createOnly": true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodPut, fsURL+"write"+conversation, bytes.NewReader(body)))
+		return response
+	}
+	response := write(tree.WorkspaceID)
+	var failure struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &failure); response.Code != http.StatusConflict || err != nil || failure.Code != "workspace_changed" {
+		t.Fatalf("stale upload should be rejected: %d %s (%v)", response.Code, response.Body.String(), err)
+	}
+	for _, root := range []string{first, second} {
+		if _, err := os.Stat(filepath.Join(root, "upload.txt")); !os.IsNotExist(err) {
+			t.Fatalf("stale upload wrote a file: %v", err)
+		}
+	}
+	if response := write("second"); response.Code != http.StatusOK {
+		t.Fatalf("upload to the current workspace: %d %s", response.Code, response.Body.String())
+	}
+	if got, err := os.ReadFile(filepath.Join(second, "upload.txt")); err != nil || string(got) != "x" {
+		t.Fatalf("current workspace upload: %q (%v)", got, err)
+	}
+
+	for _, root := range []string{first, second} {
+		if err := os.WriteFile(filepath.Join(root, "same.txt"), []byte("original"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ method, endpoint, body string }{
+		{http.MethodDelete, "remove", ""},
+		{http.MethodPost, "rename", `{"oldPath":"same.txt","newPath":"renamed.txt"}`},
+		{http.MethodPost, "mkdir", `{"path":"stale-dir"}`},
+		{http.MethodPut, "write", `{"path":"same.txt","content":"changed"}`},
+		{http.MethodPut, "write", `{"path":"new.txt","content":"","createOnly":true}`},
+		{http.MethodGet, "read", ""},
+		{http.MethodGet, "stat", ""},
+		{http.MethodGet, "raw", ""},
+		{http.MethodPost, "download-ticket", `{"path":"same.txt"}`},
+		{http.MethodGet, "sqlite/tables", ""},
+		{http.MethodGet, "search", ""},
+	} {
+		response := httptest.NewRecorder()
+		url := fsURL + tc.endpoint + conversation + "&workspaceId=first&path=same.txt&query=same"
+		router.ServeHTTP(response, httptest.NewRequest(tc.method, url, bytes.NewBufferString(tc.body)))
+		failure.Code = ""
+		if err := json.Unmarshal(response.Body.Bytes(), &failure); response.Code != http.StatusConflict || err != nil || failure.Code != "workspace_changed" {
+			t.Fatalf("stale %s %s: %d %s (%v)", tc.method, tc.endpoint, response.Code, response.Body.String(), err)
+		}
+	}
+	for _, root := range []string{first, second} {
+		if got, err := os.ReadFile(filepath.Join(root, "same.txt")); err != nil || string(got) != "original" {
+			t.Fatalf("stale operation changed the file: %q (%v)", got, err)
+		}
+		for _, name := range []string{"renamed.txt", "new.txt", "stale-dir"} {
+			if _, err := os.Stat(filepath.Join(root, name)); !os.IsNotExist(err) {
+				t.Fatalf("stale operation created %s: %v", name, err)
+			}
+		}
+	}
+	reading := httptest.NewRecorder()
+	router.ServeHTTP(reading, httptest.NewRequest(http.MethodGet, fsURL+"read"+conversation+"&workspaceId=second&path=same.txt", nil))
+	if reading.Code != http.StatusOK {
+		t.Fatalf("read from the current workspace: %d %s", reading.Code, reading.Body.String())
+	}
+}

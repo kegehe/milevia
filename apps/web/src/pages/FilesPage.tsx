@@ -1,9 +1,11 @@
 import { useCallback, useState } from "react";
 import { useOutletContext, useParams } from "react-router-dom";
+import { invoke } from "@tauri-apps/api/core";
 import { FilesPanel } from "../features/files/FilesPanel";
 import { OPEN_FILE_STORAGE_KEY } from "../features/files/file-model";
 import { useProjectContext } from "../stores/useProjectStore";
 import { useActiveConversationId } from "../lib/use-active-conversation";
+import { isDesktop } from "../lib/runtime";
 import type { ProjectLayoutOutletContext } from "../components/ProjectLayout";
 import "../files.css";
 
@@ -29,15 +31,22 @@ export default function FilesPage() {
     navigateWithGuard(`/projects/${projectId}/conversations?addFile=true`);
   }, [projectId, navigateWithGuard]);
 
+  const openInExplorer = useCallback((path: string, workspaceId: string) => {
+    return invoke("open_project_entry_in_explorer", { projectId, conversationId, workspaceId, path });
+  }, [projectId, conversationId]);
+
   if (!projectId || !project) return null;
   return (
     <FilesPanel
       projectId={projectId}
       conversationId={conversationId}
+      copyAbsolutePath
       runner={project.runner}
       request={api}
       isWorkspaceOccupied={isWorkspaceOccupied}
       onAddToChat={handleAddToChat}
+      onOpenInExplorer={isDesktop() && (project.localRunner || project.runner === "wsl-local") ? openInExplorer : undefined}
+      nativeDownload={isDesktop()}
       registerNavigationGuard={registerNavigationGuard}
       initialPath={initialPath}
       onInitialPathConsumed={consumeInitialPath}

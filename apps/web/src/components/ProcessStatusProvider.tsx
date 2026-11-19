@@ -102,7 +102,9 @@ export function ProcessStatusProvider({ children }: { children: React.ReactNode 
         }
         merged[id] = live.runSequence === undefined ? next[id] : { ...next[id], runSequence: live.runSequence };
       }
-      return merged;
+      // 内部状态没变时也要复用外层 map，才能让 Context 消费者跳过渲染。
+      const ids = Object.keys(merged);
+      return ids.length === Object.keys(prev).length && ids.every((id) => merged[id] === prev[id]) ? prev : merged;
     });
   }, []);
 

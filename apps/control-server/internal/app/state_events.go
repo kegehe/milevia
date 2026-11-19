@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 )
 
@@ -33,6 +34,7 @@ const (
 
 // StateEvent 是推送给 /ws/events 订阅者的粗粒度失效信号。
 type StateEvent struct {
+	ID        string `json:"id,omitempty"`
 	Type      string `json:"type"`
 	ProjectID string `json:"projectId,omitempty"`
 }
@@ -142,7 +144,8 @@ func (s *Server) addStateEventSubscriber(conn *websocket.Conn, sub *stateEventSu
 // broadcastStateEvent 向 /ws/events 全部订阅者广播一个失效信号。非阻塞；
 // 慢客户端满队列即断连（与现有 WS 通道约定一致）。
 func (s *Server) broadcastStateEvent(typ, projectID string) {
-	event := StateEvent{Type: typ, ProjectID: projectID}
+	// 一次广播在所有 WS/跨窗口转发中保留同一 ID，客户端可精确去重。
+	event := StateEvent{ID: uuid.NewString(), Type: typ, ProjectID: projectID}
 	toClose := make([]*stateEventSubscriber, 0)
 	s.stateEventSubMu.Lock()
 	for conn, sub := range s.stateEventSubs {

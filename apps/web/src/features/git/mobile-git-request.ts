@@ -63,6 +63,7 @@ const ROUTES: Route[] = [
   { pattern: "/operations", op: "git.operations", method: "GET", kind: "query", timeoutMs: READ_TIMEOUT_MS },
   { pattern: "/branches", op: "git.branches", method: "GET", kind: "query", timeoutMs: READ_TIMEOUT_MS },
   { pattern: "/stashes", op: "git.stashes", method: "GET", kind: "query", timeoutMs: READ_TIMEOUT_MS },
+  { pattern: "/stashes/show", op: "git.stashShow", method: "GET", kind: "query", timeoutMs: READ_TIMEOUT_MS },
   { pattern: "/conflicts", op: "git.conflicts", method: "GET", kind: "query", timeoutMs: READ_TIMEOUT_MS },
   { pattern: "/conflicts/content", op: "git.conflictContent", method: "GET", kind: "query", timeoutMs: READ_TIMEOUT_MS },
   { pattern: "/conflicts/suggestions/{suggestionID}", op: "git.suggestion", method: "GET", kind: "query", timeoutMs: READ_TIMEOUT_MS },
@@ -80,6 +81,10 @@ const ROUTES: Route[] = [
   { pattern: "/switch", op: "git.switch", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true },
   { pattern: "/stashes", op: "git.stashCreate", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true, preserveStateToken: true },
   { pattern: "/stashes/apply", op: "git.stashApply", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true, preserveStateToken: true },
+  { pattern: "/stashes/pop", op: "git.stashPop", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true, preserveStateToken: true },
+  { pattern: "/stashes/drop", op: "git.stashDrop", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true, preserveStateToken: true },
+  { pattern: "/stashes/clear", op: "git.stashClear", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true, preserveStateToken: true },
+  { pattern: "/stashes/branch", op: "git.stashBranch", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true, preserveStateToken: true },
   // 新建分支与只读的分支列表**共用同一个路径**，靠方法区分（`gitCreateBranch` 不需要令牌）。
   { pattern: "/branches", op: "git.createBranch", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS },
   { pattern: "/conflicts/resolve", op: "git.conflictResolve", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true },

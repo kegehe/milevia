@@ -51,7 +51,7 @@ import {
   buildTimeline, buildAgentExecutions, subagentTextIndex,
   isSubagentMessage, flattenAgents, timelineContentVersion,
 } from "../lib/timeline";
-import { formatStageClock, indicatorClockStart, latestActiveStage, pickRunIndicatorVariant, pickRunTextVariant, splitLabelChars, type RunIndicatorVariant, type RunTextVariant } from "../lib/run-indicator";
+import { formatStageClock, indicatorClockStart, latestActiveStage, checkpointFinalizationStage, pickRunIndicatorVariant, pickRunTextVariant, splitLabelChars, type RunIndicatorVariant, type RunTextVariant } from "../lib/run-indicator";
 import {
   MAX_OPEN_CONVERSATION_TABS, closeConversationTab, markConversationTabRead, openConversationTab, recordConversationActivity,
   readClosedConversationIds, clearConversationTabClosed, markConversationTabClosed, readConversationTabs, writeConversationTabs, type ConversationTabsState,
@@ -63,9 +63,12 @@ import { dialogParamURL } from "../lib/dialog-params";
 import { copyToClipboard } from "../lib/clipboard";
 import { isDesktop } from "../lib/runtime";
 import { selectedTextWithin, useContextMenu } from "../components/ContextMenu";
-import { checkpointHasCode, rewindConfirmAction, rewindConfirmBody, rewindConfirmTitle, rewindHint, rewindPrimaryMode } from "../lib/conversation-rewind";
+import { checkpointHasCode, rewindConfirmAction, rewindConfirmBody, rewindConfirmTitle, rewindPrimaryMode } from "../lib/conversation-rewind";
 import { dropAfterCutoff } from "../lib/conversation-cutoff";
+import { isFinishedRunEvent, reconcileActiveRun, runStatusIsFinished } from "../lib/conversation-run-state";
 import { useDocumentVisible } from "../lib/useDocumentVisible";
+import { coalesceRefresh } from "../lib/refresh-coalesce";
+import { createTimelineEventSelector } from "../lib/timeline-events";
 import { useLiveStateEventsFor } from "../components/LiveEventsProvider";
 import { markdownCodeComponents } from "../components/MarkdownCodeBlock";
 import { ServiceLogo } from "../components/ServiceLogo";
@@ -75,14 +78,6 @@ import { ExternalLink } from "../components/ExternalLink";
 
 function requiresForceStop(cause: unknown): boolean {
   return typeof cause === "object" && cause !== null && (cause as { code?: unknown }).code === "active_runs_present";
-}
-
-// 停止接口只有在这几种状态下才表示"这一轮真的结束了"。
-// 服务端在"这一轮不由本实例控制"时会把 runs 自己的状态原样回给调用方（历史实现里出现过
-// queued）——把 queued/running 也当终态，会让停止键在 AI 还在跑的时候消失。
-const finishedRunStatuses = new Set(["completed", "failed", "stopped", "interrupted", "cancelled"]);
-function runStatusIsFinished(status: string): boolean {
-  return finishedRunStatuses.has(status);
 }
 
 // 合并现有草稿与预约内容：已约内容优先追加到末尾，避免续期时互相覆盖。
@@ -117,7 +112,7 @@ function CopyIcon() {
   return <svg className="message-action-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V6a2 2 0 0 1 2-2h9" /></svg>;
 }
 function CopyDoneIcon() {
-  return <svg className="message-action-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5 10 17.5 19 7" /></svg>;
+  return <svg className="message-action-icon message-copy-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5 10 17.5 19 7" /></svg>;
 }
 
 // 方案 A「图标化降噪」：头部次要操作在桌面端只露图标（文字保留在 DOM 里，供
@@ -1036,7 +1031,7 @@ function BranchPillIcon() {
   return <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.2" /><circle cx="6" cy="18" r="2.2" /><circle cx="18" cy="8" r="2.2" /><path d="M6 8.2v7.6M18 10.2c0 3.6-4.4 3.4-7.6 4" /></svg>;
 }
 
-function ComposerRunnerInfo({ runnerID, agentID, projectID, conversationID, isGitRepo, run, runLabel, usage, readOnly, stopping, onStop }: { runnerID: string; agentID: AgentID; projectID: string; conversationID: string; isGitRepo: boolean; run: string; runLabel: string; usage: ConversationUsageResponse | null; readOnly: boolean; stopping: boolean; onStop: () => void }) {
+function ComposerRunnerInfo({ runnerID, agentID, projectID, conversationID, isGitRepo, run, runLabel, usage, readOnly, stopping, finalizing = false, onStop }: { runnerID: string; agentID: AgentID; projectID: string; conversationID: string; isGitRepo: boolean; run: string; runLabel: string; usage: ConversationUsageResponse | null; readOnly: boolean; stopping: boolean; finalizing?: boolean; onStop: () => void }) {
   const [runner, setRunner] = useState<RunnerInfo | null>(null);
   const [checking, setChecking] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<CheckUpdateResult | null>(null);
@@ -1163,7 +1158,7 @@ function ComposerRunnerInfo({ runnerID, agentID, projectID, conversationID, isGi
           画出来就是一条常驻的「读取失败」胶囊（点了也永远失败）。判据与 GitWorkbenchPage、
           手机端共用 NON_GIT_BRANCH 这一个哨兵，由宿主演算后传进来。 */}
       {isGitRepo && <ComposerBranchPill projectID={projectID} conversationID={conversationID} runKey={run} />}
-      {run && <button className="runner-stop" type="button" disabled={readOnly} onClick={onStop} title={readOnly ? "只读会话无法停止" : stopping ? "再次请求停止当前对话" : "停止当前对话"} aria-label={readOnly ? "只读会话无法停止" : stopping ? "再次请求停止当前对话" : "停止当前对话"}><span aria-hidden="true"></span>{stopping ? "再次停止" : "停止"}</button>}
+      {run && <button className="runner-stop" type="button" disabled={readOnly || finalizing} onClick={onStop} title={finalizing ? "执行已结束，正在保存回退快照" : readOnly ? "只读会话无法停止" : stopping ? "再次请求停止当前对话" : "停止当前对话"} aria-label={finalizing ? "正在保存回退快照" : readOnly ? "只读会话无法停止" : stopping ? "再次请求停止当前对话" : "停止当前对话"}><span aria-hidden="true"></span>{finalizing ? "保存快照中" : stopping ? "再次停止" : "停止"}</button>}
       {!run && tool?.status === "ready" && <button type="button" className="runner-inline-btn" disabled={checking || updating} onClick={() => void handleCheckUpdate()}>{checking ? "检查中..." : "检查更新"}</button>}
       {!run && !updating && hasUpdate && autoUpdatable && <button type="button" className="runner-inline-btn update-available" onClick={() => setShowConfirm(true)}>更新至 {latestVersion || updateInfo?.latestVersion}</button>}
       {!run && !updating && hasUpdate && !autoUpdatable && <span className="runner-inline-manual" title={`${toolName} 检测到新版本 ${latestVersion || updateInfo?.latestVersion || ""}，当前运行器暂不支持应用内自动更新，请在${manualUpdateEnv}手动执行 ${manualUpdateCommand}`}>发现新版本 {latestVersion || updateInfo?.latestVersion} · 需手动更新</span>}
@@ -1546,28 +1541,24 @@ function FullControlConfirmationDialog({ close, confirm, changing, agentID }: { 
   return <div className="backdrop" role="dialog" aria-modal="true" aria-labelledby="full-control-title" onClick={(e) => { if (e.target === e.currentTarget) close(); }}><section className="modal dialog-studio permission-dialog"><header><div><label>{agentName.toUpperCase()} PERMISSION</label><h2 id="full-control-title">切换为完全控制</h2></div><button type="button" className="dialog-close" title="关闭" aria-label="关闭" disabled={changing} onClick={close}>×</button></header><p className="permission-confirmation">完全控制会允许 {agentName} 直接执行所有命令，不再逐条确认；若该工具提供沙箱，此模式会绕过它。</p><footer><button className="secondary" disabled={changing} onClick={close}>取消</button><button className="primary danger" disabled={changing} onClick={() => void confirm()}>{changing ? "切换中" : "确认切换"}</button></footer></section></div>;
 }
 
-// 消息卡片（2026-10-23 动作行改版）：复制与回退同住气泡下方的 .message-actions 行 ——
-//   - 复制：所有消息都有，28px ghost 图标钮（与回退同一支 SVG 描边语言）；
-//   - 回退：只有用户消息、且这一轮在服务端留了节点时才有（节点按 runId 关联），
-//     hover / focus 该消息时显形；时间线上最后一条用户消息常驻显形（可发现性兜底）；
-//   - 这一轮还在跑：动作行先说"本轮结束后可回退到此处"（节点要等 run 成功结束才生成）。
-// 显形策略收在 conversation.css 的 @media (hover: hover) 里：触屏没有 hover，直接常显。
-const MessageCard = memo(function MessageCard({ message, agentID, fail, checkpoint, checkpointRunning, discarded, rewindDisabled, checkpointBusy, rewind, persistent }: {
+// 消息卡片（2026-11-17 动作行改版 · F′ 常驻琉璃座）：复制与回退同住气泡下方的
+// .message-actions 磨砂玻璃条 ——
+//   - 玻璃条常驻可见（不再有 hover 显形策略），每条消息都有复制；
+//   - 回退：只有用户消息、且这一轮在服务端留了节点时才有（节点按 runId 关联）；
+//   - 轮数小字与跑动轮次的状态文字已撤除：回退代价只留在悬浮提示卡（data-tip）
+//     与确认框里；跑动中的轮次没有任何回退预告，节点生成后按钮直接出现。
+const MessageCard = memo(function MessageCard({ message, agentID, fail, checkpoint, discarded, rewindDisabled, checkpointBusy, rewind }: {
   message: Message;
   agentID: AgentID;
   fail: (message: string) => void;
   /** 这一轮的回退节点（按 runId 关联，只有用户消息可能有）。 */
   checkpoint?: ConversationCheckpoint;
-  /** 这一轮正在跑：节点要等 run 成功结束才生成，动作行先挂 pending 说明。 */
-  checkpointRunning?: boolean;
   /** 回退到这个节点会丢几轮（MessageList 按 discardedTurnsAfter 同一判据算好传入）。 */
   discarded?: number;
   rewindDisabled?: boolean;
   checkpointBusy?: boolean;
   /** 回退回调（MessageList 里已按 rewindPrimaryMode 钉死默认动作，身份稳定不破 memo）。 */
   rewind?: (checkpoint: ConversationCheckpoint) => void;
-  /** 时间线上最后一条用户消息：动作行常驻显形。 */
-  persistent?: boolean;
 }) {
   const isUser = message.role === "user";
   const agentName = agentDisplayName(agentID);
@@ -1592,9 +1583,8 @@ const MessageCard = memo(function MessageCard({ message, agentID, fail, checkpoi
     copiedTimer.current = window.setTimeout(() => setCopied(false), 1_500);
   };
 
-  // 回退按钮的提示与行内小字：代价说明沿用共用模块（无代码快照 / 会丢几轮），
-  // hover 显形时可见；确认框里还有完整版。
-  const notes = checkpoint ? rewindHint(checkpoint, discarded ?? 0) : "";
+  // 回退钮的悬浮提示卡：代价说明沿用确认框同一套判据（无代码快照 / 会丢几轮），
+  // 完整版在确认框里 —— 行内不再出现任何轮数小字。
   const rewindTitle = checkpoint ? `回退到本轮结束时：${checkpointHasCode(checkpoint) ? "代码与对话都回到这一刻" : "只回退对话（该节点没有代码快照）"}${(discarded ?? 0) > 0 ? `，之后 ${discarded} 轮不再显示` : ""}` : "";
 
   return <article className={`message ${message.role}`} onContextMenu={(event) => {
@@ -1604,7 +1594,7 @@ const MessageCard = memo(function MessageCard({ message, agentID, fail, checkpoi
       { label: "复制选中内容", disabled: !selection, action: () => void copy(selection) },
       { label: "复制消息", action: () => void copy() },
     ]);
-  }}>{menu}<header><span className="message-avatar">{isUser ? "你" : agentName.slice(0, 1).toUpperCase()}</span><b>{isUser ? "你" : agentName}</b><time>{formatTime(message.createdAt)}</time></header><div className="markdown"><Markdown content={[message.content, ...(message.attachments || []).map((a) => `@${a.path}`)].filter(Boolean).join("\n\n")} /></div><div className="message-actions" data-keep={persistent ? "" : undefined}><button type="button" className={`message-copy reveal${copied ? " copied" : ""}`} title={copied ? "已复制" : "复制消息"} aria-label={copied ? "已复制消息" : "复制消息"} onClick={() => void copy()}>{copied ? <CopyDoneIcon /> : <CopyIcon />}</button>{copied && <span className="copy-feedback" role="status">已复制</span>}{checkpoint && rewind && <button type="button" className="message-rewind reveal" disabled={rewindDisabled || checkpointBusy} title={rewindTitle} aria-label="回退到此处" onClick={() => rewind(checkpoint)}><RewindInlineIcon /></button>}{checkpoint && notes && <small className="reveal">{notes}</small>}{!checkpoint && checkpointRunning && <span className="checkpoint-pending">本轮结束后可回退到此处</span>}</div></article>;
+  }}>{menu}<header><span className="message-avatar">{isUser ? "你" : agentName.slice(0, 1).toUpperCase()}</span><b>{isUser ? "你" : agentName}</b><time>{formatTime(message.createdAt)}</time></header><div className="markdown"><Markdown content={[message.content, ...(message.attachments || []).map((a) => `@${a.path}`)].filter(Boolean).join("\n\n")} /></div><div className="message-actions glass"><button type="button" className={`message-copy${copied ? " copied" : ""}`} data-tip={copied ? "已复制" : "复制消息"} aria-label={copied ? "已复制消息" : "复制消息"} onClick={() => void copy()}>{copied ? <CopyDoneIcon /> : <CopyIcon />}{copied && <span className="copy-toast" role="status">已复制</span>}</button>{checkpoint && rewind && <span className="message-actions-sep" aria-hidden="true"></span>}{checkpoint && rewind && <button type="button" className="message-rewind" disabled={rewindDisabled || checkpointBusy} data-tip={rewindTitle} aria-label="回退到此处" onClick={() => rewind(checkpoint)}><RewindInlineIcon /></button>}</div></article>;
 });
 
 const SystemCard = memo(function SystemCard({ system }: { system: SystemItem }) {
@@ -1989,11 +1979,11 @@ function ShortcutEditor({ projectID, state, close, refresh, fail, agentID, catal
 
 // ---- 消息列表（独立 memo 组件，阻断对话页其他状态变化导致的列表重渲染） ----
 
-// 回退入口（2026-10-23 上卡片）：原先单独的 CheckpointAnchor 并进了 MessageCard 的
-// 动作行（气泡下方、与复制同区）。两种"没有按钮"的情形由 MessageCard 如实说清：
-//   - 这一轮还在跑：节点要等 run 成功结束才生成 → 动作行显示"本轮结束后可回退"；
+// 回退入口（2026-11-17 改版 · F′ 常驻琉璃座）：回退与复制同住消息卡片下方的玻璃动作条。
+// 两种"没有按钮"的情形由 MessageCard 如实处理：
+//   - 这一轮还在跑：节点要等 run 成功结束才生成 → 没有任何回退预告，按钮生成后直接出现；
 //   - 这一轮失败/被停止：服务端不会留节点 → 什么都不显示（不是坏了，是没有这个时间点）。
-const MessageList = memo(function MessageList({ timeline, agentID, fail, resolving, decide, answer, projectId, onViewTask, executionByRun, onOpenExecution, registerUserMessageElement, checkpointByRun, activeRunId, checkpointBusy, rewindDisabled, discardedTurnsAfter, rewindToCheckpoint }: {
+const MessageList = memo(function MessageList({ timeline, agentID, fail, resolving, decide, answer, projectId, onViewTask, executionByRun, onOpenExecution, registerUserMessageElement, checkpointByRun, checkpointBusy, rewindDisabled, discardedTurnsAfter, rewindToCheckpoint }: {
   timeline: TimelineItem[];
   agentID: AgentID;
   fail: (message: string) => void;
@@ -2006,7 +1996,6 @@ const MessageList = memo(function MessageList({ timeline, agentID, fail, resolvi
   onOpenExecution: (runId: string) => void;
   registerUserMessageElement: (messageId: string, element: HTMLDivElement | null) => void;
   checkpointByRun: Map<string, ConversationCheckpoint>;
-  activeRunId: string;
   checkpointBusy: boolean;
   rewindDisabled: boolean;
   discardedTurnsAfter: (checkpoint: ConversationCheckpoint) => number;
@@ -2017,19 +2006,11 @@ const MessageList = memo(function MessageList({ timeline, agentID, fail, resolvi
   // 判据在共用模块 rewindPrimaryMode）。useCallback 保持身份稳定 —— MessageCard 是
   // memo 的，回调身份一变整条时间线就跟着重渲染。
   const rewindDefault = useCallback((target: ConversationCheckpoint) => rewindToCheckpoint(target, rewindPrimaryMode(target)), [rewindToCheckpoint]);
-  // 时间线上最后一条用户消息：它的动作行常驻显形（回退入口的可发现性兜底）。
-  const persistentUserID = useMemo(() => {
-    for (let index = timeline.length - 1; index >= 0; index--) {
-      const item = timeline[index];
-      if (item.kind === "message" && item.message.role === "user") return item.message.id;
-    }
-    return "";
-  }, [timeline]);
   return <>
     {timeline.map((item) => {
       const checkpoint = item.kind === "message" && item.message.role === "user" && item.message.runId ? checkpointByRun.get(item.message.runId) : undefined;
       const isUserMessage = item.kind === "message" && item.message.role === "user";
-      return <div key={item.id} className="timeline-item" data-timeline-kind={item.kind} data-user-message-id={isUserMessage ? item.message.id : undefined} ref={isUserMessage ? (element) => { registerUserMessageElement(item.message.id, element); } : undefined}><div className={`timeline-entry ${item.kind === "message" ? "message-entry" : item.kind}`}>{item.kind === "message" ? <MessageCard message={item.message} agentID={agentID} fail={fail} checkpoint={checkpoint} checkpointRunning={isUserMessage && item.message.runId === activeRunId} discarded={checkpoint ? discardedTurnsAfter(checkpoint) : 0} rewindDisabled={rewindDisabled} checkpointBusy={checkpointBusy} rewind={rewindDefault} persistent={isUserMessage && item.message.id === persistentUserID} /> : item.kind === "ask" ? <AskCard ask={item.ask} resolving={resolving} answer={answer} /> : item.kind === "tool" ? <ToolCard action={item.action} resolving={resolving} decide={decide} /> : item.kind === "system" ? <SystemCard system={item.system} /> : <ErrorCard item={item} projectId={projectId} onViewTask={onViewTask} />}</div>{item.kind === "message" && item.message.role === "user" && item.message.runId && executionByRun.get(item.message.runId) && <AgentExecutionCard execution={executionByRun.get(item.message.runId)!} open={() => onOpenExecution(item.message.runId!)} />}</div>;
+      return <div key={item.id} className="timeline-item" data-timeline-kind={item.kind} data-user-message-id={isUserMessage ? item.message.id : undefined} ref={isUserMessage ? (element) => { registerUserMessageElement(item.message.id, element); } : undefined}><div className={`timeline-entry ${item.kind === "message" ? "message-entry" : item.kind}`}>{item.kind === "message" ? <MessageCard message={item.message} agentID={agentID} fail={fail} checkpoint={checkpoint} discarded={checkpoint ? discardedTurnsAfter(checkpoint) : 0} rewindDisabled={rewindDisabled} checkpointBusy={checkpointBusy} rewind={rewindDefault} /> : item.kind === "ask" ? <AskCard ask={item.ask} resolving={resolving} answer={answer} /> : item.kind === "tool" ? <ToolCard action={item.action} resolving={resolving} decide={decide} /> : item.kind === "system" ? <SystemCard system={item.system} /> : <ErrorCard item={item} projectId={projectId} onViewTask={onViewTask} />}</div>{item.kind === "message" && item.message.role === "user" && item.message.runId && executionByRun.get(item.message.runId) && <AgentExecutionCard execution={executionByRun.get(item.message.runId)!} open={() => onOpenExecution(item.message.runId!)} />}</div>;
     })}
     {executionByRun && Array.from(executionByRun.values()).filter((execution) => !anchoredExecutionRunIDs.has(execution.runId)).map((execution) => <AgentExecutionCard key={execution.runId} execution={execution} open={() => onOpenExecution(execution.runId)} />)}
   </>;
@@ -2319,6 +2300,7 @@ export default function ConversationPage() {
   const [text, setText] = useState("");  const [inputHistory, setInputHistory] = useState<string[]>([]);
   const [historyRefresh, setHistoryRefresh] = useState(0);
   const [run, setRun] = useState("");
+  const savingCheckpoint = useMemo(() => Boolean(checkpointFinalizationStage(events, run)), [events, run]);
   const [sending, setSending] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [handingOff, setHandingOff] = useState(false);
@@ -2417,6 +2399,9 @@ export default function ConversationPage() {
   const [commandCatalogLoading, setCommandCatalogLoading] = useState(false);
   // 技能按来源分组后，各来源组的折叠状态。插件组（系统/官方自带，含大量 marketplace 样板）默认折叠。
   const [skillGroupsCollapsed, setSkillGroupsCollapsed] = useState<Partial<Record<Skill["source"], boolean>>>({ plugin: true });
+  // 插件包列表（技能块底部「插件」来源组）的折叠状态，默认折叠——与旧 <details> 收起语义一致，
+  // 折叠态组头缀健康度摘要（N 启用 · N 禁用 · N 未知），展开后摘要让位给列表本身。
+  const [pluginPackagesCollapsed, setPluginPackagesCollapsed] = useState(true);
   // 已引用、尚未发送的技能。
   // 点技能**不再**把「技能名 + 描述」整段铺进输入框：技能描述动辄上百字，会把草稿顶满三行；
   // 而 setComposerText 是整体覆盖，用户写到一半的内容会被无声吃掉（这是比"难看"更严重的问题）。
@@ -2542,9 +2527,9 @@ export default function ConversationPage() {
   const textRef = useRef("");
   const composerEditRef = useRef<HTMLDivElement | null>(null);
   const finishedRunIds = useRef(new Set<string>());
+  const runSnapshotRequestVersion = useRef(0);
   const usageRequestVersion = useRef(0);
   const usageConversationID = useRef<string | null>(null);
-  const usageRefreshInFlight = useRef(false);
   const conversationRef = useRef<Conversation | null>(null);
   conversationRef.current = conversation;
   textRef.current = text;
@@ -3067,9 +3052,9 @@ export default function ConversationPage() {
     void refreshConversationHistory().catch((cause) => fail(cause instanceof Error ? cause.message : "无法刷新会话历史"));
   };
 
-  const refreshUsage = useCallback(async () => {
+  const refreshUsage = useMemo(() => coalesceRefresh(async () => {
     const conversationID = conversation?.id;
-    if (!conversationID) return;
+    if (!conversationID || usageConversationID.current !== conversationID) return;
     const requestVersion = ++usageRequestVersion.current;
     let data: ConversationUsageResponse;
     try {
@@ -3079,12 +3064,16 @@ export default function ConversationPage() {
       return;
     }
     if (requestVersion === usageRequestVersion.current && usageConversationID.current === conversationID) setUsage(data);
-  }, [conversation?.id, projectApi]);
+  }), [conversation?.id, projectApi]);
 
   useEffect(() => {
     usageConversationID.current = conversation?.id || null;
     usageRequestVersion.current += 1;
     setUsage(null);
+    return () => {
+      usageConversationID.current = null;
+      usageRequestVersion.current += 1;
+    };
   }, [conversation?.id]);
 
   // WebSocket 事件是主要刷新路径；运行中再保留一个低频兜底，避免事件
@@ -3093,14 +3082,12 @@ export default function ConversationPage() {
     if (!documentVisible || !run || !conversation?.id) return undefined;
     let cancelled = false;
     const tick = async () => {
-      if (cancelled || usageRefreshInFlight.current) return;
-      usageRefreshInFlight.current = true;
+      if (cancelled) return;
       try {
-        await refreshUsage();
+        // 兜底轮询复用当前请求，不在事件补刷之外再排一次队。
+        await refreshUsage(false);
       } catch {
         // WebSocket 刷新路径负责报告错误；兜底轮询失败时静默等待下一次。
-      } finally {
-        usageRefreshInFlight.current = false;
       }
     };
     void tick();
@@ -3309,6 +3296,7 @@ export default function ConversationPage() {
       if (runID) lastReloadRunID.current = runID;
       lastReloadRequestedAt.current = Date.now();
       const runAtRequest = runRef.current;
+      const runSnapshotVersion = ++runSnapshotRequestVersion.current;
       try {
         const data = await projectApi<{ messages: Message[]; events: Event[]; activeRunId: string | null; hasMore: boolean; hasMoreMessages: boolean; nextCursor: string; messagesCutoff?: string; messagesVisibleAfter?: string }>(`/api/conversations/${conversation.id}?limit=400`);
         if (!isCurrentConversation()) return false;
@@ -3319,15 +3307,14 @@ export default function ConversationPage() {
         // 按节点时间过滤过的那份挡不住本地缓存里的回合 —— 合并完还要按同一个 cutoff 再滤一遍，
         // 否则在别的设备上发起的回退，本机屏幕上看不出来（内容还在）。
         setMessages((current) => dropAfterCutoff(mergeReloadMessages(filteredMessages, current), data.messagesCutoff, data.messagesVisibleAfter));
+        for (const event of data.events) {
+          if (isFinishedRunEvent(event.type)) rememberFinishedRun(event.runId);
+        }
         setEvents((current) => dropAfterCutoff(mergeConversationItems(data.events, current), data.messagesCutoff, data.messagesVisibleAfter));
         // 这份回包是请求发出时的快照：若请求期间 run 已推进到更晚的值（例如预约发送
         // 自动发出的新回合，或另一处已启动的新 run），不能拿旧快照把它覆盖/清空，
         // 否则 isConversationIdle 会误判为空闲、运行指示也会丢失。
-        setRun((current) => {
-          if (data.activeRunId) return data.activeRunId;
-          if (current && current !== runAtRequest) return current;
-          return "";
-        });
+        setRun((current) => reconcileActiveRun(current, runAtRequest, data.activeRunId, finishedRunIds.current, { version: runSnapshotVersion, latestVersion: runSnapshotRequestVersion.current }));
         // 最新一页的回包只负责补内容，不碰分页状态：用户往回翻过页时，这份 nextCursor
         // 会把游标倒回最新一页的边界（见 pagedBackRef）。
         if (!pagedBackRef.current) {
@@ -3422,7 +3409,15 @@ export default function ConversationPage() {
         if (event.type === "usage.updated" || event.type.startsWith("run.")) {
           void refreshUsage().catch((cause) => fail(cause instanceof Error ? cause.message : "无法刷新用量统计"));
         }
-        if (event.type.startsWith("run.")) {
+        if (event.type === "run.finalizing" && !finishedRunIds.current.has(event.runId)) {
+          runSnapshotRequestVersion.current += 1; // Reject an idle HTTP response issued before this phase.
+          setRun(event.runId);
+          setStopping(false);
+        }
+        if (event.type === "run.started" && !finishedRunIds.current.has(event.runId)) {
+          setRun((active) => active || event.runId);
+        }
+        if (isFinishedRunEvent(event.type)) {
           const runPayload = asRecord(event.payload);
           if (typeof runPayload.interruptedMarker === "string" && runPayload.interruptedMarker) {
             const markerMessage: Message = { id: `${event.id}:interrupted`, runId: event.runId, role: "assistant", content: runPayload.interruptedMarker, createdAt: event.createdAt };
@@ -3440,7 +3435,7 @@ export default function ConversationPage() {
           setStopping(false);
           // 节点就是这一轮跑完后生成的，终态一到就重新拉列表：否则"刚跑完的这一轮"永远不会
           // 出现在回退入口里（新会话甚至因为列表为空而一直是灰按钮）。run.started 不必拉。
-          if (event.type !== "run.started") void refreshConversationCheckpoints(conversation.id);
+          void refreshConversationCheckpoints(conversation.id);
           const sameRun = lastReloadRunID.current === event.runId;
           const recentReload = Date.now() - lastReloadRequestedAt.current < 500;
           if (!sameRun || !recentReload) {
@@ -3512,6 +3507,8 @@ export default function ConversationPage() {
     const poll = async () => {
       if (pollInFlight) return;
       pollInFlight = true;
+      const runAtRequest = runRef.current;
+      const runSnapshotVersion = ++runSnapshotRequestVersion.current;
       try {
         const full = await projectApi<{ messages: Message[]; events: Event[]; activeRunId: string | null; hasMore: boolean; hasMoreMessages: boolean; nextCursor: string }>(`/api/conversations/${conversation.id}?limit=400`);
         if (cancelled) return;
@@ -3519,8 +3516,11 @@ export default function ConversationPage() {
         // 过滤掉被撤回的用户消息
         const pollMessages = full.messages.filter((message) => !(message.role === "user" && message.runId && retractedMessageRuns.current.has(message.runId)));
         setMessages((current) => mergeReloadMessages(pollMessages, current));
+        for (const event of full.events) {
+          if (isFinishedRunEvent(event.type)) rememberFinishedRun(event.runId);
+        }
         setEvents((current) => mergeConversationItems(full.events, current));
-        setRun(full.activeRunId || "");
+        setRun((current) => reconcileActiveRun(current, runAtRequest, full.activeRunId, finishedRunIds.current, { version: runSnapshotVersion, latestVersion: runSnapshotRequestVersion.current }));
         // 同 reload：轮询拿到的也是最新一页，不能覆盖已经往回翻过的分页游标。
         if (!pagedBackRef.current) {
           setHasMoreHistory(full.hasMore); setHasMoreMessageHistory(full.hasMoreMessages); setHistoryCursor(full.nextCursor || "");
@@ -3591,11 +3591,13 @@ export default function ConversationPage() {
   }, [projectId, fail, historyRefresh, projectApi]);
 
   // 计算属性
-  const knownSubagentTexts = useMemo(() => subagentTextIndex(events), [events]);
+  const selectTimelineEvents = useMemo(() => createTimelineEventSelector(), [conversation?.id]);
+  const timelineEvents = useMemo(() => selectTimelineEvents(events), [events, selectTimelineEvents]);
+  const knownSubagentTexts = useMemo(() => subagentTextIndex(timelineEvents), [timelineEvents]);
   const primaryMessages = useMemo(() => messages.filter((message) => !isSubagentMessage(message, knownSubagentTexts)), [knownSubagentTexts, messages]);
   const userMessages = useMemo(() => primaryMessages.filter((message) => message.role === "user"), [primaryMessages]);
-  const timeline = useMemo(() => buildTimeline(primaryMessages, events), [events, primaryMessages]);
-  const agentExecutions = useMemo(() => buildAgentExecutions(events), [events]);
+  const timeline = useMemo(() => buildTimeline(primaryMessages, timelineEvents), [timelineEvents, primaryMessages]);
+  const agentExecutions = useMemo(() => buildAgentExecutions(timelineEvents), [timelineEvents]);
   const executionByRun = useMemo(() => new Map(agentExecutions.map((execution) => [execution.runId, execution])), [agentExecutions]);
   const visibleContentVersion = useMemo(() => timelineContentVersion(timeline, agentExecutions), [timeline, agentExecutions]);
   const isEmptyConversation = timeline.length === 0;
@@ -3952,7 +3954,7 @@ export default function ConversationPage() {
     const { restoreOnFailure = true, notifyFailure = true } = options;
     const refs = options.skillRefs ?? [];
     const files = options.attachments ?? [];
-    if (!conversation || readOnlyConversation || sending || clearing || stopping || handingOff || shortcutBusy || changingModel || attachmentBusy || workspaceBusy) return false;
+    if (!conversation || readOnlyConversation || sending || clearing || stopping || handingOff || shortcutBusy || changingModel || attachmentBusy || workspaceBusy || savingCheckpoint) return false;
     // draft = 用户在输入框里写的正文；content = 加上技能引用后真正上线的文本。
     // 所有"写回输入框"的路径只能用 draft：否则一次发送失败就会把整段技能描述重新灌回输入框，
     // 又回到"输入框被技能描述铺满"的老问题。
@@ -4126,7 +4128,7 @@ export default function ConversationPage() {
     // draft 为空但带着技能引用，同样是一条可发的消息（点技能就能发）。
     if (!conversationID || (!draft && refs.length === 0 && files.length === 0) || !clientRequestId) return false;
     if (readOnlyConversation) return false; // 会话变为只读（编排/readonly）时不能发送，保留预约不丢失
-    if (sending || clearing || stopping || handingOff || shortcutBusy || attachmentBusy || workspaceBusy) return false;
+    if (sending || clearing || stopping || handingOff || shortcutBusy || attachmentBusy || workspaceBusy || savingCheckpoint) return false;
     if (conversationRef.current?.id !== conversationID) return false; // 切换会话后不越界发送
     if (!isConversationIdle()) return false; // 延迟期间又有了新的运行，继续等待
     // 自动发送可能撞上瞬时的后端拒绝（工作区被并发的 insight 扫描 / Git 操作占用、
@@ -4167,7 +4169,7 @@ export default function ConversationPage() {
       await new Promise((resolve) => setTimeout(resolve, backoff[attempt]));
     }
     return true;
-  }, [attachmentBusy, workspaceBusy, changingModel, clearing, handingOff, isConversationIdle, readOnlyConversation, sending, shortcutBusy, stopping]);
+  }, [attachmentBusy, workspaceBusy, savingCheckpoint, changingModel, clearing, handingOff, isConversationIdle, readOnlyConversation, sending, shortcutBusy, stopping]);
 
   const fireScheduledSendRef = useRef(fireScheduledSend);
   fireScheduledSendRef.current = fireScheduledSend;
@@ -4644,14 +4646,21 @@ export default function ConversationPage() {
   const stopRunInternal = async (force: boolean, requestedRunID = run): Promise<string> => {
     const runID = requestedRunID;
     if (!runID) return "";
+    const conversationID = conversationRef.current?.id;
+    const routeVersion = conversationRouteVersion.current;
     const url = force ? `/api/runs/${runID}/stop?force=true` : `/api/runs/${runID}/stop`;
     const result = await projectApi<{ status: string }>(url, { method: "POST" });
-    if (runStatusIsFinished(result.status)) { rememberFinishedRun(runID); setRun((active) => active === runID ? "" : active); }
+    // completed is the execution status: the checkpoint can still be saving.
+    // Its terminal event / reconciled HTTP history owns the UI completion.
+    if (conversationRef.current?.id === conversationID && conversationRouteVersion.current === routeVersion && result.status !== "completed" && runStatusIsFinished(result.status)) {
+      rememberFinishedRun(runID);
+      setRun((active) => active === runID ? "" : active);
+    }
     return result.status;
   };
 
   const stopRun = async () => {
-    if (!conversation || readOnlyConversation || !run || handingOff) return;
+    if (!conversation || readOnlyConversation || !run || handingOff || savingCheckpoint) return;
     const routeVersion = conversationRouteVersion.current;
     // 锁的键带上路由版本：A→B→A 回到同一 id 时，A 的迟到结果不能当作新一次停止的结果。
     const stopKey = `${conversation.id}|${routeVersion}`;
@@ -4686,6 +4695,7 @@ export default function ConversationPage() {
       const result = await stopRunInternal(false);
       // 往返期间可能已经切到别的会话（或 A→B→A）：停止请求属于旧视图，不能再改当前按钮/提示/消息。
       if (!stillHere()) return;
+      if (result === "completed") { setStopping(false); return; }
       if (result !== "stopping") setStopping(false);
       // 既不是"正在停"、也不是终态：这一趟什么都没停成（服务端在"不由本实例控制"时会把它
       // 自己的状态原样回给我们，例如 queued）。此时不能撤回消息、不能恢复草稿 —— 那一轮
@@ -4717,6 +4727,7 @@ export default function ConversationPage() {
             stopRequestInFlightRef.current = stopKey;
             void stopRunInternal(true, runID).then((result) => {
               if (!stillHere()) return;
+              if (result === "completed") { setStopping(false); return; }
               if (result !== "stopping" && !runStatusIsFinished(result)) {
                 setStopping(false);
                 setStopNotice("强制停止没有生效，请重试。");
@@ -5039,7 +5050,54 @@ export default function ConversationPage() {
     const toggle = options?.onToggle ?? (() => {});
     const pluginStatusText = (plugin: { stateKnown?: boolean; enabled?: boolean; status: string }) =>
       !plugin.stateKnown ? "状态未知" : plugin.enabled ? "已启用" : "已禁用";
-    const pluginSection = (plugins.length > 0 || pluginsNote) && <details className="plugin-discovery"><summary>插件（{plugins.length}）</summary><small>{pluginsNote || "启用状态来自 CLI。"}{" "}<button type="button" className="plugin-discovery-manage" onClick={() => navigate("/plugins")}>管理插件</button></small>{plugins.map((plugin, index) => <p key={`${plugin.name}-${index}`} title={plugin.description}>{plugin.name} {plugin.version}<small> · {pluginStatusText(plugin)}</small></p>)}</details>;
+    // 插件包组改版（2026-11-17 方案 A，design/plugin-rail-fullpage-preview.html 已确认）：
+    // 与技能来源组同构——「色点 + 来源名 + 计数 + 健康度摘要 + 延展线 + 箭头」的组头，
+    // 展开后是白底行卡列表（状态圆点 + 插件名 + 版本号）。圆点三色语义：
+    // 绿=已启用(CLI 确认)、灰=已禁用(CLI 确认)、琥珀空心=状态未知(磁盘扫描兜底，
+    // stateKnown=false，绝不能画成"已禁用"——见 control-server plugin_discovery.go 字段注释)。
+    // 描述与状态文字放进悬浮卡片（data-tooltip-*），行内只留一眼可扫的要素。
+    // 注脚说明降噪（2026-11-17）：服务端在一切正常时也会发默认说明（"清单与启用状态来自 CLI…"），
+    // 对用户是噪音——精确匹配到默认文案时视作无提示；超时/远端/读取失败等异常文案保留，
+    // 它们解释了"为什么状态未知"，是真信号。服务端文案若日后改动，失败模式只是提示重新出现，不丢信号。
+    const PLUGIN_NOTE_OK = "清单与启用状态来自 CLI；不支持插件子命令的工具只列出磁盘上发现的插件。";
+    const pluginExceptionNote = pluginsNote.trim() && pluginsNote.trim() !== PLUGIN_NOTE_OK ? pluginsNote.trim() : "";
+    const pluginStateClass = (plugin: { stateKnown?: boolean; enabled?: boolean }) =>
+      !plugin.stateKnown ? "unknown" : plugin.enabled ? "ok" : "off";
+    const pluginOkCount = plugins.filter((plugin) => plugin.stateKnown && plugin.enabled).length;
+    const pluginOffCount = plugins.filter((plugin) => plugin.stateKnown && !plugin.enabled).length;
+    const pluginUnknownCount = plugins.filter((plugin) => !plugin.stateKnown).length;
+    const pluginGlimpseParts: string[] = [];
+    if (pluginOkCount > 0) pluginGlimpseParts.push(`${pluginOkCount} 启用`);
+    if (pluginOffCount > 0) pluginGlimpseParts.push(`${pluginOffCount} 禁用`);
+    if (pluginUnknownCount > 0) pluginGlimpseParts.push(`${pluginUnknownCount} 未知`);
+    const pluginSection = (plugins.length > 0 || pluginsNote) && (
+      <div className={`skill-source-group plugin-package-group${pluginPackagesCollapsed ? " collapsed" : ""}`}>
+        <button type="button" className="skill-source-heading" aria-expanded={!pluginPackagesCollapsed} title={pluginPackagesCollapsed ? "展开插件列表" : "折叠插件列表"} onClick={() => setPluginPackagesCollapsed((prev) => !prev)}>
+          <em className="skill-source-chip plugin">插件</em>
+          <span className="skill-source-count">{plugins.length}</span>
+          {pluginGlimpseParts.length > 0 && <span className="plugin-package-glimpse">{pluginGlimpseParts.join(" · ")}</span>}
+          <span className={`skill-source-chevron${pluginPackagesCollapsed ? "" : " open"}`} aria-hidden="true" />
+        </button>
+        {!pluginPackagesCollapsed && <ul className="plugin-package-list">{plugins.map((plugin, index) => {
+          const statusText = pluginStatusText(plugin);
+          const description = (plugin.description || "").trim();
+          return (
+            <li key={`${plugin.name}-${index}`} className="plugin-package-item">
+              {/* 行卡不是交互元素（点击无动作，与旧版 <p> 语义一致）：用 div 而非 button，
+                  避免产生"可聚焦但无所事事"的焦点停靠点；状态文字用 sr-only 播报补上
+                  （圆点是纯视觉编码，读屏拿不到启用/禁用）。 */}
+              <div className={`plugin-package-row${plugin.stateKnown && !plugin.enabled ? " off" : ""}`} data-tooltip-title={`${plugin.name}${plugin.version ? ` ${plugin.version}` : ""}`} data-tooltip-desc={[description, statusText].filter(Boolean).join(" · ")} title={`${plugin.name}${plugin.version ? ` ${plugin.version}` : ""} · ${statusText}${description ? `\n${description}` : ""}`}>
+                <span className={`plugin-state-dot ${pluginStateClass(plugin)}`} aria-hidden="true" />
+                <span className="plugin-package-name">{plugin.name}</span>
+                {plugin.version && <span className="plugin-package-ver">{plugin.version}</span>}
+                <span className="plugin-package-status-sr">（{statusText}）</span>
+              </div>
+            </li>
+          );
+        })}</ul>}
+        {!pluginPackagesCollapsed && <div className="plugin-package-foot">{pluginExceptionNote && <small>{pluginExceptionNote}</small>}<button type="button" className="plugin-package-manage" onClick={() => navigate("/plugins")}>管理插件</button></div>}
+      </div>
+    );
     // 桌面端（collapsible）渲染为「技能」色块的块头（.quick-block-head），与提示词/命令块同构；
     // 移动端输入框菜单（非折叠）沿用原有 .quick-tag-group 标题行，样式随 .skill-tag 全局改版同步。
     const heading = collapsible
@@ -5113,7 +5171,7 @@ export default function ConversationPage() {
     {/* 对话面板：快捷方式、对话内容和任务队列 */}
     <section className="conversation-canvas" ref={panes.canvasRef}>
       <aside className="quick-tag-rail" aria-label="常用操作">
-        <button type="button" className="pane-rail-expand" title="展开常用操作" aria-label="展开常用操作" onClick={() => panes.expandPane("left")}><svg className="pane-rail-expand-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg><span>常用</span></button>
+        <button type="button" className="pane-rail-expand" aria-expanded={false} title="展开常用操作" aria-label="展开常用操作" onClick={() => panes.expandPane("left")}><svg className="pane-rail-expand-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6" /></svg><span>常用</span></button>
         <div className="quick-actions-row">
           {/* 方案 F 色块分区：提示词 / 命令 / 技能各一块浅色底板，白色胶囊浮在上面。
               三块独立折叠（shortcuts / commands / skills），新增入口收进各自块头右端。 */}
@@ -5152,7 +5210,7 @@ export default function ConversationPage() {
             复用 /milevia-mark.svg 与顶部品牌栏同一份资源，避免图形漂移（同 AppVersionTag）。
             删掉了旧版「新会话」kicker——会话页签已经说明了这一层语义。 */}
         {isEmptyConversation && <section className="conversation-starter" aria-label="新会话建议"><img className="conversation-starter-mark" src="/milevia-mark.svg" alt="" width="52" height="52" /><h2>有什么可以帮你？</h2><p>描述一个任务，或从下面挑一个常用的开始</p><div className="conversation-starter-options">{starterSuggestions.map((suggestion) => <button key={suggestion.label} type="button" onClick={() => startFromSuggestion(suggestion.prompt)}>{suggestion.icon}<span>{suggestion.label}</span></button>)}</div></section>}
-        <MessageList timeline={timeline} agentID={conversation?.agentId || "claude-code"} fail={fail} resolving={resolving} decide={decide} answer={answerAsk} projectId={project.id} onViewTask={onViewTask} executionByRun={executionByRun} onOpenExecution={openExecutionParam} registerUserMessageElement={registerUserMessageElement} checkpointByRun={checkpointByRun} activeRunId={run} checkpointBusy={checkpointBusy} rewindDisabled={rewindDisabled} discardedTurnsAfter={discardedTurnsAfter} rewindToCheckpoint={rewindFromTimeline} />
+        <MessageList timeline={timeline} agentID={conversation?.agentId || "claude-code"} fail={fail} resolving={resolving} decide={decide} answer={answerAsk} projectId={project.id} onViewTask={onViewTask} executionByRun={executionByRun} onOpenExecution={openExecutionParam} registerUserMessageElement={registerUserMessageElement} checkpointByRun={checkpointByRun} checkpointBusy={checkpointBusy} rewindDisabled={rewindDisabled} discardedTurnsAfter={discardedTurnsAfter} rewindToCheckpoint={rewindFromTimeline} />
         {run && runIndicatorVariant && runTextVariant && <RunIndicatorView variant={runIndicatorVariant} textVariant={runTextVariant} label={stageLabel} stageStartMs={clock.stageStartMs} totalStartMs={clock.totalStartMs} />}
         <div ref={bottom} />
       </section>
@@ -5211,13 +5269,13 @@ export default function ConversationPage() {
             <span className="composer-dock-push" aria-hidden="true"></span>
             {conversation?.id ? <ComposerModelPicker key={conversation.id} conversationID={conversation.id} agentID={conversation?.agentId || "claude-code"} selected={conversation?.modelOverride || ""} displayed={displayedModel} disabled={readOnlyConversation || Boolean(run) || stopping || changingModel} runActive={Boolean(run)} busy={changingModel} onSelect={selectConversationModel} onFail={fail} /> : <span className="composer-usage-model" title={displayedModel}>{displayedModel}</span>}
             <button className="composer-icon-btn danger composer-clear" type="button" title="清空内容并新建对话" aria-label="清空内容并新建对话" disabled={readOnlyConversation || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={clearConversationContext}><ComposerActionIcon action="clear" /></button>
-            <button className="composer-icon-btn composer-continue" type="button" title="继续任务" aria-label="继续任务" disabled={readOnlyConversation || sending || clearing || stopping || handingOff} onClick={() => void sendContent("继续", false)}><ComposerActionIcon action="continue" /></button>
-            {run && <button className="secondary composer-action composer-stop" type="button" disabled={readOnlyConversation} onClick={() => void stopRun()}>{stopping ? "再次停止" : "停止"}</button>}
+            <button className="composer-icon-btn composer-continue" type="button" title="继续任务" aria-label="继续任务" disabled={readOnlyConversation || savingCheckpoint || sending || clearing || stopping || handingOff} onClick={() => void sendContent("继续", false)}><ComposerActionIcon action="continue" /></button>
+            {run && <button className="secondary composer-action composer-stop" type="button" disabled={readOnlyConversation || savingCheckpoint} onClick={() => void stopRun()}>{savingCheckpoint ? "保存快照中" : stopping ? "再次停止" : "停止"}</button>}
             <button className="composer-icon-btn composer-usage-open" type="button" title={!run && !usage ? "用量将在工具就绪后显示" : "使用状态"} aria-label="使用状态" disabled={!run && !usage} onClick={openUsage}><svg className="composer-action-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V10M10 19V5M15 19v-7M20 19V8" /><path d="M3.5 19.5h17" /></svg></button>
-            <span className="composer-send-wrap"><button className="primary composer-action composer-send" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff}><ComposerActionIcon action="send" /><span>{sending ? "发送中" : "发送"}</span></button><button className={`composer-send-more${showSendMenu ? " open" : ""}`} type="button" title="发送方式" aria-label="发送方式" aria-haspopup="menu" aria-expanded={showSendMenu} disabled={readOnlyConversation || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={() => setShowSendMenu((value) => !value)}><svg className="composer-send-more-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9.5 12 15.5 18 9.5" /></svg></button>{showSendMenu && <span className="send-menu" role="menu"><button className="send-menu-item" type="button" role="menuitem" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={(evt) => { setShowSendMenu(false); evt.currentTarget.form?.requestSubmit(); }}><ComposerActionIcon action="send" /><span><b>立即发送</b><small>{canSteer ? "交给 " + activeAgentName + "；运行中会插入当前任务，模型在下一个工具结果后看到" : "交给 " + activeAgentName + "；当前会话不支持中途插入，会排在本轮之后"}</small></span></button><button className="send-menu-item" type="button" role="menuitem" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={() => void scheduleSend()}><ComposerActionIcon action="schedule" /><span><b>预约发送</b><small>等当前任务（含子代理）全部结束后，作为新的一轮发送</small></span></button></span>}</span>
+            <span className="composer-send-wrap"><button className="primary composer-action composer-send" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || savingCheckpoint || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff}><ComposerActionIcon action="send" /><span>{sending ? "发送中" : "发送"}</span></button><button className={`composer-send-more${showSendMenu ? " open" : ""}`} type="button" title="发送方式" aria-label="发送方式" aria-haspopup="menu" aria-expanded={showSendMenu} disabled={readOnlyConversation || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={() => setShowSendMenu((value) => !value)}><svg className="composer-send-more-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9.5 12 15.5 18 9.5" /></svg></button>{showSendMenu && <span className="send-menu" role="menu"><button className="send-menu-item" type="button" role="menuitem" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || savingCheckpoint || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={(evt) => { setShowSendMenu(false); evt.currentTarget.form?.requestSubmit(); }}><ComposerActionIcon action="send" /><span><b>立即发送</b><small>{canSteer ? "交给 " + activeAgentName + "；运行中会插入当前任务，模型在下一个工具结果后看到" : "交给 " + activeAgentName + "；当前会话不支持中途插入，会排在本轮之后"}</small></span></button><button className="send-menu-item" type="button" role="menuitem" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={() => void scheduleSend()}><ComposerActionIcon action="schedule" /><span><b>预约发送</b><small>等当前任务（含子代理）全部结束后，作为新的一轮发送</small></span></button></span>}</span>
           </div>
         </div>
-        <ComposerRunnerInfo runnerID={project.runner} agentID={conversation?.agentId || "claude-code"} projectID={project.id} conversationID={conversation?.id || ""} isGitRepo={project.gitBranch !== NON_GIT_BRANCH} run={run} runLabel={runLabel} usage={usage} readOnly={readOnlyConversation} stopping={stopping} onStop={() => void stopRun()} />
+        <ComposerRunnerInfo runnerID={project.runner} agentID={conversation?.agentId || "claude-code"} projectID={project.id} conversationID={conversation?.id || ""} isGitRepo={project.gitBranch !== NON_GIT_BRANCH} run={run} runLabel={savingCheckpoint ? "执行已完成，正在保存回退快照" : runLabel} usage={usage} readOnly={readOnlyConversation} stopping={stopping} finalizing={savingCheckpoint} onStop={() => void stopRun()} />
         {pendingSendContent !== null && <div className="composer-pending"><span className="composer-pending-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13.2" r="6.2" /><path d="M12 10.5V13l1.8 1.2" /></svg></span><span className="composer-pending-text"><b>已预约发送</b><small>{run ? "等待当前任务完成..." : "等待子代理完成..."}<span className="composer-pending-preview">{pendingSendContent ? (pendingSendContent.length > 40 ? `${pendingSendContent.slice(0, 40)}…` : pendingSendContent) : "已引用的技能"}</span></small></span><button className="composer-pending-cancel" type="button" title="撤回预约并带回输入框" onClick={cancelScheduledSend}>取消</button></div>}
         </fieldset>
       </form>

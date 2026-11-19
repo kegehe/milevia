@@ -29,16 +29,19 @@ function timestamp(value: string | undefined | null): number | null {
  *
  * `cutoff` 为空（这条会话还没有节点）时原样返回：没有回退就不该有任何东西被藏起来。
  */
-export function dropAfterCutoff<T extends CutoffFilterable>(items: readonly T[], cutoff: string | undefined | null, visibleAfter?: string | undefined | null): T[] {
+export function dropAfterCutoff<T extends CutoffFilterable>(items: T[], cutoff: string | undefined | null, visibleAfter?: string | undefined | null): T[];
+export function dropAfterCutoff<T extends CutoffFilterable>(items: readonly T[], cutoff: string | undefined | null, visibleAfter?: string | undefined | null): readonly T[];
+export function dropAfterCutoff<T extends CutoffFilterable>(items: readonly T[], cutoff: string | undefined | null, visibleAfter?: string | undefined | null): readonly T[] {
   const at = timestamp(cutoff);
-  if (at === null) return [...items];
+  if (at === null) return items;
   const after = timestamp(visibleAfter);
-  return items.filter((item) => {
+  const visible = items.filter((item) => {
     const itemAt = timestamp(item.createdAt);
     if (itemAt === null) return true;
     if (itemAt <= at) return true;
     return after !== null && itemAt > after;
   });
+  return visible.length === items.length ? items : visible;
 }
 
 /** 节点时间是否有效（服务端可能因为老版本不返回这个字段）。 */

@@ -88,7 +88,7 @@ export function FileTabs({
         const icon = getFileIcon({ name: file.name, path: file.path, isDir: false });
         return (
           <div
-            key={file.path}
+            key={file.tabId}
             className={`file-tab ${isActive ? "active" : ""}`}
             onContextMenu={(e) => handleContextMenu(e, file.path, index)}
           >

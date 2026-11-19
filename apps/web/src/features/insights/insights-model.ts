@@ -124,6 +124,27 @@ export type InsightEvent = {
   message: string;
 };
 
+// ── 扫描阶段（P1 阶段流水线）─────────────────────────────────────────────
+// 4 段与 control-server runProjectInsightScan 的实际流程一一对应：
+//   准备（加载历史 / Git 版本校验 / 额度排队）→ 第 1 轮通读分析 → 第 2 轮逐项核实 → 汇总落库。
+// ⚠️ 这是**前端过渡方案**：InsightEvent 目前没有结构化 stage 字段，只能按后端 emit 的
+// 稳定字面量前缀映射（"第 1 轮：通读项目代码…""第 2 轮：逐项核实 N 条候选…"
+// "正在去重并写入建议…"，见 insights.go）。agent 工具活动的实时消息（"正在…"）不参与
+// 映射，不会把阶段拉回去。后端若补 stage 字段，应改为直接读取、删掉这份关键词表。
+export const insightScanStageLabels = ["准备", "通读分析", "逐项核实", "汇总落库"] as const;
+
+export function insightScanStage(events: InsightEvent[]): number {
+  let stage = 0;
+  for (const event of events) {
+    const message = event.message;
+    if (message.startsWith("第 1 轮")) stage = Math.max(stage, 1);
+    else if (message.startsWith("第 2 轮")) stage = Math.max(stage, 2);
+    else if (message.startsWith("核实完成")) stage = Math.max(stage, 2);
+    else if (message.startsWith("正在去重并写入")) stage = Math.max(stage, 3);
+  }
+  return stage;
+}
+
 export const insightTypeLabels: Record<InsightType, string> = {
   bug: "有 bug",
   style: "样式问题",

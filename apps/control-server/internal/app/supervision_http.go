@@ -615,6 +615,14 @@ func (s *Server) supervisionDetailHTTP(w http.ResponseWriter, r *http.Request) {
 		writeSupervisionHTTPError(w, err)
 		return
 	}
+	var schedulerError string
+	if supervisionSchedulerFailed(ss) {
+		schedulerError, _, err = latestSupervisionSchedulerFailure(ctx, tx, id)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			writeSupervisionHTTPError(w, err)
+			return
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		writeSupervisionHTTPError(w, err)
 		return
@@ -627,7 +635,11 @@ func (s *Server) supervisionDetailHTTP(w http.ResponseWriter, r *http.Request) {
 	if diskErr == nil {
 		storage["diskFreeBytes"] = diskFree
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"protection": protection, "wait": wait, "storage": storage, "session": ss, "tasks": tasks, "plans": plans, "jobs": jobs, "evidence": evidence, "questions": questions, "events": events, "projectContext": projectContext, "artifacts": artifacts, "evidenceTruncated": len(evidence) == 100, "jobsTruncated": len(jobs) == 100, "eventsTruncated": len(events) == 150 && events[len(events)-1].Seq > 1})
+	response := map[string]any{"protection": protection, "wait": wait, "storage": storage, "session": ss, "tasks": tasks, "plans": plans, "jobs": jobs, "evidence": evidence, "questions": questions, "events": events, "projectContext": projectContext, "artifacts": artifacts, "evidenceTruncated": len(evidence) == 100, "jobsTruncated": len(jobs) == 100, "eventsTruncated": len(events) == 150 && events[len(events)-1].Seq > 1}
+	if schedulerError != "" {
+		response["schedulerError"] = redactAgentText(schedulerError)
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *Server) supervisionProcessHTTP(w http.ResponseWriter, r *http.Request) {

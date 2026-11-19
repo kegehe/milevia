@@ -34,7 +34,8 @@ function registeredCommands(source) {
     table
       .split(",")
       .map((entry) => entry.trim())
-      .filter((entry) => /^[a-z_][a-z0-9_]*$/.test(entry)),
+      .filter((entry) => /^(?:[a-z_][a-z0-9_]*::)*[a-z_][a-z0-9_]*$/.test(entry))
+      .map((entry) => entry.split("::").at(-1)),
   );
 }
 

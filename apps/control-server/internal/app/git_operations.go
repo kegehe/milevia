@@ -1331,18 +1331,21 @@ func (s *Server) retryGitOperationUpdate(operationID, afterState, code, message 
 //
 // 判据与约束：
 //
-//   · **先按错误的种类判，再看 stderr 的措辞**。git 的文案随版本变（实测 2.52 的
-//     分叉提示是 "Diverging branches can't be fast-forwarded" + "fatal: Not possible
-//     to fast-forward, aborting."），所以关键字要挑那些跨版本稳定的。
-//   · **兜底不能是「Git 操作失败」**。那句话零信息量：用户既不知道成没成，也不知道
-//     该做什么，只能去翻终端。实测七种常见失败（远端仓库不存在、远端分支不存在、
-//     历史分叉、缺上游、远端名写错、命令超时…）都会落到这句兜底上 ——
-//     这是"操作失败但界面什么都不说"的根因之一。
-//   · **不把英文原文透给用户**（见 docs/45 错误文案本地化）：所有文案都是中文，
-//     stderr 只用来判类，不用来拼句子。
+//	· **先按错误的种类判，再看 stderr 的措辞**。git 的文案随版本变（实测 2.52 的
+//	  分叉提示是 "Diverging branches can't be fast-forwarded" + "fatal: Not possible
+//	  to fast-forward, aborting."），所以关键字要挑那些跨版本稳定的。
+//	· **兜底不能是「Git 操作失败」**。那句话零信息量：用户既不知道成没成，也不知道
+//	  该做什么，只能去翻终端。实测七种常见失败（远端仓库不存在、远端分支不存在、
+//	  历史分叉、缺上游、远端名写错、命令超时…）都会落到这句兜底上 ——
+//	  这是"操作失败但界面什么都不说"的根因之一。
+//	· **不把英文原文透给用户**（见 docs/45 错误文案本地化）：所有文案都是中文，
+//	  stderr 只用来判类，不用来拼句子。
 func gitOperationFailure(err error) (status, code, message string) {
 	if errors.Is(err, errGitStashCreateIncomplete) {
 		return gitOperationNeedsAttention, "stash_create_incomplete", "收起未完成，可能已有 Stash 备份或仍有未收起的文件（如子模块内部改动）；请刷新并检查工作区，确认前不要移除工作区"
+	}
+	if errors.Is(err, errGitStashCleanupFailed) {
+		return gitOperationNeedsAttention, "stash_cleanup_incomplete", "Stash 记录清理未完成；若为 pop 或创建分支，改动可能已经恢复，请刷新检查工作区与 Stash 列表，不要直接重复恢复"
 	}
 	if errors.Is(err, errGitStashApplyFailed) {
 		return gitOperationNeedsAttention, "stash_restore_incomplete", "Stash 恢复未完成，可能存在冲突或部分改动；请检查工作区，Stash 备份仍然保留"
@@ -1681,7 +1684,7 @@ var gitOperationTypes = map[string]bool{
 	"stage": true, "unstage": true, "stage_all": true, "unstage_all": true,
 	"commit": true, "commit_amend": true, "discard_worktree": true, "discard_all": true,
 	"fetch": true, "pull": true, "push": true, "create_branch": true, "switch_branch": true,
-	"stash_create": true, "stash_apply": true,
+	"stash_create": true, "stash_apply": true, "stash_pop": true, "stash_drop": true, "stash_clear": true, "stash_branch": true,
 	"resolve_conflict": true, "conflict_abort": true, "conflict_continue": true,
 }
 

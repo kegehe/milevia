@@ -28,12 +28,17 @@ try {
         window.testInvocations.push({ command, args });
         if (command === "get_updater_status") return { status: "idle" };
         if (command === "open_terminal_directory" && window.testDirectoryError) throw "目录不可访问";
+        if (command === "open_project_entry_in_explorer") {
+          if (window.testDeferExplorer) return new Promise((_, reject) => { window.testRejectExplorer = reject; });
+          if (window.testExplorerError) throw "文件或文件夹已不存在。";
+        }
         return 1;
       },
     };
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
       writeText: async (text) => {
         if (window.testWriteError) throw new Error("write denied");
+        if (window.testDeferWrite) await new Promise((resolve) => { window.testResolveWrite = resolve; });
         window.testClipboard = text;
       },
       readText: async () => {
@@ -51,6 +56,13 @@ try {
   const conversation = { id: "c1", projectId: "p1", status: "idle", agentId: "claude-code", title: "菜单验证", isCurrent: true, executionPolicy: "full_control", lastActivityAt: new Date().toISOString() };
   const content = "消息选区测试\n\n```js\nconsole.log('菜单');\n```";
   const readme = { name: "README.md", path: "README.md", isDir: false, isText: true, mimeType: "text/markdown", size: content.length, modTime: new Date().toISOString(), mode: "644" };
+  const folder = { name: "项目 文档", path: "项目 文档", isDir: true };
+  const legacyEntry = { name: "legacy.txt", path: "legacy.txt", isDir: false };
+  const reservedNameEntry = { name: "__proto__", path: "__proto__", isDir: false };
+  const carriageReturnEntry = { name: "line break.txt", path: "line\rbreak.txt", isDir: false };
+  const fileWorkspace = "D:\\worktrees\\session & test";
+  const fileWorkspaceId = "worktree-c1";
+  const withAbsolutePath = (entry) => ({ ...entry, absolutePath: `${fileWorkspace}\\${entry.path}` });
   let sessions = ["t1", "t2"].map((id) => ({ id, projectId: "p1", environment: "windows", cwdDisplay: "D:\\worktrees\\session & test", status: "running" }));
   const json = (route, data) => route.fulfill({ contentType: "application/json", body: JSON.stringify(data) });
   await page.route("**/api/**", (route) => {
@@ -59,10 +71,18 @@ try {
     if (path === "/api/projects/p1/terminal/sessions") return json(route, { sessions, maxPerProject: 8, maxProjects: 8 });
     if (path === "/api/projects/p1") return json(route, project);
     if (path === "/api/projects") return json(route, [project]);
-    if (path.endsWith("/fs/tree")) return json(route, { entries: [readme] });
+    if (path.endsWith("/fs/tree")) {
+      const entries = [readme, folder, carriageReturnEntry, reservedNameEntry].map((entry) => url.searchParams.get("includeAbsolutePath") === "true" ? withAbsolutePath(entry) : entry);
+      return json(route, { entries: [...entries, legacyEntry], workspaceId: fileWorkspaceId });
+    }
+    if (path.endsWith("/fs/search")) {
+      assert.equal(url.searchParams.get("workspaceId"), fileWorkspaceId);
+      return json(route, { entries: [url.searchParams.get("includeAbsolutePath") === "true" ? withAbsolutePath(readme) : readme], workspaceId: fileWorkspaceId });
+    }
     if (path.endsWith("/fs/stat")) return json(route, readme);
     if (path.endsWith("/fs/read")) return json(route, { content, version: "v1", stat: readme });
     if (path.endsWith("/mcp/status")) return json(route, { servers: [] });
+    if (path.endsWith("/plugins")) return json(route, { plugins: [] });
     if (path.endsWith("/git/summary")) return json(route, { repositoryState: "ready", changes: [], worktree: {}, head: { oid: "abcdef1234567", branch: "main", detached: false, ahead: 0, behind: 0 } });
     if (path.endsWith("/conversations/activity")) return json(route, { conversations: [], missingConversationIds: [] });
     if (path === "/api/projects/p1/conversations") return json(route, { items: [conversation], nextCursor: "" });
@@ -366,6 +386,9 @@ try {
   await codeMenu.waitFor({ state: "hidden" });
 
   // 共享代码菜单也用于文件预览；打开它时应收起原有文件菜单。
+  await page.evaluate(({ projectId, conversationId }) => {
+    sessionStorage.setItem(`milevia.conversation-tabs.v1:${projectId}`, JSON.stringify({ openConversationIds: [conversationId], activeConversationId: conversationId }));
+  }, { projectId: project.id, conversationId: conversation.id });
   await page.goto(`${base}/projects/p1/files`);
   // 右键要覆盖**整条**文件行：行的右端在文件名文字之外（按钮剩余宽度 / 行内边距），
   // 以前那里右键没反应，只有正好点在文字上才弹菜单。
@@ -384,6 +407,87 @@ try {
   const treeMenu = page.locator(".file-tree-context-menu");
   await treeMenu.waitFor();
   assert.equal(await treeMenu.getByRole("button", { name: "打开", exact: true }).isVisible(), true, "行尾右键应弹出该文件的菜单");
+  const explorerAction = treeMenu.getByRole("button", { name: "在资源管理器中打开", exact: true });
+  const treeEntry = (entry) => page.locator(".file-tree-item-name").getByText(entry.name, { exact: true });
+  const explorerCall = () => page.evaluate(() => window.testInvocations.findLast((item) => item.command === "open_project_entry_in_explorer")?.args);
+  await explorerAction.click();
+  await treeMenu.waitFor({ state: "hidden" });
+  assert.deepEqual(await explorerCall(), { projectId: project.id, conversationId: conversation.id, workspaceId: fileWorkspaceId, path: readme.path }, "行尾右键应传递当前会话、列表所属工作区和点中的文件");
+  await treeEntry(folder).click({ button: "right" });
+  await explorerAction.click();
+  assert.equal((await explorerCall()).path, folder.path);
+  await treeRow.click({ button: "right" });
+  const copyPath = async (label, expected) => {
+    await treeMenu.getByRole("button", { name: `复制${label}`, exact: true }).click();
+    await treeMenu.getByRole("button", { name: `已复制${label}`, exact: true }).waitFor();
+    assert.equal(await page.evaluate(() => window.testClipboard), expected);
+  };
+  await copyPath("相对路径", readme.path);
+  await page.locator(".file-tree-item-name").getByText(reservedNameEntry.name, { exact: true }).click({ button: "right" });
+  await copyPath("相对路径", reservedNameEntry.path);
+  await treeRow.click({ button: "right" });
+  await copyPath("绝对路径", withAbsolutePath(readme).absolutePath);
+  await treeRow.click({ button: "right" });
+  await page.evaluate(() => { window.testDeferWrite = true; });
+  const relativeCopy = treeMenu.getByRole("button", { name: "复制相对路径", exact: true });
+  const absoluteCopy = treeMenu.getByRole("button", { name: "复制绝对路径", exact: true });
+  await absoluteCopy.click();
+  await page.waitForFunction(() => typeof window.testResolveWrite === "function");
+  assert.equal(await absoluteCopy.isDisabled(), true);
+  assert.equal(await relativeCopy.isDisabled(), true);
+  await relativeCopy.evaluate((button) => button.click());
+  await page.evaluate(() => {
+    window.testDeferWrite = false;
+    window.testResolveWrite();
+  });
+  await treeMenu.getByRole("button", { name: "已复制绝对路径", exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.testClipboard), withAbsolutePath(readme).absolutePath);
+  assert.equal(await relativeCopy.isEnabled(), true);
+
+  await treeRow.click({ button: "right" });
+  const textareasBeforeCopy = await page.locator("textarea").count();
+  await page.evaluate(() => {
+    window.testWriteError = true;
+    window.testOriginalExecCommand = document.execCommand;
+    document.execCommand = () => { throw new Error("copy unavailable"); };
+  });
+  await relativeCopy.click();
+  await page.getByRole("alert").filter({ hasText: "复制路径失败" }).waitFor();
+  assert.equal(await page.locator("textarea").count(), textareasBeforeCopy);
+  await page.evaluate(() => {
+    document.execCommand = (command) => {
+      if (command !== "copy") return false;
+      const clipboardData = new DataTransfer();
+      const copy = new ClipboardEvent("copy", { clipboardData, bubbles: true, cancelable: true });
+      document.activeElement.dispatchEvent(copy);
+      window.testClipboard = clipboardData.getData("text/plain");
+      return copy.defaultPrevented;
+    };
+  });
+  await page.locator(".file-tree-item-name").getByText(carriageReturnEntry.name, { exact: true }).click({ button: "right" });
+  await copyPath("绝对路径", withAbsolutePath(carriageReturnEntry).absolutePath);
+  assert.equal(await page.locator("textarea").count(), textareasBeforeCopy);
+  await page.evaluate(() => {
+    window.testWriteError = false;
+    document.execCommand = window.testOriginalExecCommand;
+  });
+
+  await page.locator(".file-tree-item-name").getByText(folder.name, { exact: true }).click({ button: "right" });
+  await copyPath("相对路径", folder.path);
+  await page.locator(".file-tree-item-name").getByText(folder.name, { exact: true }).click({ button: "right" });
+  await copyPath("绝对路径", withAbsolutePath(folder).absolutePath);
+  await page.locator(".file-tree-item-name").getByText(legacyEntry.name, { exact: true }).click({ button: "right" });
+  assert.equal(await treeMenu.getByRole("button", { name: "复制绝对路径", exact: true }).isDisabled(), true);
+  await copyPath("相对路径", legacyEntry.path);
+  const fileSearch = page.getByPlaceholder("搜索文件...");
+  await fileSearch.fill("README");
+  await page.getByRole("listbox", { name: "匹配的文件" }).getByRole("option").click({ button: "right" });
+  await explorerAction.click();
+  assert.equal((await explorerCall()).path, readme.path);
+  assert.equal((await explorerCall()).workspaceId, fileWorkspaceId);
+  await page.getByRole("listbox", { name: "匹配的文件" }).getByRole("option").click({ button: "right" });
+  await copyPath("绝对路径", withAbsolutePath(readme).absolutePath);
+  await fileSearch.fill("");
   // 关菜单别再点界面上的东西：body 上的合成 click 会冒泡到 document，正好是关菜单那条路径。
   await page.evaluate(() => document.body.click());
   await treeMenu.waitFor({ state: "hidden" });
@@ -409,6 +513,32 @@ try {
   await page.keyboard.press("Escape");
   await codeMenu.waitFor({ state: "hidden" });
 
+  // 预览 README 时，右键另一个文件仍应操作那个文件。宿主错误显示在文件树。
+  await page.evaluate(() => { window.testExplorerError = true; });
+  await treeEntry(legacyEntry).click({ button: "right" });
+  await explorerAction.click();
+  assert.equal((await explorerCall()).path, legacyEntry.path);
+  await page.getByRole("alert").filter({ hasText: "文件或文件夹已不存在" }).waitFor();
+  await page.locator(".file-tree-error button").click();
+
+  // IPC 飞行期间切换到同一项目的另一个会话，旧工作区的错误不能出现在新文件树上。
+  await page.evaluate(() => { window.testDeferExplorer = true; });
+  await treeEntry(readme).click({ button: "right" });
+  await explorerAction.click();
+  const nextTree = page.waitForResponse((response) => response.url().includes("/fs/tree?conversationId=c2"));
+  await page.evaluate(() => {
+    sessionStorage.setItem("milevia.conversation-tabs.v1:p1", JSON.stringify({ openConversationIds: ["c1", "c2"], activeConversationId: "c2" }));
+    history.replaceState(history.state, "", `${location.pathname}?workspace-switch=1`);
+    window.dispatchEvent(new PopStateEvent("popstate", { state: history.state }));
+  });
+  await nextTree;
+  await page.evaluate(async () => {
+    window.testRejectExplorer("旧工作区错误");
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+  });
+  assert.equal(await page.getByRole("alert").filter({ hasText: "旧工作区错误" }).count(), 0);
+
   // 网页和手机沿用浏览器菜单；桌面端的文本输入编辑菜单仍可用。
   assert.equal(await page.evaluate(() => {
     const textarea = document.createElement("textarea");
@@ -417,13 +547,24 @@ try {
     textarea.remove();
     return prevented;
   }), false);
+  for (const target of [
+    { runner: "wsl-local", localRunner: false, environment: "wsl", query: "", visible: true },
+    { runner: "ssh-remote", localRunner: false, environment: "remote-linux", query: "", visible: false },
+    { runner: "windows-local", localRunner: true, environment: "windows", query: "?web=1", visible: false },
+  ]) {
+    Object.assign(project, { runner: target.runner, localRunner: target.localRunner, environment: target.environment });
+    await page.goto(`${base}/projects/p1/files${target.query}`);
+    await treeEntry(readme).click({ button: "right" });
+    await treeMenu.waitFor();
+    assert.equal(await explorerAction.isVisible(), target.visible, `资源管理器入口的可见性：${target.runner}${target.query}`);
+  }
   await page.goto(`${base}/projects/p1/conversations/c1?web=1`);
   await message.waitFor();
   assert.equal(await message.locator("pre").evaluate((element) => !element.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }))), false);
   assert.equal(await codeMenu.count(), 0);
   assert.deepEqual(errors, []);
   await context.close();
-  console.log("PASS 正式构建：终端选区自动复制（拖拽/双击/三击/拖出终端、滚动条与单击不复制）、右键粘贴/Shift+右键菜单、复制粘贴与目录、剪贴板失败、会话切换保护、消息和代码选区、菜单定位/键盘/关闭、网页菜单兼容");
+  console.log("PASS 正式构建：终端选区自动复制（拖拽/双击/三击/拖出终端、滚动条与单击不复制）、右键粘贴/Shift+右键菜单、复制粘贴与目录、剪贴板失败、会话切换保护、消息和代码选区、菜单定位/键盘/关闭、文件树资源管理器入口、网页菜单兼容");
 } catch (error) {
   console.error(error);
   console.error(errors, debugRequests);

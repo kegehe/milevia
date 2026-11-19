@@ -2,6 +2,8 @@
 // dev（debug）保留控制台子系统，便于在终端观察日志。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod project_download;
+
 use std::{
     env,
     error::Error,
@@ -1083,6 +1085,139 @@ async fn open_terminal_directory(path: String) -> Result<(), String> {
         return Err("所在目录不存在或不是绝对目录路径。".to_string());
     }
     open_directory(&dir)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExplorerEntry {
+    absolute_path: PathBuf,
+    is_dir: bool,
+}
+
+#[tauri::command]
+async fn open_project_entry_in_explorer(
+    app: tauri::AppHandle,
+    project_id: String,
+    conversation_id: Option<String>,
+    workspace_id: String,
+    path: String,
+) -> Result<(), String> {
+    // The sidecar owns the active project/worktree and checks the relative path.
+    let (api_base, session_token) = sidecar_snapshot(&app).ok_or("本地控制服务未就绪。")?;
+    let mut url = Url::parse(&api_base).map_err(|_| "本地控制服务地址无效。")?;
+    url.path_segments_mut()
+        .map_err(|_| "本地控制服务地址无效。")?
+        .clear()
+        .extend(["api", "projects", &project_id, "fs", "explorer-path"]);
+    url.query_pairs_mut()
+        .append_pair("path", &path)
+        .append_pair("workspaceId", &workspace_id)
+        .append_pair(
+            "conversationId",
+            conversation_id.as_deref().unwrap_or_default(),
+        );
+    let response = project_download::sidecar_client_builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|_| "无法连接本地控制服务。")?
+        .get(url)
+        .header("X-Milevia-Session", session_token)
+        .send()
+        .await
+        .map_err(|_| "无法从本地控制服务定位文件或文件夹。")?;
+    if !response.status().is_success() {
+        let body = response.json::<serde_json::Value>().await.ok();
+        return Err(body
+            .as_ref()
+            .and_then(|value| value["error"].as_str())
+            .unwrap_or("无法定位工作区中的文件或文件夹。")
+            .to_owned());
+    }
+    let entry: ExplorerEntry = response
+        .json()
+        .await
+        .map_err(|_| "本地控制服务返回的文件路径无效。")?;
+    tauri::async_runtime::spawn_blocking(move || show_explorer_entry(entry))
+        .await
+        .map_err(|_| "无法启动资源管理器。")?
+}
+
+#[cfg(windows)]
+fn show_explorer_entry(entry: ExplorerEntry) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::{w, PCWSTR},
+        Win32::{
+            System::Com::{
+                CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, COINIT_APARTMENTTHREADED,
+            },
+            UI::{
+                Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW},
+                WindowsAndMessaging::SW_SHOWNORMAL,
+            },
+        },
+    };
+
+    if !entry.absolute_path.is_absolute() {
+        return Err("本地控制服务返回的文件路径无效。".to_string());
+    }
+    let metadata =
+        std::fs::symlink_metadata(&entry.absolute_path).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => "文件或文件夹已不存在。".to_string(),
+            _ => format!("无法访问文件或文件夹：{error}"),
+        })?;
+    if entry.is_dir != metadata.is_dir()
+        || (!entry.is_dir && !metadata.is_file() && !metadata.is_symlink())
+    {
+        return Err("文件或文件夹已发生变化，请刷新后重试。".to_string());
+    }
+    let path: Vec<u16> = entry
+        .absolute_path
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(|error| format!("无法初始化资源管理器：{error}"))?;
+        let result = if entry.is_dir {
+            let code = ShellExecuteW(
+                None,
+                w!("explore"),
+                PCWSTR(path.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+            .0 as isize;
+            if code > 32 {
+                Ok(())
+            } else {
+                Err(format!("无法在资源管理器中打开文件夹（系统代码 {code}）。"))
+            }
+        } else {
+            // An absolute item ID with no child list opens its parent and selects the item.
+            let mut item = std::ptr::null_mut();
+            let result = SHParseDisplayName(
+                PCWSTR(path.as_ptr()),
+                None::<&IBindCtx>,
+                &mut item,
+                0,
+                None,
+            )
+            .and_then(|()| SHOpenFolderAndSelectItems(item, None, 0));
+            CoTaskMemFree(Some(item.cast()));
+            result.map_err(|error| format!("无法在资源管理器中选中文件：{error}"))
+        };
+        CoUninitialize();
+        result
+    }
+}
+
+#[cfg(not(windows))]
+fn show_explorer_entry(_entry: ExplorerEntry) -> Result<(), String> {
+    Err("当前平台暂不支持在资源管理器中打开。".to_string())
 }
 
 /// 把 URL 交给系统协议处理器打开（http/https → 默认浏览器，mailto: → 邮件客户端）。
@@ -2259,6 +2394,8 @@ fn main() {
             .args(["--autostart"])
             .build())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
+        .manage(project_download::Downloads::default())
         .invoke_handler(tauri::generate_handler![
             show_main_window,
             close_panel,
@@ -2271,6 +2408,10 @@ fn main() {
             enroll_remote_agent,
             open_app_data_directory,
             open_terminal_directory,
+            open_project_entry_in_explorer,
+            project_download::download_project_entry,
+            project_download::cancel_project_download,
+            project_download::drag_project_entry,
             open_external,
             get_updater_status,
             check_for_update_now,

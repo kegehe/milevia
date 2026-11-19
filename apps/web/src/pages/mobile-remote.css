@@ -1784,8 +1784,8 @@ body.card-drag-active .mobile-project-choice { cursor: grabbing; }
 .mobile-message-file-link span { font-size: .85em; opacity: .75; }
 /* 触屏上没有 hover，用 :active 给一次按压反馈（`:hover` 在手机上会粘住上一次的状态）。 */
 .mobile-message-file-link:active { border-color: #2c7567; background: #dcefe4; }
-.mobile-optimization-trigger { position: fixed; right: 14px; bottom: calc(var(--mobile-composer-height, 68px) + 16px); z-index: 12; display: inline-flex; align-items: center; gap: 5px; min-height: 34px; padding: 0 12px; border: 1px solid #b9d9ca; border-radius: 999px; color: #20614e; background: #f1faf5; box-shadow: 0 5px 18px #1b4d3b22; font-size: 12px; font-weight: 750; }
-.mobile-optimization-trigger span:first-child { font-size: 15px; line-height: 1; }
+/* 2026-11-18 方案F：优化建议入口已收进顶栏 ⋯ 菜单，悬浮胶囊（.mobile-optimization-trigger）删除。
+   面板本体（.mobile-optimization）不动，仍是会话视图上的整页浮层。 */
 .mobile-optimization { position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: column; background: #f7fbf8; color: #183a30; }
 .mobile-optimization-header { display: flex; align-items: center; justify-content: space-between; padding: max(14px, env(safe-area-inset-top)) 16px 13px; border-bottom: 1px solid #dceae2; background: #fbfefc; }
 .mobile-optimization-header small { color: #357a64; font-size: 11px; font-weight: 800; letter-spacing: .07em; text-transform: uppercase; }
@@ -1831,13 +1831,12 @@ body.card-drag-active .mobile-project-choice { cursor: grabbing; }
 @keyframes mobile-optimization-progress { 0% { transform: translateX(-90%); } 100% { transform: translateX(170%); } }
 @media (min-width: 700px) { .mobile-optimization { inset: 12px auto 12px 50%; width: min(520px, calc(100vw - 24px)); border: 1px solid #cfe1d7; border-radius: 14px; box-shadow: 0 20px 60px #17352c30; transform: translateX(-50%); } }
 
-.mobile-session-meta, .mobile-scheduled-send, .mobile-ask, .mobile-approval { margin: 0 auto 8px; width: min(860px, calc(100% - 24px)); }
-.mobile-session-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.mobile-session-meta button, .mobile-composer-schedule { min-height: 30px; border: 1px solid #cfe0d7; border-radius: 999px; padding: 0 10px; color: #24584c; background: #fff; font-size: 12px; font-weight: 700; }
-.mobile-session-meta button:disabled, .mobile-composer-schedule:disabled { color: #8aa399; }
-.mobile-session-context { margin-left: auto; color: #5d6d7c; font-size: 11px; }
-.mobile-session-context-warning { color: #9a6b12; }
-.mobile-session-context-danger { color: #a33b32; }
+/* 2026-11-18 方案F：输入条上方的会话控制药丸行（.mobile-session-meta）与上下文灰字
+   （.mobile-session-context）整行下线，入口在顶栏 ⋯ 菜单的「会话设置」分组。
+   预约发送提示 / 提问卡 / 审批卡仍在这一层。 */
+.mobile-scheduled-send, .mobile-ask, .mobile-approval { margin: 0 auto 8px; width: min(860px, calc(100% - 24px)); }
+.mobile-composer-schedule { min-height: 30px; border: 1px solid #cfe0d7; border-radius: 999px; padding: 0 10px; color: #24584c; background: #fff; font-size: 12px; font-weight: 700; }
+.mobile-composer-schedule:disabled { color: #8aa399; }
 .mobile-scheduled-send { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; border: 1px solid #ead7a8; border-radius: 10px; padding: 8px 10px; color: #6d5420; background: #fff8e8; font-size: 12px; }
 .mobile-scheduled-send button { border: 0; color: #6d5420; background: transparent; font-weight: 700; }
 .mobile-ask, .mobile-approval { border: 1px solid #d7e3dc; border-radius: 14px; padding: 12px; background: #fff; box-shadow: 0 8px 24px rgba(23, 53, 44, .12); }
@@ -1857,4 +1856,33 @@ body.card-drag-active .mobile-project-choice { cursor: grabbing; }
 .mobile-sheet { width: min(640px, 100%); margin: 0 auto; border-radius: 16px 16px 0 0; padding: 14px 14px calc(14px + env(safe-area-inset-bottom)); background: #fff; }
 .mobile-sheet header { display: flex; align-items: center; justify-content: space-between; }
 .mobile-sheet header button { width: 32px; height: 32px; border: 0; border-radius: 8px; background: transparent; font-size: 22px; }
+/* 附件选择面板（方案 A 底部动作面板）：复用 .mobile-sheet 骨架。
+   三行式动作（照片 / 文件 / 工作区路径）+ 已选胶囊 + 配额条；约束来自 uploadMessageFiles
+   （8 个 / 20 MiB）与 MOBILE_FILE_UPLOAD_LIMIT（手机单个 256 KiB），文案与后端限制一一对应。 */
+.mobile-attachment-sheet { display: grid; gap: 10px; }
+.mobile-attachment-sheet header h2 { margin: 0; font-size: 16px; }
+.mobile-attachment-actions { display: grid; gap: 4px; }
+.mobile-attachment-actions button { display: flex; align-items: center; gap: 12px; border: 0; border-radius: 14px; padding: 11px 10px; background: transparent; font: inherit; text-align: left; cursor: pointer; }
+.mobile-attachment-actions button:hover:not(:disabled), .mobile-attachment-actions button:active:not(:disabled) { background: #eef7f2; }
+.mobile-attachment-actions button:disabled { opacity: .45; cursor: not-allowed; }
+.mobile-attachment-act-icon { flex: none; display: grid; width: 42px; height: 42px; place-items: center; border-radius: 13px; color: #2c7567; background: #e5f4ea; }
+.mobile-attachment-act-icon svg { width: 20px; height: 20px; }
+.mobile-attachment-act-text { flex: 1; min-width: 0; }
+.mobile-attachment-act-text b { display: block; font-size: 14px; }
+.mobile-attachment-act-text small { display: block; margin-top: 1px; color: #5d6d7c; font-size: 11.5px; line-height: 1.45; }
+.mobile-attachment-path { display: flex; gap: 7px; }
+/* 全局 `.mobile-remote input { width: 100% }` 会把 flex 行撑溢出，这里必须收回来。 */
+.mobile-attachment-path input { flex: 1 1 0; width: auto; min-width: 0; border: 1px solid #c5dad0; border-radius: 9px; padding: 9px 10px; background: #fbfdfc; font: inherit; font-size: 13px; }
+.mobile-attachment-path button { flex: none; border: 0; border-radius: 9px; padding: 0 14px; color: #fff; background: #2c7567; font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; }
+.mobile-attachment-path button:disabled { opacity: .45; cursor: not-allowed; }
+.mobile-attachment-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.mobile-attachment-chip { display: inline-flex; max-width: 100%; align-items: center; gap: 5px; border: 1px solid #cfe3d8; border-radius: 999px; padding: 4px 10px; background: #f5faf7; font-size: 12px; font-weight: 700; color: #23564a; }
+.mobile-attachment-chip span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mobile-attachment-chip button { border: 0; padding: 0; color: #64857a; background: transparent; font: inherit; font-size: 14px; line-height: 1; cursor: pointer; }
+.mobile-attachment-chip button:disabled { opacity: .45; cursor: not-allowed; }
+.mobile-attachment-quota-line { display: flex; justify-content: space-between; color: #4c6b60; font-size: 12px; font-weight: 700; }
+.mobile-attachment-quota-bar { height: 5px; margin-top: 5px; border-radius: 999px; background: #edf3ef; overflow: hidden; }
+.mobile-attachment-quota-bar i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #3d8f7d, #2c7567); transition: width .2s ease; }
+@media (prefers-reduced-motion: reduce) { .mobile-attachment-quota-bar i { transition: none; } }
+.mobile-attachment-quota small { display: block; margin-top: 6px; color: #8a95a7; font-size: 11px; line-height: 1.5; }
 .mobile-composer-schedule { margin-bottom: 2px; }

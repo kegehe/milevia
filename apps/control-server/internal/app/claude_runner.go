@@ -235,6 +235,7 @@ type claudeCLISession struct {
 	stdinMu                sync.Mutex
 	mu                     sync.Mutex
 	current                *claudeSessionTurn
+	finishingTurn          bool // TurnFinished may still be saving the previous workspace snapshot.
 	queued                 []*claudeSessionTurn
 	pending                []claudeSessionEvent
 	initSeen               bool
@@ -252,10 +253,10 @@ type claudeCLISession struct {
 	// 下次说话时才成批涌出，进程退出时更是直接丢失）。
 	lastTurnSink AgentRunSink
 
-	// backgroundTasks 记录"仍在运行的后台任务"（task_id → 描述）。
+	// backgroundTasks 按 task_id 保存活动状态与执行版本，终态记录用于拒绝迟到更新。
 	// Claude Code 在 run_in_background 下会先给出主回合的 result、后台任务随后
 	// 才回报，所以收到 result 时不能立刻宣告回合结束（见 finishTurnOrWaitForBackground）。
-	backgroundTasks map[string]string
+	backgroundTasks claudeBackgroundTaskMap
 	// pendingResult 暂存"result 已经到了、但还在等后台任务回报"的回合结果。
 	pendingResult *claudePendingResult
 	// backgroundGeneration 让过期的等待定时器失效（每次重新武装都自增）。
@@ -1292,7 +1293,7 @@ func (session *claudeCLISession) Send(request AgentRunRequest, sink AgentRunSink
 		session.mu.Unlock()
 		return errors.New("Claude session is not available")
 	}
-	startNow := session.current == nil
+	startNow := session.current == nil && !session.finishingTurn
 	if startNow {
 		session.current = turn
 	} else {
@@ -1358,6 +1359,9 @@ func (session *claudeCLISession) readOutput(reader io.Reader) {
 			continue
 		}
 		session.noteStreamEvent(envelope.Type, content)
+		if envelope.Type == "assistant" || envelope.Type == "user" || envelope.Type == "stream_event" {
+			session.renewBackgroundWait()
+		}
 		// 逐 token 的流式分片交给合并增量路径：**不落库、不广播**。
 		//
 		// 一次性路径（claudeCLIRunner.readOutput）与 SSH 的两条路径早就是这样（见各自
@@ -1369,15 +1373,17 @@ func (session *claudeCLISession) readOutput(reader io.Reader) {
 			continue
 		}
 		initialized := envelope.Type == "system" && envelope.Subtype == "init"
+		backgroundTurn := session.prepareBackgroundTaskEvent(envelope.Type, envelope.Subtype, line)
 		session.emit(envelope.Type, line, initialized)
 		if envelope.Type == "assistant" {
 			for _, p := range parts {
 				session.assistantText(p, envelope.ParentToolUseID)
 			}
 		}
-		// 先让事件走完 sink，再更新后台任务跟踪：task_notification 这类通知本身
-		// 属于当前回合，应当在正确的回合上下文里下发，然后才可能触发回合收尾。
-		session.noteBackgroundTaskEvent(envelope.Type, envelope.Subtype, line)
+		// 活动在下发前已续期；完成通知必须走完 sink，才可释放其所属回合。
+		if backgroundTurn != nil {
+			session.releaseTurnIfBackgroundTasksSettled(backgroundTurn)
+		}
 		if envelope.Type == "result" {
 			session.finishTurnOrWaitForBackground(resultError(line))
 		}
@@ -1461,99 +1467,52 @@ func (session *claudeCLISession) emit(eventType string, payload json.RawMessage,
 	}
 }
 
-// noteBackgroundTaskEvent 跟踪"仍在运行的后台任务"，供 finishTurnOrWaitForBackground
-// 判断主回合的 result 能不能真的收尾。
-//
-// 判定一律保守：只有明确读出"有后台任务在跑"才推迟收尾，读不出来就按老行为立即收尾。
-// 宁可短暂显示空闲，也不能让回合永远挂在运行中。
-func (session *claudeCLISession) noteBackgroundTaskEvent(eventType, subtype string, payload json.RawMessage) {
+// prepareBackgroundTaskEvent 在可能阻塞的落库/广播之前采纳任务信息并续期，
+// 但不收尾；调用方下发通知后，须按返回的回合检查是否可以释放。
+func (session *claudeCLISession) prepareBackgroundTaskEvent(eventType, subtype string, payload json.RawMessage) *claudeSessionTurn {
 	if eventType != "system" {
-		return
+		return nil
 	}
-	switch subtype {
-	case "task_started":
-		var started struct {
-			TaskID         string `json:"task_id"`
-			Description    string `json:"description"`
-			IsBackgrounded *bool  `json:"is_backgrounded"`
-		}
-		if json.Unmarshal(payload, &started) != nil || started.TaskID == "" {
-			return
-		}
-		// 前台子代理在同一回合内就返回，不能算作待等任务（否则正常回合会被挂住）。
-		if started.IsBackgrounded == nil || !*started.IsBackgrounded {
-			return
-		}
-		session.mu.Lock()
-		if session.backgroundTasks == nil {
-			session.backgroundTasks = make(map[string]string)
-		}
-		session.backgroundTasks[started.TaskID] = started.Description
+	session.mu.Lock()
+	if session.current == nil || session.stopped {
 		session.mu.Unlock()
-		return
-	case "task_notification":
-		var notification struct {
-			TaskID string `json:"task_id"`
-		}
-		if json.Unmarshal(payload, &notification) != nil || notification.TaskID == "" {
-			return
-		}
-		session.mu.Lock()
-		delete(session.backgroundTasks, notification.TaskID)
+		return nil
+	}
+	next, changed := updateClaudeBackgroundTasks(session.backgroundTasks, subtype, payload)
+	if !changed {
 		session.mu.Unlock()
-		session.releaseTurnIfBackgroundTasksSettled()
-		return
-	case "background_tasks_changed":
-		// 这是后台任务列表的权威快照，用它整体替换本地跟踪（不能按增量合并：
-		// 漏掉一次通知就会留下一个永远清不掉的幽灵任务，把回合挂住）。
-		var changed struct {
-			Tasks []struct {
-				TaskID         string `json:"task_id"`
-				Description    string `json:"description"`
-				Status         string `json:"status"`
-				IsBackgrounded *bool  `json:"is_backgrounded"`
-			} `json:"tasks"`
-		}
-		if json.Unmarshal(payload, &changed) != nil {
-			return
-		}
-		active := make(map[string]string)
-		unreadable := 0
-		for _, task := range changed.Tasks {
-			taskID := strings.TrimSpace(task.TaskID)
-			if taskID == "" {
-				unreadable++
-				continue
-			}
-			if backgroundTaskSettled(task.Status) {
-				continue
-			}
-			if task.IsBackgrounded != nil && !*task.IsBackgrounded {
-				continue
-			}
-			active[taskID] = task.Description
-		}
-		// tasks 非空却一个 task_id 都读不出来：说明这份快照的字段名与预期不符
-		// （前端也只读过 tasks[].description / task_type，没有读过 task_id）。
-		// 此时拿空表替换跟踪会被误判成"没有后台任务"而立刻收尾 —— 保留原跟踪更保守。
-		if len(changed.Tasks) > 0 && unreadable == len(changed.Tasks) {
-			return
-		}
-		session.mu.Lock()
-		session.backgroundTasks = active
-		session.mu.Unlock()
-		session.releaseTurnIfBackgroundTasksSettled()
-		return
+		return nil
+	}
+	session.backgroundTasks = next
+	current := session.current
+	generation := session.renewBackgroundWaitLocked()
+	session.mu.Unlock()
+	if generation != 0 {
+		session.armBackgroundWaitTimer(generation)
+	}
+	return current
+}
+
+// renewBackgroundWait 按空闲时限续期；任务持续报告进度时不能宣告完成。
+func (session *claudeCLISession) renewBackgroundWait() {
+	session.mu.Lock()
+	generation := session.renewBackgroundWaitLocked()
+	session.mu.Unlock()
+	if generation != 0 {
+		session.armBackgroundWaitTimer(generation)
 	}
 }
 
-// backgroundTaskSettled 判断一个后台任务是否已经收敛（终态）。
-func backgroundTaskSettled(status string) bool {
-	switch status {
-	case "completed", "failed", "stopped", "cancelled":
-		return true
+// 调用方须持锁；先使旧定时器失效，再解锁创建替代定时器。0 表示无需续期。
+func (session *claudeCLISession) renewBackgroundWaitLocked() uint64 {
+	if session.stopped || session.current == nil || session.pendingResult == nil {
+		return 0
 	}
-	return false
+	if session.backgroundTimer != nil {
+		session.backgroundTimer.Stop()
+	}
+	session.backgroundGeneration++
+	return session.backgroundGeneration
 }
 
 // finishTurnOrWaitForBackground 处理 result：还有后台任务在跑就先记下结果，
@@ -1564,12 +1523,20 @@ func (session *claudeCLISession) finishTurnOrWaitForBackground(err error) {
 		session.mu.Unlock()
 		return
 	}
-	if session.current == nil || len(session.backgroundTasks) == 0 {
+	current := session.current
+	if current == nil {
 		session.mu.Unlock()
-		session.finishCurrent(err)
+		return
+	}
+	if !session.backgroundTasks.hasActive() {
+		session.mu.Unlock()
+		session.finishTurnIfCurrent(current, err)
 		return
 	}
 	session.pendingResult = &claudePendingResult{err: err}
+	if session.backgroundTimer != nil {
+		session.backgroundTimer.Stop()
+	}
 	session.backgroundGeneration++
 	generation := session.backgroundGeneration
 	session.stopTurnTimerLocked(session.current)
@@ -1578,24 +1545,24 @@ func (session *claudeCLISession) finishTurnOrWaitForBackground(err error) {
 }
 
 // releaseTurnIfBackgroundTasksSettled 在后台任务收敛后补上被推迟的回合终点。
-func (session *claudeCLISession) releaseTurnIfBackgroundTasksSettled() {
+func (session *claudeCLISession) releaseTurnIfBackgroundTasksSettled(expected *claudeSessionTurn) {
 	session.mu.Lock()
-	if session.pendingResult == nil || len(session.backgroundTasks) > 0 || session.current == nil {
+	if session.pendingResult == nil || session.backgroundTasks.hasActive() || session.current == nil || session.current != expected {
 		session.mu.Unlock()
 		return
 	}
 	pending := session.pendingResult
+	current := session.current
 	session.clearBackgroundWaitLocked()
 	session.mu.Unlock()
-	session.finishCurrent(pending.err)
+	session.finishTurnIfCurrent(current, pending.err)
 }
 
 // armBackgroundWaitTimer 给"等后台任务回报"上兜底：后台任务可能永远不回报
 // （上游记录的完成记录丢失场景），到点就放弃等待、按主回合的结果正常收尾。
 // 放弃之后迟到的事件仍会沿 lastTurnSink 落库，所以这里只失去"状态还亮着"，不丢内容。
 //
-// 上限复用 AUTO_CLAUDE_TURN_IDLE_TIMEOUT：把它调小，后台任务的等待上限会一起变短
-// （迟到的事件照样落库，只是状态会更早从"执行中"退出）。
+// 空闲时限复用 AUTO_CLAUDE_TURN_IDLE_TIMEOUT，持续活动时由 renewBackgroundWait 续期。
 func (session *claudeCLISession) armBackgroundWaitTimer(generation uint64) {
 	timeout := session.turnIdleTimeout
 	if timeout <= 0 {
@@ -1608,9 +1575,10 @@ func (session *claudeCLISession) armBackgroundWaitTimer(generation uint64) {
 			return
 		}
 		pending := session.pendingResult
+		current := session.current
 		session.clearBackgroundWaitLocked()
 		session.mu.Unlock()
-		session.finishCurrent(pending.err)
+		session.finishTurnIfCurrent(current, pending.err)
 	})
 	// 挂上去必须在锁内：clearBackgroundWaitLocked 与 releaseTurnIfBackgroundTasksSettled
 	// 都在锁内读写这个字段，锁外赋值构成数据竞争（`go test -race` 会当场报）。
@@ -1654,37 +1622,38 @@ func (session *claudeCLISession) assistantText(content, parentToolUseID string) 
 func (session *claudeCLISession) finishCurrent(err error) {
 	session.mu.Lock()
 	current := session.current
-	if current == nil {
+	session.mu.Unlock()
+	session.finishTurnIfCurrent(current, err)
+}
+
+func (session *claudeCLISession) finishTurnIfCurrent(expected *claudeSessionTurn, err error) {
+	session.mu.Lock()
+	current := session.current
+	if current == nil || current != expected {
 		session.mu.Unlock()
 		return
 	}
+	session.clearBackgroundWaitLocked()
 	session.stopTurnTimerLocked(current)
 	session.current = nil
-	var next *claudeSessionTurn
-	if !session.stopped && len(session.queued) > 0 {
-		next = session.queued[0]
-		session.queued = session.queued[1:]
-		session.current = next
-	}
+	session.finishingTurn = true
 	session.mu.Unlock()
 	finishTurn(current, err)
-	if next != nil {
-		session.mu.Lock()
-		if session.stopped || session.current != next {
-			// Stop can race with a result after we reserved the next turn. Put the
-			// turn back so the process cleanup completes it without sending input.
-			if session.current == next {
-				session.current = nil
-				session.queued = append([]*claudeSessionTurn{next}, session.queued...)
-			}
-			session.mu.Unlock()
-			return
-		}
-		writeErr := session.startCurrentLocked(next)
+	// Keep concurrent Send calls queued until the previous sink has completed
+	// its synchronous checkpoint work. Only then bind and write the next turn.
+	session.mu.Lock()
+	session.finishingTurn = false
+	if session.stopped || len(session.queued) == 0 {
 		session.mu.Unlock()
-		if writeErr != nil {
-			session.finish(writeErr)
-		}
+		return
+	}
+	next := session.queued[0]
+	session.queued = session.queued[1:]
+	session.current = next
+	writeErr := session.startCurrentLocked(next)
+	session.mu.Unlock()
+	if writeErr != nil {
+		session.finish(writeErr)
 	}
 }
 

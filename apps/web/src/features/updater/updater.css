@@ -1,101 +1,243 @@
-/* 应用更新横幅 — 固定右上角，使用与全局一致的白/绿 + 升级橙配色 */
-.update-banner {
+/* 应用更新提示卡（方案 A）— 固定右下角、悬在 Dashboard 版本徽标（bottom 14-38px）上方；
+   绿 = 就绪好消息，失败原因独立成行可换行，不再靠省略号截断 */
+.update-card {
   position: fixed;
-  top: 14px;
-  right: 16px;
+  right: 20px;
+  bottom: 52px;
   z-index: 12000;
+  width: min(320px, calc(100vw - 40px));
+  padding: 14px 16px 12px;
+  border: 1px solid #dbe9e0;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 18px 44px rgba(23, 54, 44, 0.22), 0 2px 6px rgba(23, 54, 44, 0.1);
+  animation: update-card-in 0.32s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+@keyframes update-card-in {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: none; }
+}
+.update-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+}
+.update-card-ico {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: #e5f4ea;
+  color: #2c7567;
   display: flex;
   align-items: center;
-  gap: 10px;
-  max-width: min(420px, calc(100vw - 32px));
-  padding: 9px 10px 9px 13px;
-  border: 1px solid #f0c37f;
-  border-radius: 8px;
-  background: #fffdf7;
-  box-shadow: 0 10px 26px rgba(120, 80, 10, 0.16), 0 1px 2px rgba(120, 80, 10, 0.1);
-}
-.update-banner-text {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-.update-banner-text strong {
-  color: #7a4d00;
-  font-size: 13px;
-  font-weight: 700;
-}
-.update-banner-text span {
-  color: #9a6a10;
-  font-size: 11px;
-  line-height: 1.4;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.update-banner-action {
-  flex: none;
-  padding: 4px 12px;
-  border: 1px solid #e08a1a;
-  border-radius: 5px;
-  background: #e08a1a;
-  color: #fff;
-  font-size: 12px;
-  font-weight: 700;
-}
-.update-banner-action:hover {
-  background: #c7780e;
-  border-color: #c7780e;
-}
-.update-banner-dismiss {
-  flex: none;
-  width: 22px;
-  height: 22px;
-  border: 0;
-  border-radius: 50%;
-  background: transparent;
-  color: #a97b26;
-  font-size: 13px;
+  justify-content: center;
+  font-size: 16px;
+  font-weight: 800;
   line-height: 1;
 }
-.update-banner-dismiss:hover {
-  background: #f7ecd6;
-  color: #6f4400;
+.update-card-ico svg {
+  width: 18px;
+  height: 18px;
 }
-
-/* 下载中：进度条形态 */
-.update-banner-downloading {
+.update-card-ico.warn {
+  background: #fdeeea;
+  color: #b04a2e;
+}
+.update-card-heading {
+  flex: 1;
+  min-width: 0;
+}
+.update-card-heading strong {
+  display: block;
+  color: #19332c;
+  font-size: 14px;
+  font-weight: 800;
+  line-height: 1.3;
+}
+.update-card-versions {
+  display: block;
+  margin-top: 2px;
+  color: #5f7a6e;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+.update-card-x {
+  flex: none;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  /* 对比度 4.67:1 —— 旧值 #93a89e 只有 2.52，过不了 UI 组件的 3:1 */
+  color: #5f7a6e;
+  font-size: 13px;
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+.update-card-x:hover {
+  background: #eef4f0;
+  color: #19332c;
+}
+/* 日志摘要：最多两行（组件侧已截断），长了换行不省略 */
+.update-card-notes {
+  margin-top: 10px;
+  padding: 9px 11px;
+  border: 1px solid #e6f0e9;
+  border-radius: 9px;
+  background: #f6faf7;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.update-card-note {
+  display: flex;
+  gap: 6px;
+  color: #3c544b;
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.update-card-note::before {
+  content: "·";
+  flex: none;
+  font-weight: 800;
+  color: #2c7567;
+}
+/* 失败原因 / 错误卡正文：独立一行，可换行。
+   margin 必须三边写死：<p> 带 UA 默认的 margin-bottom: 1em，只写 margin-top
+   会让 failed/错误卡的原因行和按钮之间多出一段 ready 卡没有的空隙 */
+.update-card-reason {
+  margin: 10px 0 0;
+  color: #8a5514;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.update-card-error .update-card-reason {
+  margin: 8px 0 0;
+  color: #19332c;
+}
+.update-card-actions {
+  display: flex;
+  gap: 9px;
+  margin-top: 12px;
+}
+.update-card-primary {
+  flex: 1;
+  padding: 8px 0;
+  /* 白字要过 AA（4.5）必须用这个深度的橙：#e08a1a 底上白字只有 2.69:1；
+     hover 是同色系的再深一档（5.91:1） */
+  border: 1px solid #b35f04;
+  border-radius: 8px;
+  background: #b35f04;
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  font-family: inherit;
+}
+.update-card-primary:hover {
+  background: #9a5103;
+  border-color: #9a5103;
+}
+.update-card-ghost {
+  flex: none;
+  padding: 8px 14px;
+  border: 1px solid #d5e3da;
+  border-radius: 8px;
+  background: transparent;
+  color: #5f7a6e;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+}
+.update-card-ghost:hover {
+  background: #eef4f0;
+  color: #19332c;
+}
+.update-card-foot {
+  margin-top: 8px;
+}
+.update-card-foot small {
+  /* 对比度 4.67:1 —— 旧值 #93a89e 只有 2.52，10.5px 小字过不了 AA 的 4.5 */
+  color: #5f7a6e;
+  font-size: 10.5px;
+}
+/* 「稍后」收起的小圆点：与卡片同位，点开复原 */
+.update-card-dot {
+  position: fixed;
+  right: 20px;
+  bottom: 52px;
+  z-index: 12000;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 50%;
+  /* UA 给 button 的默认 padding 会把 ↑ 挤出 26px 圆心 */
+  padding: 0;
+  background: #2c7567;
+  color: #fff;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(23, 54, 44, 0.35);
+  animation: update-card-in 0.2s ease;
+  transition: transform 0.15s ease;
+}
+.update-card-dot:hover {
+  transform: scale(1.08);
+}
+/* 进度形态（同一张卡的紧凑变体） */
+.update-card-progress {
   display: flex;
   align-items: center;
   gap: 10px;
   width: 100%;
 }
-.update-banner-downloading > span:first-child {
-  color: #7a4d00;
+.update-card-progress > span:first-child {
+  color: #19332c;
   font-size: 12px;
   font-weight: 700;
   white-space: nowrap;
 }
-.update-banner-track {
+.update-card-track {
   flex: 1;
   height: 6px;
   min-width: 110px;
   overflow: hidden;
   border-radius: 3px;
-  background: #f2e3c2;
+  background: #e7efe9;
 }
-.update-banner-bar {
+.update-card-bar {
   height: 100%;
   border-radius: 3px;
-  background: linear-gradient(90deg, #e8b85f, #e08a1a);
+  background: linear-gradient(90deg, #4a9a86, #2c7567);
   transition: width 120ms linear;
 }
-.update-banner-mb {
+.update-card-mb {
   flex: none;
-  color: #9a6a10;
+  color: #5f7a6e;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 10px;
   white-space: nowrap;
+}
+.update-card-primary:focus-visible,
+.update-card-ghost:focus-visible,
+.update-card-x:focus-visible,
+.update-card-dot:focus-visible {
+  outline: 2px solid #2c7567;
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .update-card,
+  .update-card-dot {
+    animation: none;
+  }
+  /* hover 缩放也是非必要动效，一并禁掉 */
+  .update-card-dot:hover {
+    transform: none;
+  }
 }
 
 /* 项目总览右下角的版本号徽标（与 .dashboard-bar 的左右内边距同一套间距） */

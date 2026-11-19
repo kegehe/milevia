@@ -4,6 +4,8 @@ import test from "node:test";
 import {
   filterFindingsByType,
   insightFindingCounts,
+  insightScanStage,
+  insightScanStageLabels,
   insightSelectionSummary,
   insightSeverityLabels,
   insightThemeLabels,
@@ -258,4 +260,34 @@ test("verificationSegments maps progress onto capped segments, one segment per s
       assert.equal(segments, total, `processed=${processed}/${total}`);
     }
   }
+});
+
+// ── 扫描阶段推导（P1 阶段流水线）────────────────────────────────────────
+// 字面量必须与 control-server insights.go emit 的稳定前缀一一对应；实时工具
+// 活动（"正在…"）不参与映射，不能把阶段拉回去。
+test("insightScanStage: 无事件停在准备阶段", () => {
+  assert.equal(insightScanStage([]), 0);
+  assert.equal(insightScanStageLabels[0], "准备");
+});
+
+test("insightScanStage: 按后端字面量前缀推进到最大阶段", () => {
+  const event = (message: string) => ({ id: message, seq: 1, ts: "t", level: "info" as const, message });
+  assert.equal(insightScanStage([event("开始优化建议分析…")]), 0, "开场白仍属准备");
+  assert.equal(insightScanStage([event("第 1 轮：通读项目代码，收集候选发现…")]), 1);
+  assert.equal(insightScanStage([event("第 1 轮完成，收集到 9 条候选发现")]), 1, "第 1 轮完成仍在通读阶段");
+  assert.equal(insightScanStage([event("第 2 轮：逐项核实 9 条候选…")]), 2);
+  assert.equal(insightScanStage([event("第 2 轮：核实候选 3-5/9…")]), 2, "分批核实仍在核实阶段");
+  assert.equal(insightScanStage([event("核实完成，确认 7 条有效")]), 2, "核实完成尚未进入汇总");
+  assert.equal(insightScanStage([event("正在去重并写入建议…")]), 3);
+});
+
+test("insightScanStage: 阶段只进不退，实时工具活动不改变阶段", () => {
+  const event = (seq: number, message: string) => ({ id: String(seq), seq, ts: "t", level: "info" as const, message });
+  const events = [
+    event(1, "第 1 轮：通读项目代码，收集候选发现…"),
+    event(2, "正在读取 storage 模块的写入路径"),
+    event(3, "第 2 轮：逐项核实 9 条候选…"),
+    event(4, "正在核实：导出报告的文件名含非法字符"),
+  ];
+  assert.equal(insightScanStage(events), 2);
 });

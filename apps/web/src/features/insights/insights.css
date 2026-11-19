@@ -128,36 +128,85 @@
   box-shadow: 0 2px 4px #17362c0a, 0 24px 48px #17362c1f;
 }
 
-/* ── 分析设置（可折叠）── */
-.insights-pickers {
-  display: grid;
-  gap: 12px;
-  border: 1px solid #edf3ef;
-  border-radius: 12px;
-  padding: 12px 16px 15px;
+/* ── S3 开始分析抽屉：配置与启动合一 ─────────────────────────────────
+   fixed 底部弹层（portal 到 body，z-index 与其它遮罩同档）；窄屏全宽、
+   ≥560px 限宽居中。引擎/类型默认一行摘要，点「更改」展开原选项组。 */
+.insights-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: #132e2666;
+  backdrop-filter: blur(2px);
+}
+.insights-drawer {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  margin: 0 auto;
+  max-width: 560px;
+  /* 小屏（横屏矮窗）兜底：类型全展开时内容可能高过视口，限高并允许内部滚动 */
+  max-height: min(88dvh, 640px);
+  overflow-y: auto;
+  border-radius: 20px 20px 0 0;
+  background: #fff;
+  box-shadow: 0 -12px 40px #132e2640;
+  padding: 10px 20px calc(18px + env(safe-area-inset-bottom, 0px));
+  animation: insights-drawer-up 0.32s cubic-bezier(0.32, 0.72, 0.24, 1);
+}
+@keyframes insights-drawer-up {
+  from { transform: translateY(60%); opacity: 0.6; }
+  to { transform: translateY(0); opacity: 1; }
+}
+.insights-drawer-grab { width: 40px; height: 4px; border-radius: 99px; background: #d5e2db; margin: 0 auto 14px; }
+.insights-drawer-head { display: flex; align-items: baseline; justify-content: space-between; }
+.insights-drawer-head b { color: #19332c; font-size: 16px; }
+.insights-drawer-head small { color: #748b81; font-size: 11px; }
+.insights-drawer-block { display: grid; gap: 8px; margin-top: 14px; }
+.insights-drawer-label { color: #809188; font-size: 10.5px; font-weight: 700; letter-spacing: 1px; }
+.insights-drawer-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid #e3ece7;
+  border-radius: 10px;
+  padding: 9px 12px;
   background: #f9fcfa;
 }
-.insights-pickers-head { display: flex; align-items: center; justify-content: space-between; }
-.insights-pickers-title { color: #748b81; font-size: 11px; font-weight: 700; letter-spacing: 1.5px; }
-.insights-pickers-toggle {
+.insights-drawer-summary-text { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 3px; }
+.insights-drawer-summary-text b { color: #19332c; font-size: 12.5px; line-height: 1.4; }
+.insights-drawer-edit {
+  flex: none;
   border: 0;
-  padding: 2px 6px;
+  padding: 4px 6px;
   color: #2c7567;
   background: transparent;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 700;
   cursor: pointer;
 }
-.insights-pickers-toggle:hover { color: #1f5b4c; }
-.insights-pickers-body { display: flex; flex-wrap: wrap; gap: 12px 30px; }
-.insights-picker { display: flex; flex: 1 1 auto; align-items: center; gap: 10px; }
-.insights-picker-label {
-  flex: none;
-  color: #809188;
-  font-size: 10.5px;
+.insights-drawer-edit:hover { color: #1f5b4c; }
+.insights-drawer-start {
+  width: 100%;
+  margin-top: 16px;
+  border: 0;
+  border-radius: 12px;
+  padding: 13px;
+  background: #2c7567;
+  color: #fff;
+  font-size: 14.5px;
   font-weight: 700;
-  letter-spacing: 1px;
+  cursor: pointer;
+  transition: background .16s ease, opacity .16s ease;
 }
+.insights-drawer-start:hover:not(:disabled) { background: #245d52; }
+.insights-drawer-start:disabled { cursor: default; opacity: 0.55; }
+@media (prefers-reduced-motion: reduce) {
+  .insights-drawer { animation: none; }
+}
+
+/* ── 引擎选择卡 / 主题 chips / 类型选项：原「分析设置」区的规则（S3 起由
+   开始分析底部抽屉复用，抽屉容器样式见上方 S3 抽屉区）────────────── */
 .insights-agent-options { display: flex; flex-wrap: wrap; gap: 8px; }
 .insights-agent-state { color: #527067; font-size: 13px; line-height: 30px; }
 .insights-agent-state-error { color: #a64235; }
@@ -280,16 +329,120 @@
   text-align: center;
 }
 
-.insights-progress {
+/* ── P1 扫描进行中：环形计时 + 阶段流水线（摆位 A）─────────────────────
+   环填充 = 阶段进度（(阶段+1)/4，conic-gradient 变量驱动），中心走秒 =
+   now − scan.startedAt。阶段 4 段与后端 runProjectInsightScan 实际流程对应。
+   复核（verification）另有独立的分段点阵进度块，两者并存、互不顶替。 */
+.insights-scan-prog {
   display: grid;
-  gap: 12px;
+  gap: 13px;
   border: 1px solid #dbe9e1;
   border-radius: 12px;
-  padding: 18px 20px;
+  padding: 16px 18px;
   background: #f4faf6;
 }
-.insights-progress-head { display: flex; align-items: center; gap: 14px; }
-.insights-progress-copy { min-width: 0; }
+.insights-scan-prog-top { display: flex; align-items: center; gap: 14px; }
+.insights-ring-host { position: relative; width: 74px; height: 74px; flex: none; }
+.insights-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  /* conic-gradient 按 CSS 变量跳变填充：主流浏览器均不支持 gradient 插值，
+     所以这里刻意不放 transition——放了也是死代码，视觉上本来就是逐段跳变。 */
+  background: conic-gradient(#2c7567 0 var(--insights-ring-fill, 25%), #d9e9e0 var(--insights-ring-fill, 25%) 100%);
+  -webkit-mask: radial-gradient(circle, transparent 55%, #000 56%);
+  mask: radial-gradient(circle, transparent 55%, #000 56%);
+}
+.insights-ring-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+}
+.insights-ring-center b {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+  font-weight: 800;
+  color: #19332c;
+  line-height: 1;
+}
+.insights-ring-center small { font-size: 8px; font-weight: 700; letter-spacing: 1px; color: #748b81; }
+.insights-scan-prog-copy { min-width: 0; flex: 1; }
+.insights-scan-prog-copy b {
+  display: block;
+  color: #264a40;
+  font-size: 13.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.insights-scan-prog-copy small { display: block; margin-top: 4px; color: #6f887e; font-size: 11px; line-height: 1.6; }
+/* 阶段流水线：节点圆点 + 连接线；已完成淡绿、当前实色 + 呼吸光圈、未到灰。
+   连接线画在每个节点 ::before 上（left:-50% 跨到前一个节点），首个隐藏。 */
+.insights-stages { display: flex; align-items: flex-start; }
+.insights-stage { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 5px; position: relative; }
+.insights-stage i {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #e3ece7;
+  color: #9ab0a6;
+  font-size: 9px;
+  font-weight: 800;
+  font-style: normal;
+  border: 2px solid #e3ece7;
+  z-index: 1;
+  transition: background .3s ease, color .3s ease, border-color .3s ease, box-shadow .3s ease;
+}
+.insights-stage span { font-size: 9.5px; font-weight: 700; color: #9ab0a6; white-space: nowrap; transition: color .3s ease; }
+.insights-stage::before {
+  content: "";
+  position: absolute;
+  top: 9px;
+  left: -50%;
+  width: 100%;
+  height: 2px;
+  background: #e3ece7;
+  transition: background .3s ease;
+}
+.insights-stage:first-child::before { display: none; }
+.insights-stage.done i { background: #e5f4ea; border-color: #e5f4ea; color: #2c7567; }
+.insights-stage.done span { color: #4c6b60; }
+.insights-stage.done::before { background: #2c7567; }
+.insights-stage.cur i {
+  background: #2c7567;
+  border-color: #2c7567;
+  color: #fff;
+  box-shadow: 0 0 0 4px rgba(44, 117, 103, 0.18);
+  animation: insights-stage-pulse 1.6s ease-in-out infinite;
+}
+.insights-stage.cur span { color: #2c7567; }
+.insights-stage.cur::before { background: #2c7567; }
+@keyframes insights-stage-pulse {
+  50% { box-shadow: 0 0 0 7px rgba(44, 117, 103, 0.10); }
+}
+.insights-scan-prog-foot { display: flex; justify-content: flex-end; }
+.insights-scan-log-toggle {
+  border: 0;
+  background: transparent;
+  color: #2c7567;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.insights-scan-log-toggle:hover { color: #1f5b4c; }
+@media (prefers-reduced-motion: reduce) {
+  /* 降级必须显式点名同一选择器——靠通用 * 规则会被上面的特异性压过（项目复发坑）。 */
+  .insights-stage.cur i { animation: none; }
+}
 .insights-spinner {
   width: 22px;
   height: 22px;
@@ -300,8 +453,6 @@
   animation: insight-spin 0.9s linear infinite;
 }
 @keyframes insight-spin { to { transform: rotate(360deg); } }
-.insights-progress-copy b { color: #264a40; font-size: 14px; }
-.insights-progress-copy small { display: block; margin-top: 3px; color: #6f887e; font-size: 11px; }
 /* 停止分析 / 停止复核：描边警示按钮（白面板内用原配色） */
 .insight-stop {
   display: inline-flex;

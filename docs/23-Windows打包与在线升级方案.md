@@ -152,16 +152,13 @@ pnpm release 0.2.0 "这次更新的说明"
    ├─ 3. pnpm --filter @milevia/desktop build
    │        -> target/release/bundle/nsis/Milevia_0.2.0_x64-setup.exe
    ├─ 4. tauri signer sign（口令自动读 ~/.tauri/milevia-updater-password.txt，不进命令行）
-   └─ 5. 生成 release/latest.json（version / notes / pub_date / platforms，见 §5.4）
-
-发布脚本只做到本地出包+签名+清单，不自动 push/upload。随后手动确认：
-   6. git tag v0.2.0 && git push origin v0.2.0
-   7. gh release create v0.2.0 "<setup.exe>" "release/latest.json"
-   8. 把 release/latest.json 同步到 GitHub Pages 根目录
+   └─ 5. 生成 release/updates/latest.json 本地预览（格式见 §5.4）
 ```
 
+正式发布用 `--deploy`，完整命令见《发布操作手册》§2 和 §5.3。
+
 > 变体：`pnpm release:bump 0.2.0`（只同步三处版本号不打包）、`node scripts/release.mjs 0.2.0 --no-build`（不重新出包、签现有安装包）。
-> release/ 目录已加入 `.gitignore`（生成物重新生成即可），`latest.json` 需手动同步到 Pages。
+> `release/` 目录已加入 `.gitignore`。GitHub Release 发布成功后生成的仓库根 `latest.json` 可提交到 Pages 的发布分支。
 
 ### 5.4 latest.json 清单格式
 
@@ -190,7 +187,7 @@ pnpm release 0.2.0 "这次更新的说明"
 > 1. `https://keyanjia.info:8443/updates/latest.json`（主，国内可达）；
 > 2. `https://kegehe.github.io/milevia/latest.json`（GitHub Pages 兜底）。
 >
-> `scripts/release.mjs` 生成的清单 `url` 默认指向自建服务器，并产出 `release/updates/`（安装包 + `latest.json`）整目录上传；`--deploy` 可一键 scp 到 `/var/www/milevia/dist/updates/`（服务器需先配置 `infrastructure/nginx-keyanjia-8443.conf.example` 中的 `location /updates/`，缺失文件返回 404 而非 SPA index.html）。GitHub Pages / Releases 仍可同步，仅作归档与兜底。已安装旧版（内置纯 GitHub 端点）的机器需手动安装一次新 exe 后，应用内升级才能连通新源。
+> `scripts/release.mjs --deploy` 先读取自建服务器上的清单，再发布 Windows 安装包及合并后的清单。发版命令见《发布操作手册》§2。服务器需配置 `infrastructure/nginx-keyanjia-8443.conf.example` 中的 `location /updates/`，缺失文件返回 404。GitHub Pages / Releases 提供备用更新。已安装旧版（内置纯 GitHub 端点）的机器需手动安装一次新 exe 后，应用内升级才能连通新源。
 
 > **更新（历史）**：本节原推荐"独立公开仓库 `milevia-update`"（因当时主仓为 private）。主仓现已改为 **public**，实际采用**当前仓库根目录**方案，`latest.json` 直接放主仓根，GitHub Pages 指向 main 分支根目录，URL 为 `https://kegehe.github.io/milevia/latest.json`。详见 `docs/24-GitHub发布流程与Pages配置说明.md`。下方保留原两种方案对比作参考。
 

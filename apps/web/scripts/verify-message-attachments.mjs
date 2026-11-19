@@ -15,7 +15,7 @@ import '/src/features/files/message-attachments.css';
 function ModelHarness(){const[effort,setEffort]=useState('Deep'),[busy,setBusy]=useState(false);return <MobileModelSheet models={{models:[],reasoningEffort:effort,reasoningOptions:['low','high'],reasoningCustomAllowed:true}} busy={busy} onClose={()=>{}} onSelect={()=>{}} onReasoning={value=>{setBusy(true);setTimeout(()=>{setEffort(value);setBusy(false)},200)}}/>}
 function Harness(){const[files,setFiles]=useState([]),[busy,setBusy]=useState(false),[error,setError]=useState(''),[id,setID]=useState('first');
 const request=async(url,init)=>{if(init?.method==='PUT'){const body=JSON.parse(init.body);if(body.path.endsWith('/bad.txt'))throw Error('fixture failed');await new Promise(r=>setTimeout(r,300));}return {isDir:false,size:3,mimeType:'text/plain'}};
-return <main style={{padding:20,position:'fixed',bottom:20,left:0,right:0}}><button onClick={()=>{setID('second');setFiles([])}}>Switch</button><output>{error}</output><div data-testid="files">{files.map(f=><p key={f.path}>{f.path}</p>)}</div><MessageAttachmentPicker key={id} projectID="p" mobile={location.search.includes('mobile')} disabled={busy} attachments={files} request={request} onBusy={setBusy} onFail={setError} onAdd={added=>setFiles(old=>[...old,...added])}/><button disabled={busy}>Send</button></main>}
+return <main style={{padding:20,position:'fixed',bottom:20,left:0,right:0}}><button onClick={()=>{setID('second');setFiles([])}}>Switch</button><output>{error}</output><div data-testid="files">{files.map(f=><p key={f.path}>{f.path}</p>)}</div><MessageAttachmentPicker key={id} projectID="p" mobile={location.search.includes('mobile')} disabled={busy} attachments={files} request={request} onBusy={setBusy} onFail={setError} onRemove={path=>setFiles(old=>old.filter(f=>f.path!==path))} onAdd={added=>setFiles(old=>[...old,...added])}/><button disabled={busy}>Send</button></main>}
 createRoot(document.getElementById('root')).render(location.search.includes('model')?<ModelHarness/>:<Harness/>);`;
 const server = await createServer({
   configFile: fileURLToPath(new URL("../vite.config.ts", import.meta.url)),
@@ -250,10 +250,16 @@ try {
     });
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/attachment-fixture${mobile?'?mobile':''}`);
     await page.getByRole('button',{name:'添加附件',exact:true}).click();
-    const menu=page.getByRole('group',{name:'添加附件',exact:true});
-    await menu.waitFor();
-    const box=await menu.boundingBox();assert.ok(box.x>=0&&box.x+box.width<=(mobile?390:1280));
-    await page.locator('input[type=file]').setInputFiles([
+    // mobile 是底部动作面板（dialog，复用 .mobile-sheet 骨架）；桌面保持锚定菜单（group）。
+    const panel = mobile
+      ? page.getByRole('dialog',{name:'添加附件'})
+      : page.getByRole('group',{name:'添加附件',exact:true});
+    await panel.waitFor();
+    const box=await panel.boundingBox();assert.ok(box.x>=0&&box.x+box.width<=(mobile?390:1280));
+    // mobile 有两个 file input（「照片」accept=image/*、「文件」不限类型），取「文件」那个；
+    // 两个 input 挂在 picker 根节点上（在 backdrop 外，面板关着也能 setInputFiles）。
+    const fileInput = mobile ? page.locator('.message-attachment-picker input[type=file]').last() : page.locator('input[type=file]');
+    await fileInput.setInputFiles([
       {name:'bad.txt',mimeType:'text/plain',buffer:Buffer.from('bad')},
       {name:'good.png',mimeType:'image/png',buffer:Buffer.from('good')},
     ]);
@@ -262,13 +268,22 @@ try {
     if (mobile) assert.match(await page.getByTestId('files').textContent(), /\.milevia-attachments\/upload-[a-z0-9-]+\/good\.png/);
     assert.match(await page.locator('output').textContent(),/bad.txt/);
     assert.equal(await page.getByTestId('files').getByText(/bad.txt/).count(),0);
+    // mobile 上传成功后面板自动收起，重新打开；面板里应有已选胶囊（可移除）与配额条。
     await page.getByRole('button',{name:'添加附件',exact:true}).click();
+    if (mobile) {
+      await page.getByText(/已选 1 \/ 8 · 共/).waitFor();
+      // chip 的 aria-label 用完整存储路径（.milevia-attachments/upload-…/good.png），所以按后缀匹配。
+      await page.getByRole('button',{name:/移除附件 .*good\.png$/}).click();
+      await page.getByText(/已选 0 \/ 8 · 共/).waitFor();
+      // 行的可访问名是「标题+说明」拼接，用标题锚定正则；「工作区路径」子串会撞上「文件」行的说明。
+      await page.getByRole('button',{name:/^工作区路径引用/}).click();
+    }
     await page.getByRole('textbox',{name:'附件路径'}).fill('docs/existing.txt');
-    await page.getByRole('button',{name:'引用文件',exact:true}).click();
+    await page.getByRole('button',{name:mobile?'引用':'引用文件',exact:true}).click();
     await page.getByTestId('files').getByText('docs/existing.txt').waitFor();
     const screenshot=path.join(os.tmpdir(),`milevia-attachments-${mobile?'mobile':'desktop'}.png`);
     await page.screenshot({path:screenshot});
-    await page.locator('input[type=file]').setInputFiles({name:'late.txt',mimeType:'text/plain',buffer:Buffer.from('late')});
+    await fileInput.setInputFiles({name:'late.txt',mimeType:'text/plain',buffer:Buffer.from('late')});
     await page.getByRole('button',{name:'Switch',exact:true}).click();
     await page.waitForTimeout(500);
     assert.equal(await page.getByTestId('files').textContent(),'');

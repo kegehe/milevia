@@ -1,0 +1,889 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>优化建议页 · 开始分析与进行中显示 · 6 方案对比台</title>
+<style>
+  :root {
+    --accent: #2c7567;
+    --accent-hover: #245d52;
+    --accent-soft: #e5f4ea;
+    --ink: #19332c;
+    --ink-2: #4c6b60;
+    --ink-3: #748b81;
+    --bg: #f3f8f4;
+    --mint: #9fd8c4;
+    --lime: #c8e85a;
+    --danger: #d4523e;
+    --amber: #b97f1f;
+    --chrome-bg: #101815;
+    --chrome-card: #182420;
+    --chrome-line: #26352f;
+    --chrome-text: #d8e6de;
+    --chrome-dim: #8ba398;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Avenir Next", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+    background: var(--chrome-bg);
+    color: var(--chrome-text);
+    padding: 36px 28px 80px;
+  }
+  .page-head { max-width: 1720px; margin: 0 auto 8px; }
+  .page-head h1 { font-size: 22px; font-weight: 700; color: #eef6f1; letter-spacing: 0.4px; }
+  .page-head p { margin-top: 8px; font-size: 13px; line-height: 1.8; color: var(--chrome-dim); max-width: 900px; }
+  .page-head .hint { margin-top: 10px; font-size: 12.5px; color: #a9c2b5; }
+  .page-head .hint b { color: var(--lime); }
+
+  .act {
+    max-width: 1720px; margin: 44px auto 0; display: flex; align-items: center; gap: 12px;
+  }
+  .act::after { content: ""; flex: 1; height: 1px; background: var(--chrome-line); }
+  .act h2 {
+    font-size: 15px; font-weight: 700; color: #eef6f1; letter-spacing: 1px; white-space: nowrap;
+  }
+  .act .num {
+    width: 24px; height: 24px; border-radius: 50%; flex: none;
+    display: flex; align-items: center; justify-content: center;
+    background: #c8e85a14; border: 1px solid #c8e85a33;
+    color: var(--lime); font-size: 12px; font-weight: 800;
+  }
+
+  .grid {
+    max-width: 1720px;
+    margin: 24px auto 0;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+    gap: 26px;
+  }
+  .option {
+    background: var(--chrome-card);
+    border: 1px solid var(--chrome-line);
+    border-radius: 18px;
+    padding: 22px 22px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .option-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .option-head .tag {
+    font-size: 11px; font-weight: 700; letter-spacing: 1px;
+    color: var(--lime); background: #c8e85a14;
+    border: 1px solid #c8e85a33; border-radius: 99px; padding: 3px 10px;
+  }
+  .option-head .pair { font-size: 11px; color: var(--chrome-dim); }
+  .option-head h2 { font-size: 16.5px; font-weight: 700; color: #eef6f1; }
+  .option-notes { font-size: 12.5px; line-height: 1.85; color: var(--chrome-dim); }
+  .option-notes li { margin-left: 18px; margin-top: 4px; }
+  .option-notes b.good { color: #8fd4b5; font-weight: 700; }
+  .option-notes b.cost { color: #e0a75c; font-weight: 700; }
+  .option.reco { border-color: #c8e85a4d; box-shadow: 0 0 0 1px #c8e85a22; }
+  .option .reco-flag {
+    font-size: 10.5px; font-weight: 800; color: #101815;
+    background: var(--lime); border-radius: 99px; padding: 2px 10px; letter-spacing: 1px;
+  }
+
+  /* ── 手机壳 ── */
+  .phone {
+    width: 312px;
+    height: 640px;
+    margin: 0 auto;
+    background: var(--bg);
+    border-radius: 26px;
+    border: 6px solid #2a2a2e;
+    box-shadow: 0 18px 44px #00000066;
+    position: relative;
+    overflow: hidden;
+    color: var(--ink);
+    flex: none;
+  }
+  .phone::after {
+    content: ""; position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
+    width: 84px; height: 5px; border-radius: 99px; background: #00000030; z-index: 60;
+  }
+
+  /* ── 迷你页面骨架 ── */
+  .mini-banner {
+    background: linear-gradient(120deg, #132e26 0%, #1d4a3e 55%, #2c7567 130%);
+    padding: 30px 18px 30px;
+    color: #f3f8f4;
+    position: relative; z-index: 2;
+  }
+  .mini-banner .brow { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .mini-banner h3 { font-size: 17px; font-weight: 700; letter-spacing: 0.3px; }
+  .mini-banner p { margin-top: 4px; font-size: 10.5px; color: #ffffffa8; }
+  .mini-chiprow { display: flex; gap: 6px; margin-top: 12px; flex-wrap: wrap; }
+  .mini-chip {
+    border: 1px solid #ffffff2b; border-radius: 99px; padding: 3px 9px;
+    background: #ffffff14; font-size: 10px; font-weight: 700; color: #eaf4ee;
+  }
+  .mini-chip b { color: var(--mint); }
+  .mini-acts { display: flex; flex-direction: column; gap: 7px; align-items: flex-end; flex: none; }
+  .mini-start {
+    border: none; border-radius: 8px; padding: 8px 13px;
+    background: #7fe0b6; color: #0d211b; font-size: 11.5px; font-weight: 800; white-space: nowrap;
+  }
+  .mini-start.caret::after { content: " ▾"; }
+  .mini-ghost {
+    border: 1px solid #ffffff3d; border-radius: 8px; padding: 6px 11px;
+    background: transparent; color: #eaf4ee; font-size: 10.5px; font-weight: 700; white-space: nowrap;
+  }
+  .mini-stop {
+    border: 1px solid #e8b4a5; border-radius: 8px; padding: 8px 13px;
+    background: #ffffff1a; color: #ffcdbd; font-size: 11.5px; font-weight: 800; white-space: nowrap;
+  }
+  .mini-panel { padding: 14px 14px 0; position: relative; }
+  .mini-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--ink-2); font-weight: 600; }
+  .mini-card {
+    margin-top: 12px; background: #fff; border: 1px solid #e3ece7; border-radius: 10px;
+    padding: 11px 12px; box-shadow: 0 1px 3px #19332c0d;
+  }
+  .mini-card .trow { display: flex; align-items: center; gap: 6px; }
+  .mini-card .type {
+    font-size: 9px; font-weight: 700; color: var(--accent);
+    background: var(--accent-soft); border-radius: 99px; padding: 2px 8px;
+  }
+  .mini-card .sev { font-size: 9px; font-weight: 700; color: var(--danger); }
+  .mini-card b { display: block; margin-top: 6px; font-size: 12px; color: var(--ink); }
+  .mini-card p { margin-top: 4px; font-size: 10.5px; line-height: 1.6; color: var(--ink-3); }
+
+  /* ═══════════ 第一幕 · S1 启动卡 ═══════════ */
+  .launch-card {
+    background: #fff; border: 1px solid #e3ece7; border-radius: 14px;
+    padding: 14px; box-shadow: 0 1px 3px #19332c0d;
+  }
+  .launch-card .lc-head { display: flex; align-items: baseline; justify-content: space-between; }
+  .launch-card .lc-head b { font-size: 13px; color: var(--ink); }
+  .launch-card .lc-head small { font-size: 10px; color: var(--ink-3); }
+  .lc-label { display: block; margin-top: 12px; font-size: 9.5px; font-weight: 800; letter-spacing: 1px; color: var(--ink-3); }
+  .lc-engines { display: flex; gap: 8px; margin-top: 7px; }
+  .lc-engine {
+    flex: 1; display: flex; align-items: center; gap: 8px;
+    border: 1.5px solid #e3ece7; border-radius: 10px; padding: 8px 9px; background: var(--bg);
+  }
+  .lc-engine.active { border-color: var(--accent); background: var(--accent-soft); }
+  .lc-engine .glyph {
+    width: 24px; height: 24px; border-radius: 7px; flex: none;
+    display: flex; align-items: center; justify-content: center;
+    background: #fff; color: var(--accent); font-size: 12px; font-weight: 800;
+    border: 1px solid #e3ece7;
+  }
+  .lc-engine .nm { min-width: 0; }
+  .lc-engine .nm b { display: block; font-size: 11px; color: var(--ink); white-space: nowrap; }
+  .lc-engine .nm small { font-size: 9px; color: #3f8f6d; font-weight: 700; }
+  .lc-themes { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 7px; }
+  .lc-theme {
+    border: 1px solid #d5e2db; border-radius: 99px; padding: 4px 11px;
+    background: #fff; font-size: 10.5px; font-weight: 700; color: var(--ink-2);
+  }
+  .lc-theme.active { border-color: var(--accent); background: var(--accent); color: #fff; }
+  .lc-go {
+    width: 100%; margin-top: 14px; border: none; border-radius: 11px; padding: 12px;
+    background: var(--accent); color: #fff; font-size: 13.5px; font-weight: 800;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+  }
+  .lc-go small { font-size: 10px; font-weight: 600; color: #ffffffb8; }
+
+  /* ═══════════ 第一幕 · S2 横幅内联展开 ═══════════ */
+  .flyout {
+    position: absolute; left: 10px; right: 10px; top: 118px; z-index: 30;
+    background: #fff; border-radius: 14px; box-shadow: 0 14px 40px #132e2640;
+    padding: 14px;
+    opacity: 0; transform: translateY(-8px); pointer-events: none;
+    transition: opacity 0.2s ease, transform 0.22s cubic-bezier(0.32, 0.72, 0.24, 1);
+  }
+  .phone.flyout-open .flyout { opacity: 1; transform: translateY(0); pointer-events: auto; }
+  .flyout .fo-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 10px; }
+  .flyout .fo-head b { font-size: 12.5px; color: var(--ink); }
+  .flyout .fo-head button { border: none; background: none; color: var(--ink-3); font-size: 11px; font-weight: 700; }
+  .flyout .lc-go { margin-top: 12px; padding: 10px; font-size: 12.5px; }
+  .dim-bar { position: absolute; inset: 0; z-index: 25; background: #132e2666; opacity: 0; pointer-events: none; transition: opacity 0.2s ease; }
+  .phone.flyout-open .dim-bar { opacity: 1; pointer-events: auto; }
+
+  /* ═══════════ 第一幕 · S3 底部抽屉 ═══════════ */
+  .drawer {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 30;
+    background: #fff; border-radius: 20px 20px 0 0;
+    box-shadow: 0 -12px 40px #132e2640;
+    padding: 10px 18px calc(18px + 10px);
+    transform: translateY(105%); transition: transform 0.32s cubic-bezier(0.32, 0.72, 0.24, 1);
+  }
+  .phone.drawer-open .drawer { transform: translateY(0); }
+  .drawer .grab { width: 40px; height: 4px; border-radius: 99px; background: #d5e2db; margin: 0 auto 13px; }
+  .drawer .dr-title { display: flex; align-items: baseline; justify-content: space-between; }
+  .drawer .dr-title b { font-size: 14.5px; color: var(--ink); }
+  .drawer .dr-title small { font-size: 10px; color: var(--ink-3); }
+  .drawer .lc-themes { margin-top: 11px; }
+  .drawer .dr-engine {
+    margin-top: 12px; display: flex; align-items: center; gap: 8px;
+    background: var(--bg); border: 1px solid #e3ece7; border-radius: 10px; padding: 9px 11px;
+    font-size: 11px; color: var(--ink-2);
+  }
+  .drawer .dr-engine .glyph {
+    width: 22px; height: 22px; border-radius: 6px; flex: none;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 800;
+  }
+  .drawer .dr-engine b { color: var(--ink); }
+  .drawer .dr-engine .edit { margin-left: auto; color: var(--accent); font-weight: 800; font-size: 10.5px; border: none; background: none; }
+  .drawer .lc-go { margin-top: 14px; }
+  .drawer-veil { position: absolute; inset: 0; z-index: 28; background: #132e2666; opacity: 0; pointer-events: none; transition: opacity 0.25s ease; }
+  .phone.drawer-open .drawer-veil { opacity: 1; pointer-events: auto; }
+
+  /* ═══════════ 第二幕 · 通用进度件 ═══════════ */
+  .prog-card {
+    background: #f4faf6; border: 1px solid #dbe9e1; border-radius: 14px;
+    padding: 14px;
+  }
+  .prog-top { display: flex; align-items: center; gap: 10px; }
+  .prog-copy { min-width: 0; flex: 1; }
+  .prog-copy b { display: block; font-size: 12.5px; color: #264a40; }
+  .prog-copy small { display: block; margin-top: 3px; font-size: 10.5px; color: #6f887e; }
+  .elapsed {
+    flex: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+    background: #fff; border: 1px solid #dbe9e1; border-radius: 8px;
+    padding: 4px 9px; font-size: 12px; font-weight: 800; color: var(--accent);
+  }
+  .prog-stop {
+    flex: none; border: 1px solid #e0b7ac; border-radius: 99px; padding: 5px 12px;
+    color: #a73c2a; background: #fff7f4; font-size: 10.5px; font-weight: 700;
+  }
+
+  /* P1 阶段流水线 */
+  .stage-row { display: flex; align-items: flex-start; margin-top: 14px; }
+  .stage { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 5px; position: relative; }
+  .stage .dot {
+    width: 20px; height: 20px; border-radius: 50%; z-index: 1;
+    display: flex; align-items: center; justify-content: center;
+    background: #e3ece7; color: #9ab0a6; font-size: 9px; font-weight: 800;
+    border: 2px solid #e3ece7; transition: background 0.3s ease, color 0.3s ease, box-shadow 0.3s ease;
+  }
+  .stage .lbl { font-size: 9px; font-weight: 700; color: #9ab0a6; white-space: nowrap; transition: color 0.3s ease; }
+  .stage::before {
+    content: ""; position: absolute; top: 9px; left: -50%; width: 100%; height: 2px;
+    background: #e3ece7; transition: background 0.3s ease;
+  }
+  .stage:first-child::before { display: none; }
+  .stage.done .dot { background: var(--accent-soft); border-color: var(--accent-soft); color: var(--accent); }
+  .stage.done .lbl { color: var(--ink-2); }
+  .stage.done::before { background: var(--accent); }
+  .stage.cur .dot {
+    background: var(--accent); border-color: var(--accent); color: #fff;
+    box-shadow: 0 0 0 4px rgba(44, 117, 103, 0.18);
+    animation: stage-pulse 1.6s ease-in-out infinite;
+  }
+  .stage.cur .lbl { color: var(--accent); }
+  .stage.cur::before { background: var(--accent); }
+  @keyframes stage-pulse { 50% { box-shadow: 0 0 0 7px rgba(44, 117, 103, 0.10); } }
+  .prog-now {
+    margin-top: 13px; display: flex; gap: 8px; align-items: flex-start;
+    background: #fff; border: 1px solid #dbe9e1; border-radius: 9px; padding: 8px 10px;
+  }
+  .prog-now .pulse {
+    width: 8px; height: 8px; border-radius: 50%; flex: none; margin-top: 4px;
+    background: var(--accent); animation: stage-pulse 1.6s ease-in-out infinite;
+  }
+  .prog-now span { font-size: 11px; color: var(--ink-2); line-height: 1.5; min-width: 0; }
+  .prog-foot { margin-top: 10px; display: flex; align-items: center; justify-content: space-between; }
+  .prog-log-toggle {
+    border: none; background: none; color: var(--accent); font-size: 10.5px; font-weight: 800;
+    display: inline-flex; align-items: center; gap: 4px;
+  }
+  .mini-log {
+    margin-top: 9px; max-height: 108px; overflow-y: auto;
+    border: 1px solid #dbe9e1; border-radius: 8px; padding: 8px 10px; background: #fbfdfb;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    display: none;
+  }
+  .phone.log-open .mini-log { display: block; }
+  .mini-log .ln { display: flex; gap: 6px; font-size: 9.5px; line-height: 1.7; color: var(--ink-2); }
+  .mini-log .ln i { flex: none; width: 5px; height: 5px; border-radius: 50%; margin-top: 5px; background: #8ba99b; }
+  .mini-log .ln.success i { background: #3f8f6d; }
+  .mini-log .ln.warn i { background: var(--amber); }
+  .mini-log .ln small { color: #9ab0a6; flex: none; }
+  .mini-log .ln span { min-width: 0; }
+
+  /* P2 时间线 */
+  .tl { margin-top: 13px; position: relative; padding-left: 20px; }
+  .tl::before { content: ""; position: absolute; left: 6px; top: 4px; bottom: 4px; width: 2px; border-radius: 2px; background: #d5e6dc; }
+  .tl-item { position: relative; padding: 5px 0; }
+  .tl-item i {
+    position: absolute; left: -19px; top: 9px; width: 8px; height: 8px; border-radius: 50%;
+    background: #b9cfc4; border: 2px solid #f4faf6;
+  }
+  .tl-item.success i { background: #3f8f6d; }
+  .tl-item.warn i { background: var(--amber); }
+  .tl-item.error i { background: var(--danger); }
+  .tl-item .t { display: flex; gap: 6px; align-items: baseline; }
+  .tl-item .t small { font-size: 9px; color: #9ab0a6; font-family: ui-monospace, monospace; flex: none; }
+  .tl-item .t span { font-size: 10.5px; color: var(--ink-2); line-height: 1.5; min-width: 0; }
+  .tl-item.latest { background: #fff; border: 1px solid #dbe9e1; border-radius: 9px; padding: 8px 10px 8px 12px; margin-left: -8px; }
+  .tl-item.latest .t span { font-size: 11.5px; font-weight: 700; color: var(--ink); }
+  .tl-item.latest i { left: -27px; top: 50%; margin-top: -5px; width: 10px; height: 10px; background: var(--accent); animation: stage-pulse 1.6s ease-in-out infinite; }
+  .verify-strip {
+    margin-top: 12px; background: #fff; border: 1px solid #dbe9e1; border-radius: 9px; padding: 8px 10px;
+  }
+  .verify-strip .vs-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 10.5px; color: var(--ink-2); font-weight: 700; }
+  .verify-strip .vs-head em { font-style: normal; color: var(--accent); font-family: ui-monospace, monospace; }
+  .vs-dots { display: flex; gap: 3px; margin-top: 7px; }
+  .vs-dots i { flex: 1; height: 5px; border-radius: 3px; background: #e3ece7; transition: background 0.3s ease; }
+  .vs-dots i.done { background: #7fa89b; }
+  .vs-dots i.cur { background: var(--accent); animation: stage-pulse 1.4s ease-in-out infinite; }
+
+  /* P3 呼吸环 */
+  .ring-wrap { display: flex; flex-direction: column; align-items: center; padding: 8px 0 2px; }
+  .breathe-ring {
+    width: 108px; height: 108px; border-radius: 50%;
+    background: conic-gradient(var(--accent) 0 40%, #d9e9e0 40% 100%);
+    -webkit-mask: radial-gradient(circle, transparent 55%, #000 56%);
+    mask: radial-gradient(circle, transparent 55%, #000 56%);
+    animation: ring-rot 9s linear infinite;
+    position: relative;
+  }
+  @keyframes ring-rot { to { transform: rotate(360deg); } }
+  .ring-center {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  }
+  .ring-wrap .ring-host { position: relative; }
+  .ring-center .tm {
+    font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums;
+    font-size: 21px; font-weight: 800; color: var(--ink);
+  }
+  .ring-center .tt { font-size: 8.5px; font-weight: 700; letter-spacing: 1px; color: var(--ink-3); margin-top: 1px; }
+  .ring-sub { margin-top: 12px; text-align: center; }
+  .ring-sub b { display: block; font-size: 12.5px; color: #264a40; }
+  .ring-sub span { display: block; margin-top: 4px; font-size: 10.5px; color: #6f887e; line-height: 1.5; }
+  .p3-quiet { margin-top: 10px; width: 100%; }
+
+  /* ── 底部说明 ── */
+  .foot { max-width: 1720px; margin: 44px auto 0; font-size: 12.5px; line-height: 1.9; color: var(--chrome-dim); border-top: 1px solid var(--chrome-line); padding-top: 20px; }
+  .foot b { color: #cfe4d8; }
+</style>
+</head>
+<body>
+
+<div class="page-head">
+  <h1>优化建议页 · 开始分析与进行中显示 · 6 方案对比台</h1>
+  <p>现状两个薄弱点：<b>开始分析</b>——按钮在横幅上，引擎/聚焦/类型却折叠在下方的「分析设置」里，配置与启动分离，空态只有一行灰字；<b>分析进行中</b>——一个 spinner + 原始日志滚动窗，没有阶段、没有耗时、没有当前焦点，十几分钟的等待只能盯日志猜。以下按两幕给出方案，进行中的三台手机是活的（计时器、日志、阶段都在走）。</p>
+  <p class="hint">第一幕点 <b>开始分析</b> 体验配置交互；第二幕手机自动运行，点 <b>查看日志 / 隐藏日志</b> 可切换排障细节。上一轮的「全部添加为任务」弹窗方案属于结果页，不在此重复。</p>
+</div>
+
+<!-- ══════════════ 第一幕 ══════════════ -->
+<div class="act"><span class="num">壹</span><h2>开始分析 · 配置与启动怎么摆</h2></div>
+
+<div class="grid">
+
+  <!-- S1 -->
+  <div class="option reco">
+    <div class="option-head"><span class="tag">S1</span><h2>启动卡 · 所见即所配</h2><span class="reco-flag">推荐</span></div>
+    <div class="phone">
+      <div class="mini-banner">
+        <div class="brow">
+          <div>
+            <h3>优化建议</h3>
+            <p>使用 AI 分析项目并给出改进建议。</p>
+            <div class="mini-chiprow">
+              <span class="mini-chip"><b>12</b> 条有效</span>
+              <span class="mini-chip"><b>2</b> 条高严重度</span>
+            </div>
+          </div>
+          <div class="mini-acts">
+            <button class="mini-ghost">验证全部建议</button>
+          </div>
+        </div>
+      </div>
+      <div class="mini-panel">
+        <div class="launch-card">
+          <div class="lc-head"><b>开始一次分析</b><small>只读 · 不改动代码</small></div>
+          <span class="lc-label">分析引擎</span>
+          <div class="lc-engines">
+            <div class="lc-engine active"><span class="glyph">C</span><span class="nm"><b>Claude</b><small>就绪</small></span></div>
+            <div class="lc-engine"><span class="glyph">G</span><span class="nm"><b>Codex</b><small>就绪</small></span></div>
+          </div>
+          <span class="lc-label">聚焦主题</span>
+          <div class="lc-themes">
+            <button class="lc-theme active">全面分析</button>
+            <button class="lc-theme">稳健性</button>
+            <button class="lc-theme">性能</button>
+            <button class="lc-theme">代码质量</button>
+            <button class="lc-theme">安全</button>
+          </div>
+          <span class="lc-label">查找类型</span>
+          <div class="lc-themes">
+            <button class="lc-theme active">有 bug</button>
+            <button class="lc-theme active">可优化</button>
+            <button class="lc-theme active">可清理</button>
+            <button class="lc-theme">样式</button>
+          </div>
+          <button class="lc-go">开始分析 <small>· 全面 · 3 类</small></button>
+        </div>
+        <div class="mini-summary" style="margin-top:12px;">
+          <span>共 12 条有效建议</span>
+        </div>
+        <div class="mini-card">
+          <div class="trow"><span class="type">优化</span><span class="sev">高</span></div>
+          <b>合并重复的轮询定时器</b>
+          <p>InsightsPanel 与 TaskBoard 各自维护 2s 轮询…</p>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>配置和启动长在一张卡上，按钮文案随选择实时变化（"开始分析 · 全面 · 3 类"），点了不会有意料之外的扫描范围；空态文案收进卡副标题。</li>
+      <li><b class="cost">代价：</b>中低。纯重排现有 pickers，无新数据；设置默认展开（可记忆上次折叠状态）。</li>
+    </ul>
+  </div>
+
+  <!-- S2 -->
+  <div class="option">
+    <div class="option-head"><span class="tag">S2</span><h2>横幅内联展开 · 按钮即入口</h2><span class="pair">建议配 P2</span></div>
+    <div class="phone flyout-open">
+      <div class="mini-banner">
+        <div class="brow">
+          <div>
+            <h3>优化建议</h3>
+            <p>使用 AI 分析项目并给出改进建议。</p>
+            <div class="mini-chiprow">
+              <span class="mini-chip"><b>12</b> 条有效</span>
+              <span class="mini-chip"><b>2</b> 条高严重度</span>
+            </div>
+          </div>
+          <div class="mini-acts">
+            <button class="mini-start caret" data-fo-toggle>开始分析</button>
+            <button class="mini-ghost">验证全部建议</button>
+          </div>
+        </div>
+      </div>
+      <div class="mini-panel">
+        <div class="mini-summary">
+          <span>共 12 条有效建议</span>
+        </div>
+        <div class="mini-card">
+          <div class="trow"><span class="type">优化</span><span class="sev">高</span></div>
+          <b>合并重复的轮询定时器</b>
+          <p>InsightsPanel 与 TaskBoard 各自维护 2s 轮询…</p>
+        </div>
+        <div class="mini-card">
+          <div class="trow"><span class="type">缺陷</span><span class="sev normal">普通</span></div>
+          <b>文件页空态缺少重试入口</b>
+          <p>加载失败后仅展示文案，用户只能刷新页面…</p>
+        </div>
+      </div>
+      <div class="dim-bar" data-fo-toggle></div>
+      <div class="flyout">
+        <div class="fo-head"><b>配置本次分析</b><button data-fo-toggle>收起</button></div>
+        <span class="lc-label">聚焦主题</span>
+        <div class="lc-themes">
+          <button class="lc-theme active">全面分析</button>
+          <button class="lc-theme">性能</button>
+          <button class="lc-theme">安全</button>
+          <button class="lc-theme">代码质量</button>
+        </div>
+        <span class="lc-label">分析引擎</span>
+        <div class="lc-engines">
+          <div class="lc-engine active"><span class="glyph">C</span><span class="nm"><b>Claude</b><small>就绪</small></span></div>
+          <div class="lc-engine"><span class="glyph">G</span><span class="nm"><b>Codex</b><small>就绪</small></span></div>
+        </div>
+        <button class="lc-go">开始分析 <small>· 全面</small></button>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>页面默认最干净（只有结果列表），配置藏在按钮后面、点开即用；对老用户零学习成本——还是那个按钮位置。</li>
+      <li><b class="cost">代价：</b>低。弹层复用现有 pickers 结构；但配置浮层盖住列表，边看旧建议边调配置的场景略别扭。</li>
+    </ul>
+  </div>
+
+  <!-- S3 -->
+  <div class="option">
+    <div class="option-head"><span class="tag">S3</span><h2>底部抽屉 · 手机原生感</h2><span class="pair">建议配 P3</span></div>
+    <div class="phone drawer-open">
+      <div class="mini-banner">
+        <div class="brow">
+          <div>
+            <h3>优化建议</h3>
+            <p>使用 AI 分析项目并给出改进建议。</p>
+            <div class="mini-chiprow">
+              <span class="mini-chip"><b>12</b> 条有效</span>
+              <span class="mini-chip"><b>2</b> 条高严重度</span>
+            </div>
+          </div>
+          <div class="mini-acts">
+            <button class="mini-start" data-dr-open>开始分析</button>
+            <button class="mini-ghost">验证全部建议</button>
+          </div>
+        </div>
+      </div>
+      <div class="mini-panel">
+        <div class="mini-summary">
+          <span>共 12 条有效建议</span>
+        </div>
+        <div class="mini-card">
+          <div class="trow"><span class="type">优化</span><span class="sev">高</span></div>
+          <b>合并重复的轮询定时器</b>
+          <p>InsightsPanel 与 TaskBoard 各自维护 2s 轮询…</p>
+        </div>
+        <div class="mini-card">
+          <div class="trow"><span class="type">缺陷</span><span class="sev normal">普通</span></div>
+          <b>文件页空态缺少重试入口</b>
+          <p>加载失败后仅展示文案，用户只能刷新页面…</p>
+        </div>
+      </div>
+      <div class="drawer-veil" data-dr-close></div>
+      <div class="drawer">
+        <div class="grab"></div>
+        <div class="dr-title"><b>开始一次分析</b><small>只读 · 不改动代码</small></div>
+        <div class="lc-themes">
+          <button class="lc-theme active">全面分析</button>
+          <button class="lc-theme">稳健性</button>
+          <button class="lc-theme">性能</button>
+          <button class="lc-theme">安全</button>
+          <button class="lc-theme">代码质量</button>
+        </div>
+        <div class="dr-engine">
+          <span class="glyph">C</span>
+          <span>引擎 <b>Claude</b>（就绪）</span>
+          <button class="edit">更改</button>
+        </div>
+        <button class="lc-go">开始分析 · 全面</button>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>拇指可达、抽屉是手机最熟悉的交互；抽屉里只留"主题 + 引擎摘要"，把查找类型这种低频项收进「更改」，决策面最小。</li>
+      <li><b class="cost">代价：</b>低中。抽屉是新组件（可复用上一轮 A 方案的弹层骨架）；查找类型折叠后功能入口变深，需要「更改」二级展开兜住。</li>
+    </ul>
+  </div>
+
+</div>
+
+<!-- ══════════════ 第二幕 ══════════════ -->
+<div class="act"><span class="num">贰</span><h2>分析进行中 · 过程怎么显示</h2></div>
+
+<div class="grid">
+
+  <!-- P1 -->
+  <div class="option reco">
+    <div class="option-head"><span class="tag">P1</span><h2>阶段流水线 · 日志降级为详情</h2><span class="reco-flag">推荐</span><span class="pair">建议配 S1</span></div>
+    <div class="phone log-open" data-prog="p1">
+      <div class="mini-banner">
+        <div class="brow">
+          <div>
+            <h3>优化建议</h3>
+            <p>正在分析项目…</p>
+            <div class="mini-chiprow">
+              <span class="mini-chip">阶段 <b id="p1-stage-name">分析</b></span>
+              <span class="mini-chip"><b id="p1-elapsed">03:24</b></span>
+            </div>
+          </div>
+          <div class="mini-acts">
+            <button class="mini-stop">停止分析</button>
+          </div>
+        </div>
+      </div>
+      <div class="mini-panel">
+        <div class="prog-card">
+          <div class="stage-row">
+            <div class="stage" data-stage="0"><span class="dot">✓</span><span class="lbl">准备</span></div>
+            <div class="stage" data-stage="1"><span class="dot">✓</span><span class="lbl">读取</span></div>
+            <div class="stage" data-stage="2"><span class="dot">3</span><span class="lbl">分析</span></div>
+            <div class="stage" data-stage="3"><span class="dot">4</span><span class="lbl">核实</span></div>
+            <div class="stage" data-stage="4"><span class="dot">5</span><span class="lbl">汇总</span></div>
+          </div>
+          <div class="prog-now">
+            <span class="pulse"></span>
+            <span class="prog-msg">已读取 42 个文件，正在逐模块分析…</span>
+          </div>
+          <div class="prog-foot">
+            <button class="prog-log-toggle" data-log-toggle>隐藏日志 ▴</button>
+            <span class="elapsed">03:24</span>
+          </div>
+          <div class="mini-log" data-log></div>
+        </div>
+        <div class="verify-strip">
+          <div class="vs-head"><span>逐项核实（并行进行中）</span><em id="p1-vc">2/9</em></div>
+          <div class="vs-dots" data-vdots="9"></div>
+        </div>
+        <div class="mini-summary" style="margin-top:12px;">
+          <span>既有建议在分析期间照常可用</span>
+        </div>
+        <div class="mini-card">
+          <div class="trow"><span class="type">优化</span><span class="sev">高</span></div>
+          <b>合并重复的轮询定时器</b>
+          <p>InsightsPanel 与 TaskBoard 各自维护 2s 轮询…</p>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>"到哪一步了"一眼可见，等待有了结构；日志默认收起、想排障再展开，普通用户不被等宽字体吓到；复核并行进度有独立条。</li>
+      <li><b class="cost">代价：</b>中高。InsightEvent 目前没有 stage 字段——流水线要如实工作需后端在事件或 scan 上补 stage（前端按日志关键词推断只算过渡方案，会误判）。</li>
+    </ul>
+  </div>
+
+  <!-- P2 -->
+  <div class="option">
+    <div class="option-head"><span class="tag">P2</span><h2>实时时间线 · 日志重设计</h2><span class="pair">建议配 S2</span></div>
+    <div class="phone" data-prog="p2">
+      <div class="mini-banner">
+        <div class="brow">
+          <div>
+            <h3>优化建议</h3>
+            <p>正在分析项目…</p>
+            <div class="mini-chiprow">
+              <span class="mini-chip"><b id="p2-elapsed">03:24</b> 已耗时</span>
+            </div>
+          </div>
+          <div class="mini-acts">
+            <button class="mini-stop">停止分析</button>
+          </div>
+        </div>
+      </div>
+      <div class="mini-panel">
+        <div class="prog-card">
+          <div class="prog-top">
+            <div class="prog-copy">
+              <b>最新：正在逐项核实建议（2/9）</b>
+              <small>已完成 2 项核实 · 1 条候选被剔除</small>
+            </div>
+            <span class="elapsed">03:24</span>
+          </div>
+          <div class="tl" data-tl>
+            <div class="tl-item latest success"><i></i><div class="t"><small>18:31:02</small><span>候选通过第 1 轮核实：文件页空态缺少重试入口</span></div></div>
+            <div class="tl-item warn"><i></i><div class="t"><small>18:30:47</small><span>候选被第 2 轮核实剔除：升级依赖补丁版本（项目已具备）</span></div></div>
+            <div class="tl-item"><i></i><div class="t"><small>18:30:11</small><span>发现候选：合并重复的轮询定时器</span></div></div>
+            <div class="tl-item"><i></i><div class="t"><small>18:29:38</small><span>已读取 42 个文件，开始全面分析</span></div></div>
+            <div class="tl-item"><i></i><div class="t"><small>18:29:02</small><span>连接分析引擎 Claude（就绪）</span></div></div>
+          </div>
+        </div>
+        <div class="verify-strip">
+          <div class="vs-head"><span>逐项核实（并行进行中）</span><em id="p2-vc">2/9</em></div>
+          <div class="vs-dots" data-vdots="9"></div>
+        </div>
+        <div class="mini-card" style="margin-top:12px;">
+          <div class="trow"><span class="type">优化</span><span class="sev">高</span></div>
+          <b>合并重复的轮询定时器</b>
+          <p>InsightsPanel 与 TaskBoard 各自维护 2s 轮询…</p>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>实现代价最低——纯前端重排 events（最新一条置顶放大、历史顺延），level 已有 info/success/warn/error 四色语义，"如实"排障能力一点不丢，还多了耗时读数。</li>
+      <li><b class="cost">代价：</b>无阶段感——日志再多也只是流水账，"还要多久"依然靠猜；适合作为第一步快速落地。</li>
+    </ul>
+  </div>
+
+  <!-- P3 -->
+  <div class="option">
+    <div class="option-head"><span class="tag">P3</span><h2>呼吸环 · 最安静的等待</h2><span class="pair">建议配 S3</span></div>
+    <div class="phone" data-prog="p3">
+      <div class="mini-banner">
+        <div class="brow">
+          <div>
+            <h3>优化建议</h3>
+            <p>正在分析项目…</p>
+            <div class="mini-chiprow">
+              <span class="mini-chip"><b id="p3-elapsed">03:24</b></span>
+            </div>
+          </div>
+          <div class="mini-acts">
+            <button class="mini-stop">停止分析</button>
+          </div>
+        </div>
+      </div>
+      <div class="mini-panel">
+        <div class="prog-card p3-quiet">
+          <div class="ring-wrap">
+            <div class="ring-host">
+              <div class="breathe-ring"></div>
+              <div class="ring-center">
+                <span class="tm" data-ring-elapsed>03:24</span>
+                <span class="tt">已耗时</span>
+              </div>
+            </div>
+            <div class="ring-sub">
+              <b>正在逐项核实建议（2/9）</b>
+              <span>最新消息实时更新，日志已折叠收纳</span>
+            </div>
+          </div>
+          <div class="prog-foot" style="justify-content:center;">
+            <button class="prog-log-toggle" data-log-toggle>查看日志 ▾</button>
+          </div>
+          <div class="mini-log" data-log></div>
+        </div>
+        <div class="verify-strip">
+          <div class="vs-head"><span>逐项核实（并行进行中）</span><em id="p3-vc">2/9</em></div>
+          <div class="vs-dots" data-vdots="9"></div>
+        </div>
+        <div class="mini-card" style="margin-top:12px;">
+          <div class="trow"><span class="type">优化</span><span class="sev">高</span></div>
+          <b>合并重复的轮询定时器</b>
+          <p>InsightsPanel 与 TaskBoard 各自维护 2s 轮询…</p>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>情绪最稳——大环 + 耗时 + 一句当前消息，等待不焦虑；日志仍是可点的抽屉，"如实"没丢。纯前端可实现（当前消息 = events 最后一条）。</li>
+      <li><b class="cost">代价：</b>信息量最少，重分析用户可能觉得"太安静"；环动画需遵守 prefers-reduced-motion 降级（项目已有先例）。</li>
+    </ul>
+  </div>
+
+</div>
+
+<div class="foot">
+  <p><b>组合建议：</b>完整重做选 <b>S1 + P1</b>（体验最好，P1 需要后端补 stage 字段）；快速落地选 <b>S2 + P2</b>（几乎纯前端重排，一周内可见）；手机原生感选 <b>S3 + P3</b>（最安静，弹层骨架可复用上一轮方案 A 的底部弹层）。</p>
+  <p><b>数据可得性（如实标注）：</b>① 已耗时 = now − scan.startedAt，纯前端；② 当前消息 = events 最后一条 message，纯前端；③ 复核 x/y 与点阵 = verification.processedCount/totalCount，现成；④ <b>阶段流水线（P1）的 stage 需要后端在 InsightEvent 或 scan 上补字段</b>——前端按日志关键词推断不可靠，我会如实按过渡方案标注；⑤ 新增候选数若日志不带结构化计数，时间线副标题先不显示或由后端补。</p>
+</div>
+
+<script>
+  // ── 第一幕交互 ──
+  document.querySelectorAll("[data-fo-toggle]").forEach(function (el) {
+    el.addEventListener("click", function () {
+      el.closest(".phone").classList.toggle("flyout-open");
+    });
+  });
+  document.querySelectorAll("[data-dr-open]").forEach(function (el) {
+    el.addEventListener("click", function () { el.closest(".phone").classList.add("drawer-open"); });
+  });
+  document.querySelectorAll("[data-dr-close]").forEach(function (el) {
+    el.addEventListener("click", function () { el.closest(".phone").classList.remove("drawer-open"); });
+  });
+  // 主题 / 类型 chip 可点
+  document.querySelectorAll(".lc-theme").forEach(function (chip) {
+    if (chip.parentElement.parentElement.closest(".phone") && chip.parentElement.classList.contains("lc-themes")) {
+      chip.addEventListener("click", function () {
+        var group = chip.parentElement;
+        var isMulti = group.querySelectorAll(".lc-theme").length > 4;
+        if (isMulti) { chip.classList.toggle("active"); }
+        else {
+          group.querySelectorAll(".lc-theme").forEach(function (c) { c.classList.remove("active"); });
+          chip.classList.add("active");
+        }
+      });
+    }
+  });
+  document.querySelectorAll("[data-log-toggle]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var phone = btn.closest(".phone");
+      phone.classList.toggle("log-open");
+      btn.textContent = phone.classList.contains("log-open") ? "隐藏日志 ▴" : "查看日志 ▾";
+    });
+  });
+
+  // ── 第二幕：活的进行中状态 ──
+  var LOG_POOL = [
+    { lv: "info", msg: "正在核实：导出报告的文件名含非法字符" },
+    { lv: "success", msg: "候选通过第 1 轮核实：清理已弃用的 CLI 兼容分支" },
+    { lv: "info", msg: "正在读取 storage 模块的写入路径" },
+    { lv: "warn", msg: "候选被剔除：拆分 TaskBoard 组件（改动面过大，性价比存疑）" },
+    { lv: "info", msg: "发现候选：任务板筛选状态未持久化" },
+    { lv: "success", msg: "候选通过第 1 轮核实：合并重复的轮询定时器" }
+  ];
+  function fmt(sec) {
+    var m = Math.floor(sec / 60), s = sec % 60;
+    return (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s;
+  }
+  function nowStr() {
+    var d = new Date();
+    return "18:3" + (1 + Math.floor(Math.random() * 8)) + ":" + (10 + Math.floor(Math.random() * 49));
+  }
+  document.querySelectorAll(".phone[data-prog]").forEach(function (phone) {
+    var kind = phone.dataset.prog;
+    var logEl = phone.querySelector("[data-log]");
+    var lines = [
+      { lv: "info", msg: "连接分析引擎 Claude（就绪）", t: "18:29:02" },
+      { lv: "info", msg: "已读取 42 个文件，开始全面分析", t: "18:29:38" },
+      { lv: "info", msg: "发现候选：合并重复的轮询定时器", t: "18:30:11" },
+      { lv: "warn", msg: "候选被第 2 轮核实剔除：升级依赖补丁版本（项目已具备）", t: "18:30:47" },
+      { lv: "success", msg: "候选通过第 1 轮核实：文件页空态缺少重试入口", t: "18:31:02" }
+    ];
+    var elapsed = 204; // 03:24
+    var vc = 2, vcTotal = 9, poolIdx = 0;
+
+    function renderLog() {
+      if (!logEl) return;
+      logEl.innerHTML = lines.map(function (l) {
+        return '<div class="ln ' + l.lv + '"><i></i><small>' + l.t + "</small><span>" + l.msg + "</span></div>";
+      }).join("");
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    function renderVdots() {
+      phone.querySelectorAll("[data-vdots]").forEach(function (row) {
+        var total = parseInt(row.dataset.vdots, 10);
+        row.innerHTML = "";
+        for (var i = 0; i < total; i++) {
+          var seg = document.createElement("i");
+          if (i < vc) seg.className = "done";
+          else if (i === vc) seg.className = "cur";
+          row.appendChild(seg);
+        }
+      });
+      var vcEl = phone.querySelector("[data-prog] , .vs-head em");
+      phone.querySelectorAll(".vs-head em").forEach(function (em) { em.textContent = vc + "/" + vcTotal; });
+    }
+    function tick() {
+      elapsed++;
+      var t = fmt(elapsed);
+      ["#p1-elapsed", "#p2-elapsed", "#p3-elapsed"].forEach(function (sel) {
+        var el = phone.querySelector(sel); if (el) el.textContent = t;
+      });
+      var ring = phone.querySelector("[data-ring-elapsed]"); if (ring) ring.textContent = t;
+      phone.querySelectorAll(".elapsed").forEach(function (el) { el.textContent = t; });
+    }
+    function pushEvent() {
+      var item = LOG_POOL[poolIdx % LOG_POOL.length]; poolIdx++;
+      var line = { lv: item.lv, msg: item.msg, t: nowStr() };
+      lines.push(line); if (lines.length > 7) lines.shift();
+      renderLog();
+      // 核实计数随事件推进
+      if (item.lv === "success" || item.lv === "warn") { vc = Math.min(vc + 1, vcTotal); renderVdots(); }
+      // 各方案的"当前焦点"文案
+      if (kind === "p1") {
+        var m = phone.querySelector(".prog-msg");
+        if (m) m.textContent = item.msg;
+      }
+      if (kind === "p2") {
+        var tl = phone.querySelector("[data-tl]");
+        var old = tl.querySelector(".latest"); if (old) old.classList.remove("latest");
+        var div = document.createElement("div");
+        div.className = "tl-item latest " + item.lv;
+        div.innerHTML = '<i></i><div class="t"><small>' + line.t + "</small><span>" + line.msg + "</span></div>";
+        tl.insertBefore(div, tl.firstChild);
+        var head = phone.querySelector(".prog-copy b");
+        if (head) head.textContent = "最新：" + item.msg;
+        var sub = phone.querySelector(".prog-copy small");
+        if (sub) sub.textContent = "已完成 " + vc + " 项核实 · 1 条候选被剔除";
+      }
+      if (kind === "p3") {
+        var b = phone.querySelector(".ring-sub b");
+        if (b) b.textContent = "正在逐项核实建议（" + vc + "/" + vcTotal + "）";
+      }
+    }
+    // P1 阶段推进：分析 → 核实
+    if (kind === "p1") {
+      var stages = phone.querySelectorAll(".stage");
+      function setStage(idx) {
+        stages.forEach(function (st, i) {
+          st.classList.toggle("done", i < idx);
+          st.classList.toggle("cur", i === idx);
+          var dot = st.querySelector(".dot");
+          if (i < idx) dot.textContent = "✓";
+          else if (i === idx) dot.textContent = String(i + 1);
+          else dot.textContent = String(i + 1);
+        });
+      }
+      setStage(2);
+      var stageIdx = 2;
+      setInterval(function () {
+        stageIdx = stageIdx >= 3 ? 2 : stageIdx + 1;
+        setStage(stageIdx);
+        var names = ["准备", "读取", "分析", "核实", "汇总"];
+        var chip = document.getElementById("p1-stage-name");
+        if (chip) chip.textContent = names[stageIdx];
+      }, 7000);
+    }
+    renderLog(); renderVdots();
+    setInterval(tick, 1000);
+    setInterval(pushEvent, 3200);
+  });
+</script>
+</body>
+</html>

@@ -411,7 +411,7 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
         }
       }
     }
-    if (event.type.startsWith("run.")) runStatuses.set(event.runId, event.type.slice(4));
+    if (event.type.startsWith("run.") && event.type !== "run.finalizing") runStatuses.set(event.runId, event.type.slice(4));
     const approval = getApproval(event);
     if (approval) approvalStates.set(approval.approvalId, { approval, runId: event.runId, createdAt: event.createdAt });
     const askEvent = getAskEvent(event);
@@ -612,7 +612,7 @@ export function buildAgentExecutions(events: Event[]): AgentExecution[] {
 
   for (const event of events) {
     if (!runCreatedAt.has(event.runId)) runCreatedAt.set(event.runId, event.createdAt);
-    if (event.type.startsWith("run.")) runStatuses.set(event.runId, event.type.slice(4));
+    if (event.type.startsWith("run.") && event.type !== "run.finalizing") runStatuses.set(event.runId, event.type.slice(4));
     const payload = asRecord(event.payload);
     const parentID = typeof payload.parent_tool_use_id === "string" && payload.parent_tool_use_id ? payload.parent_tool_use_id : undefined;
     if (event.type === "assistant") {

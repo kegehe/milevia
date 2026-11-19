@@ -87,10 +87,13 @@ test("reports an unavailable Git state instead of silently ignoring a mutation",
   // 光"字符串在文件里出现过"是拦不住"把代码注释掉"的。
 });
 
-test("keeps the workbench a compact 2-tab layout with a persistent status bar", () => {
+test("keeps the workbench a compact 3-tab layout with a persistent status bar", () => {
   const source = readFileSync(new URL("./GitWorkbench.tsx", import.meta.url), "utf8");
 
-  assert.match(source, /type Tab = "changes" \| "branches";/);
+  // 2026-11-16：桌面端新增「暂存」tab（Stash 从侧栏挪出），Tab 类型扩成三项。
+  assert.match(source, /type Tab = "changes" \| "stashes" \| "branches";/);
+  // 手机端 DOM 是定稿契约：页签必须仍是两项 —— 靠 filter 掉「暂存」，这条 guard 不许被删。
+  assert.match(source, /mobile \? tabs\.filter\(\(item\) => item\.id !== "stashes"\) : tabs/);
   assert.doesNotMatch(source, /"overview"|"operations"/);
   assert.match(source, /function GitBar\(/);
   assert.match(source, /function Branches\(/);

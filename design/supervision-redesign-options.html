@@ -1,0 +1,758 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>任务托管 · 重设计对比台</title>
+<style>
+  :root {
+    --ink: #e8eeea; --ink-dim: #9fb0a7; --ink-faint: #6d7d75;
+    --bg: #101613; --panel: #171f1b; --panel-2: #1d2622; --line: #2a362f;
+    --accent: #34a184; --accent-dim: #2c7567;
+    /* app 内部（亮色）用现有主题 */
+    --a-bg: #f3f8f4; --a-card: #ffffff; --a-line: #cfe0d6; --a-line-soft: #e1ebe5;
+    --a-ink: #19332c; --a-dim: #62766e; --a-accent: #2c7567; --a-accent-soft: #e5f4ea;
+    --a-warn-bg: #fff7e5; --a-warn-line: #e4d6ae;
+    --p-blue: #3b7fc4; --p-amber: #c98a2b; --p-purple: #7d5fc0; --p-gray: #8ba99b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--ink); font-family: "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif; min-height: 100vh; }
+
+  /* ====== 控制台外壳 ====== */
+  .console-head { padding: 26px 40px 0; max-width: 1460px; margin: 0 auto; }
+  .console-head h1 { font-size: 21px; font-weight: 700; letter-spacing: .5px; }
+  .console-head .sub { color: var(--ink-dim); font-size: 13px; margin-top: 8px; line-height: 1.7; }
+  .nav { display: flex; gap: 8px; flex-wrap: wrap; padding: 20px 40px 0; max-width: 1460px; margin: 0 auto; }
+  .nav button { background: var(--panel); color: var(--ink-dim); border: 1px solid var(--line); border-radius: 10px; padding: 9px 16px; font-size: 13px; cursor: pointer; font-family: inherit; transition: all .15s; }
+  .nav button:hover { color: var(--ink); border-color: #3d4c44; }
+  .nav button.on { background: var(--accent-dim); color: #fff; border-color: var(--accent-dim); }
+  .nav button b { font-weight: 700; }
+  .stage { max-width: 1460px; margin: 0 auto; padding: 20px 40px 60px; }
+  .view { display: none; }
+  .view.on { display: block; }
+  .desc { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 20px; margin-bottom: 18px; font-size: 13.5px; line-height: 1.8; color: var(--ink-dim); }
+  .desc b { color: var(--ink); }
+  .desc .tagline { display: inline-block; background: var(--accent-dim); color: #fff; border-radius: 6px; padding: 2px 9px; font-size: 12px; margin-right: 10px; vertical-align: 1px; }
+
+  /* ====== 模拟窗口 ====== */
+  .frame-wrap { position: relative; }
+  .frame-toggle { display: flex; gap: 0; margin-bottom: 12px; }
+  .frame-toggle button { background: var(--panel); border: 1px solid var(--line); color: var(--ink-dim); padding: 8px 18px; font-size: 13px; cursor: pointer; font-family: inherit; }
+  .frame-toggle button:first-child { border-radius: 8px 0 0 8px; }
+  .frame-toggle button:last-child { border-radius: 0 8px 8px 0; border-left: 0; }
+  .frame-toggle button.on { background: #2a3a33; color: #fff; }
+  .frame { background: var(--a-bg); border-radius: 12px; overflow: hidden; border: 1px solid #3a4a42; box-shadow: 0 24px 70px #000a; }
+  .frame-bar { display: flex; align-items: center; gap: 8px; background: #e8efe9; border-bottom: 1px solid var(--a-line); padding: 9px 14px; }
+  .frame-bar i { width: 10px; height: 10px; border-radius: 50%; background: #c9d8ce; }
+  .frame-bar i:nth-child(1) { background: #dfb0a6; } .frame-bar i:nth-child(2) { background: #e4cf9d; } .frame-bar i:nth-child(3) { background: #a9cfb4; }
+  .frame-bar span { margin-left: 10px; font-size: 12px; color: var(--a-dim); }
+  .frame-body { padding: 20px 24px; min-height: 560px; color: var(--a-ink); font-size: 13px; }
+  .f-switch { display: none; } .f-switch.on { display: block; }
+
+  /* ====== 方案通用组件（亮色） ====== */
+  .page-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 16px; }
+  .page-head h2 { font-size: 18px; color: var(--a-ink); }
+  .page-head .hint { color: var(--a-dim); font-size: 12px; margin-top: 4px; }
+  .btn { border: 1px solid var(--a-line); background: var(--a-card); color: var(--a-ink); border-radius: 8px; padding: 7px 14px; font-size: 13px; cursor: pointer; font-family: inherit; }
+  .btn.pri { background: var(--a-accent); border-color: var(--a-accent); color: #fff; font-weight: 600; }
+  .btn.sm { padding: 4px 10px; font-size: 12px; border-radius: 6px; }
+  .pill { display: inline-flex; align-items: center; gap: 5px; border-radius: 999px; padding: 3px 10px; font-size: 12px; font-weight: 600; }
+  .pill.run { background: #e5f4ea; color: #1d7a53; }
+  .pill.paused { background: #fdf3e3; color: #a4701f; }
+  .pill.draft { background: #eef2f0; color: #62766e; }
+  .pill.done { background: #e7f0fa; color: #2f66a8; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+  .meter { height: 6px; border-radius: 4px; background: #e3ede7; overflow: hidden; flex: 1; }
+  .meter i { display: block; height: 100%; border-radius: 4px; background: var(--a-accent); }
+  .meter i.amber { background: var(--p-amber); }
+  .meter i.blue { background: var(--p-blue); }
+
+  /* ---- 方案A 状态条 ---- */
+  .a-status { display: grid; grid-template-columns: auto 1fr 1fr 1fr auto; gap: 22px; align-items: center; background: var(--a-card); border: 1px solid var(--a-line); border-radius: 12px; padding: 14px 20px; margin-bottom: 16px; box-shadow: 0 1px 3px #19332c10; }
+  .ring { position: relative; width: 52px; height: 52px; }
+  .ring svg { transform: rotate(-90deg); }
+  .ring b { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 12px; color: var(--a-ink); }
+  .a-stat .k { font-size: 11px; color: var(--a-dim); margin-bottom: 5px; }
+  .a-stat .v { font-size: 14px; font-weight: 700; margin-bottom: 6px; }
+  .a-stat .v small { font-weight: 400; color: var(--a-dim); font-size: 11px; }
+  .a-grid { display: grid; grid-template-columns: 232px minmax(0,1fr) 316px; gap: 14px; }
+  .card { background: var(--a-card); border: 1px solid var(--a-line); border-radius: 12px; overflow: hidden; }
+  .card-h { display: flex; justify-content: space-between; align-items: center; padding: 11px 14px; border-bottom: 1px solid var(--a-line-soft); font-size: 13px; font-weight: 700; }
+  .card-h small { color: var(--a-dim); font-weight: 400; }
+  .task-item { display: block; width: 100%; text-align: left; padding: 11px 14px; border: 0; border-bottom: 1px solid var(--a-line-soft); background: transparent; cursor: pointer; font-family: inherit; }
+  .task-item:hover { background: #f6faf7; }
+  .task-item.sel { background: var(--a-accent-soft); box-shadow: inset 3px 0 0 var(--a-accent); }
+  .task-item .t { font-size: 13px; font-weight: 600; color: var(--a-ink); margin-bottom: 6px; }
+  .task-item .meta { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--a-dim); flex-wrap: wrap; }
+  .ph { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 5px; font-size: 11px; font-weight: 600; }
+  .ph.imp { background: #e8f1fa; color: var(--p-blue); } .ph.ver { background: #fbf1df; color: var(--p-amber); }
+  .ph.rev { background: #efeafa; color: var(--p-purple); } .ph.acc { background: #e5f4ea; color: #1d7a53; } .ph.pen { background: #eef2f0; color: #62766e; }
+  .mini-steps { display: flex; gap: 3px; margin-top: 7px; }
+  .mini-steps i { height: 4px; flex: 1; border-radius: 3px; background: #e3ede7; }
+  .mini-steps i.d1 { background: var(--p-blue); } .mini-steps i.d2 { background: var(--p-amber); } .mini-steps i.d3 { background: var(--p-purple); } .mini-steps i.d4 { background: #35a06f; }
+  .msg { padding: 12px 16px; border-bottom: 1px solid var(--a-line-soft); }
+  .msg .mh { display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; }
+  .who { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; }
+  .who i { width: 20px; height: 20px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; color: #fff; font-size: 10px; font-style: normal; font-weight: 700; }
+  .who.sched i { background: var(--a-accent); } .who.impl i { background: var(--p-blue); } .who.test i { background: var(--p-amber); } .who.rev i { background: var(--p-purple); }
+  .who .in { font-size: 10px; color: var(--a-dim); font-weight: 400; }
+  .msg time { font-size: 11px; color: var(--a-dim); }
+  .msg p { font-size: 12.5px; line-height: 1.7; color: #35504a; }
+  .msg.user { background: #f6f9f7; }
+  .msg .att { display: inline-flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .att span { font-size: 11px; background: #eef4f0; border: 1px solid var(--a-line-soft); border-radius: 6px; padding: 2px 8px; color: var(--a-dim); }
+  .acc-card { margin: 10px 14px; border: 1px solid var(--a-line-soft); border-radius: 10px; padding: 11px 13px; }
+  .acc-card .ah { display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 700; margin-bottom: 5px; }
+  .acc-card p { font-size: 12px; color: #4a6159; line-height: 1.6; }
+  .acc-card small { display: block; margin-top: 5px; font-size: 11px; color: var(--a-dim); }
+  .ok { color: #1d7a53; font-weight: 700; } .bad { color: #b5502f; font-weight: 700; }
+
+  /* ---- 开启托管表单（精简版，各方案共用） ---- */
+  .create-wrap { max-width: 860px; margin: 0 auto; }
+  .create-card { background: var(--a-card); border: 1px solid var(--a-line); border-radius: 14px; padding: 22px 26px; box-shadow: 0 2px 10px #19332c0d; }
+  .create-card h3 { font-size: 15px; margin-bottom: 4px; }
+  .create-card .step-tag { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--a-dim); letter-spacing: 1px; margin-bottom: 14px; }
+  .step-tag b { color: var(--a-accent); }
+  .env-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: #f4f8f5; border: 1px solid var(--a-line-soft); border-radius: 10px; padding: 9px 14px; margin-bottom: 16px; font-size: 12px; color: var(--a-dim); }
+  .env-line b { color: var(--a-ink); font-weight: 600; }
+  .env-line .link { color: var(--a-accent); cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+  .task-list { border: 1px solid var(--a-line-soft); border-radius: 10px; overflow: hidden; max-height: 240px; overflow-y: auto; }
+  .task-row { display: flex; align-items: center; gap: 11px; padding: 10px 14px; border-bottom: 1px solid var(--a-line-soft); cursor: pointer; }
+  .task-row:last-child { border-bottom: 0; }
+  .task-row:hover { background: #f6faf7; }
+  .task-row.on { background: var(--a-accent-soft); }
+  .task-row .cb { width: 16px; height: 16px; border-radius: 5px; border: 1.5px solid var(--a-line); flex: none; display: flex; align-items: center; justify-content: center; color: #fff; font-size: 11px; }
+  .task-row.on .cb { background: var(--a-accent); border-color: var(--a-accent); }
+  .task-row .tt { flex: 1; font-size: 13px; font-weight: 500; }
+  .task-row small { color: var(--a-dim); font-size: 11px; }
+  .agent-row { display: flex; gap: 10px; margin: 16px 0 4px; flex-wrap: wrap; }
+  .agent-chip { flex: 1; min-width: 170px; border: 1.5px solid var(--a-line); border-radius: 10px; padding: 11px 14px; cursor: pointer; background: var(--a-card); }
+  .agent-chip.on { border-color: var(--a-accent); background: var(--a-accent-soft); box-shadow: 0 0 0 1px var(--a-accent); }
+  .agent-chip b { font-size: 13px; display: block; }
+  .agent-chip small { font-size: 11px; color: var(--a-dim); }
+  .preset-row { display: flex; gap: 10px; margin: 16px 0 4px; }
+  .preset-chip { flex: 1; border: 1.5px solid var(--a-line); border-radius: 10px; padding: 10px 14px; cursor: pointer; background: var(--a-card); position: relative; }
+  .preset-chip.on { border-color: var(--a-accent); background: var(--a-accent-soft); box-shadow: 0 0 0 1px var(--a-accent); }
+  .preset-chip b { font-size: 13px; display: flex; align-items: center; gap: 6px; }
+  .preset-chip small { font-size: 11px; color: var(--a-dim); line-height: 1.5; display: block; margin-top: 3px; }
+  .adv { border: 1px solid var(--a-line-soft); border-radius: 10px; margin-top: 16px; }
+  .adv summary { cursor: pointer; padding: 12px 16px; font-size: 13px; font-weight: 600; color: var(--a-ink); display: flex; justify-content: space-between; align-items: center; list-style: none; }
+  .adv summary::-webkit-details-marker { display: none; }
+  .adv summary .sum { font-size: 11.5px; font-weight: 400; color: var(--a-dim); }
+  .adv summary .chev { transition: transform .15s; color: var(--a-dim); font-size: 11px; }
+  .adv[open] summary .chev { transform: rotate(90deg); }
+  .adv-body { padding: 4px 16px 16px; border-top: 1px dashed var(--a-line-soft); }
+  .role-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 12px; }
+  .role-box { border: 1px solid var(--a-line-soft); border-radius: 10px; padding: 11px 12px; }
+  .role-box b { font-size: 12px; display: block; margin-bottom: 8px; }
+  .role-box label { display: block; font-size: 11px; color: var(--a-dim); margin: 7px 0 3px; }
+  .role-box .fake-select { border: 1px solid var(--a-line); border-radius: 7px; padding: 6px 9px; font-size: 12px; color: #35504a; background: #fbfdfc; display: flex; justify-content: space-between; }
+  .role-box .fake-select::after { content: "▾"; color: var(--a-dim); font-size: 10px; }
+  .budget-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 12px; }
+  .budget-grid label { display: block; font-size: 11px; color: var(--a-dim); }
+  .budget-grid .fake-input { border: 1px solid var(--a-line); border-radius: 7px; padding: 6px 9px; font-size: 12px; color: var(--a-ink); background: #fbfdfc; margin-top: 3px; }
+  .create-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--a-line-soft); }
+  .create-foot .note { font-size: 12px; color: var(--a-dim); }
+
+  /* ---- 方案B 会话列表 ---- */
+  .b-grid { display: grid; grid-template-columns: 268px minmax(0,1fr) 300px; gap: 14px; height: 620px; }
+  .b-rail { display: flex; flex-direction: column; overflow: hidden; }
+  .b-new { margin: 12px; }
+  .b-new .btn { width: 100%; }
+  .b-sessions { overflow-y: auto; flex: 1; }
+  .sess { padding: 11px 14px; border-bottom: 1px solid var(--a-line-soft); cursor: pointer; }
+  .sess:hover { background: #f6faf7; } .sess.on { background: var(--a-accent-soft); box-shadow: inset 3px 0 0 var(--a-accent); }
+  .sess .sh { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; }
+  .sess .sh b { font-size: 12.5px; }
+  .sess .sm { font-size: 11px; color: var(--a-dim); display: flex; gap: 8px; }
+  .arch-label { padding: 8px 14px 4px; font-size: 11px; color: var(--a-dim); letter-spacing: 1px; }
+  .b-main { display: flex; flex-direction: column; overflow: hidden; }
+  .b-stream { flex: 1; overflow-y: auto; padding: 6px 0; }
+  .b-bubble { max-width: 78%; margin: 10px 16px; }
+  .b-bubble .bh { display: flex; gap: 8px; align-items: center; margin-bottom: 5px; font-size: 11px; color: var(--a-dim); }
+  .b-bubble .body { border-radius: 12px; padding: 11px 14px; font-size: 12.5px; line-height: 1.7; }
+  .b-bubble.agent .body { background: var(--a-card); border: 1px solid var(--a-line-soft); color: #35504a; }
+  .b-bubble.user { margin-left: auto; }
+  .b-bubble.user .body { background: var(--a-accent); color: #fff; }
+  .b-bubble.user .bh { justify-content: flex-end; }
+  .b-composer { border-top: 1px solid var(--a-line-soft); padding: 12px 16px; }
+  .b-composer .box { border: 1px solid var(--a-line); border-radius: 10px; background: var(--a-card); padding: 9px 12px; font-size: 12.5px; color: var(--a-dim); display: flex; justify-content: space-between; align-items: center; }
+  .b-composer .box .acts { display: flex; gap: 8px; align-items: center; }
+
+  /* ---- 方案C 看板 ---- */
+  .c-board { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+  .c-col { background: #eef4f0; border-radius: 12px; padding: 10px; min-height: 480px; }
+  .c-col-h { display: flex; justify-content: space-between; align-items: center; padding: 2px 6px 10px; font-size: 12px; font-weight: 700; color: #4a6159; }
+  .c-col-h .cnt { background: #ffffffcc; border-radius: 999px; padding: 1px 8px; font-size: 11px; color: var(--a-dim); }
+  .c-card { background: var(--a-card); border: 1px solid var(--a-line-soft); border-radius: 10px; padding: 11px 12px; margin-bottom: 9px; cursor: pointer; box-shadow: 0 1px 2px #19332c0d; }
+  .c-card:hover { border-color: var(--a-accent); }
+  .c-card .ct { font-size: 12.5px; font-weight: 600; line-height: 1.5; margin-bottom: 8px; }
+  .c-card .cm { display: flex; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--a-dim); margin-bottom: 8px; }
+  .c-card .cm span { background: #f0f5f2; border-radius: 5px; padding: 1px 7px; }
+  .c-card .bar { height: 4px; border-radius: 3px; background: #e3ede7; overflow: hidden; }
+  .c-card .bar i { display: block; height: 100%; }
+  .c-side { position: absolute; right: 0; top: 0; bottom: 0; width: 340px; background: var(--a-card); border-left: 1px solid var(--a-line); box-shadow: -12px 0 40px #19332c1f; padding: 18px; overflow-y: auto; border-radius: 0 12px 12px 0; }
+  .c-stage { position: relative; overflow: hidden; border-radius: 12px; }
+
+  /* ---- 方案D 向导 ---- */
+  .wiz-head { display: flex; align-items: center; gap: 0; margin-bottom: 22px; }
+  .wstep { display: flex; align-items: center; gap: 8px; }
+  .wstep .n { width: 24px; height: 24px; border-radius: 50%; background: #eef2f0; color: var(--a-dim); display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; }
+  .wstep.on .n { background: var(--a-accent); color: #fff; }
+  .wstep.done .n { background: var(--a-accent-soft); color: var(--a-accent); }
+  .wstep .t { font-size: 13px; font-weight: 600; color: var(--a-dim); }
+  .wstep.on .t { color: var(--a-ink); }
+  .wstep-line { width: 46px; height: 1.5px; background: var(--a-line); margin: 0 12px; }
+  .wiz-summary { background: #f4f8f5; border: 1px solid var(--a-line-soft); border-radius: 12px; padding: 16px 18px; margin-top: 4px; }
+  .wiz-summary .row { display: flex; justify-content: space-between; padding: 7px 0; border-bottom: 1px dashed var(--a-line-soft); font-size: 12.5px; }
+  .wiz-summary .row:last-child { border-bottom: 0; }
+  .wiz-summary .row .k { color: var(--a-dim); }
+  .wiz-summary .row .v { font-weight: 600; text-align: right; }
+  .wiz-summary .row .v small { display: block; font-weight: 400; color: var(--a-dim); font-size: 11px; }
+  .dep-hint { display: flex; gap: 8px; align-items: center; background: var(--a-warn-bg); border: 1px solid var(--a-warn-line); border-radius: 9px; padding: 8px 12px; font-size: 12px; color: #8a6d1f; margin-top: 10px; }
+
+  /* ====== 精简方案 tab ====== */
+  .slim-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  .slim-card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 20px 24px; }
+  .slim-card h3 { font-size: 15px; margin-bottom: 6px; }
+  .slim-card .bad-note { color: #e08f6d; font-size: 12.5px; }
+  .slim-card .good-note { color: #7cc7a8; font-size: 12.5px; }
+  .opt-count { display: flex; gap: 14px; margin: 14px 0; }
+  .opt-count .oc { flex: 1; background: var(--panel-2); border-radius: 10px; padding: 12px 14px; text-align: center; }
+  .opt-count .oc b { font-size: 22px; display: block; }
+  .opt-count .oc span { font-size: 11px; color: var(--ink-dim); }
+  .oc.red b { color: #e08f6d; } .oc.green b { color: #7cc7a8; }
+  .slim-list { list-style: none; margin-top: 10px; }
+  .slim-list li { padding: 9px 0 9px 26px; border-bottom: 1px solid var(--line); font-size: 13px; line-height: 1.65; color: var(--ink-dim); position: relative; }
+  .slim-list li:last-child { border-bottom: 0; }
+  .slim-list li::before { content: "→"; position: absolute; left: 4px; color: var(--accent); font-weight: 700; }
+  .slim-list li b { color: var(--ink); }
+  .level-demo { margin-top: 16px; }
+  table.cmp { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 14px; }
+  table.cmp th, table.cmp td { border: 1px solid var(--line); padding: 9px 12px; text-align: left; color: var(--ink-dim); line-height: 1.6; }
+  table.cmp th { background: var(--panel-2); color: var(--ink); font-weight: 600; }
+  table.cmp td b { color: var(--ink); }
+
+  .footer-note { max-width: 1460px; margin: 0 auto; padding: 0 40px 50px; color: var(--ink-faint); font-size: 12px; line-height: 1.8; }
+</style>
+</head>
+<body>
+
+<header class="console-head">
+  <h1>任务托管 · 布局重设计 × 4 方案 + 开启选项精简</h1>
+  <p class="sub">基于现有代码（SupervisionPage.tsx / supervision.css）和现有「灰绿」主题做的方案，不换主题、只动布局层级与信息结构。每个方案都内置了<b style="color:var(--ink)">精简后的开启托管表单</b>；最后一个 tab 是选项精简的专项说明。</p>
+</header>
+
+<nav class="nav" id="nav">
+  <button data-v="overview" class="on"><b>总览</b> · 方案对比</button>
+  <button data-v="pa">方案 A · 指挥台</button>
+  <button data-v="pb">方案 B · 会话流</button>
+  <button data-v="pc">方案 C · 任务看板</button>
+  <button data-v="pd">方案 D · 向导 + 时间线</button>
+  <button data-v="slim"><b>专项</b> · 开启托管选项精简</button>
+</nav>
+
+<div class="stage">
+
+<!-- ============ 总览 ============ -->
+<section class="view on" id="v-overview">
+  <div class="desc">
+    现状的核心问题不是「丑」，是<b>层级</b>：开启托管要一次性面对 21 个控件；运行中三栏宽度比 220/弹性/320，右栏塞了验收、证据、代码变更、原始记录四类东西；会话切换藏在下拉框里，历史不可见。四个方案分别从不同轴解决。
+  </div>
+  <table class="cmp">
+    <tr><th style="width:15%">方案</th><th style="width:20%">主轴</th><th style="width:30%">适合</th><th>取舍</th></tr>
+    <tr><td><b>A 指挥台</b></td><td>保持三栏，重做信息密度</td><td>想最快落地：改动集中在 CSS + 状态条组件，骨架不动</td><td>变化偏「精修」，一眼的冲击力最小</td></tr>
+    <tr><td><b>B 会话流</b></td><td>以会话为中心，左栏历史列表替代下拉框</td><td>你把它当「和 Agent 协作的主界面」，过程流是主角</td><td>任务/验收退居右侧抽屉，多任务并行时总览弱</td></tr>
+    <tr><td><b>C 任务看板</b></td><td>以任务为中心，五列阶段看板</td><td>经常一次托管 5+ 任务、关注「每个任务走到哪了」</td><td>单任务的过程细节要点开侧滑才能看</td></tr>
+    <tr><td><b>D 向导+时间线</b></td><td>创建改三步向导，运行改单列时间线</td><td>上手门槛最低，最像「产品」而非「工具」</td><td>向导多一次点击；信息密度最低</td></tr>
+  </table>
+  <div class="desc" style="margin-top:18px">
+    <b>开启托管的精简是四个方案共用的</b>，原则三层：① 必选项只剩「勾任务 + 选执行 Agent」；② 预算变成三个预设档（标准 / 快速 / 深度），默认标准；③ 角色级配置（3×4=12 项）和自定义预算 7 项全部收进默认折叠的「高级」里，折叠态显示摘要。详见专项 tab。
+  </div>
+</section>
+
+<!-- ============ 方案 A ============ -->
+<section class="view" id="v-pa">
+  <div class="desc"><span class="tagline">方案 A</span><b>指挥台。</b>骨架保留三栏，但：顶部状态改成「进度环 + 三个计量条」；左栏任务轨加五段进度微条和证据徽标；过程流按角色着色；右栏验收点卡片化。开启表单用精简版。改动量最小，气质从「表单工具」变「控制台」。</div>
+  <div class="frame-toggle" data-frame="fa"><button data-s="create" class="on">开启托管（精简表单）</button><button data-s="run">运行中</button></div>
+  <div class="frame" id="fa">
+    <div class="frame-bar"><i></i><i></i><i></i><span>Milevia · 任务托管</span></div>
+    <div class="frame-body">
+
+      <div class="f-switch on" data-s="create">
+        <div class="create-wrap">
+          <div class="page-head"><div><h2>新建托管</h2><p class="hint">Agent 负责计划、派发与验收；实施和测试分别执行</p></div><button class="btn sm">取消</button></div>
+          <div class="create-card">
+            <div class="env-line"><b>执行环境</b><span>local · runner-main</span><span class="link">工作区操作</span><span class="link">认证档案（2）</span></div>
+            <div class="step-tag">STEP 1 · <b>选择要完成的任务</b><span style="margin-left:auto">已选 <b style="color:var(--a-accent)">3</b> 项</span></div>
+            <div class="task-list">
+              <div class="task-row on"><span class="cb">✓</span><span class="tt">修复登录页在移动端的布局塌陷</span><small>待办</small></div>
+              <div class="task-row on"><span class="cb">✓</span><span class="tt">为导出接口补充并发锁</span><small>待办</small></div>
+              <div class="task-row on"><span class="cb">✓</span><span class="tt">任务看板筛选状态不生效</span><small>需要处理</small></div>
+              <div class="task-row"><span class="cb"></span><span class="tt">重构通知中心的消息聚合逻辑</span><small>待办</small></div>
+              <div class="task-row"><span class="cb"></span><span class="tt">补充操作日志的脱敏规则</span><small>待办</small></div>
+            </div>
+            <div class="step-tag" style="margin-top:20px">STEP 2 · <b>执行 Agent</b></div>
+            <div class="agent-row">
+              <div class="agent-chip on"><b>Claude Code</b><small>默认 · 可用 · v2.1</small></div>
+              <div class="agent-chip"><b>Codex CLI</b><small>可用</small></div>
+              <div class="agent-chip" style="opacity:.5"><b>Gemini CLI</b><small>未安装</small></div>
+            </div>
+            <div class="step-tag" style="margin-top:20px">STEP 3 · <b>资源预算</b><span style="font-weight:400;color:var(--a-dim)">（可选，默认标准）</span></div>
+            <div class="preset-row">
+              <div class="preset-chip"><b>⚡ 快速</b><small>单轮 15 分钟 · 修复 2 次<br>适合小改动</small></div>
+              <div class="preset-chip on"><b>◐ 标准</b><small>单轮 30 分钟 · 修复 5 次 · 2048 MiB<br>多数任务够用</small></div>
+              <div class="preset-chip"><b>◈ 深度</b><small>单轮 30 分钟 · 修复 10 次<br>适合跨文件重构</small></div>
+            </div>
+            <details class="adv">
+              <summary><span>高级：角色级配置与自定义预算</span><span class="sum">角色全部跟随默认 · 预算标准</span><span class="chev">▶</span></summary>
+              <div class="adv-body">
+                <p style="font-size:12px;color:var(--a-dim);margin-top:10px">各角色独立使用所选配置；测试执行器运行实际检查，不调用模型。</p>
+                <div class="role-grid">
+                  <div class="role-box"><b>全局调度</b><label>CLI</label><div class="fake-select">跟随默认 Agent</div><label>认证档案</label><div class="fake-select">跟随项目认证</div><label>模型</label><div class="fake-select">跟随档案</div><label>思考强度</label><div class="fake-select">CLI 默认</div></div>
+                  <div class="role-box"><b>实施 Agent</b><label>CLI</label><div class="fake-select">跟随默认 Agent</div><label>认证档案</label><div class="fake-select">跟随项目认证</div><label>模型</label><div class="fake-select">跟随档案</div><label>思考强度</label><div class="fake-select">CLI 默认</div></div>
+                  <div class="role-box"><b>独立审查</b><label>CLI</label><div class="fake-select">跟随默认 Agent</div><label>认证档案</label><div class="fake-select">跟随项目认证</div><label>模型</label><div class="fake-select">跟随档案</div><label>思考强度</label><div class="fake-select">CLI 默认</div></div>
+                </div>
+                <div class="budget-grid">
+                  <label>存储预算 (MiB)<div class="fake-input">2048</div></label>
+                  <label>活动时间 (分钟)<div class="fake-input">480</div></label>
+                  <label>Agent 调用次数<div class="fake-input">200</div></label>
+                  <label>单轮上限 (分钟)<div class="fake-input">30</div></label>
+                  <label>每任务修复次数<div class="fake-input">5</div></label>
+                  <label>临时故障重试<div class="fake-input">5</div></label>
+                  <label>最终验收预留 (%)<div class="fake-input">20</div></label>
+                </div>
+              </div>
+            </details>
+            <div class="create-foot"><span class="note">Agent 会根据任务依赖安排执行顺序</span><button class="btn pri">创建托管（3 项任务）</button></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="f-switch" data-s="run">
+        <div class="page-head"><div><h2>任务托管</h2><p class="hint">2026-11-17 09:12 创建</p></div><div style="display:flex;gap:8px"><button class="btn sm">暂停</button><button class="btn sm">角色配置</button><button class="btn sm">调整预算</button><button class="btn pri sm">补充要求</button></div></div>
+        <div class="a-status">
+          <div class="ring">
+            <svg width="52" height="52"><circle cx="26" cy="26" r="21" fill="none" stroke="#e3ede7" stroke-width="6"/><circle cx="26" cy="26" r="21" fill="none" stroke="#2c7567" stroke-width="6" stroke-dasharray="79 132" stroke-linecap="round"/></svg>
+            <b>60%</b>
+          </div>
+          <div class="a-stat"><div class="k">Agent 调用</div><div class="v">120 <small>/ 200 · 预占 8</small></div><div class="meter"><i style="width:60%"></i></div></div>
+          <div class="a-stat"><div class="k">活动时间</div><div class="v">215 <small>/ 480 分钟</small></div><div class="meter"><i class="blue" style="width:45%"></i></div></div>
+          <div class="a-stat"><div class="k">存储</div><div class="v">386 <small>/ 2048 MiB</small></div><div class="meter"><i style="width:19%"></i></div></div>
+          <span class="pill run"><span class="dot" style="background:#1d7a53"></span>托管中</span>
+        </div>
+        <div class="a-grid">
+          <div class="card">
+            <div class="card-h">选中任务 <small>3</small></div>
+            <button class="task-item"><div class="t">修复登录页移动端布局塌陷</div><div class="meta"><span class="ph acc">候选通过</span><span>证据有效</span></div><div class="mini-steps"><i class="d1"></i><i class="d2"></i><i class="d3"></i><i class="d4"></i></div></button>
+            <button class="task-item sel"><div class="t">为导出接口补充并发锁</div><div class="meta"><span class="ph rev">独立审查中</span><span>证据有效</span></div><div class="mini-steps"><i class="d1"></i><i class="d2"></i><i class="d3"></i></div></button>
+            <button class="task-item"><div class="t">任务看板筛选状态不生效</div><div class="meta"><span class="ph ver">测试中</span><span>修复 1 次</span></div><div class="mini-steps"><i class="d1"></i><i class="d2"></i></div></button>
+            <div style="padding:11px 14px"><button class="btn sm" style="width:100%">查看全部过程</button></div>
+          </div>
+          <div class="card">
+            <div class="card-h">过程 <small style="font-weight:400">全部过程</small><span style="display:flex;gap:4px"><button class="btn sm">调度</button><button class="btn sm">实施</button><button class="btn sm">审查</button></span></div>
+            <div class="msg user">
+              <div class="mh"><span class="who impl"><i>施</i>实施 Agent <span class="in">· 输入</span></span><time>09:41:02</time></div>
+              <p>为 exportHistory 接口补充分布式锁：使用现有的 lockService，键为 export:{projectId}，等待上限 10s，获取失败返回 409。</p>
+              <div class="att"><span>要求 v3</span><span>计划 v2</span></div>
+            </div>
+            <div class="msg">
+              <div class="mh"><span class="who impl"><i>施</i>实施 Agent</span><time>09:41:38</time></div>
+              <p>已在 ExportService.acquireLock 处接入 lockService，并在 finally 中释放；补充了并发场景的单测 2 例。</p>
+              <div class="att"><span>文件变更：ExportService.ts、export.spec.ts</span></div>
+            </div>
+            <div class="msg">
+              <div class="mh"><span class="who test"><i>测</i>测试执行器</span><time>09:42:10</time></div>
+              <p>pnpm test export — 14 passed, 0 failed，耗时 8.2s。</p>
+              <div class="att"><span>真实测试 · 通过</span></div>
+            </div>
+            <div class="msg">
+              <div class="mh"><span class="who rev"><i>审</i>独立审查 Agent</span><time>09:42:44</time></div>
+              <p>锁释放路径完整；建议补充获取超时时的用户提示文案，不阻塞验收。</p>
+              <div class="att"><span>审查：通过</span></div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-h">验收 · 并发锁 <small>计划 v2</small></div>
+            <div class="acc-card"><div class="ah"><span>A1 · 关键 · 命令验证</span><span class="ok">通过</span></div><p>并发两次导出只有一个成功执行，另一个收到 409。</p><small>pnpm test export/concurrency</small></div>
+            <div class="acc-card"><div class="ah"><span>A2 · 命令验证</span><span class="ok">通过</span></div><p>锁在导出完成后必然释放，无残留。</p><small>pnpm test export/lock-release</small></div>
+            <div class="acc-card" style="background:#fbf7ee;border-color:#e4d6ae"><div class="ah"><span>A3 · 人工验证</span><span class="bad">待记录</span></div><p>手动触发大文件导出，过程无卡死。</p></div>
+            <div style="margin:10px 14px"><div class="card-h" style="padding:0 0 8px;border:0">工作区代码变更 <small>3 个文件</small></div><span class="att" style="display:flex"><span>ExportService.ts</span><span>export.spec.ts</span><span>api.ts</span></span></div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+</section>
+
+<!-- ============ 方案 B ============ -->
+<section class="view" id="v-pb">
+  <div class="desc"><span class="tagline">方案 B</span><b>会话流。</b>最大的结构变化：会话历史从下拉框变成左栏列表（含归档分组、状态徽标），主区是一问一答的会话流，用户补充要求和 Agent 回复像聊天一样左右排；任务 / 计划 / 验收 / 证据收进右栏「上下文」。创建表单精简后嵌在空态页里。</div>
+  <div class="frame-toggle" data-frame="fb"><button data-s="create" class="on">新建托管</button><button data-s="run">会话中</button></div>
+  <div class="frame" id="fb">
+    <div class="frame-bar"><i></i><i></i><i></i><span>Milevia · 任务托管</span></div>
+    <div class="frame-body">
+
+      <div class="f-switch on" data-s="create">
+        <div style="display:grid;grid-template-columns:250px 1fr;gap:16px;height:600px">
+          <div class="card" style="display:flex;flex-direction:column">
+            <div style="padding:12px"><button class="btn pri" style="width:100%">＋ 新建托管</button></div>
+            <div class="b-sessions">
+              <div class="sess on" style="background:var(--a-accent-soft)"><div class="sh"><b>新的托管</b></div><div class="sm"><span>未创建</span></div></div>
+              <div class="arch-label">进行中</div>
+              <div class="sess"><div class="sh"><b>11-16 14:20</b><span class="pill run" style="font-size:10px;padding:1px 7px">托管中</span></div><div class="sm"><span>4 项任务</span><span>调用 86</span></div></div>
+              <div class="sess"><div class="sh"><b>11-15 09:03</b><span class="pill paused" style="font-size:10px;padding:1px 7px">需要处理</span></div><div class="sm"><span>2 项任务</span><span>等待回答</span></div></div>
+              <div class="arch-label">已归档</div>
+              <div class="sess"><div class="sh"><b>11-13 16:44</b><span class="pill done" style="font-size:10px;padding:1px 7px">全部完成</span></div><div class="sm"><span>6 项任务</span></div></div>
+              <div class="sess"><div class="sh"><b>11-12 10:11</b><span class="pill done" style="font-size:10px;padding:1px 7px">部分完成</span></div><div class="sm"><span>3 项任务</span></div></div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:center">
+            <div class="create-card" style="max-width:600px;width:100%">
+              <div class="env-line"><b>执行环境</b><span>local · runner-main</span><span class="link">工作区操作</span><span class="link">认证档案（2）</span></div>
+              <h3>选择要完成的任务 <span style="font-weight:400;font-size:12px;color:var(--a-dim)">· 已选 2 项</span></h3>
+              <div class="task-list" style="max-height:170px;margin-top:10px">
+                <div class="task-row on"><span class="cb">✓</span><span class="tt">修复登录页在移动端的布局塌陷</span><small>待办</small></div>
+                <div class="task-row on"><span class="cb">✓</span><span class="tt">重构通知中心的消息聚合逻辑</span><small>待办</small></div>
+                <div class="task-row"><span class="cb"></span><span class="tt">补充操作日志的脱敏规则</span><small>待办</small></div>
+              </div>
+              <div class="step-tag" style="margin-top:16px">执行 Agent</div>
+              <div class="agent-row" style="margin:8px 0 0">
+                <div class="agent-chip on" style="min-width:150px"><b>Claude Code</b><small>默认 · 可用</small></div>
+                <div class="agent-chip" style="min-width:150px"><b>Codex CLI</b><small>可用</small></div>
+              </div>
+              <div class="step-tag" style="margin-top:16px">资源预算</div>
+              <div class="preset-row" style="margin:8px 0 0">
+                <div class="preset-chip"><b>⚡ 快速</b></div>
+                <div class="preset-chip on"><b>◐ 标准</b></div>
+                <div class="preset-chip"><b>◈ 深度</b></div>
+              </div>
+              <details class="adv"><summary><span>高级配置</span><span class="sum">角色跟随默认 · 预算标准</span><span class="chev">▶</span></summary></details>
+              <div class="create-foot"><span class="note">依赖顺序由 Agent 安排</span><button class="btn pri">开始托管</button></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="f-switch" data-s="run">
+        <div class="b-grid">
+          <div class="card b-rail">
+            <div style="padding:12px"><button class="btn pri" style="width:100%">＋ 新建托管</button></div>
+            <div class="b-sessions">
+              <div class="sess on"><div class="sh"><b>11-17 09:12</b><span class="pill run" style="font-size:10px;padding:1px 7px">托管中</span></div><div class="sm"><span>3 项任务</span><span>调用 120</span></div></div>
+              <div class="sess"><div class="sh"><b>11-15 09:03</b><span class="pill paused" style="font-size:10px;padding:1px 7px">需要处理</span></div><div class="sm"><span>2 项任务</span></div></div>
+              <div class="arch-label">已归档</div>
+              <div class="sess"><div class="sh"><b>11-13 16:44</b><span class="pill done" style="font-size:10px;padding:1px 7px">全部完成</span></div><div class="sm"><span>6 项任务</span></div></div>
+            </div>
+            <div style="padding:10px 14px;border-top:1px solid var(--a-line-soft);font-size:11.5px;color:var(--a-dim)">
+              <div style="display:flex;justify-content:space-between;margin:3px 0"><span>调用 120/200</span><span>60%</span></div>
+              <div class="meter"><i style="width:60%"></i></div>
+              <div style="display:flex;justify-content:space-between;margin:8px 0 3px"><span>时间 215/480 分</span><span>45%</span></div>
+              <div class="meter"><i class="blue" style="width:45%"></i></div>
+            </div>
+          </div>
+          <div class="card b-main">
+            <div class="card-h"><span><span class="pill run" style="margin-right:8px"><span class="dot" style="background:#1d7a53"></span>托管中</span>导出并发锁 + 看板筛选</span><span style="display:flex;gap:6px"><button class="btn sm">暂停</button><button class="btn sm">停止并交还</button></span></div>
+            <div class="b-stream">
+              <div class="b-bubble agent"><div class="bh"><span class="who sched"><i>调</i>全局调度</span><time>09:41:02</time></div><div class="body">开始执行「为导出接口补充并发锁」。计划：接入 lockService → 补单测 → 并发验证。已派发实施。</div></div>
+              <div class="b-bubble agent"><div class="bh"><span class="who impl"><i>施</i>实施 Agent</span><time>09:41:38</time></div><div class="body">已在 ExportService.acquireLock 接入 lockService，finally 中释放；补充并发单测 2 例。<br><span class="att" style="display:flex"><span>ExportService.ts</span><span>export.spec.ts</span></span></div></div>
+              <div class="b-bubble agent"><div class="bh"><span class="who test"><i>测</i>测试执行器</span><time>09:42:10</time></div><div class="body">pnpm test export — 14 passed, 0 failed（8.2s）</div></div>
+              <div class="b-bubble agent" style="background:#fff7e5;border-radius:12px"><div class="bh"><span class="who sched"><i>?</i>需要你确认</span><time>09:43:00</time></div><div class="body" style="background:#fffdf6;border-color:#e4d6ae">锁等待上限设为 10s 还是 30s？大文件导出场景可能超过 10s。</div><div style="display:flex;gap:8px;margin-top:8px"><button class="btn sm pri">回答 10s</button><button class="btn sm">30s</button></div></div>
+            </div>
+            <div class="b-composer"><div class="box"><span>补充目标、限制或发现的问题…</span><span class="acts"><label style="font-size:11px;display:flex;gap:4px;align-items:center;color:var(--a-dim)"><input type="checkbox">中断后处理</label><button class="btn sm pri">发送</button></span></div></div>
+          </div>
+          <div class="card" style="overflow-y:auto">
+            <div class="card-h">上下文 · 并发锁</div>
+            <div style="padding:12px 14px">
+              <div style="display:flex;gap:4px;margin-bottom:6px"><span class="ph rev">独立审查中</span><span class="ph pen" style="opacity:.5">→ 候选验收</span></div>
+              <div class="mini-steps" style="margin-bottom:14px"><i class="d1"></i><i class="d2"></i><i class="d3"></i></div>
+              <div class="acc-card" style="margin:0 0 10px"><div class="ah"><span>A1 · 关键 · 命令验证</span><span class="ok">通过</span></div><p>并发两次导出只有一个成功执行。</p></div>
+              <div class="acc-card" style="margin:0 0 10px"><div class="ah"><span>A2 · 命令验证</span><span class="ok">通过</span></div><p>锁在导出完成后必然释放。</p></div>
+              <div class="acc-card" style="margin:0;background:#fbf7ee;border-color:#e4d6ae"><div class="ah"><span>A3 · 人工验证</span><span class="bad">待记录</span></div><p>手动触发大文件导出无卡死。</p></div>
+              <div class="card-h" style="padding:14px 0 8px;border-bottom:0">代码变更（3）</div>
+              <span class="att" style="display:flex"><span>ExportService.ts</span><span>export.spec.ts</span><span>api.ts</span></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+</section>
+
+<!-- ============ 方案 C ============ -->
+<section class="view" id="v-pc">
+  <div class="desc"><span class="tagline">方案 C</span><b>任务看板。</b>适合一次托管多个任务、管理视角优先：五列阶段看板（待分析 → 实施中 → 测试中 → 审查中 → 候选通过），每张卡片带阶段进度条、证据徽标、修复轮次；点卡片右侧滑出该任务的过程流与验收。会话状态收成顶部一条。</div>
+  <div class="frame-toggle" data-frame="fc"><button data-s="create" class="on">新建托管</button><button data-s="run">看板运行中</button></div>
+  <div class="frame" id="fc">
+    <div class="frame-bar"><i></i><i></i><i></i><span>Milevia · 任务托管</span></div>
+    <div class="frame-body">
+
+      <div class="f-switch on" data-s="create">
+        <div class="create-wrap">
+          <div class="create-card">
+            <div class="env-line"><b>执行环境</b><span>local · runner-main</span><span class="link">工作区操作</span><span class="link">认证档案（2）</span></div>
+            <h3>选择要完成的任务 <span style="font-weight:400;font-size:12px;color:var(--a-dim)">· 已选 4 项</span></h3>
+            <div class="task-list" style="max-height:190px;margin-top:10px">
+              <div class="task-row on"><span class="cb">✓</span><span class="tt">修复登录页在移动端的布局塌陷</span><small>待办</small></div>
+              <div class="task-row on"><span class="cb">✓</span><span class="tt">为导出接口补充并发锁</span><small>待办</small></div>
+              <div class="task-row on"><span class="cb">✓</span><span class="tt">任务看板筛选状态不生效</span><small>需要处理</small></div>
+              <div class="task-row on"><span class="cb">✓</span><span class="tt">补充操作日志的脱敏规则</span><small>待办</small></div>
+              <div class="task-row"><span class="cb"></span><span class="tt">重构通知中心的消息聚合逻辑</span><small>待办</small></div>
+            </div>
+            <div class="dep-hint">⚠ 「看板筛选」依赖「并发锁」的 API 改动，将后置执行</div>
+            <div class="step-tag" style="margin-top:16px">执行 Agent</div>
+            <div class="agent-row" style="margin:8px 0 0">
+              <div class="agent-chip on"><b>Claude Code</b><small>默认 · 可用 · v2.1</small></div>
+              <div class="agent-chip"><b>Codex CLI</b><small>可用</small></div>
+            </div>
+            <div class="step-tag" style="margin-top:16px">资源预算</div>
+            <div class="preset-row" style="margin:8px 0 0">
+              <div class="preset-chip"><b>⚡ 快速</b></div>
+              <div class="preset-chip on"><b>◐ 标准</b></div>
+              <div class="preset-chip"><b>◈ 深度</b></div>
+            </div>
+            <details class="adv"><summary><span>高级：角色级配置与自定义预算</span><span class="sum">角色跟随默认 · 预算标准</span><span class="chev">▶</span></summary></details>
+            <div class="create-foot"><span class="note">4 项任务 · 预计调用 ~140 次</span><button class="btn pri">创建托管（4 项）</button></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="f-switch" data-s="run">
+        <div class="c-stage">
+          <div class="page-head"><div><h2>任务托管 <span class="pill run" style="vertical-align:2px"><span class="dot" style="background:#1d7a53"></span>托管中</span></h2><p class="hint">调用 120/200 · 时间 215/480 分 · 存储 386/2048 MiB · <span class="link" style="color:var(--a-accent);text-decoration:underline;text-underline-offset:3px">详情与控制</span></p></div><div style="display:flex;gap:8px"><button class="btn sm">暂停</button><button class="btn sm">停止并交还</button><button class="btn pri sm">补充要求</button></div></div>
+          <div class="c-board">
+            <div class="c-col"><div class="c-col-h">待分析 <span class="cnt">0</span></div></div>
+            <div class="c-col"><div class="c-col-h">实施中 <span class="cnt">1</span></div>
+              <div class="c-card"><div class="ct">补充操作日志的脱敏规则</div><div class="cm"><span class="ph imp">实施中</span><span>修复 0</span></div><div class="bar"><i style="width:25%;background:var(--p-blue)"></i></div></div>
+            </div>
+            <div class="c-col"><div class="c-col-h">测试中 <span class="cnt">1</span></div>
+              <div class="c-card" style="border-color:var(--p-amber)"><div class="ct">任务看板筛选状态不生效</div><div class="cm"><span class="ph ver">测试中</span><span>修复 1</span><span>证据有效</span></div><div class="bar"><i style="width:50%;background:var(--p-amber)"></i></div></div>
+            </div>
+            <div class="c-col"><div class="c-col-h">审查中 <span class="cnt">1</span></div>
+              <div class="c-card" style="outline:2px solid var(--a-accent)"><div class="ct">为导出接口补充并发锁</div><div class="cm"><span class="ph rev">审查中</span><span>证据有效</span></div><div class="bar"><i style="width:75%;background:var(--p-purple)"></i></div></div>
+            </div>
+            <div class="c-col"><div class="c-col-h">候选通过 <span class="cnt">1</span></div>
+              <div class="c-card"><div class="ct">修复登录页移动端布局塌陷</div><div class="cm"><span class="ph acc">候选通过</span><span>3/3 验收</span></div><div class="bar"><i style="width:100%;background:#35a06f"></i></div></div>
+            </div>
+          </div>
+        </div>
+        <div class="c-side">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px"><b style="font-size:14px">为导出接口补充并发锁</b><button class="btn sm">收起 →</button></div>
+          <div style="display:flex;gap:4px;margin-bottom:12px"><span class="ph rev">独立审查中</span><span>证据有效</span></div>
+          <div class="card-h" style="padding:0 0 8px;border-bottom:0">过程</div>
+          <div class="msg" style="border:1px solid var(--a-line-soft);border-radius:10px;margin-bottom:8px"><div class="mh"><span class="who impl"><i>施</i>实施</span><time>09:41</time></div><p>接入 lockService，finally 释放，补并发单测 2 例。</p></div>
+          <div class="msg" style="border:1px solid var(--a-line-soft);border-radius:10px;margin-bottom:8px"><div class="mh"><span class="who test"><i>测</i>测试</span><time>09:42</time></div><p>14 passed, 0 failed（8.2s）</p></div>
+          <div class="msg" style="border:1px solid var(--a-line-soft);border-radius:10px"><div class="mh"><span class="who rev"><i>审</i>审查</span><time>09:42:44</time></div><p>锁释放路径完整；建议补超时提示文案，不阻塞验收。</p></div>
+          <div class="card-h" style="padding:14px 0 8px;border-bottom:0">验收要求（3）</div>
+          <div class="acc-card" style="margin:0 0 8px"><div class="ah"><span>A1 · 关键 · 命令</span><span class="ok">通过</span></div><p>并发两次导出只有一个成功执行。</p></div>
+          <div class="acc-card" style="margin:0 0 8px"><div class="ah"><span>A2 · 命令</span><span class="ok">通过</span></div><p>锁必然释放，无残留。</p></div>
+          <div class="acc-card" style="margin:0;background:#fbf7ee;border-color:#e4d6ae"><div class="ah"><span>A3 · 人工</span><span class="bad">待记录</span></div><p>大文件导出无卡死。</p></div>
+          <div class="card-h" style="padding:14px 0 8px;border-bottom:0">代码变更（2）</div>
+          <span class="att" style="display:flex"><span>ExportService.ts</span><span>export.spec.ts</span></span>
+        </div>
+      </div>
+
+    </div>
+  </div>
+</section>
+
+<!-- ============ 方案 D ============ -->
+<section class="view" id="v-pd">
+  <div class="desc"><span class="tagline">方案 D</span><b>向导 + 时间线。</b>上手门槛最低：创建改为三步向导（① 选任务 → ② 执行方式 → ③ 确认摘要），每步只回答一个问题；运行视图是单列宽时间线（角色对话 + 调度事件合并编排），右侧 sticky 摘要栏常驻预算与当前焦点。信息密度最低，但最顺。</div>
+  <div class="frame-toggle" data-frame="fd"><button data-s="create" class="on">向导 · 第 2/3 步</button><button data-s="run">运行中</button></div>
+  <div class="frame" id="fd">
+    <div class="frame-bar"><i></i><i></i><i></i><span>Milevia · 任务托管</span></div>
+    <div class="frame-body">
+
+      <div class="f-switch on" data-s="create">
+        <div class="create-wrap">
+          <div class="wiz-head">
+            <div class="wstep done"><span class="n">✓</span><span class="t">选择任务</span></div><span class="wstep-line" style="background:var(--a-accent)"></span>
+            <div class="wstep on"><span class="n">2</span><span class="t">执行方式</span></div><span class="wstep-line"></span>
+            <div class="wstep"><span class="n">3</span><span class="t">确认开始</span></div>
+          </div>
+          <div class="create-card">
+            <div class="env-line"><b>执行环境</b><span>local · runner-main</span><span class="link">工作区操作</span><span class="link">认证档案（2）</span></div>
+            <h3>谁来执行这 3 项任务？</h3>
+            <p style="font-size:12px;color:var(--a-dim);margin:6px 0 14px">所有角色默认跟随这个 Agent；测试执行器运行实际检查，不调用模型。</p>
+            <div class="agent-row" style="margin:0 0 16px">
+              <div class="agent-chip on"><b>Claude Code</b><small>默认 · 可用 · v2.1</small></div>
+              <div class="agent-chip"><b>Codex CLI</b><small>可用</small></div>
+              <div class="agent-chip" style="opacity:.5"><b>Gemini CLI</b><small>未安装</small></div>
+            </div>
+            <h3>资源预算</h3>
+            <p style="font-size:12px;color:var(--a-dim);margin:6px 0 12px">预算用尽时 Agent 会先验收已有成果再收口，不会留下半成品。</p>
+            <div class="preset-row" style="margin:0 0 4px">
+              <div class="preset-chip"><b>⚡ 快速</b><small>调用 ~60 · 单轮 15 分 · 修复 2 次</small></div>
+              <div class="preset-chip on"><b>◐ 标准</b><small>调用 ~200 · 单轮 30 分 · 修复 5 次</small></div>
+              <div class="preset-chip"><b>◈ 深度</b><small>调用 ~400 · 单轮 30 分 · 修复 10 次</small></div>
+            </div>
+            <details class="adv"><summary><span>高级：逐角色指定 CLI / 认证 / 模型</span><span class="sum">当前全部跟随默认</span><span class="chev">▶</span></summary>
+              <div class="adv-body"><div class="role-grid">
+                <div class="role-box"><b>全局调度</b><label>CLI</label><div class="fake-select">跟随默认</div><label>模型</label><div class="fake-select">跟随档案</div></div>
+                <div class="role-box"><b>实施 Agent</b><label>CLI</label><div class="fake-select">跟随默认</div><label>模型</label><div class="fake-select">跟随档案</div></div>
+                <div class="role-box"><b>独立审查</b><label>CLI</label><div class="fake-select">跟随默认</div><label>模型</label><div class="fake-select">跟随档案</div></div>
+              </div></div>
+            </details>
+            <div class="create-foot">
+              <button class="btn">← 上一步：选择任务</button>
+              <button class="btn pri">下一步：确认开始 →</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="f-switch" data-s="run">
+        <div style="display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:14px">
+          <div class="card">
+            <div class="card-h"><span><span class="pill run" style="margin-right:8px"><span class="dot" style="background:#1d7a53"></span>托管中</span>导出并发锁 + 看板筛选</span><span style="display:flex;gap:6px"><button class="btn sm">暂停</button><button class="btn sm">停止并交还</button></span></div>
+            <div style="position:relative;padding:6px 0">
+              <div style="position:absolute;left:74px;top:14px;bottom:14px;width:2px;background:var(--a-line-soft)"></div>
+              <div class="msg" style="display:grid;grid-template-columns:64px 1fr;gap:0;padding:10px 16px">
+                <time style="font-size:11px;color:var(--a-dim);text-align:right;padding-right:16px;line-height:2.4">09:41:02</time>
+                <div style="position:relative;padding-left:22px"><span style="position:absolute;left:6px;top:14px;width:10px;height:10px;border-radius:50%;background:var(--a-accent);border:2px solid #fff"></span>
+                  <div class="mh" style="margin-bottom:6px"><span class="who sched"><i>调</i>全局调度</span></div><p>开始「并发锁」：接入 lockService → 补单测 → 并发验证。已派发实施。</p></div>
+              </div>
+              <div class="msg" style="display:grid;grid-template-columns:64px 1fr;gap:0;padding:10px 16px">
+                <time style="font-size:11px;color:var(--a-dim);text-align:right;padding-right:16px;line-height:2.4">09:41:38</time>
+                <div style="position:relative;padding-left:22px"><span style="position:absolute;left:6px;top:14px;width:10px;height:10px;border-radius:50%;background:var(--p-blue);border:2px solid #fff"></span>
+                  <div class="mh" style="margin-bottom:6px"><span class="who impl"><i>施</i>实施 Agent</span><span class="att"><span>ExportService.ts</span><span>export.spec.ts</span></span></div><p>接入 lockService，finally 释放；补充并发单测 2 例。</p></div>
+              </div>
+              <div class="msg" style="display:grid;grid-template-columns:64px 1fr;gap:0;padding:10px 16px;background:#fbf7ee">
+                <time style="font-size:11px;color:var(--a-dim);text-align:right;padding-right:16px;line-height:2.4">09:43:00</time>
+                <div style="position:relative;padding-left:22px"><span style="position:absolute;left:6px;top:14px;width:10px;height:10px;border-radius:50%;background:var(--p-amber);border:2px solid #fff"></span>
+                  <div class="mh" style="margin-bottom:6px"><span class="who sched"><i>?</i>需要你确认</span></div><p style="font-weight:600;color:#8a6d1f">锁等待上限设为 10s 还是 30s？大文件导出可能超过 10s。</p>
+                  <div style="display:flex;gap:8px;margin-top:8px"><button class="btn sm pri">回答 10s</button><button class="btn sm">30s</button><button class="btn sm">自行输入…</button></div></div>
+              </div>
+              <div class="msg" style="display:grid;grid-template-columns:64px 1fr;gap:0;padding:10px 16px">
+                <time style="font-size:11px;color:var(--a-dim);text-align:right;padding-right:16px;line-height:2.4">09:42:10</time>
+                <div style="position:relative;padding-left:22px"><span style="position:absolute;left:6px;top:14px;width:10px;height:10px;border-radius:50%;background:var(--p-amber);border:2px solid #fff"></span>
+                  <div class="mh" style="margin-bottom:6px"><span class="who test"><i>测</i>测试执行器</span><span class="att"><span>14 passed · 8.2s</span></span></div><p>pnpm test export 全部通过。</p></div>
+              </div>
+              <div class="msg" style="display:grid;grid-template-columns:64px 1fr;gap:0;padding:10px 16px">
+                <time style="font-size:11px;color:var(--a-dim);text-align:right;padding-right:16px;line-height:2.4">09:42:44</time>
+                <div style="position:relative;padding-left:22px"><span style="position:absolute;left:6px;top:14px;width:10px;height:10px;border-radius:50%;background:var(--p-purple);border:2px solid #fff"></span>
+                  <div class="mh" style="margin-bottom:6px"><span class="who rev"><i>审</i>独立审查</span><span class="att"><span>审查：通过</span></span></div><p>锁释放路径完整；建议补超时提示文案，不阻塞验收。</p></div>
+              </div>
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:14px">
+            <div class="card">
+              <div class="card-h">预算</div>
+              <div style="padding:12px 14px">
+                <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px"><span>Agent 调用 120/200</span><b>60%</b></div>
+                <div class="meter"><i style="width:60%"></i></div>
+                <div style="display:flex;justify-content:space-between;font-size:12px;margin:12px 0 4px"><span>时间 215/480 分</span><b>45%</b></div>
+                <div class="meter"><i class="blue" style="width:45%"></i></div>
+                <div style="display:flex;justify-content:space-between;font-size:12px;margin:12px 0 4px"><span>存储 386/2048 MiB</span><b>19%</b></div>
+                <div class="meter"><i style="width:19%"></i></div>
+                <p style="font-size:11px;color:var(--a-dim);margin-top:10px">最终验收预留 20% · 恢复核对：就绪</p>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-h">任务 <small>3</small></div>
+              <button class="task-item"><div class="t">修复登录页布局塌陷</div><div class="meta"><span class="ph acc">候选通过</span></div></button>
+              <button class="task-item sel"><div class="t">为导出接口补充并发锁</div><div class="meta"><span class="ph rev">审查中</span></div></button>
+              <button class="task-item"><div class="t">看板筛选不生效</div><div class="meta"><span class="ph ver">测试中</span><span>修复 1</span></div></button>
+            </div>
+            <div class="card">
+              <div class="card-h">验收焦点 · 并发锁</div>
+              <div style="padding:6px 14px 12px">
+                <div class="acc-card" style="margin:0 0 8px"><div class="ah"><span>A1 · 关键</span><span class="ok">通过</span></div></div>
+                <div class="acc-card" style="margin:0 0 8px"><div class="ah"><span>A2</span><span class="ok">通过</span></div></div>
+                <div class="acc-card" style="margin:0;background:#fbf7ee;border-color:#e4d6ae"><div class="ah"><span>A3 · 人工</span><span class="bad">待记录</span></div></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+  </div>
+</section>
+
+<!-- ============ 专项：选项精简 ============ -->
+<section class="view" id="v-slim">
+  <div class="desc">现状「开启托管」一屏铺开 <b style="color:var(--ink)">21 个控件</b>：任务勾选 N 项 + 环境 Agent 1 + 三个角色各 4 项（CLI / 认证 / 模型 / 思考强度）+ 预算 7 个数字框。其中绝大多数人从头到尾不会碰。精简思路：<b style="color:var(--ink)">必选压到 2 项，可选项分级折叠，默认值替你做决定</b>。</div>
+  <div class="slim-grid">
+    <div class="slim-card">
+      <h3>现状</h3>
+      <p class="bad-note">所有配置一次性铺开，没有主次</p>
+      <div class="opt-count">
+        <div class="oc red"><b>21</b><span>一屏可见控件</span></div>
+        <div class="oc red"><b>12</b><span>角色级配置</span></div>
+        <div class="oc red"><b>7</b><span>预算数字框</span></div>
+        <div class="oc red"><b>0</b><span>默认预设</span></div>
+      </div>
+      <ul class="slim-list">
+        <li>任务勾选、Agent、角色、预算四个层级的东西<b>平铺在同一屏</b>，视觉权重相同</li>
+        <li>三个角色 fieldset 里大多数字段是「跟随默认」，<b>重复噪音大</b></li>
+        <li>7 个预算输入框要自己填数字，<b>不知道合理范围</b>，也不敢乱动</li>
+        <li>顶部「工作区操作」「管理认证档案」两个块和创建表单<b>无关却常驻</b></li>
+      </ul>
+    </div>
+    <div class="slim-card">
+      <h3>精简后</h3>
+      <p class="good-note">必选 2 项 + 三档预设 + 高级折叠</p>
+      <div class="opt-count">
+        <div class="oc green"><b>4</b><span>首屏可见控件</span></div>
+        <div class="oc green"><b>0</b><span>默认展开的高级项</span></div>
+        <div class="oc green"><b>3</b><span>预算预设档</span></div>
+        <div class="oc green"><b>1</b><span>主按钮</span></div>
+      </div>
+      <ul class="slim-list">
+        <li><b>第一层（必选）</b>：勾任务 + 选执行 Agent（做成卡片单选，带可用状态，比下拉直观）</li>
+        <li><b>第二层（可选）</b>：预算三档 chips——快速 / 标准 / 深度，默认「标准」，chip 上直接写清换算值（调用数、单轮、修复次数），不用再猜数字</li>
+        <li><b>第三层（高级，默认折叠）</b>：逐角色 CLI/认证/模型/思考强度 + 7 项自定义预算。折叠态显示摘要「角色跟随默认 · 预算标准」，展开时也保留了原有全部能力，不砍功能</li>
+        <li>「工作区操作」「认证档案」收进一行<b>执行环境摘要条</b>，变成链接式入口</li>
+        <li>主按钮带实时上下文：「创建托管（3 项任务 · 标准）」</li>
+      </ul>
+    </div>
+  </div>
+  <div class="slim-card" style="margin-top:20px">
+    <h3>字段去向对照</h3>
+    <table class="cmp">
+      <tr><th style="width:22%">现状字段</th><th style="width:18%">去向</th><th>理由</th></tr>
+      <tr><td>任务勾选列表</td><td><b>保留在首屏</b></td><td>唯一真正的必选项，样式升级为带勾选态的行</td></tr>
+      <tr><td>项目环境 Agent（下拉）</td><td><b>保留在首屏</b>，改卡片单选</td><td>高频决策；卡片能直接暴露「可用/未安装」状态</td></tr>
+      <tr><td>预算 7 项</td><td>三档预设 + 折叠自定义</td><td>预设覆盖 90% 场景；预设值 = 现有 defaultBudget 微调三档</td></tr>
+      <tr><td>角色 ×（CLI/认证/模型/思考强度）</td><td>折叠「高级」</td><td>多 CLI 混跑是高级场景；折叠摘要让默认态一眼可确认</td></tr>
+      <tr><td>执行环境信息 / 工作区操作 / 认证档案按钮</td><td>合并为环境摘要条</td><td>都是「环境」语境，常驻但降为一行</td></tr>
+      <tr><td>会话下拉 + 显示已归档勾选</td><td>左栏会话列表（方案 B/C）或带徽标的下拉（A/D）</td><td>历史应可见，归档分组替代勾选项</td></tr>
+    </table>
+    <p style="font-size:12.5px;color:var(--ink-dim);line-height:1.8;margin-top:14px">注：预设三档具体数值（快速 15 分/修复 2、标准 30 分/修复 5、深度 30 分/修复 10，调用上限按任务数放大）落地时会对齐后端 defaultBudget 与 maxTasks 约束，且「跟随上次托管所用档位」可以做成记忆项。运行中的「角色配置 / 调整预算」按钮同样套用这套折叠结构。</p>
+  </div>
+</section>
+
+</div>
+
+<p class="footer-note">四个方案的开启表单都是精简版；选定布局后我再把「创建表单 + 运行视图」落到 SupervisionPage.tsx / supervision.css。mockup 里的数据是编的，只为看密度和层级。</p>
+
+<script>
+  const nav = document.getElementById('nav');
+  nav.addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    nav.querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
+    document.querySelectorAll('.view').forEach(v => v.classList.toggle('on', v.id === 'v-' + b.dataset.v));
+    window.scrollTo({ top: 0 });
+  });
+  document.querySelectorAll('.frame-toggle').forEach(t => {
+    const frame = document.getElementById(t.dataset.frame);
+    t.addEventListener('click', e => {
+      const b = e.target.closest('button'); if (!b) return;
+      t.querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
+      frame.querySelectorAll('.f-switch').forEach(s => s.classList.toggle('on', s.dataset.s === b.dataset.s));
+    });
+  });
+  // 创建表单里的 chips 可点
+  document.querySelectorAll('.task-row,.agent-chip,.preset-chip').forEach(el => {
+    el.addEventListener('click', () => {
+      if (el.classList.contains('task-row')) el.classList.toggle('on');
+      else { [...el.parentElement.children].forEach(c => c.classList.remove('on')); el.classList.add('on'); }
+    });
+  });
+</script>
+</body>
+</html>

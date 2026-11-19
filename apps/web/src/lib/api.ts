@@ -76,6 +76,7 @@ const pluginMutationTimeoutMs = 6 * 60_000;
  */
 const longRunningEndpoints: Array<{ methods: string[]; pattern: RegExp; timeoutMs: number }> = [
 	{ methods: ["POST"], pattern: /^\/api\/conversations\/[^/]+\/rewind$/, timeoutMs: externalTaskTimeoutMs },
+	{ methods: ["POST"], pattern: /^\/api\/projects\/[^/]+\/fs\/move$/, timeoutMs: externalTaskTimeoutMs },
 	// ── 装 / 升级 / 修复 / 运行时 ── 服务端一律取 agentUpdateTimeout（默认 15 分钟）
 	{ methods: ["POST"], pattern: /^\/api\/runners\/[^/]+\/(agents\/[^/]+\/(install|update|repair)|runtime\/install)$/, timeoutMs: installTimeoutMs },
 // 登录态是**探测**：Qoder 的 `status` 冷启动实测 7.5 秒（node + 70MB bundle），

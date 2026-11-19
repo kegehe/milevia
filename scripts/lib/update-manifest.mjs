@@ -8,16 +8,27 @@
 //   - GitHub Pages 那张（kegehe.github.io/milevia/latest.json）：地址指向 GitHub
 //     Release 资产。它存在的唯一理由是"自建源整个挂了"时，App 还能查到、还能下到。
 //
-// 两张内容一致、地址都指向自建源的话，自建源挂掉时 App 会先弹出"发现新版本"，
-// 再在下载那一步必然失败 —— 等于承诺了一个它做不到的更新。所以某个平台若在 GitHub
-// 上没有对应资产，那张清单里就【不写它的下载信息】（表现为"没有更新"）：
-// 宁可少提示一次，也不要给出一个注定失败的下载。
+// 备用清单只提供 GitHub 已发布的资产。两个源可能提供不同的版本。
 //
 // 顶层的 version/notes/pub_date 属于桌面端（桌面端更新器只读它）；platforms.android
 // 属于手机端。两个脚本各自只写自己那部分，另一部分原样保留。
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, writeFileSync,
+} from "node:fs";
+import { hostname } from "node:os";
+import { basename, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
+
+export const windowsPlatform = "windows-x86_64";
+const windowsInstallerTargets = [`${windowsPlatform}-nsis`, `${windowsPlatform}-msi`];
+
+export function hasWindowsDownload(manifest) {
+  return Boolean(manifest.platforms[windowsPlatform] || manifest.platforms[`${windowsPlatform}-nsis`]);
+}
 
 /** 读第一份存在的清单；一份都没有则返回 null。 */
 export function readManifest(candidates) {
@@ -32,11 +43,52 @@ export function readManifest(candidates) {
   return null;
 }
 
+/** 读取线上主清单及其文件摘要，供发布时检查基线是否已被其他进程更新。 */
+export async function readRemoteManifest(downloadBase, options) {
+  return fetchManifest(`${downloadBase}/latest.json`, options);
+}
+
+async function fetchManifest(url, { allowMissing = false } = {}) {
+  const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(15_000) });
+  if (!response.ok) {
+    await response.body?.cancel();
+    if (allowMissing && response.status === 404) return null;
+    throw new Error(`无法读取更新清单 ${url}（HTTP ${response.status}）`);
+  }
+  const content = Buffer.from(await response.arrayBuffer());
+  let manifest;
+  try {
+    manifest = JSON.parse(content.toString("utf8"));
+  } catch {
+    throw new Error(`更新清单 ${url} 不是合法 JSON，请检查更新源及 SPA 回退规则`);
+  }
+  assertTauriCompatible(manifest, url);
+  return { manifest, digest: sha256(content) };
+}
+
 /** 就地把某个平台段替换/新增，其它段原样保留。 */
 export function setPlatform(manifest, key, entry) {
   if (!manifest.platforms || typeof manifest.platforms !== "object") manifest.platforms = {};
+  if (key === windowsPlatform) {
+    // Tauri 优先匹配安装器专用条目。切换 Windows 版本时由新通用条目接管。
+    for (const target of windowsInstallerTargets) delete manifest.platforms[target];
+  }
   manifest.platforms[key] = entry;
   return manifest;
+}
+
+function isPublicationDate(value) {
+  const match = typeof value === "string" && value.match(
+    /^(\d{4}-\d{2}-\d{2})[Tt ]((?:[01]\d|2[0-3]):[0-5]\d):([0-5]\d|60)(?:\.\d+)?([Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/,
+  );
+  if (!match || match[0] !== value) return false;
+  const [, day, clock, second, offset] = match;
+  const calendarDay = new Date(`${day}T00:00:00Z`);
+  if (Number.isNaN(calendarDay.getTime()) || calendarDay.toISOString().slice(0, 10) !== day) return false;
+  if (second !== "60") return true;
+  // Tauri 接受 UTC 月末的闰秒，即正常的最后一秒加一秒后进入下个月。
+  const nextSecond = new Date(Date.parse(`${day}T${clock}:59${offset}`) + 1000);
+  return nextSecond.getUTCDate() === 1 && nextSecond.getUTCHours() === 0 && nextSecond.getUTCMinutes() === 0;
 }
 
 /**
@@ -53,8 +105,24 @@ export function setPlatform(manifest, key, entry) {
  * 导致已安装的桌面端全部报更新失败。这里做成写入入口的硬校验，杜绝重犯。
  */
 function assertTauriCompatible(manifest, file) {
+  const version = typeof manifest?.version === "string"
+    ? manifest.version.match(/^v*(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*))?(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?$/)
+    : null;
+  if (!version || version[0] !== manifest.version ||
+      version.slice(1, 4).some((part) => BigInt(part) > 18446744073709551615n) ||
+      version[4]?.split(".").some((part) => /^0\d+$/.test(part))) {
+    throw new Error(`${file}: version 不是有效的语义化版本号`);
+  }
+  if (manifest.notes != null && typeof manifest.notes !== "string") {
+    throw new Error(`${file}: notes 必须是字符串`);
+  }
+  if (manifest.pub_date != null && !isPublicationDate(manifest.pub_date)) {
+    throw new Error(`${file}: pub_date 不是有效的 RFC 3339 日期`);
+  }
   const platforms = manifest?.platforms;
-  if (!platforms || typeof platforms !== "object") return;
+  if (!platforms || typeof platforms !== "object" || Array.isArray(platforms)) {
+    throw new Error(`${file}: 缺少有效的 platforms 对象`);
+  }
   for (const [key, entry] of Object.entries(platforms)) {
     if (!entry || typeof entry !== "object") {
       throw new Error(`${file}: platforms.${key} 不是对象`);
@@ -69,16 +137,25 @@ function assertTauriCompatible(manifest, file) {
         );
       }
     }
-    if (!/^https?:\/\//.test(entry.url)) {
+    if (!/^https?:\/\//.test(entry.url) || !URL.canParse(entry.url)) {
       throw new Error(`${file}: platforms.${key}.url 不是 http(s) 地址：${entry.url}`);
     }
   }
 }
 
 /** 写清单：统一两空格缩进 + 末尾换行，避免每次发布都产生无意义的 diff。 */
-export function writeManifest(file, manifest) {
+export function writeManifest(file, manifest, temporary = `${file}.${randomUUID()}.tmp`) {
   assertTauriCompatible(manifest, file);
-  writeFileSync(file, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+  try {
+    writeFileSync(temporary, formatManifest(manifest), "utf8");
+    renameSync(temporary, file);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+function formatManifest(manifest) {
+  return JSON.stringify(manifest, null, 2) + "\n";
 }
 
 /** 取 url 末段作为文件名（去掉 query/fragment）。 */
@@ -88,23 +165,39 @@ function fileNameOf(url) {
   return clean.substring(clean.lastIndexOf("/") + 1);
 }
 
+function diskFileNameOf(url) {
+  const name = fileNameOf(url);
+  try {
+    return decodeURIComponent(name);
+  } catch {
+    return name;
+  }
+}
+
+function manifestDownloads(manifest) {
+  return Object.values(manifest.platforms).map(({ url }) => url);
+}
+
+function platformRelease(manifest, key) {
+  if (key === "android") return manifest.platforms.android;
+  const { version, notes, pub_date, platforms } = manifest;
+  return { version, notes, pub_date, entries: [key, ...windowsInstallerTargets].map((target) => platforms[target]) };
+}
+
 /**
  * 某平台对应的 Release 标签：android 跟自己的版本号走，其余跟顶层版本号走。
  * 手机端与桌面端版本号从 0.1.6 起各自递增，所以必须按平台分别取。
  */
-export function releaseTagFor(manifest, key) {
-  if (key === "android") {
-    const version = manifest.platforms?.android?.version;
-    return typeof version === "string" && version ? `v${version}` : null;
-  }
-  return typeof manifest.version === "string" && manifest.version ? `v${manifest.version}` : null;
+function releaseTagFor(manifest, key) {
+  const version = key === "android" ? manifest.platforms?.android?.version : manifest.version;
+  return typeof version === "string" && version ? `v${version.replace(/^v+/, "")}` : null;
 }
 
 /**
- * 从 git remote 推出 GitHub Release 资产的基地址，避免把 owner/repo 写死在脚本里。
+ * 从 git remote 推出 GitHub Release 与 Pages 地址。
  * 支持 https://github.com/o/r.git 与 git@github.com:o/r.git 两种写法；推断不出来返回 null。
  */
-export function githubReleaseBase(repoRoot) {
+function githubSource(repoRoot) {
   let remote = "";
   try {
     remote = execFileSync("git", ["remote", "get-url", "origin"], { cwd: repoRoot, encoding: "utf8" }).trim();
@@ -112,12 +205,19 @@ export function githubReleaseBase(repoRoot) {
     return null;
   }
   const match = remote.match(/github\.com[/:]([^/]+)\/([^/]+?)(?:\.git)?$/);
-  return match ? `https://github.com/${match[1]}/${match[2]}/releases/download` : null;
+  if (!match) return null;
+  const [, owner, repo] = match;
+  const pagesHost = `${owner.toLowerCase()}.github.io`;
+  const pagesPath = repo.toLowerCase() === pagesHost ? "" : `/${repo}`;
+  return {
+    repo: `${owner}/${repo}`,
+    assets: `https://github.com/${owner}/${repo}/releases/download`,
+    pages: `https://${pagesHost}${pagesPath}/latest.json`,
+  };
 }
 
 /**
- * 生成自建源那张清单：每个平台的地址都重写到自建基地址（按文件名重写，因此
- * 无论读进来的是哪张清单，写出去的都自洽）。
+ * 生成本地自建源预览：按文件名将地址重写到自建基地址。
  */
 export function toSelfHostedManifest(manifest, base) {
   const platforms = {};
@@ -128,102 +228,494 @@ export function toSelfHostedManifest(manifest, base) {
   return { ...manifest, platforms };
 }
 
-/**
- * 生成 GitHub Pages 那张（备用源）清单：地址换到 GitHub Release 资产；
- * 没有已发布资产的平台整段去掉 —— 备用源宁可"看起来没有更新"，也不给注定失败的下载。
- *
- * publishedTags 是"确认已上传到 GitHub 的标签集合"，由调用方在上传成功后给出：
- * 只有在确实传上去之后，备用源才敢宣称能下载。
- */
-export function toFallbackManifest(manifest, { base, publishedTags }) {
-  const platforms = {};
-  for (const [key, entry] of Object.entries(manifest.platforms ?? {})) {
-    const tag = releaseTagFor(manifest, key);
-    const fileName = fileNameOf(entry?.url);
-    if (!base || !tag || !fileName || !publishedTags.has(tag)) continue;
-    platforms[key] = { ...entry, url: `${base}/${tag}/${fileName}` };
+async function fetchInstaller(url, { probe = false } = {}) {
+  const response = await fetch(url, {
+    cache: "no-store",
+    headers: probe ? { Range: "bytes=0-0" } : undefined,
+    signal: AbortSignal.timeout(probe ? 15_000 : 90_000),
+  });
+  if (response.status === 404) {
+    await response.body?.cancel();
+    return null;
   }
-  return { ...manifest, platforms };
+  const type = response.headers.get("content-type") ?? "";
+  if ((response.status === 200 || (probe && response.status === 206)) && response.body &&
+      !/^(?:text\/|application\/(?:json|xml|xhtml\+xml))/i.test(type)) return response.body;
+
+  await response.body?.cancel();
+  throw new Error(`无法确认安装包可下载：${url}（HTTP ${response.status}，${type || "无 Content-Type"}）`);
+}
+
+async function isDownloadAvailable(url) {
+  const body = await fetchInstaller(url, { probe: true });
+  if (!body) return false;
+  const reader = body.getReader();
+  try {
+    const chunk = await reader.read();
+    if (chunk.value?.length) return true;
+  } finally {
+    await reader.cancel();
+  }
+  throw new Error(`无法确认安装包可下载：${url}（包内容为空）`);
+}
+
+async function downloadSha256(url) {
+  const body = await fetchInstaller(url);
+  if (!body) return null;
+  const hash = createHash("sha256");
+  let size = 0;
+  for await (const chunk of body) {
+    size += chunk.byteLength;
+    hash.update(chunk);
+  }
+  if (!size) throw new Error(`无法确认安装包可下载：${url}（包内容为空）`);
+  return hash.digest("hex");
+}
+
+function installerDigest(entry) {
+  const value = typeof entry.sha256 === "string" ? entry.sha256.trim() : "";
+  return /^[0-9a-f]{64}$/i.test(value) ? value.toLowerCase() : null;
+}
+
+async function downloadIssue(entry) {
+  const { url } = entry;
+  const expected = installerDigest(entry);
+  if (expected) {
+    const actual = await downloadSha256(url);
+    if (actual && actual !== expected) return `安装包内容与清单 SHA-256 不一致：${url}`;
+    if (actual) return null;
+  } else if (await isDownloadAvailable(url)) {
+    return null;
+  }
+  return `安装包下载返回 HTTP 404：${url}`;
+}
+
+function githubEntry(manifest, key, base) {
+  const entry = manifest?.platforms?.[key];
+  const tag = manifest && releaseTagFor(manifest, key);
+  const file = fileNameOf(entry?.url);
+  if (!tag || !file) return null;
+  return { ...entry, url: `${base}/${tag}/${file}` };
+}
+
+function newerPlatform(candidate, current, key) {
+  if (!current?.platforms?.[key]) return true;
+  if (key === "android") {
+    return Number(candidate.platforms.android.versionCode) > Number(current.platforms.android.versionCode);
+  }
+  const order = compareDesktopVersionNumbers(candidate.version, current.version);
+  if (order !== 0) return order > 0;
+  const prerelease = (version) => version.split("+", 1)[0].includes("-");
+  return !prerelease(candidate.version) && prerelease(current.version);
+}
+
+/** 比较桌面版本的数字部分。命令行只发布正式版本，同一数字版本可覆盖预发行版。 */
+export function compareDesktopVersionNumbers(candidate, current) {
+  const [next, previous] = [candidate, current].map((version) =>
+    version.replace(/^v+/, "").split(/[+-]/, 1)[0].split(".").map(BigInt));
+  const index = next.findIndex((part, i) => part !== previous[i]);
+  if (index === -1) return 0;
+  return next[index] > previous[index] ? 1 : -1;
+}
+
+function readDraftContent(path) {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function recoverDraftLock(path, lockPath) {
+  try {
+    const entries = readdirSync(lockPath);
+    if (entries.length) {
+      if (entries.length !== 1 || !/^owner-[0-9a-f-]{36}$/.test(entries[0])) return false;
+      const ownerPath = join(lockPath, entries[0]);
+      const owner = JSON.parse(readFileSync(ownerPath, "utf8"));
+      if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0 ||
+          owner.host !== hostname() || owner.platform !== process.platform) return false;
+      try {
+        process.kill(owner.pid, 0);
+        return false;
+      } catch (error) {
+        if (error.code !== "ESRCH") return false;
+      }
+      // 按唯一所有者文件回收。若其他进程已接管，新的所有者文件会阻止 rmdir。
+      rmSync(ownerPath);
+      const nonce = entries[0].slice("owner-".length);
+      rmSync(`${path}.${nonce}.tmp`, { force: true });
+    }
+    rmdirSync(lockPath);
+    return true;
+  } catch (error) {
+    if (error.code === "ENOENT") return true;
+    if (["EEXIST", "ENOTEMPTY", "EPERM"].includes(error.code) || error instanceof SyntaxError) return false;
+    throw error;
+  }
+}
+
+/** 只在草稿未变时替换它。带所有者的目录以原子重命名取得锁。 */
+async function replaceDraft(path, lockPath, baseline, manifest) {
+  const candidate = mkdtempSync(`${lockPath}-`);
+  const nonce = randomUUID();
+  const ownerPath = join(candidate, `owner-${nonce}`);
+  let acquired = false;
+  try {
+    writeFileSync(ownerPath, JSON.stringify({ pid: process.pid, host: hostname(), platform: process.platform }));
+    for (let retry = 0; !acquired; retry++) {
+      try {
+        renameSync(candidate, lockPath);
+        acquired = true;
+      } catch (error) {
+        if (!["EEXIST", "ENOTEMPTY", "EPERM"].includes(error.code)) throw error;
+        if (retry === 50) throw new Error(`等待备用清单写锁超时：${lockPath}`);
+        if (!recoverDraftLock(path, lockPath)) await delay(20);
+      }
+    }
+    if (readDraftContent(path) !== baseline) return false;
+    writeManifest(path, manifest, `${path}.${nonce}.tmp`);
+    return true;
+  } finally {
+    if (acquired) renameSync(lockPath, candidate);
+    rmSync(ownerPath, { force: true });
+    rmdirSync(candidate);
+  }
+}
+
+async function buildFallbackManifest({ manifest, pages, draft, source, key, ownEntry }) {
+  if (pages && key === windowsPlatform && hasWindowsDownload(pages) &&
+      compareDesktopVersionNumbers(manifest.version, pages.version) < 0) {
+    throw new Error(`本次版本 ${manifest.version} 低于 Pages 桌面版本 ${pages.version}`);
+  }
+  if (pages?.platforms.android && key === "android" &&
+      Number(manifest.platforms.android.versionCode) < Number(pages.platforms.android.versionCode)) {
+    throw new Error(`本次 versionCode 低于 Pages Android 版本 ${pages.platforms.android.versionCode}`);
+  }
+  const fallback = { ...(pages ?? manifest), platforms: { [key]: ownEntry } };
+  if (key === windowsPlatform) {
+    const { version, notes, pub_date } = manifest;
+    Object.assign(fallback, { version, notes, pub_date });
+  }
+  let windowsMetadata;
+  for (const other of new Set([...Object.keys(pages?.platforms ?? {}), ...Object.keys(manifest.platforms)])) {
+    if (other === key || (key === windowsPlatform && windowsInstallerTargets.includes(other))) continue;
+    const keepWindowsVersion = key === "android" && (other === windowsPlatform || windowsInstallerTargets.includes(other));
+    const published = pages?.platforms[other];
+    const current = githubEntry(manifest, other, source.assets);
+    // 保留同一工作区上次已上传到主源和 GitHub、尚未同步到 Pages 的版本。
+    const pending = current && isDeepStrictEqual(draft?.platforms?.[other], current) && newerPlatform(manifest, pages, other);
+    const candidates = [{ entry: published, metadata: pages }, { entry: current, metadata: manifest }];
+    if (pending) candidates.reverse();
+    for (const { entry, metadata } of candidates) {
+      if (!entry) continue;
+      if (keepWindowsVersion && windowsMetadata && metadata.version !== windowsMetadata.version) continue;
+      if (metadata === manifest) {
+        // 从主源换成 GitHub URL 时必须确认资产仍然匹配主源的签名或校验值。
+        const githubDigest = await downloadSha256(entry.url);
+        if (!githubDigest) continue;
+        const primary = manifest.platforms[other];
+        const primaryDigest = installerDigest(primary) ?? await downloadSha256(primary.url);
+        if (githubDigest !== primaryDigest) {
+          console.warn(`〔警告〕GitHub 安装包内容与主源不一致，跳过 ${entry.url}。`);
+          continue;
+        }
+      } else {
+        const issue = await downloadIssue(entry);
+        if (issue) {
+          console.warn(`〔警告〕${issue}`);
+          continue;
+        }
+      }
+      fallback.platforms[other] = entry;
+      if (keepWindowsVersion && !windowsMetadata) {
+        windowsMetadata = metadata;
+        const { version, notes, pub_date } = metadata;
+        Object.assign(fallback, { version, notes, pub_date });
+      }
+      break;
+    }
+  }
+  if (!hasWindowsDownload(fallback)) {
+    throw new Error("没有可下载的 Windows 备用安装包，桌面更新器要求保留 Windows 下载条目");
+  }
+  return fallback;
+}
+
+/** 本次资产可公开下载后，以线上 Pages 为基线生成备用清单。 */
+async function publishFallbackManifest({ repoRoot, downloadBase, manifest, key, title, notes, file, fileDigest }) {
+  const source = githubSource(repoRoot);
+  if (!source) return;
+  const path = join(repoRoot, "latest.json");
+  const lockPath = join(repoRoot, "release", ".pages-latest-lock");
+  try {
+    const ownEntry = githubEntry(manifest, key, source.assets);
+    if (!await publishGithubRelease({
+      repoRoot, repo: source.repo, tag: releaseTagFor(manifest, key), title, notes, file, fileDigest, url: ownEntry.url,
+    })) return;
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const baseline = readDraftContent(path);
+      let draft;
+      if (baseline !== null) {
+        try {
+          draft = JSON.parse(baseline);
+        } catch (error) {
+          console.warn(`〔警告〕忽略损坏的本地备用清单：${error.message}`);
+        }
+      }
+      const [latest, pages] = await Promise.all([
+        readRemoteManifest(downloadBase),
+        fetchManifest(source.pages, { allowMissing: true }),
+      ]);
+      if (!isDeepStrictEqual(platformRelease(latest.manifest, key), platformRelease(manifest, key))) {
+        throw new Error("本平台主源清单已更新，请基于当前发布同步备用清单");
+      }
+      let fallback;
+      try {
+        fallback = await buildFallbackManifest({ manifest: latest.manifest, pages: pages?.manifest, draft, source, key, ownEntry });
+      } catch (error) {
+        if (readDraftContent(path) !== baseline) continue;
+        throw error;
+      }
+      if (await replaceDraft(path, lockPath, baseline, fallback)) {
+        console.log(`已生成 Pages 备用清单：${path}`);
+        return;
+      }
+    }
+    throw new Error("本地备用清单在合并期间持续被修改，请重试");
+  } catch (error) {
+    console.warn(`〔警告〕备用清单更新失败，保留现有清单：${error.message}`);
+  }
 }
 
 /**
- * 把资产发到 GitHub Release（不存在就先创建）。返回是否成功。
+ * 上传 GitHub Release 资产并确认可公开下载。已上传的同名资产只在内容一致时复用。
  *
- * 失败只警告不中断：清单会自动降级为"备用源不提供下载"，不存在"清单说有、实际下不到"
- * 的中间状态。gh 未安装或未登录同样按失败处理。
+ * 失败只警告不中断，此时沿用现有备用清单。gh 未安装或未登录同样按失败处理。
  */
-export function publishGithubRelease({ repoRoot, tag, title, notes, files }) {
-  const existing = files.filter((file) => existsSync(file));
-  if (existing.length === 0) {
-    console.warn("〔警告〕没有可上传的资产，跳过 GitHub Release。");
-    return false;
-  }
-  const gh = (...ghArgs) => execFileSync("gh", ghArgs, { cwd: repoRoot, stdio: "inherit" });
+async function publishGithubRelease({ repoRoot, repo, tag, title, notes, file, fileDigest, url }) {
+  const gh = (args, stdio) => execFileSync("gh", [...args, "--repo", repo], { cwd: repoRoot, stdio });
   try {
     execFileSync("gh", ["auth", "status"], { cwd: repoRoot, stdio: "ignore" });
   } catch {
-    console.warn("〔警告〕gh 未安装或未登录，跳过 GitHub Release；备用源清单将不提供下载地址。");
+    console.warn("〔警告〕gh 未安装或未登录，跳过 GitHub Release；保留现有备用清单。");
     return false;
   }
-  // 「查看是否存在 → 创建 → 上传」整段是一个失败点：外部依赖（GitHub）任何一步出错，
-  // 都只降级备用源（清单里不写这一段的下载地址）并返回 false —— **绝不抛出**。
-  //
-  // ⚠️ 调用方把主用路径（自建源 scp）排在调用本函数**之后**。以前只有「查看 Release」
-  // 那段包了 try，`gh release create / upload` 裸奔：GitHub 一次瞬时故障（实测
-  // `unexpected EOF`、`TLS handshake timeout`）就会让异常穿透到调用方，令整次发版在
-  // scp 之前中断 —— 安装包只打到本地 release/ 目录、没传上服务器，线上仍是旧版。
-  // 2026-10-09 桌面端与手机端各撞了一次。这与文件头"失败只警告不中断"的承诺必须一致。
+  if (fileSha256(file) !== fileDigest) throw new Error("本地安装包已变化，请重试发布");
   try {
-    let exists = true;
+    gh(["release", "view", tag], "ignore");
+  } catch {
     try {
-      execFileSync("gh", ["release", "view", tag], { cwd: repoRoot, stdio: "ignore" });
-    } catch {
-      exists = false;
+      gh(["release", "create", tag, "--title", title, "--notes", notes], "inherit");
+    } catch (creationError) {
+      // 两端可以共用标签，另一发布可能刚在 view 与 create 之间创建了 Release。
+      try {
+        gh(["release", "view", tag], "ignore");
+      } catch {
+        throw creationError;
+      }
     }
-    if (exists) {
-      console.log(`GitHub Release ${tag} 已存在，覆盖上传资产…`);
-    } else {
-      console.log(`GitHub Release ${tag} 不存在，创建…`);
-      gh("release", "create", tag, "--title", title, "--notes", notes);
-    }
-    gh("release", "upload", tag, ...existing, "--clobber");
-  } catch (error) {
-    const detail = String(error?.message ?? error).split("\n")[0];
-    console.warn(
-      `〔警告〕GitHub Release ${tag} 创建/上传失败，跳过；备用源清单将不提供下载地址。（${detail}）`,
-    );
-    return false;
   }
-  console.log(`已上传到 GitHub Release ${tag}：${existing.map((file) => file.split(/[\\/]/).pop()).join("、")}`);
+  let uploadError;
+  try {
+    gh(["release", "upload", tag, file], "inherit");
+  } catch (error) {
+    uploadError = error;
+  }
+  const githubDigest = await downloadSha256(url);
+  if (!githubDigest) throw uploadError ?? new Error(`GitHub 资产暂不可公开下载：${url}`);
+  if (githubDigest !== fileDigest) {
+    throw new Error(`GitHub Release ${tag} 的下载内容与本地安装包不一致：${url}`);
+  }
+  console.log(`${uploadError ? "复用" : "已上传到"} GitHub Release ${tag}：${basename(file)}`);
   return true;
 }
 
-/**
- * 上传后清掉远端更新目录里的历史安装包，每个平台只留最新一份。
- *
- * 服务器磁盘紧张（40G 用了 27G），而每个 APK / 安装包有二三十 MB，几次发布就能
- * 吃掉上百 MB。历史版本在这里没有保留价值：每个平台的下载地址由 latest.json
- * 指向，只有被它引用的那一份是有效产物，其余都是再也不会被下载的死文件。
- *
- * entries: [{ glob, keep }]，keep 传 null 表示该形态已不再发布，历史文件全清。
- * 只删除 glob 命中的文件，因此桌面端发版不会碰到手机的 APK，反之亦然。
- * 代价：想"回退到上一版"就没有现成安装包了，需要时从 GitHub Release 或本地
- * release/ 目录取。
- */
-export function pruneRemoteDownloads({ target, entries }) {
+function sha256(content) {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+export function fileSha256(file) {
+  return sha256(readFileSync(file));
+}
+
+function shellQuote(value) {
+  return "'" + value.replaceAll("'", "'\\''") + "'";
+}
+
+function remoteDigest(path) {
+  return `$(sha256sum ${path} | cut -d ' ' -f 1)`;
+}
+
+async function verifyDownloads(entries, verified) {
+  await Promise.all(entries.map(async (entry) => {
+    const identity = JSON.stringify([entry.url, installerDigest(entry)]);
+    if (verified.has(identity)) return;
+    const issue = await downloadIssue(entry);
+    if (issue) throw new Error(issue);
+    verified.add(identity);
+  }));
+}
+
+/** 安装包就位并通过下载校验后，在锁内比对基线并原子替换主清单。 */
+async function deployUpdate({ target, downloadBase, baseline, manifest, manifestPath, key, file, fileDigest, prune }) {
   const sep = target.lastIndexOf(":");
-  if (sep < 0) {
+  if (sep <= 0 || sep === target.length - 1) {
     throw new Error(`MILEVIA_DEPLOY_TARGET 格式应为 user@host:/path，收到：${target}`);
   }
   const host = target.slice(0, sep);
-  const dir = target.slice(sep + 1).replace(/\/+$/, "");
-  const lines = [`cd '${dir}' || exit 1`];
-  for (const { glob, keep } of entries) {
-    const list = `ls ${glob} 2>/dev/null`;
-    // grep -vx 是整行精确排除，避免版本号互相是前缀时误删（0.1.6 与 0.1.60）。
-    lines.push(keep ? `${list} | grep -vx '${keep}' | xargs -r rm -f` : `${list} | xargs -r rm -f`);
+  const dir = target.slice(sep + 1).replace(/\/+$/, "") || "/";
+  const baselineDigest = baseline?.digest ?? null;
+  const stage = `.milevia-release-${baselineDigest ?? "initial"}-${randomUUID()}`;
+  const ssh = (...commands) => {
+    const script = ["set -eu", `cd ${shellQuote(dir)}`, ...commands].join("\n");
+    execFileSync("ssh", [host, script], { stdio: "inherit" });
+  };
+  const manifestConflict = 75;
+  const withManifestLock = (digest, ...commands) => {
+    const unchanged = digest === null
+      ? "[ ! -e latest.json ] && [ ! -L latest.json ]"
+      : `test "${remoteDigest("latest.json")}" = '${digest}'`;
+    ssh(
+      "exec 9>.milevia-release.lock",
+      "flock 9",
+      `{ ${unchanged}; } || { echo '主源清单已变化。' >&2; exit ${manifestConflict}; }`,
+      ...commands,
+    );
+  };
+  const fileName = basename(file);
+  const finalFile = shellQuote(`./${fileName}`);
+  const stagedFile = shellQuote(`${stage}/${fileName}`);
+  const stagedManifest = shellQuote(`${stage}/latest.json`);
+  const pendingFile = (digest, shellName) => `.milevia-release-${digest ?? "initial"}-*/${shellName}`;
+  const nextDigest = sha256(formatManifest(manifest));
+  const replacingPublishedFile = baseline && manifestDownloads(baseline.manifest).some((url) => diskFileNameOf(url) === fileName);
+  const checkFile = (path) =>
+    `test "${remoteDigest(path)}" = '${fileDigest}' || { echo '安装包校验值不一致，请重试发布。' >&2; exit 1; }`;
+  const verified = new Set();
+  let filePrepared = false;
+  let manifestPublished = false;
+  const checkEmptySource = `for existing in ./*.[eE][xX][eE] ./*.[mM][sS][iI] ./*.[aA][pP][kK]; do
+  if [ ! -e "$existing" ] && [ ! -L "$existing" ]; then continue; fi
+  if [ "$existing" = ${finalFile} ] && [ "${remoteDigest('"$existing"')}" = '${fileDigest}' ]; then continue; fi
+  echo '主源缺少清单，但目录已有安装包，请先恢复已发布的清单。' >&2
+  exit 1
+done`;
+  const checkInitialSource = baseline ? [] : [checkEmptySource];
+  ssh(`mkdir -m 700 -- ${stage}`);
+  try {
+    console.log(`正在上传安装包与清单至 ${target} …`);
+    execFileSync("scp", [file, manifestPath, `${host}:${dir}/${stage}/`], { stdio: "inherit" });
+    withManifestLock(
+      baselineDigest,
+      ...checkInitialSource,
+      `test "${remoteDigest(stagedManifest)}" = '${nextDigest}' || { echo '待发布清单已变化，请重试发布。' >&2; exit 1; }`,
+      checkFile(stagedFile),
+      `chmod 644 -- ${stagedFile} ${stagedManifest}`,
+      replacingPublishedFile || !baseline
+        ? `if [ -e ${finalFile} ]; then
+  test "${remoteDigest(finalFile)}" = '${fileDigest}' || { echo '当前清单已引用同名的不同安装包，请使用新版本号。' >&2; exit 1; }
+else
+  mv -fT -- ${stagedFile} ${finalFile}
+fi`
+        : `mv -fT -- ${stagedFile} ${finalFile}`,
+      // 记录此安装包仍在发布中，与读取到同一份主清单的发布共享这一保护。
+      `touch -- ${stagedFile}`,
+    );
+    filePrepared = true;
+    const ownEntry = manifest.platforms[key];
+    const downloadUrl = ownEntry.url;
+    const otherEntries = Object.values(manifest.platforms).filter((entry) => entry !== ownEntry);
+    const [, publicDigest] = await Promise.all([verifyDownloads(otherEntries, verified), downloadSha256(downloadUrl)]);
+    if (!publicDigest) throw new Error(`安装包下载返回 HTTP 404：${downloadUrl}`);
+    if (publicDigest !== fileDigest) {
+      throw new Error(`主源下载内容与上传安装包不一致：${downloadUrl}`);
+    }
+    verified.add(JSON.stringify([downloadUrl, installerDigest(ownEntry)]));
+    withManifestLock(
+      baselineDigest,
+      ...checkInitialSource,
+      checkFile(finalFile),
+      `mv -fT -- ${stagedManifest} latest.json`,
+    );
+    manifestPublished = true;
+  } finally {
+    try {
+      if (filePrepared && !manifestPublished && !replacingPublishedFile) {
+        const latest = await readRemoteManifest(downloadBase, { allowMissing: !baseline });
+        if (!latest || !manifestDownloads(latest.manifest).some((url) => diskFileNameOf(url) === fileName)) {
+          const digest = latest?.digest ?? null;
+          withManifestLock(
+            digest,
+            `for candidate in ${pendingFile(digest, shellQuote(fileName))}; do
+  if [ "$candidate" != ${stagedFile} ] && [ -f "$candidate" ]; then exit 0; fi
+done`,
+            `if [ "${remoteDigest(finalFile)}" = '${fileDigest}' ]; then rm -f -- ${finalFile}; fi`,
+          );
+        }
+      }
+    } catch {
+      console.warn(`〔警告〕请在回读主源后确认 ${fileName} 是否仍需要保留。`);
+    }
+    try {
+      ssh(`rm -f -- ${stagedFile} ${stagedManifest}`, `rmdir -- ${stage}`);
+    } catch {
+      console.warn(`〔警告〕暂存目录 ${host}:${dir}/${stage} 清理失败。`);
+    }
   }
-  lines.push(`echo '--- 更新目录现有安装包 ---'`);
-  lines.push(`ls -1 ${entries.map((entry) => entry.glob).join(" ")} 2>/dev/null || true`);
-  execFileSync("ssh", [host, lines.join("\n")], { stdio: "inherit" });
+
+  for (let retry = 0; ; retry++) {
+    const remote = await readRemoteManifest(downloadBase);
+    if (!isDeepStrictEqual(platformRelease(remote.manifest, key), platformRelease(manifest, key))) {
+      throw new Error(`主源清单 ${downloadBase}/latest.json 中的本平台发布与预期不一致，请检查缓存或并发发布。`);
+    }
+    const liveDownloads = manifestDownloads(remote.manifest);
+    await verifyDownloads(Object.values(remote.manifest.platforms), verified);
+
+    const keep = new Set([fileName, ...liveDownloads.map(diskFileNameOf)]);
+    const keepCases = [...keep].map(shellQuote).join("|");
+    try {
+      // 只清理当前平台。清单引用和基于同一份清单的待发布包均受保护。
+      withManifestLock(remote.digest, ...prune.map((glob) => `for old in ${glob}; do
+  case "$old" in ${keepCases}) continue ;; esac
+  for candidate in ${pendingFile(remote.digest, '"$old"')}; do
+    if [ -f "$candidate" ]; then continue 2; fi
+  done
+  rm -f -- "$old"
+done`));
+    } catch (error) {
+      if (error.status !== manifestConflict || retry === 2) throw error;
+      continue;
+    }
+    console.log(`校验通过：${downloadBase}/latest.json 及清单中的安装包均可下载。`);
+    return remote.manifest;
+  }
+}
+
+/** 主源与 GitHub 共用本次发布的副本，本地预览和后续构建可独立更新。 */
+export async function publishRelease({ repoRoot, downloadBase, target, baseline, manifest, key, file, fileDigest, prune, title, notes }) {
+  const snapshot = mkdtempSync(join(repoRoot, "release", ".publish-"));
+  const stagedFile = join(snapshot, basename(file));
+  const manifestPath = join(snapshot, "latest.json");
+  try {
+    copyFileSync(file, stagedFile);
+    if (fileSha256(stagedFile) !== fileDigest) throw new Error("安装包在生成发布副本时发生变化，请重试发布。");
+    writeManifest(manifestPath, manifest);
+    const published = await deployUpdate({
+      target, downloadBase, baseline, manifest, manifestPath, key, file: stagedFile, fileDigest, prune,
+    });
+    await publishFallbackManifest({
+      repoRoot, downloadBase, manifest: published, key, title, notes, file: stagedFile, fileDigest,
+    });
+  } finally {
+    try {
+      rmSync(manifestPath, { force: true });
+      rmSync(stagedFile, { force: true });
+      rmdirSync(snapshot);
+    } catch (error) {
+      console.warn(`〔警告〕本地发布副本清理失败：${snapshot}（${error.message}）`);
+    }
+  }
 }

@@ -17,7 +17,7 @@ test("刷新入口接受可选目录：传目录走定点刷新，不传才全�
   // 定点分支：只重拉该目录，绝不 refreshAll / 不递增 treeKey
   assert.match(
     fileTree,
-    /void provider\s*\.refreshDir\(dirPath, dirPath \|\| "root"\)\s*\.then\(\(\) => settleEnvironmentSelection\(dirPath, preferPath\)\);/
+    /void provider\s*\.refreshDir\(dirPath, treeItemIndex\(dirPath\)\)\s*\.then\(\(\) => settleEnvironmentSelection\(dirPath, preferPath\)\);/
   );
   // 全量分支只应该在 dirPath === undefined 时可达
   const refreshTree = fileTree.match(/const refreshTree = useCallback\(\s*\(dirPath\?: string, preferPath\?: string\) => \{[\s\S]*?\n  \);/)?.[0] ?? "";
@@ -26,9 +26,9 @@ test("刷新入口接受可选目录：传目录走定点刷新，不传才全�
   assert.doesNotMatch(targeted, /setTreeKey/);
 });
 
-test("重新列举目录时保留已加载的子项，并清掉已消失的条目", () => {
-  // 复用同一条目对象，子目录已加载的 children 才不会被清空（展开却空白的根因）
-  assert.match(fileTree, /const previous = this\.items\.get\(String\(index\)\);[\s\S]*?previous && previous\.isFolder === entry\.isDir\s*\?\s*\{ \.\.\.previous, data, isFolder: entry\.isDir \}/);
+test("重新列举目录时保留同一工作区已加载的子项，并清掉已消失的条目", () => {
+  // 同一工作区的目录保留已加载的 children，切换工作区时同名目录重新列举。
+  assert.match(fileTree, /const previous = this\.items\.get\(String\(index\)\);[\s\S]*?previous && previous\.isFolder === entry\.isDir && previous\.data\.workspaceId === workspaceId\s*\?\s*\{ \.\.\.previous, data, isFolder: entry\.isDir \}/);
   assert.match(fileTree, /private pruneUnreachable\(\) \{/);
   // prune 必须在 if (parent) 之外无条件执行：父目录在请求飞行途中被删掉并被清理时，
   // 本次写进去的子项就是孤儿，关在 if 里就永远清不掉，等路径被重建时会带着旧子项复活。
@@ -43,7 +43,8 @@ test("定点刷新后收敛环境里指向已消失条目的焦点与选中项",
   // 焦点只在确实失效时才动，且落点必须已存在于环境里，否则 focusItem 会拿到 undefined
   assert.match(fileTree, /if \(state\.focusedItem === undefined \|\| alive\(state\.focusedItem\)\) return;/);
   // 改名后优先把焦点还给新路径，而不是随便落到父目录的第一项
-  assert.match(fileTree, /preferPath !== undefined && alive\(preferPath\) \? preferPath : undefined/);
+  assert.match(fileTree, /const preferredIndex = preferPath === undefined \? undefined : treeItemIndex\(preferPath\);/);
+  assert.match(fileTree, /preferredIndex !== undefined && alive\(preferredIndex\) \? preferredIndex : undefined/);
   assert.match(fileTree, /if \(fallback !== undefined && environment\.items\[fallback\] !== undefined\) \{\s*environment\.focusItem\(fallback, TREE_ID, false\);/);
   assert.match(fileTree, /const environmentRef = useRef<TreeEnvironmentRef<FileTreeItemData, never> \| null>\(null\);/);
   assert.match(fileTree, /ref=\{environmentRef\}/);
@@ -60,22 +61,22 @@ test("provider 重建后按深度升序补拉已展开的空壳目录", () => {
   assert.match(fileTree, /\.sort\(\(a, b\) => a\.split\("\/"\)\.length - b\.split\("\/"\)\.length \|\| a\.localeCompare\(b\)\);/);
   assert.match(fileTree, /if \(!item\?\.isFolder\) continue;/);
   assert.match(fileTree, /if \(\(item\.children\?\.length \?\? 0\) > 0\) continue;/);
-  assert.match(fileTree, /await this\.loadChildren\(path, path\);/);
+  assert.match(fileTree, /await this\.loadChildren\(path, index\);/);
   // 并发（Promise.all）会丢掉深层目录，禁止
   assert.doesNotMatch(fileTree, /restoreExpandedDirs[\s\S]{0,400}?Promise\.all/);
 });
 
 test("环境的 items 只增不减，回车必须按数据源校验条目仍然存在", () => {
-  assert.match(fileTree, /if \(!entry \|\| entry\.isDir \|\| !provider\.getItem\(entry\.path\)\) return;/);
+  assert.match(fileTree, /const entry = provider\.getItem\(String\(item\.index\)\)\?\.data;\s*if \(!entry \|\| entry\.isDir \|\| entry\.workspaceId !== item\.data\.workspaceId\) return;/);
 });
 
 test("删除 / 重命名 / 新建都只刷新受影响目录", () => {
   assert.match(filesPanel, /const treeRefreshRef = useRef<\(\(dirPath\?: string, preferPath\?: string\) => void\) \| null>\(null\);/);
   // 复用 file-model 里已有的 getDirPath，别再手写一份
   assert.match(filesPanel, /import \{[^}]*\bgetDirPath\b[^}]*\} from "\.\/file-model";/);
-  assert.match(filesPanel, /setShowDeleteConfirm\(null\);\s*treeRefreshRef\.current\?\.\(getDirPath\(removedPath\)\);/);
-  assert.match(filesPanel, /setShowRenameDialog\(null\);[\s\S]{0,200}?treeRefreshRef\.current\?\.\(getDirPath\(newPath\), newPath\);/);
-  assert.match(filesPanel, /setShowNewFileDialog\(null\);\s*treeRefreshRef\.current\?\.\(showNewFileDialog\.dirPath\);/);
+  assert.match(filesPanel, /setShowDeleteConfirm\(\(current\) => current === showDeleteConfirm \? null : current\);\s*treeRefreshRef\.current\?\.\(getDirPath\(removedPath\)\);/);
+  assert.match(filesPanel, /setShowRenameDialog\(\(current\) => current === showRenameDialog \? null : current\);[\s\S]{0,200}?treeRefreshRef\.current\?\.\(getDirPath\(newPath\), newPath\);/);
+  assert.match(filesPanel, /setShowNewFileDialog\(\(current\) => current === showNewFileDialog \? null : current\);\s*treeRefreshRef\.current\?\.\(showNewFileDialog\.dirPath\);/);
   // 不留「不带参数 = 整树重建」的旧调用
   assert.doesNotMatch(filesPanel, /treeRefreshRef\.current\?\.\(\s*\);/);
 });

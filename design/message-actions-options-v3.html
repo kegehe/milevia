@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>对话动作行 · 第三轮（常驻琉璃版）</title>
+<style>
+:root {
+  --accent: #2c7567;
+  --accent-hover: #245d52;
+  --ink: #19332c;
+  --ink-soft: #536079;
+  --ink-faint: #8a95a7;
+  --line: #e3ede7;
+  --bg: #f3f8f4;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --tip-bg: #22332c;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; padding: 32px 24px 80px; background: var(--bg); color: var(--ink);
+  font-family: "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+  font-size: 14px; line-height: 1.65;
+}
+.page-head { max-width: 980px; margin: 0 auto 10px; }
+.page-head h1 { margin: 0 0 6px; font-size: 22px; }
+.page-head p { margin: 0; color: var(--ink-soft); }
+.page-head .changelog { margin-top: 8px; padding: 10px 14px; border: 1px solid #cae1d5; border-radius: 10px; background: #eff8f2; font-size: 13px; color: #294f43; }
+.jump { max-width: 980px; margin: 14px auto 0; display: flex; gap: 8px; flex-wrap: wrap; }
+.jump a { padding: 5px 14px; border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--ink-soft); text-decoration: none; font-size: 12.5px; }
+.jump a:hover { border-color: #cae1d5; color: #1e6657; background: #eff8f2; }
+
+section.block { max-width: 980px; margin: 36px auto 0; }
+.block > h2 { margin: 0 0 4px; font-size: 17px; display: flex; align-items: center; gap: 10px; }
+.block > .sub { margin: 0 0 14px; color: var(--ink-soft); font-size: 13px; }
+.tag { flex: none; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; color: #fff; background: var(--accent); letter-spacing: .5px; }
+
+/* ---------- 演示舞台骨架 ---------- */
+.stage { position: relative; border: 1px solid #dfe8e3; border-radius: 14px; background: var(--bg); padding: 30px 22px 14px; }
+.stage-cap { margin: 0 0 12px; color: var(--ink-faint); font-size: 12px; }
+.tl { position: relative; }
+.tl::before { content: ""; position: absolute; top: 24px; bottom: 30px; left: 42px; width: 1px; background: #dbe1eb; }
+.entry { position: relative; padding-left: 34px; margin-bottom: 34px; }
+.entry:last-child { margin-bottom: 8px; }
+.entry::before { content: ""; position: absolute; top: 17px; left: 35px; width: 11px; height: 11px; border: 2px solid #8a97ad; border-radius: 50%; background: #fff; z-index: 1; }
+.entry.u { display: flex; justify-content: flex-end; }
+.entry.u::before { left: auto; right: 24px; border-color: var(--accent); background: var(--accent); }
+.m { position: relative; display: flex; flex-direction: column; align-items: flex-start; width: min(560px, 100%); }
+.m.u { align-items: flex-end; }
+.m > header { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; color: var(--ink-soft); font-size: 12px; }
+.m > header b { color: #294f43; font-weight: 700; }
+.m > header time { color: var(--ink-faint); font-size: 10.5px; }
+.avatar { width: 24px; height: 24px; border-radius: 50%; background: #315d50; color: #f7fcf8; display: grid; place-items: center; font-size: 10px; font-weight: 700; }
+.m.u .avatar { background: var(--accent); }
+.bubble {
+  width: fit-content; max-width: 100%; border: 1px solid var(--line); border-radius: 12px;
+  padding: 12px 15px; background: #fff; color: #29443a; font-size: 13.5px; line-height: 1.7;
+  box-shadow: 0 1px 2px #17362c0d, 0 3px 12px #17362c0f;
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+.m:hover .bubble { border-color: #bdd8ca; box-shadow: 0 7px 18px #17362c12; }
+.m.u .bubble { border-color: var(--accent); background: var(--accent); color: #f4faf6; box-shadow: 0 1px 2px #1c4a3a1f, 0 4px 14px #1c4a3a2e; }
+.m.u:hover .bubble { border-color: var(--accent-hover); }
+.i { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.ic-check { display: none; }
+.copied .ic-check { display: block; }
+.copied .ic-copy { display: none; }
+.ic-check path { stroke-dasharray: 26; stroke-dashoffset: 26; }
+.copied .ic-check path { animation: draw 280ms var(--ease) forwards; }
+@keyframes draw { to { stroke-dashoffset: 0; } }
+
+/* ---------- 提示卡 / 已复制小签 / 按钮基座（沿用第二轮） ---------- */
+[data-tip] { position: relative; }
+[data-tip]::after {
+  content: attr(data-tip);
+  position: absolute; z-index: 30; bottom: calc(100% + 8px); left: 50%;
+  transform: translate(-50%, 3px);
+  padding: 5px 10px; border-radius: 7px; background: var(--tip-bg); color: #f2f7f4;
+  font-size: 11px; line-height: 1.45; white-space: nowrap; font-weight: 500;
+  box-shadow: 0 4px 14px #10201a40;
+  opacity: 0; pointer-events: none;
+  transition: opacity 160ms var(--ease), transform 160ms var(--ease);
+}
+[data-tip]::before {
+  content: ""; position: absolute; z-index: 30; bottom: calc(100% + 4px); left: 50%;
+  transform: translate(-50%, 3px);
+  border: 4px solid transparent; border-top-color: var(--tip-bg);
+  opacity: 0; pointer-events: none;
+  transition: opacity 160ms var(--ease), transform 160ms var(--ease);
+}
+[data-tip]:hover::after, [data-tip]:hover::before,
+[data-tip]:focus-visible::after, [data-tip]:focus-visible::before { opacity: 1; transform: translate(-50%, 0); }
+.copy-toast {
+  position: absolute; z-index: 31; bottom: calc(100% + 8px); left: 50%; transform: translate(-50%, 0);
+  padding: 3px 9px; border-radius: 999px; background: #287a48; color: #fff;
+  font-size: 10.5px; font-weight: 600; white-space: nowrap;
+  box-shadow: 0 4px 12px #17362c30;
+  animation: toast-in 220ms var(--ease);
+}
+@keyframes toast-in { from { opacity: 0; transform: translate(-50%, 4px); } to { opacity: 1; transform: translate(-50%, 0); } }
+.abtn {
+  position: relative; display: grid; place-items: center; border: 0; padding: 0; cursor: pointer;
+  background: transparent; color: #56776d; border-radius: 7px; font-family: inherit;
+  transition: transform 150ms var(--ease), background-color 150ms ease, color 150ms ease, opacity 150ms ease;
+}
+.abtn:hover:not(:disabled) { transform: translateY(-1px); }
+.abtn:active:not(:disabled) { transform: scale(.92); transition-duration: 80ms; }
+.abtn:focus-visible { outline: 2px solid #2b7b68; outline-offset: 2px; }
+.abtn.copied { color: #287a48; }
+.sep { width: 1px; height: 15px; margin: 0 3px; background: rgba(23,54,44,.14); flex: none; }
+.dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex: none; animation: breathe 1.8s var(--ease) infinite; }
+@keyframes breathe { 0%,100% { opacity: .3; transform: scale(.85); } 50% { opacity: 1; transform: scale(1); } }
+/* 磨砂玻璃基材（三案共用变量） */
+.glass {
+  background: rgba(255, 255, 255, .66);
+  backdrop-filter: blur(14px) saturate(1.5);
+  -webkit-backdrop-filter: blur(14px) saturate(1.5);
+  border: 1px solid rgba(255, 255, 255, .75);
+  box-shadow: 0 1px 2px rgba(23,54,44,.08), 0 6px 18px rgba(23,54,44,.12), inset 0 1px 0 rgba(255,255,255,.85);
+}
+
+/* ============ E′ 「常驻琉璃 · 骑边」· 常显 + 零占位 ============ */
+.pe .actions {
+  position: absolute; z-index: 6; top: 100%; margin-top: -17px;
+  display: flex; align-items: center; padding: 3px; border-radius: 10px;
+}
+.pe .m:not(.u) .actions { left: -2px; }
+.pe .m.u .actions { right: -2px; }
+.pe .abtn { width: 26px; height: 26px; color: #52705f; opacity: .82; }
+.pe .abtn:hover { opacity: 1; color: #1e6657; background: rgba(44,117,103,.08); }
+.pe .m:hover .actions { box-shadow: 0 1px 2px rgba(23,54,44,.10), 0 10px 26px rgba(23,54,44,.18), inset 0 1px 0 rgba(255,255,255,.85); }
+/* 回退预告：仅一颗呼吸圆点（无文字），hover 才有提示卡 */
+.pe .pending {
+  position: absolute; z-index: 6; top: 100%; margin-top: -13px; right: 2px;
+  width: 18px; height: 18px; border-radius: 50%;
+  display: grid; place-items: center;
+}
+.pe .pending .dot { width: 6px; height: 6px; }
+.pe .entry:has(.actions)::before { opacity: 1; }
+
+/* ============ F′ 「常驻琉璃 · 在座」· 常显 + 占位（玻璃让占位变得有设计） ============ */
+.pf .actions {
+  display: flex; align-items: center; margin-top: 8px; padding: 3px 5px; border-radius: 10px;
+  width: fit-content;
+}
+.pf .abtn { width: 26px; height: 26px; color: #52705f; opacity: .82; }
+.pf .abtn:hover { opacity: 1; color: #1e6657; background: rgba(44,117,103,.08); }
+
+/* ============ G′ 「琉璃记时刻」· 动作 + 时间戳融合条 ============ */
+.pg .strip {
+  display: flex; align-items: center; margin-top: 8px; padding: 3px 11px 3px 5px; border-radius: 10px;
+  width: fit-content;
+}
+.pg .m.u .strip { margin-left: auto; }
+.pg .abtn { width: 26px; height: 26px; color: #52705f; opacity: .82; }
+.pg .abtn:hover { opacity: 1; color: #1e6657; background: rgba(44,117,103,.08); }
+.pg .strip-time { margin-left: 10px; color: #7f9187; font-size: 10.5px; }
+
+/* ---------- 评价区 ---------- */
+.verdict { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
+.verdict .col { border-radius: 10px; padding: 12px 14px; font-size: 13px; }
+.verdict .pros { border: 1px solid #cfe6d8; background: #f0f8f2; }
+.verdict .cons { border: 1px solid #ead9c8; background: #fbf6ee; }
+.verdict b { display: block; margin-bottom: 4px; font-size: 12.5px; }
+.verdict .pros b { color: #1e6657; }
+.verdict .cons b { color: #8a6514; }
+.verdict ul { margin: 0; padding-left: 18px; }
+.impl { margin: 10px 0 0; padding: 10px 14px; border: 1px dashed #c8d8d0; border-radius: 10px; background: #f7faf8; color: #536079; font-size: 12.5px; }
+.impl code { background: #eaf2ee; padding: 1px 5px; border-radius: 4px; font-size: 11.5px; }
+
+/* ---------- 对比矩阵 ---------- */
+table.matrix { width: 100%; border-collapse: collapse; background: #fff; border-radius: 12px; overflow: hidden; box-shadow: 0 1px 2px #17362c0d; font-size: 13px; }
+.matrix th, .matrix td { border: 1px solid #e8efe9; padding: 9px 12px; text-align: left; vertical-align: top; }
+.matrix th { background: #eef5f0; color: #294f43; font-size: 12.5px; }
+.matrix td:first-child { color: var(--ink-soft); width: 150px; }
+.matrix .good { color: #1e6657; font-weight: 600; }
+.matrix .bad { color: #a84130; font-weight: 600; }
+.matrix .mid { color: #8a6514; }
+
+.pick { max-width: 980px; margin: 28px auto 0; padding: 16px 20px; border: 1px solid #cae1d5; border-radius: 12px; background: #eff8f2; font-size: 13.5px; }
+.pick b { color: #1e6657; }
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation-duration: 1ms !important; transition-duration: 1ms !important; }
+}
+</style>
+</head>
+<body>
+
+<header class="page-head">
+  <h1>对话动作行 · 第三轮（常驻琉璃版）</h1>
+  <p>按你的要求：保留 A′ 的磨砂玻璃材质，但按钮不再「hover 才浮出」——常驻在对话卡片下方。这一轮要权衡的核心是：常驻之后占不占布局空间、满屏玻璃条会不会吵。三个变体给出三种答案。</p>
+  <div class="changelog">三个方案按钮全部常显（无 hover 显形逻辑）；轮数内联显示继续保持删除；<b>本轮变更：删掉「本轮结束后可回退到此处」的常驻状态文字</b>——跑动中的轮次下方不再有任何文字提示，回退钮等 run 结束、节点生成后直接出现（E′ 仅保留一颗 6px 呼吸圆点作预告，不想要可删）。复制反馈（勾画入 + 小签）与深色提示卡沿用第二轮。</div>
+</header>
+<nav class="jump">
+  <a href="#pe">E′ 常驻琉璃 · 骑边</a>
+  <a href="#pf">F′ 常驻琉璃 · 在座</a>
+  <a href="#pg">G′ 琉璃记时刻</a>
+  <a href="#matrix">对比矩阵</a>
+</nav>
+
+<!-- ================= E′ ================= -->
+<section class="block" id="pe">
+  <h2><span class="tag">E′</span>常驻琉璃 · 骑边（常显 + 零占位）</h2>
+  <p class="sub">玻璃胶囊一直骑在气泡下边缘，不再等 hover——常驻可见，但 absolute 定位不占布局空间。靠「降一档存在感」（更轻的阴影、图标 82% 墨色）压住满屏的视觉噪音。</p>
+  <div class="stage pe" data-demo="pe">
+    <p class="stage-cap">按钮一直可见；hover 只是轻提亮；点复制看勾画入</p>
+    <div class="tl">
+      <div class="entry u"><article class="m u">
+        <header><span class="avatar">你</span><b>你</b><time>14:02</time></header>
+        <div class="bubble">把设置页的保存按钮改成加载状态，保存中禁止重复点击。</div>
+        <div class="actions glass">
+          <button class="abtn copy-btn" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button>
+          <span class="sep"></span>
+          <button class="abtn" data-tip="回退到本轮结束：代码与对话都回到这一刻"><svg class="i" viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg></button>
+        </div>
+      </article></div>
+      <div class="entry"><article class="m">
+        <header><span class="avatar">M</span><b>Milevia</b><time>14:02</time></header>
+        <div class="bubble">已改好：保存按钮点击后进入加载态，请求期间置为 disabled，完成后恢复。改动在 <code>settings/SaveButton.tsx</code>。</div>
+        <div class="actions glass">
+          <button class="abtn copy-btn" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button>
+        </div>
+      </article></div>
+      <div class="entry u"><article class="m u">
+        <header><span class="avatar">你</span><b>你</b><time>14:03</time></header>
+        <div class="bubble">顺便把错误提示也改成同样的样式。</div>
+        <span class="pending" data-tip="本轮结束后可回退到此处"><span class="dot"></span></span>
+      </article></div>
+    </div>
+  </div>
+  <div class="verdict">
+    <div class="col pros"><b>优点</b><ul>
+      <li>你要的两点都占全：磨砂玻璃 + 一直可见，而且不占布局空间、不产生空白</li>
+      <li>满屏噪音靠降档压住：轻阴影、82% 图标墨色，hover 才提亮到全值</li>
+      <li>跑动中的轮次下方只有一颗 6px 呼吸圆点（hover 有提示卡），文字提示已删干净</li>
+    </ul></div>
+    <div class="col cons"><b>代价</b><ul>
+      <li>每条消息下缘都挂一颗胶囊，时间线 rhythm 上比 A′ 热闹；靠降低存在感缓解，无法消除</li>
+      <li>胶囊常驻骑边，压住绿色用户气泡的下缘，气泡完整性略有牺牲</li>
+      <li>满屏 backdrop-filter 常驻渲染，WebView2 帧率需实测（必要时玻璃降级为纯色）</li>
+    </ul></div>
+  </div>
+  <p class="impl">落地：在 A′ 基础上去掉 hover 显形规则、阴影降档即可，<code>conversation.css</code> 为主；JSX 摘 notes；测试断言同步改。</p>
+</section>
+
+<!-- ================= F′ ================= -->
+<section class="block" id="pf">
+  <h2><span class="tag">F′</span>常驻琉璃 · 在座（常显 + 占布局，但占得有设计）</h2>
+  <p class="sub">玻璃条就坐在气泡下方的文档流里（约占 32px）——它不假装自己不存在，而是用磨砂材质+分隔线把这条空间设计成一个「动作座」。和现在 DOM 结构最接近。</p>
+  <div class="stage pf" data-demo="pf">
+    <p class="stage-cap">按钮一直可见、占据自己的位置；点复制看勾画入</p>
+    <div class="tl">
+      <div class="entry u"><article class="m u">
+        <header><span class="avatar">你</span><b>你</b><time>14:02</time></header>
+        <div class="bubble">把设置页的保存按钮改成加载状态，保存中禁止重复点击。</div>
+        <div class="actions glass">
+          <button class="abtn copy-btn" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button>
+          <span class="sep"></span>
+          <button class="abtn" data-tip="回退到本轮结束：代码与对话都回到这一刻"><svg class="i" viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg></button>
+        </div>
+      </article></div>
+      <div class="entry"><article class="m">
+        <header><span class="avatar">M</span><b>Milevia</b><time>14:02</time></header>
+        <div class="bubble">已改好：保存按钮点击后进入加载态，请求期间置为 disabled，完成后恢复。改动在 <code>settings/SaveButton.tsx</code>。</div>
+        <div class="actions glass">
+          <button class="abtn copy-btn" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button>
+        </div>
+      </article></div>
+      <div class="entry u"><article class="m u">
+        <header><span class="avatar">你</span><b>你</b><time>14:03</time></header>
+        <div class="bubble">顺便把错误提示也改成同样的样式。</div>
+        <div class="actions glass">
+          <button class="abtn copy-btn" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button>
+        </div>
+      </article></div>
+    </div>
+  </div>
+  <div class="verdict">
+    <div class="col pros"><b>优点</b><ul>
+      <li>和你描述的字面意思最贴：按钮一直待在卡片下面的自己的位置上</li>
+      <li>DOM 结构与现状几乎一致（还是 .message-actions 行），落地风险最小、测试改动最小</li>
+      <li>没有文字提示后，跑动轮次的座与普通消息完全一致，时间线最规整</li>
+    </ul></div>
+    <div class="col cons"><b>代价</b><ul>
+      <li>每条消息实打实多出约 32px——这是你最初嫌弃的「占位」，只是从空白换成了玻璃</li>
+      <li>AI 消息的座里常常只有一颗复制钮，玻璃条会显得空（可考虑 AI 消息降为无容器裸图标混搭）</li>
+      <li>满屏玻璃条 + 满屏 backdrop-filter，视觉与性能双噪音最高</li>
+    </ul></div>
+  </div>
+  <p class="impl">落地：保留 <code>.message-actions</code> 行，加玻璃材质、删 reveal 逻辑；改动量三案最小。</p>
+</section>
+
+<!-- ================= G′ ================= -->
+<section class="block" id="pg">
+  <h2><span class="tag">G′</span>琉璃记时刻（动作 + 时间戳融合条）</h2>
+  <p class="sub">常驻占位的另一个解法：让这条玻璃条**配得上它的位置**——把时间戳从头部行挪下来，和复制/回退同住一条。条里每一段都有信息量，常驻就不显得多余。</p>
+  <div class="stage pg" data-demo="pg">
+    <p class="stage-cap">头部只剩名字；时间戳下放到玻璃条右端，与动作同住</p>
+    <div class="tl">
+      <div class="entry u"><article class="m u">
+        <header><span class="avatar">你</span><b>你</b></header>
+        <div class="bubble">把设置页的保存按钮改成加载状态，保存中禁止重复点击。</div>
+        <div class="strip glass">
+          <button class="abtn copy-btn" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button>
+          <span class="sep"></span>
+          <button class="abtn" data-tip="回退到本轮结束：代码与对话都回到这一刻"><svg class="i" viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg></button>
+          <span class="strip-time">14:02</span>
+        </div>
+      </article></div>
+      <div class="entry"><article class="m">
+        <header><span class="avatar">M</span><b>Milevia</b></header>
+        <div class="bubble">已改好：保存按钮点击后进入加载态，请求期间置为 disabled，完成后恢复。改动在 <code>settings/SaveButton.tsx</code>。</div>
+        <div class="strip glass">
+          <button class="abtn copy-btn" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button>
+          <span class="strip-time">14:02</span>
+        </div>
+      </article></div>
+      <div class="entry u"><article class="m u">
+        <header><span class="avatar">你</span><b>你</b></header>
+        <div class="bubble">顺便把错误提示也改成同样的样式。</div>
+        <div class="strip glass">
+          <button class="abtn copy-btn" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button>
+          <span class="strip-time">14:03</span>
+        </div>
+      </article></div>
+    </div>
+  </div>
+  <div class="verdict">
+    <div class="col pros"><b>优点</b><ul>
+      <li>常驻占位的正当性最强：条里时间戳 + 动作 + 状态，每段都有用，不像「空白卡片」</li>
+      <li>头部行因此更干净（只剩头像和名字），消息本体更突出</li>
+      <li>时间戳贴着自己的消息，扫读时归属感比悬在头上更明确</li>
+    </ul></div>
+    <div class="col cons"><b>代价</b><ul>
+      <li>头部行和时间戳分家是结构性改动，手机端同构布局要一起挪，测试改动中等偏上</li>
+      <li>AI 消息条里只有「复制 + 时间」两点内容，条会偏短，玻璃材质的存在感略空</li>
+      <li>同样有约 32px 常驻占位与 backdrop-filter 常驻渲染的代价</li>
+    </ul></div>
+  </div>
+  <p class="impl">落地：<code>MessageCard</code> 头部与动作行重排（time 下放）；玻璃条样式新增；手机端对齐；测试中等改动。</p>
+</section>
+
+<!-- ================= 对比矩阵 ================= -->
+<section class="block" id="matrix">
+  <h2>对比矩阵</h2>
+  <table class="matrix">
+    <tr><th>维度</th><th>E′ 骑边</th><th>F′ 在座</th><th>G′ 记时刻</th></tr>
+    <tr><td>常驻可见</td><td class="good">是</td><td class="good">是</td><td class="good">是</td></tr>
+    <tr><td>布局占位</td><td class="good">零（absolute）</td><td class="bad">约 32px / 条</td><td class="bad">约 32px / 条</td></tr>
+    <tr><td>常驻的正当性</td><td class="mid">纯动作，靠降档压噪音</td><td class="mid">纯动作，占位略勉强</td><td class="good">时间戳入条，占位有理由</td></tr>
+    <tr><td>满屏视觉噪音</td><td class="mid">中（轻材质压住）</td><td class="bad">最高</td><td class="mid">中</td></tr>
+    <tr><td>结构改动 / 测试</td><td class="good">小</td><td class="good">最小</td><td class="mid">中（含手机端）</td></tr>
+    <tr><td>性能（backdrop-filter）</td><td class="mid">常驻渲染，需实测</td><td class="mid">同左</td><td class="mid">同左</td></tr>
+  </table>
+  <div class="pick">
+    <b>我的排序：E′ ＞ G′ ＞ F′。</b>
+    E′ 同时满足你说的两件事——磨砂玻璃、一直可见——还不用付出每条 32px 的代价，是这轮的最优解；
+    G′ 是常驻占位里最有设计理由的（时间戳下放让玻璃条「配得上位置」），如果你觉得 E′ 满屏胶囊太热闹，G′ 是最好的占位版；
+    F′ 最稳但 AI 消息的座会显得空，本质上还是「占位」只是换了衣装。
+    三个方案里玻璃在用户绿色气泡上都做了提底色处理，真机上如果磨砂发灰，降级成纯色底即可。挑一个，我动真实代码。
+  </div>
+</section>
+
+<script>
+document.addEventListener("click", function (e) {
+  var btn = e.target.closest("[data-copy]");
+  if (!btn) return;
+  var card = btn.closest(".m");
+  if (!card) return;
+  card.querySelectorAll(".copied").forEach(function (b) { if (b !== btn) b.classList.remove("copied"); });
+  card.querySelectorAll(".copy-toast").forEach(function (el) { el.remove(); });
+  btn.classList.add("copied");
+  var toast = document.createElement("span");
+  toast.className = "copy-toast";
+  toast.setAttribute("role", "status");
+  toast.textContent = "已复制";
+  btn.appendChild(toast);
+  setTimeout(function () {
+    btn.classList.remove("copied");
+    if (toast.parentNode) toast.parentNode.removeChild(toast);
+  }, 1500);
+});
+</script>
+</body>
+</html>

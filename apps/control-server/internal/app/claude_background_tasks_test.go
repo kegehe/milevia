@@ -363,7 +363,7 @@ func TestClaudeSessionFinishClearsBackgroundWait(t *testing.T) {
 }
 
 // TestClaudeSessionUnreadableBackgroundSnapshotKeepsTracking —— 快照的 tasks 非空、
-// 但一个 task_id 都读不出来（字段名与预期不符）时，不能拿空表替换跟踪：那会被误判成
+// 但任务标识都读不出来（字段名与预期不符）时，不能拿空表替换跟踪：那会被误判成
 // "没有后台任务"而立刻收尾，把本来该等的回合放走。
 func TestClaudeSessionUnreadableBackgroundSnapshotKeepsTracking(t *testing.T) {
 	session := newClaudeSessionForBackgroundTest(time.Hour)
@@ -372,8 +372,8 @@ func TestClaudeSessionUnreadableBackgroundSnapshotKeepsTracking(t *testing.T) {
 
 	session.readOutput(strings.NewReader(claudeBackgroundMainTurn))
 
-	// 这份快照的元素用的是 id 而不是 task_id。
-	session.readOutput(strings.NewReader(`{"type":"system","subtype":"background_tasks_changed","tasks":[{"id":"bg01","status":"running"}]}`))
+	// task_id 与 id 都已支持，这里使用无法识别的字段名，确保真正覆盖解析失败。
+	session.readOutput(strings.NewReader(`{"type":"system","subtype":"background_tasks_changed","tasks":[{"unknown_id":"bg01","status":"running"}]}`))
 	if got := sink.finishCount(); got != 0 {
 		t.Fatalf("读不出 task_id 的快照不应清空跟踪并收尾：finished=%v", sink.finishErrors())
 	}

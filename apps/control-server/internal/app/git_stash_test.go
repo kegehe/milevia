@@ -6,12 +6,228 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestGitStashManagement(t *testing.T) {
+	for _, action := range []string{"pop", "drop", "clear", "branch"} {
+		t.Run(action, func(t *testing.T) {
+			server := newTestServer(t)
+			repo := newTempGitRepository(t)
+			writeGitTestFile(t, repo, "readme.txt", "initial\n")
+			runGitForTest(t, repo, "add", ".")
+			runGitForTest(t, repo, "commit", "-m", "initial")
+			seedGitProjectForTest(t, server, "git-project", repo)
+			base := strings.TrimSpace(gitOutputForTest(t, repo, "rev-parse", "HEAD"))
+			writeGitTestFile(t, repo, "readme.txt", "stashed\n")
+			runGitForTest(t, repo, "add", ".")
+			writeGitTestFile(t, repo, "new.txt", "untracked stash\n")
+			postGitStashForTest(t, server, "git-project", "stashes", map[string]any{}, http.StatusAccepted)
+			selected := getGitStashesForTest(t, server, "git-project")[0]
+			writeGitTestFile(t, repo, "second.txt", "second\n")
+			postGitStashForTest(t, server, "git-project", "stashes", map[string]any{}, http.StatusAccepted)
+			payload := map[string]any{"oid": selected.OID, "ref": selected.Ref, "branch": "restored/work"}
+			if action == "clear" {
+				payload["expectedStashes"] = []string{selected.Ref + ":" + selected.OID}
+				postGitStashForTest(t, server, "git-project", "stashes/clear", payload, http.StatusConflict)
+				var expected []string
+				for _, stash := range getGitStashesForTest(t, server, "git-project") {
+					expected = append(expected, stash.Ref+":"+stash.OID)
+				}
+				payload["expectedStashes"] = expected
+			}
+			if action == "drop" || action == "clear" {
+				writeGitTestFile(t, repo, "dirty.txt", "must stay\n")
+			}
+			if action == "branch" {
+				writeGitTestFile(t, repo, "readme.txt", "diverged\n")
+				runGitForTest(t, repo, "add", ".")
+				runGitForTest(t, repo, "commit", "-m", "diverged")
+				postGitStashForTest(t, server, "git-project", "stashes/branch", map[string]any{"oid": selected.OID, "branch": "--bad"}, http.StatusBadRequest)
+			}
+			delete(payload, "stateToken")
+			result := postGitStashForTest(t, server, "git-project", "stashes/"+action, payload, http.StatusAccepted)
+			if result.Status != gitOperationSucceeded {
+				t.Fatalf("%s: %#v", action, result)
+			}
+			remaining := getGitStashesForTest(t, server, "git-project")
+			want := 1
+			if action == "clear" {
+				want = 0
+			}
+			if len(remaining) != want || (want == 1 && remaining[0].OID == selected.OID) {
+				t.Fatalf("wrong Stash removed: %#v", remaining)
+			}
+			if action == "pop" || action == "branch" {
+				if got := gitOutputForTest(t, repo, "show", ":readme.txt"); got != "stashed\n" {
+					t.Fatalf("index not restored: %q", got)
+				}
+				if data, err := os.ReadFile(filepath.Join(repo, "new.txt")); err != nil || string(data) != "untracked stash\n" {
+					t.Fatalf("untracked: %q %v", data, err)
+				}
+			} else if data, err := os.ReadFile(filepath.Join(repo, "dirty.txt")); err != nil || string(data) != "must stay\n" {
+				t.Fatalf("dirty content changed: %q %v", data, err)
+			}
+			if action == "branch" {
+				if head := strings.TrimSpace(gitOutputForTest(t, repo, "rev-parse", "HEAD")); head != base {
+					t.Fatalf("wrong branch base: %s", head)
+				}
+				if branch := strings.TrimSpace(gitOutputForTest(t, repo, "branch", "--show-current")); branch != "restored/work" {
+					t.Fatalf("wrong branch: %s", branch)
+				}
+			}
+			var count int
+			if err := server.db.QueryRow(`select count(*) from git_operations where type=? and status='succeeded'`, "stash_"+action).Scan(&count); err != nil || count != 1 {
+				t.Fatalf("missing audit: %d %v", count, err)
+			}
+		})
+	}
+}
+
+func TestGitStashCreateScopes(t *testing.T) {
+	for _, mode := range []string{"tracked", "all", "staged", "keep-index", "paths"} {
+		t.Run(mode, func(t *testing.T) {
+			server := newTestServer(t)
+			repo := newTempGitRepository(t)
+			for path, content := range map[string]string{"staged.txt": "initial\n", "unstaged.txt": "initial\n", ".gitignore": "ignored.txt\n"} {
+				writeGitTestFile(t, repo, path, content)
+			}
+			runGitForTest(t, repo, "add", ".")
+			runGitForTest(t, repo, "commit", "-m", "initial")
+			seedGitProjectForTest(t, server, "git-project", repo)
+			writeGitTestFile(t, repo, "staged.txt", "staged\n")
+			runGitForTest(t, repo, "add", "staged.txt")
+			writeGitTestFile(t, repo, "unstaged.txt", "unstaged\n")
+			writeGitTestFile(t, repo, "new.txt", "new\n")
+			writeGitTestFile(t, repo, "ignored.txt", "ignored\n")
+			payload := map[string]any{"scope": mode}
+			if mode == "keep-index" {
+				payload = map[string]any{"keepIndex": true}
+			}
+			if mode == "paths" {
+				payload = map[string]any{"paths": []string{"unstaged.txt"}}
+			}
+			if mode == "paths" {
+				postGitStashForTest(t, server, "git-project", "stashes", payload, http.StatusConflict)
+				return
+			}
+			result := postGitStashForTest(t, server, "git-project", "stashes", payload, http.StatusAccepted)
+			if result.Status != gitOperationSucceeded {
+				t.Fatalf("%s: %#v", mode, result)
+			}
+			want := map[string]string{"staged.txt": "initial\n", "unstaged.txt": "initial\n", "new.txt": "new\n", "ignored.txt": "ignored\n"}
+			if mode == "all" {
+				want["new.txt"] = ""
+				want["ignored.txt"] = ""
+			}
+			if mode == "staged" {
+				want["unstaged.txt"] = "unstaged\n"
+			}
+			if mode == "keep-index" {
+				want["staged.txt"] = "staged\n"
+				want["new.txt"] = ""
+			}
+			if mode == "paths" {
+				want["staged.txt"] = "staged\n"
+			}
+			for path, content := range want {
+				got, err := os.ReadFile(filepath.Join(repo, path))
+				if content == "" {
+					if !os.IsNotExist(err) {
+						t.Fatalf("%s was not stashed: %v", path, err)
+					}
+					continue
+				}
+				if err != nil || string(got) != content {
+					t.Fatalf("%s: %q, %v; want %q", path, got, err, content)
+				}
+			}
+		})
+	}
+}
+
+func TestStashHasUnexpectedRemainingChanges(t *testing.T) {
+	before := []GitChange{
+		{Path: "staged.txt", Staged: true},
+		{Path: "tracked.txt", Modified: true},
+		{Path: "new.txt", Untracked: true},
+	}
+	tests := []struct {
+		name      string
+		remaining []GitChange
+		scope     string
+		keepIndex bool
+		paths     []string
+		want      bool
+	}{
+		{name: "tracked leaves untracked", remaining: []GitChange{{Path: "new.txt", Untracked: true}}, scope: "tracked", want: false},
+		{name: "tracked detects unstashed tracked", remaining: []GitChange{{Path: "tracked.txt", Modified: true}}, scope: "tracked", want: true},
+		{name: "keep index preserves staged", remaining: []GitChange{{Path: "staged.txt", Staged: true}}, scope: "tracked", keepIndex: true, want: false},
+		{name: "keep index detects worktree residue", remaining: []GitChange{{Path: "staged.txt", Staged: true, Modified: true}}, scope: "tracked", keepIndex: true, want: true},
+		{name: "staged leaves unstaged", remaining: []GitChange{{Path: "tracked.txt", Modified: true}}, scope: "staged", want: false},
+		{name: "staged detects staged residue", remaining: []GitChange{{Path: "staged.txt", Staged: true}}, scope: "staged", want: true},
+		{name: "paths ignore unselected", remaining: []GitChange{{Path: "other.txt", Modified: true}}, scope: "tracked", paths: []string{"tracked.txt"}, want: false},
+		{name: "paths detect selected residue", remaining: []GitChange{{Path: "tracked.txt", Modified: true}}, scope: "tracked", paths: []string{"tracked.txt"}, want: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := stashHasUnexpectedRemainingChanges(before, test.remaining, test.scope, test.keepIndex, test.paths); got != test.want {
+				t.Fatalf("unexpected remaining=%v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+func TestGitStashShowIncludesUntracked(t *testing.T) {
+	server := newTestServer(t)
+	repo := newTempGitRepository(t)
+	writeGitTestFile(t, repo, "readme.txt", "initial\n")
+	runGitForTest(t, repo, "add", ".")
+	runGitForTest(t, repo, "commit", "-m", "initial")
+	seedGitProjectForTest(t, server, "git-project", repo)
+	writeGitTestFile(t, repo, "readme.txt", "staged\n")
+	runGitForTest(t, repo, "add", "readme.txt")
+	writeGitTestFile(t, repo, "readme.txt", "changed\n")
+	writeGitTestFile(t, repo, "new.txt", "untracked content\n")
+	postGitStashForTest(t, server, "git-project", "stashes", map[string]any{}, http.StatusAccepted)
+	stash := getGitStashesForTest(t, server, "git-project")[0]
+	response := httptest.NewRecorder()
+	server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/projects/git-project/git/stashes/show?oid="+url.QueryEscape(stash.OID), nil))
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "+changed") || !strings.Contains(response.Body.String(), "+staged") || !strings.Contains(response.Body.String(), "+untracked content") {
+		t.Fatalf("show: %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestGitStashAllWithOnlyIgnoredFiles(t *testing.T) {
+	server := newTestServer(t)
+	repo := newTempGitRepository(t)
+	writeGitTestFile(t, repo, ".gitignore", "ignored.txt\n")
+	runGitForTest(t, repo, "add", ".")
+	runGitForTest(t, repo, "commit", "-m", "initial")
+	seedGitProjectForTest(t, server, "git-project", repo)
+	postGitStashForTest(t, server, "git-project", "stashes", map[string]any{"scope": "all"}, http.StatusConflict)
+	writeGitTestFile(t, repo, "ignored.txt", "local config\n")
+	result := postGitStashForTest(t, server, "git-project", "stashes", map[string]any{"scope": "all"}, http.StatusAccepted)
+	if result.Status != gitOperationSucceeded {
+		t.Fatalf("ignored-only stash: %#v", result)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "ignored.txt")); !os.IsNotExist(err) {
+		t.Fatalf("ignored file was not stashed: %v", err)
+	}
+	stash := getGitStashesForTest(t, server, "git-project")[0]
+	result = postGitStashForTest(t, server, "git-project", "stashes/apply", map[string]any{"oid": stash.OID}, http.StatusAccepted)
+	if result.Status != gitOperationSucceeded {
+		t.Fatalf("restore ignored-only stash: %#v", result)
+	}
+	if content, err := os.ReadFile(filepath.Join(repo, "ignored.txt")); err != nil || string(content) != "local config\n" {
+		t.Fatalf("restore ignored content: %q %v", content, err)
+	}
+}
 
 func postGitStashForTest(t *testing.T, server *Server, projectID, action string, payload map[string]any, want int) gitOperationResult {
 	t.Helper()
@@ -185,6 +401,32 @@ func TestGitStashConflictRetainsBackup(t *testing.T) {
 	runGitForTest(t, repo, "add", ".")
 	runGitForTest(t, repo, "commit", "-m", "diverged")
 	result = postGitStashForTest(t, server, "git-project", "stashes/apply", map[string]any{"oid": stash.OID}, http.StatusAccepted)
+	if result.Status != gitOperationNeedsAttention || !strings.Contains(result.ErrorMessage, "备份仍然保留") {
+		t.Fatalf("restore conflict: %#v", result)
+	}
+	if stashes := getGitStashesForTest(t, server, "git-project"); len(stashes) != 1 || stashes[0].OID != stash.OID {
+		t.Fatalf("lost stash after conflict: %#v", stashes)
+	}
+	postGitStashForTest(t, server, "git-project", "stashes", map[string]any{}, http.StatusConflict)
+}
+
+func TestGitStashPopConflictRetainsBackup(t *testing.T) {
+	server := newTestServer(t)
+	repo := newTempGitRepository(t)
+	writeGitTestFile(t, repo, "readme.txt", "initial\n")
+	runGitForTest(t, repo, "add", ".")
+	runGitForTest(t, repo, "commit", "-m", "initial")
+	seedGitProjectForTest(t, server, "git-project", repo)
+	writeGitTestFile(t, repo, "readme.txt", "stashed\n")
+	result := postGitStashForTest(t, server, "git-project", "stashes", map[string]any{}, http.StatusAccepted)
+	if result.Status != gitOperationSucceeded {
+		t.Fatalf("create: %#v", result)
+	}
+	stash := getGitStashesForTest(t, server, "git-project")[0]
+	writeGitTestFile(t, repo, "readme.txt", "diverged\n")
+	runGitForTest(t, repo, "add", ".")
+	runGitForTest(t, repo, "commit", "-m", "diverged")
+	result = postGitStashForTest(t, server, "git-project", "stashes/pop", map[string]any{"oid": stash.OID}, http.StatusAccepted)
 	if result.Status != gitOperationNeedsAttention || !strings.Contains(result.ErrorMessage, "备份仍然保留") {
 		t.Fatalf("restore conflict: %#v", result)
 	}

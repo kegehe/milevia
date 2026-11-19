@@ -83,16 +83,24 @@ try {
     });
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__mobile_insights?mode=${mode}`);
     await page.waitForFunction(() => typeof window.__insights?.releaseEngines === "function");
+    // S3：横幅「开始分析」只开抽屉，真正的启动按钮在抽屉里（引擎不可用时抽屉内如实说明）。
     const start = page.getByRole("button", { name: "开始分析", exact: true });
+    const drawerStart = page.locator(".insights-drawer-start");
     const verifyAll = page.getByRole("button", { name: "验证全部建议", exact: true });
-    assert.equal(await start.isDisabled(), true, "探测完成前不能发起分析");
+    await start.click();
+    assert.equal(await drawerStart.isDisabled(), true, "探测完成前不能发起分析");
     await page.evaluate(() => window.__insights.releaseEngines());
     if (mode === "error" || mode === "unavailable") {
       await page.getByText(mode === "error" ? "目标电脑状态读取失败" : "当前环境没有可用的分析引擎", { exact: true }).waitFor();
-      assert.equal(await start.isDisabled(), true);
+      assert.equal(await drawerStart.isDisabled(), true);
       assert.equal(await verifyAll.isDisabled(), true);
       assert.equal(await page.getByRole("radio").count(), 0);
     } else {
+      // agent 归一化（codex→首个可用引擎）有一帧过渡会直接渲染 radio 组、没有摘要行；
+      // 等摘要行稳定出现再点它的「更改」，避免 first() 落到查找类型的「更改」上。
+      const engineSummary = page.locator(".insights-drawer-summary").first();
+      await engineSummary.waitFor({ state: "attached" });
+      await engineSummary.locator(".insights-drawer-edit").click();
       await page.locator('input[name="insight-agent"][value="claude-code"]').waitFor({ state: "attached" });
       assert.equal(await page.getByRole("radio").count(), mode === "ssh" ? 1 : 2);
       assert.equal(await page.locator('input[value="codex"]').count(), 0, "不可用工具不出现");
@@ -103,7 +111,7 @@ try {
         await page.evaluate(() => window.__insights.finishLinkedTask());
         await page.waitForFunction(() => [...document.querySelectorAll("button")].some(button => button.textContent.trim() === "添加到任务" && !button.disabled), undefined, { timeout: 7000 });
       }
-      await start.click();
+      await drawerStart.click();
       await page.getByRole("button", { name: "停止分析", exact: true }).click();
       await verifyAll.click();
       await page.getByRole("button", { name: "重新验证", exact: true }).click();

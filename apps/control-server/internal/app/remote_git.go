@@ -78,6 +78,11 @@ func (s *Server) remoteGitOperations() map[string]remoteOperation {
 		"git.stashes":      {Method: http.MethodGet, Path: "/git/stashes", Query: true, MaxBytes: 256 << 10, Label: "Stash 列表", Handle: s.gitStashes},
 		"git.stashCreate":  {Method: http.MethodPost, Path: "/git/stashes", Handle: s.gitStashCreate},
 		"git.stashApply":   {Method: http.MethodPost, Path: "/git/stashes/apply", Handle: s.gitStashApply},
+		"git.stashShow":    {Method: http.MethodGet, Path: "/git/stashes/show", Query: true, MaxBytes: 320 << 10, Label: "Stash 内容", Handle: s.gitStashShow},
+		"git.stashPop":     {Method: http.MethodPost, Path: "/git/stashes/pop", Handle: s.gitStashPop},
+		"git.stashDrop":    {Method: http.MethodPost, Path: "/git/stashes/drop", Handle: s.gitStashDrop},
+		"git.stashClear":   {Method: http.MethodPost, Path: "/git/stashes/clear", Handle: s.gitStashClear},
+		"git.stashBranch":  {Method: http.MethodPost, Path: "/git/stashes/branch", Handle: s.gitStashBranch},
 
 		// ── 冲突（写）──────────────────────────────────────────────────────────
 		"git.conflictResolve":  {Method: http.MethodPost, Path: "/git/conflicts/resolve", Handle: s.gitConflictResolve},

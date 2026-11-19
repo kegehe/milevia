@@ -10,6 +10,7 @@ export { detectLanguage } from "./source-language";
 export interface FileEntry {
   name: string;
   path: string;
+  absolutePath?: string;
   isDir: boolean;
   size?: number;
   modTime?: string;
@@ -56,6 +57,7 @@ export interface FileContent {
 
 export interface TreeResponse {
   entries: FileEntry[];
+  workspaceId?: string;
   /** 条目太多、这次没取全（配额被裁）。**必须如实告诉用户**，不能静默丢弃。 */
   truncated?: boolean;
   /**
@@ -69,11 +71,14 @@ export interface TreeResponse {
 
 export interface SearchResponse {
   entries: FileEntry[];
+  workspaceId?: string;
 }
 
 // ─── UI 状态类型 ────────────────────────────────────────────────────────────
 
 export interface OpenFile {
+  movePathUnconfirmed?: boolean;
+  tabId: number;
   path: string;
   name: string;
   content: string;
@@ -83,6 +88,7 @@ export interface OpenFile {
   isDirty: boolean;
   stat: FileInfo;
   previewKind: FilePreviewKind;
+  previewRefresh?: { error?: string };
   contentLoaded: boolean;
   /**
    * 服务端**故意没给内容**时（文件太大 / 不是文本）的原因与说明。

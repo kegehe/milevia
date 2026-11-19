@@ -155,13 +155,22 @@ func supervisionTransientError(message string) bool {
 	return false
 }
 
+func supervisionSchedulerFailed(ss supervisionSession) bool {
+	return ss.State == "needs_input" && (ss.Reason == "scheduler_execution_failed" || ss.Reason == "scheduler_start_failed")
+}
+
+func latestSupervisionSchedulerFailure(ctx context.Context, tx *sql.Tx, id string) (message, budgetClass string, err error) {
+	err = tx.QueryRowContext(ctx, `select d.validation_error,w.budget_class from supervision_decisions d join supervision_work_items w on w.decision_id=d.id where d.session_id=? and w.role='scheduler' order by d.created_at desc,d.id desc,w.attempt desc limit 1`, id).Scan(&message, &budgetClass)
+	return message, budgetClass, err
+}
+
 func (s *Server) scheduleSupervisionRetry(ctx context.Context, id string) error {
 	return s.withSupervisionTx(ctx, id, time.Now().UTC(), func(tx *sql.Tx, _ map[string]WorkspaceAdmission, ss *supervisionSession) error {
-		if ss.State != "needs_input" || (ss.Reason != "scheduler_execution_failed" && ss.Reason != "scheduler_start_failed") || ss.Control != "" || ss.RecoveryState != "ready" {
+		if !supervisionSchedulerFailed(*ss) || ss.Control != "" || ss.RecoveryState != "ready" {
 			return nil
 		}
-		var message, budgetClass string
-		if err := tx.QueryRowContext(ctx, `select d.validation_error,w.budget_class from supervision_decisions d join supervision_work_items w on w.decision_id=d.id where d.session_id=? and w.role='scheduler' order by d.created_at desc,d.id desc,w.attempt desc limit 1`, id).Scan(&message, &budgetClass); err != nil {
+		message, budgetClass, err := latestSupervisionSchedulerFailure(ctx, tx, id)
+		if err != nil {
 			return err
 		}
 		if !supervisionTransientError(message) {

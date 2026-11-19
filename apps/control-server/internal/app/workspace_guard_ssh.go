@@ -132,11 +132,15 @@ func (c *sshClient) newWorkspaceSession(client *ssh.Client, paths ...string) (*w
 	return &workspaceSSHSession{Session: session, client: c, workspacePath: p}, nil
 }
 
-func (c *sshClient) workspaceSFTPError(err error, paths ...string) error {
+func sftpReplyUncertain(err error) bool {
 	var status *sftp.StatusError
 	// A server status is an acknowledged result. A lost SFTP reply is not.
 	acknowledged := errors.As(err, &status) && status.Code != 6 && status.Code != 7
-	if err != nil && !acknowledged && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrExist) && !errors.Is(err, os.ErrPermission) {
+	return err != nil && !acknowledged && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrExist) && !errors.Is(err, os.ErrPermission)
+}
+
+func (c *sshClient) workspaceSFTPError(err error, paths ...string) error {
+	if sftpReplyUncertain(err) {
 		if len(paths) == 0 || paths[0] == "" {
 			c.workspaceUncertainty.Add(1)
 		} else {

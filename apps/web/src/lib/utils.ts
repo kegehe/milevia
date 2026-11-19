@@ -115,7 +115,18 @@ export function mergeConversationItems<T extends { id: string; createdAt: string
   const items = new Map<string, T>();
   for (const item of history) items.set(item.id, item);
   for (const item of live) items.set(item.id, item);
-  return [...items.values()].sort((left, right) => new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime());
+  const merged = [...items.values()].sort((left, right) => new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime());
+  return merged.length === live.length && merged.every((item, index) => item === live[index]) ? live : merged;
+}
+
+function sameMessage(left: import("./types").Message, right: import("./types").Message): boolean {
+  return left.id === right.id && left.runId === right.runId && left.clientRequestId === right.clientRequestId &&
+    left.role === right.role && left.content === right.content && left.parentToolUseId === right.parentToolUseId && left.createdAt === right.createdAt &&
+    (left.attachments === right.attachments || Boolean(left.attachments && right.attachments && left.attachments.length === right.attachments.length &&
+      left.attachments.every((item, index) => {
+        const other = right.attachments![index];
+        return item.path === other.path && item.mediaType === other.mediaType && item.size === other.size;
+      })));
 }
 
 export function mergeReloadMessages(dbMessages: import("./types").Message[], currentMessages: import("./types").Message[]): import("./types").Message[] {
@@ -132,7 +143,15 @@ export function mergeReloadMessages(dbMessages: import("./types").Message[], cur
     return !canonicalIndex.has(key);
   });
 
-  return mergeConversationItems([...filtered, ...dbMessages], []);
+  // HTTP 每次反序列化都会产生新对象；内容一致时保留原消息与列表引用。
+  // 内容、附件或服务端的规范消息 ID 变化时仍正常替换。
+  const byID = new Map(currentMessages.map((message) => [message.id, message]));
+  const stableMessages = dbMessages.map((message) => {
+    const current = byID.get(message.id);
+    return current && sameMessage(current, message) ? current : message;
+  });
+  const merged = mergeConversationItems([...filtered, ...stableMessages], []);
+  return merged.length === currentMessages.length && merged.every((item, index) => item === currentMessages[index]) ? currentMessages : merged;
 }
 
 export function agentStatusLabel(status: import("./types").AgentStatus): string {

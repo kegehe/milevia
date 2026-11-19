@@ -12,14 +12,19 @@ import { JsonViewer } from "./JsonViewer";
 import { SqliteViewer } from "./SqliteViewer";
 import { FileIcon } from "./FileIcon";
 
-interface FileViewerProps {
+interface FileViewerScope {
+  projectId: string;
+  conversationId?: string;
+  workspaceId?: string;
+}
+
+interface FileViewerProps extends FileViewerScope {
   content: string;
   stat: FileInfo;
   previewKind: FilePreviewKind;
-  projectId: string;
-	conversationId?: string;
   request: <T>(path: string, init?: RequestInit) => Promise<T>;
   onEdit: () => void;
+  onDownload?: () => void;
   readOnly: boolean;
   fontSize: number;
   onIncreaseFont: () => void;
@@ -72,7 +77,8 @@ export type MediaResolution =
   | { kind: "ready"; base64: string; mimeType: string }
   | { kind: "unavailable"; message: string };
 
-export function FileViewer({ content, stat, previewKind, projectId, conversationId, request, onEdit, readOnly, fontSize, onIncreaseFont, onDecreaseFont, canIncreaseFont, canDecreaseFont, media, disableDownload, mobile, omittedMessage, editable, readOnlyReason }: FileViewerProps) {
+export function FileViewer({ content, stat, previewKind, projectId, conversationId, workspaceId, request, onEdit, onDownload, readOnly, fontSize, onIncreaseFont, onDecreaseFont, canIncreaseFont, canDecreaseFont, media, disableDownload, mobile, omittedMessage, editable, readOnlyReason }: FileViewerProps) {
+  const scope = { projectId, conversationId, workspaceId };
   const [imageErrorPath, setImageErrorPath] = useState<string | null>(null);
   const [sqliteInvalidPath, setSqliteInvalidPath] = useState<string | null>(null);
   const imageError = imageErrorPath === stat.path;
@@ -116,15 +122,15 @@ export function FileViewer({ content, stat, previewKind, projectId, conversation
         </div>
       </div>
       {omittedMessage !== undefined
-        ? <FileMessage projectId={projectId} conversationId={conversationId} stat={stat} message={omittedMessage} disableDownload={disableDownload} />
+        ? <FileMessage {...scope} stat={stat} message={omittedMessage} disableDownload={disableDownload} onDownload={onDownload} />
         : <>
-          {activePreviewKind === "image" && <ImagePreview projectId={projectId} conversationId={conversationId} media={media} disableDownload={disableDownload} stat={stat} failed={imageError} onError={handleImageError} />}
+          {activePreviewKind === "image" && <ImagePreview {...scope} media={media} disableDownload={disableDownload} onDownload={onDownload} stat={stat} failed={imageError} onError={handleImageError} />}
           {activePreviewKind === "sqlite" && <SqliteViewer projectId={projectId} conversationId={conversationId} path={stat.path} request={request} onNotDatabase={handleNotDatabase} />}
           {activePreviewKind === "json" && <JsonViewer content={content} stat={stat} fontSize={fontSize} />}
-          {activePreviewKind === "markdown" && <MarkdownPreview content={content} projectId={projectId} conversationId={conversationId} baseDir={getDirPath(stat.path)} fontSize={fontSize} media={media} />}
+          {activePreviewKind === "markdown" && <MarkdownPreview {...scope} content={content} baseDir={getDirPath(stat.path)} fontSize={fontSize} media={media} />}
           {activePreviewKind === "source" && <CodeFileView content={content} filename={stat.name} fontSize={fontSize} wrap={mobile} />}
-          {activePreviewKind === "large" && <FileMessage projectId={projectId} conversationId={conversationId} stat={stat} disableDownload={disableDownload} message="文本文件超过 10MB，无法在页面中打开。" />}
-          {activePreviewKind === "binary" && <FileMessage projectId={projectId} conversationId={conversationId} stat={stat} disableDownload={disableDownload} message={sqliteInvalid ? "该文件不是有效的 SQLite 数据库，无法直接预览。" : "该文件是二进制文件，无法直接预览。"} />}
+          {activePreviewKind === "large" && <FileMessage {...scope} stat={stat} disableDownload={disableDownload} onDownload={onDownload} message="文本文件超过 10MB，无法在页面中打开。" />}
+          {activePreviewKind === "binary" && <FileMessage {...scope} stat={stat} disableDownload={disableDownload} onDownload={onDownload} message={sqliteInvalid ? "该文件不是有效的 SQLite 数据库，无法直接预览。" : "该文件是二进制文件，无法直接预览。"} />}
         </>}
     </div>
   );
@@ -178,37 +184,46 @@ function base64ToBlob(base64: string, mimeType: string): Blob {
   return new Blob([bytes], { type: mimeType });
 }
 
-function ImagePreview({ projectId, conversationId, media, disableDownload, stat, failed, onError }: { projectId: string; conversationId?: string; media?: FileViewerMedia; disableDownload?: boolean; stat: FileInfo; failed: boolean; onError: () => void }) {
+function ImagePreview({ media, disableDownload, onDownload, stat, failed, onError, ...scope }: FileViewerScope & { media?: FileViewerMedia; disableDownload?: boolean; onDownload?: () => void; stat: FileInfo; failed: boolean; onError: () => void }) {
   const mobile = useMobileMedia(media, stat.path);
   if (media) {
     // 拿不到字节时把**原因**说出来（超过内联上限 / 不是图片 / 电脑离线），
     // 一句"图片加载失败"会让用户以为是文件坏了或者网络有问题。
-    if (mobile.message) return <FileMessage projectId={projectId} conversationId={conversationId} stat={stat} disableDownload={disableDownload} message={mobile.message} />;
+    if (mobile.message) return <FileMessage {...scope} stat={stat} disableDownload={disableDownload} message={mobile.message} />;
     if (!mobile.url) return <div className="image-preview"><span className="image-preview-loading" role="status" aria-label="图片加载中" /></div>;
     return <div className="image-preview"><img src={mobile.url} alt={stat.name} onError={onError} /></div>;
   }
-  const url = `/api/projects/${projectId}/fs/raw?path=${encodeURIComponent(stat.path)}${conversationId ? `&conversationId=${encodeURIComponent(conversationId)}` : ""}`;
-  if (failed) return <FileMessage projectId={projectId} conversationId={conversationId} stat={stat} message="图片加载失败。" />;
+  const url = fileResourceUrl("raw", stat.path, scope);
+  if (failed) return <FileMessage {...scope} stat={stat} disableDownload={disableDownload} onDownload={onDownload} message="图片加载失败。" />;
   return <div className="image-preview"><ProjectImage url={url} alt={stat.name} onError={onError} /></div>;
 }
 
-function FileMessage({ projectId, conversationId, stat, message, disableDownload }: { projectId: string; conversationId?: string; stat: FileInfo; message: string; disableDownload?: boolean }) {
+function FileMessage({ stat, message, disableDownload, onDownload, ...scope }: FileViewerScope & { stat: FileInfo; message: string; disableDownload?: boolean; onDownload?: () => void }) {
   // 手机端连下载地址都不拼：那个 URL 在手机上没有任何一条路径能走通，
   // 摆在 DOM 里只会让人以为"点一下就能下载"。
-  const url = disableDownload ? "" : `/api/projects/${projectId}/fs/download?path=${encodeURIComponent(stat.path)}${conversationId ? `&conversationId=${encodeURIComponent(conversationId)}` : ""}`;
-  return <div className="binary-info"><FileIcon iconKey="file" size={48} /><div className="binary-info-name">{stat.name}</div><div className="binary-info-details"><div>{message}</div><div>类型：{stat.mimeType || "未知"}</div><div>大小：{formatSize(stat.size)}</div><div>修改时间：{stat.modTime}</div></div>{disableDownload ? <div className="binary-info-download-note">手机端不提供文件下载，请在电脑上获取。</div> : <DownloadLink url={url} filename={stat.name} />}</div>;
+  const url = disableDownload ? "" : fileResourceUrl("download", stat.path, scope);
+  return <div className="binary-info">
+    <FileIcon iconKey="file" size={48} />
+    <div className="binary-info-name">{stat.name}</div>
+    <div className="binary-info-details"><div>{message}</div><div>类型：{stat.mimeType || "未知"}</div><div>大小：{formatSize(stat.size)}</div><div>修改时间：{stat.modTime}</div></div>
+    {disableDownload
+      ? <div className="binary-info-download-note">手机端不提供文件下载，请在电脑上获取。</div>
+      : onDownload
+        ? <button type="button" className="binary-info-download" onClick={onDownload}>下载</button>
+        : <DownloadLink url={url} filename={stat.name} />}
+  </div>;
 }
 
-function MarkdownPreview({ content, projectId, conversationId, baseDir, fontSize, media }: { content: string; projectId: string; conversationId?: string; baseDir: string; fontSize: number; media?: FileViewerMedia }) {
-  return <div className="file-viewer-markdown markdown" style={{ fontSize: `${fontSize}px` }}><ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{ ...markdownCodeComponents, a: ({ href, children }) => <ExternalLink href={safeHref(href)} {...(isExternal(href) ? { target: "_blank", rel: "noreferrer" } : {})}>{children}</ExternalLink>, img: ({ src, alt }) => <MarkdownImage src={src ?? ""} alt={alt ?? ""} baseDir={baseDir} projectId={projectId} conversationId={conversationId} media={media} /> }}>{content}</ReactMarkdown></div>;
+function MarkdownPreview({ content, baseDir, fontSize, media, ...scope }: FileViewerScope & { content: string; baseDir: string; fontSize: number; media?: FileViewerMedia }) {
+  return <div className="file-viewer-markdown markdown" style={{ fontSize: `${fontSize}px` }}><ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{ ...markdownCodeComponents, a: ({ href, children }) => <ExternalLink href={safeHref(href)} {...(isExternal(href) ? { target: "_blank", rel: "noreferrer" } : {})}>{children}</ExternalLink>, img: ({ src, alt }) => <MarkdownImage {...scope} src={src ?? ""} alt={alt ?? ""} baseDir={baseDir} media={media} /> }}>{content}</ReactMarkdown></div>;
 }
 
-function MarkdownImage({ src, alt, baseDir, projectId, conversationId, media }: { src: string; alt: string; baseDir: string; projectId: string; conversationId?: string; media?: FileViewerMedia }) {
+function MarkdownImage({ src, alt, baseDir, media, ...scope }: FileViewerScope & { src: string; alt: string; baseDir: string; media?: FileViewerMedia }) {
   const relative = markdownImagePath(src, baseDir);
   // 外链（http/https/data/协议相对）由 <img> 直接加载，不经项目文件通道。
   if (relative === null) return <img src={src} alt={alt} loading="lazy" />;
   if (media) return <MarkdownProjectImage media={media} path={relative} alt={alt} />;
-  return <ProjectImage url={rawFileUrl(projectId, relative, conversationId)} alt={alt} loading="lazy" />;
+  return <ProjectImage url={fileResourceUrl("raw", relative, scope)} alt={alt} loading="lazy" />;
 }
 
 /**
@@ -274,7 +289,8 @@ function DownloadLink({ url, filename }: { url: string; filename: string }) {
       if (!target.pathname.endsWith("/download")) throw new Error("下载地址无效");
       const path = target.searchParams.get("path");
       if (!path) throw new Error("下载路径无效");
-      const response = await fetch(apiURL(`${target.pathname.slice(0, -"/download".length)}/download-ticket`), {
+      target.searchParams.delete("path");
+      const response = await fetch(apiURL(`${target.pathname.slice(0, -"/download".length)}/download-ticket${target.search}`), {
         method: "POST",
         headers: sessionHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ path }),
@@ -327,6 +343,9 @@ function markdownImagePath(src: string, baseDir: string): string | null {
   return parts.join("/");
 }
 
-function rawFileUrl(projectId: string, relativePath: string, conversationId?: string): string {
-  return `/api/projects/${projectId}/fs/raw?path=${encodeURIComponent(relativePath)}${conversationId ? `&conversationId=${encodeURIComponent(conversationId)}` : ""}`;
+function fileResourceUrl(action: "raw" | "download", path: string, { projectId, conversationId, workspaceId }: FileViewerScope): string {
+  const query = new URLSearchParams({ path });
+  if (conversationId) query.set("conversationId", conversationId);
+  if (workspaceId) query.set("workspaceId", workspaceId);
+  return `/api/projects/${projectId}/fs/${action}?${query}`;
 }

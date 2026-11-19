@@ -185,6 +185,21 @@ func codebuddySessionArgs(request AgentSessionRequest) []string {
 	return args
 }
 
+// codebuddyTurnError 识别 CLI 内部的插件初始化等待超时。这里的等待由 CLI
+// 自己控制，与 Version 的探测超时、Stop 的强杀宽限期无关；不能通过盲目重发
+// 用户任务来掩盖它，也不能在 stdin 写入前等待由该输入触发的 system/init。
+func codebuddyTurnError(raw, code string) error {
+	const pluginTimeout = "Plugin runtime refresh settled wait exceeded"
+	text := strings.TrimSpace(raw)
+	if strings.Contains(text, pluginTimeout) || strings.Contains(code, pluginTimeout) {
+		if !strings.Contains(text, pluginTimeout) {
+			text = strings.TrimSpace(code)
+		}
+		return errors.New("CodeBuddy 插件运行时初始化超时，任务执行失败。请在运行该项目的电脑上检查 Milevia 使用的 CLI 版本；若为 2.183.0，请更新至 2.184.0 或更高版本。仍失败时查看 CodeBuddy 插件日志。原始错误：" + trimTurnText(text, "CodeBuddy 插件初始化失败"))
+	}
+	return errors.New(trimTurnText(text, trimTurnText(code, "CodeBuddy 回合失败")))
+}
+
 // StartSession 启动一个持久的 codebuddy stream-json 会话。
 func (r *codebuddyCLIRunner) StartSession(ctx context.Context, request AgentSessionRequest) (AgentSession, error) {
 	bin := r.codebuddyBinary()
@@ -227,6 +242,7 @@ func (r *codebuddyCLIRunner) StartSession(ctx context.Context, request AgentSess
 		agentID:                "codebuddy",
 		label:                  "CodeBuddy",
 		exitPrefix:             codebuddyExitPrefix,
+		turnError:              codebuddyTurnError,
 		readOnly:               request.PermissionMode == "read_only",
 		denyPermissionRequests: request.PermissionMode != "full_control",
 	}, cmd, stdin, stdout, stderr)

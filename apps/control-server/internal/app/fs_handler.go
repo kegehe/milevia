@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -27,10 +28,16 @@ func (s *Server) registerFSRoutes(r chi.Router) {
 		r.Get("/tree", s.fsReadDir)
 		r.Get("/read", s.fsReadFile)
 		r.Get("/stat", s.fsStat)
+		if s.config.Mode == "desktop-api" && s.config.SessionToken != "" {
+			r.Get("/explorer-path", s.fsExplorerPath)
+			r.Get("/download-plan", s.fsDownloadPlan)
+			r.Get("/download-item", s.fsDownloadItem)
+		}
 		r.Get("/raw", s.fsRawFile)
 		r.Get("/download", s.fsDownloadFile)
 		r.Post("/download-ticket", s.fsCreateDownloadTicket)
 		r.Get("/search", s.fsSearch)
+		r.Get("/move-result", s.fsMoveResult)
 		r.Get("/sqlite/tables", s.fsSQLiteTables)
 		r.Get("/sqlite/schema", s.fsSQLiteSchema)
 		r.Get("/sqlite/rows", s.fsSQLiteRows)
@@ -40,6 +47,7 @@ func (s *Server) registerFSRoutes(r chi.Router) {
 		r.Post("/mkdir", s.fsMkdir)
 		r.Delete("/remove", s.fsRemove)
 		r.Post("/rename", s.fsRename)
+		r.Post("/move", s.fsMove)
 	})
 }
 
@@ -108,14 +116,44 @@ func (s *Server) issueDownloadTicket(projectID, workspaceID, conversationID, pat
 
 // getFilesystem 根据项目的 runner 类型返回对应的 Filesystem 实现。
 func (s *Server) getFilesystem(r *http.Request) (Filesystem, error) {
+	fs, _, err := s.getFilesystemWithWorkspace(r)
+	return fs, err
+}
+
+var errFSWorkspaceChanged = errors.New("工作区已切换，请刷新文件树后重试。")
+
+func (s *Server) resolveFSWorkspace(r *http.Request) (resolvedConversationWorkspace, error) {
 	workspace, err := s.resolveRequestWorkspaceFromRequest(r)
 	if err != nil {
-		return nil, err
+		return resolvedConversationWorkspace{}, err
 	}
-	return s.filesystemForWorkspace(r.Context(), workspace)
+	if expected := r.URL.Query().Get("workspaceId"); expected != "" && expected != workspace.Workspace.ID {
+		return resolvedConversationWorkspace{}, errFSWorkspaceChanged
+	}
+	return workspace, nil
+}
+
+func (s *Server) getFilesystemWithWorkspace(r *http.Request) (Filesystem, string, error) {
+	workspace, err := s.resolveFSWorkspace(r)
+	if err != nil {
+		return nil, "", err
+	}
+	fs, err := s.filesystemForWorkspace(r.Context(), workspace)
+	return fs, workspace.Workspace.ID, err
 }
 
 func (s *Server) filesystemForWorkspace(ctx context.Context, workspace resolvedConversationWorkspace) (Filesystem, error) {
+	fs, err := s.workspaceFilesystemSource(workspace)
+	if err != nil {
+		return nil, err
+	}
+	if err := resolveFilesystemRoot(ctx, fs); err != nil {
+		return nil, err
+	}
+	return fs, nil
+}
+
+func (s *Server) workspaceFilesystemSource(workspace resolvedConversationWorkspace) (Filesystem, error) {
 	project := workspace.Project
 
 	if isLocalRunnerID(project.Runner) || project.Runner == "wsl-local" {
@@ -135,16 +173,23 @@ func (s *Server) filesystemForWorkspace(ctx context.Context, workspace resolvedC
 	if !ok {
 		return nil, errors.New("runner 不是 SSH 类型")
 	}
-	fs := &SFTPFilesystem{
+	return &SFTPFilesystem{
 		client:   sshR.client,
 		rootPath: workspace.Workspace.Path,
+	}, nil
+}
+
+func resolveFilesystemRoot(ctx context.Context, fs Filesystem) error {
+	remote, ok := fs.(*SFTPFilesystem)
+	if !ok {
+		return nil
 	}
-	rootPath, err := fs.canonicalRoot(ctx)
+	rootPath, err := remote.canonicalRoot(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	fs.rootPath = rootPath
-	return fs, nil
+	remote.rootPath = rootPath
+	return nil
 }
 
 // runnerOfflineError 表示 SSH runner 离线。
@@ -158,6 +203,18 @@ func (e *runnerOfflineError) Error() string {
 
 // ─── 读取操作 ───────────────────────────────────────────────────────────────
 
+func fsListingContext(r *http.Request) context.Context {
+	ctx := r.Context()
+	query := r.URL.Query()
+	if query.Get("includeAbsolutePath") == "true" {
+		ctx = context.WithValue(ctx, fsAbsolutePathContextKey{}, true)
+	}
+	if query.Get("pathSeparator") == "slash" {
+		ctx = context.WithValue(ctx, fsSlashPathsContextKey{}, true)
+	}
+	return ctx
+}
+
 func (s *Server) fsReadDir(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("path")
 	// depth 缺省为 1，与加入这个参数之前完全一致：桌面端不传它，拿到的仍是扁平的
@@ -168,19 +225,20 @@ func (s *Server) fsReadDir(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	fs, err := s.getFilesystem(r)
+	fs, workspaceID, err := s.getFilesystemWithWorkspace(r)
 	if err != nil {
 		s.writeFSError(w, err)
 		return
 	}
 	budget := &fsTreeBudget{remaining: fsTreeMaxTotalEntry}
+	ctx := fsListingContext(r)
 	var entries []FileEntry
 	if depth <= 1 {
 		// 单层：不走忽略名单。桌面端一直看得到 node_modules，静默改掉它的可见范围
 		// 是越权改行为 —— 需要裁剪的是手机端那棵树，不是这一层。
-		entries, err = fs.ReadDir(r.Context(), path)
+		entries, err = fs.ReadDir(ctx, path)
 	} else {
-		entries, err = readTree(r.Context(), fs, path, depth, budget)
+		entries, err = readTree(ctx, fs, path, depth, budget)
 	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -189,11 +247,15 @@ func (s *Server) fsReadDir(w http.ResponseWriter, r *http.Request) {
 	if entries == nil {
 		entries = []FileEntry{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	result := map[string]any{
 		"entries":     entries,
 		"truncated":   budget.truncated,
 		"skippedDirs": budget.skipped,
-	})
+	}
+	if r.URL.Query().Get("includeAbsolutePath") == "true" || r.URL.Query().Get("includeWorkspaceId") == "true" {
+		result["workspaceId"] = workspaceID
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) {
@@ -211,6 +273,9 @@ func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
+	}
+	if _, local := fs.(*LocalFilesystem); local && r.URL.Query().Get("pathSeparator") == "slash" {
+		content.Stat.Path = filepath.ToSlash(content.Stat.Path)
 	}
 	writeJSON(w, http.StatusOK, content)
 }
@@ -231,7 +296,64 @@ func (s *Server) fsStat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if _, local := fs.(*LocalFilesystem); local && r.URL.Query().Get("pathSeparator") == "slash" {
+		info.Path = filepath.ToSlash(info.Path)
+	}
 	writeJSON(w, http.StatusOK, info)
+}
+
+// fsExplorerPath resolves a right-clicked entry against the active local workspace.
+func (s *Server) fsExplorerPath(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Query().Get("path")
+	if !filepath.IsLocal(path) {
+		writeError(w, http.StatusBadRequest, errors.New("资源管理器只支持工作区内的相对路径。"))
+		return
+	}
+	workspace, err := s.resolveRequestWorkspaceFromRequest(r)
+	if err != nil {
+		writeProjectResolveError(w, err)
+		return
+	}
+	if !isLocalRunnerID(workspace.Project.Runner) && workspace.Project.Runner != "wsl-local" {
+		writeError(w, http.StatusBadRequest, errors.New("该项目无法在本机资源管理器中打开。"))
+		return
+	}
+	if r.URL.Query().Get("workspaceId") != workspace.Workspace.ID {
+		writeError(w, http.StatusConflict, errors.New("工作区已切换，请刷新文件树后重试。"))
+		return
+	}
+	fs := &LocalFilesystem{projectPath: workspace.Workspace.Path}
+	// Keep the final component so Explorer can select a link itself.
+	absPath, err := fs.resolveMutationPath(path)
+	if err == nil && isWSLUncPath(fs.projectPath) {
+		// UNC resolution is lexical. Check the parent through a scoped root.
+		// WSL links can only be inspected reliably with a direct Lstat.
+		var root *os.Root
+		root, err = os.OpenRoot(wslUncNormalize(fs.projectPath))
+		if err == nil {
+			defer root.Close()
+			_, err = root.Stat(filepath.Dir(filepath.Clean(path)))
+		}
+	}
+	var info os.FileInfo
+	if err == nil {
+		info, err = os.Lstat(absPath)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, errors.New("文件或文件夹已不存在。"))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	// Windows junctions and WSL links can appear as irregular to Go. The
+	// desktop host checks their type again before opening or selecting them.
+	if !filepath.IsAbs(absPath) || (!info.IsDir() && !info.Mode().IsRegular() && info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0) {
+		writeError(w, http.StatusBadRequest, errors.New("无法在资源管理器中定位此条目。"))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"absolutePath": absPath, "isDir": info.IsDir()})
 }
 
 func (s *Server) fsRawFile(w http.ResponseWriter, r *http.Request) {
@@ -276,7 +398,7 @@ func (s *Server) fsDownloadFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("path 参数必填"))
 		return
 	}
-	workspace, err := s.resolveRequestWorkspaceFromRequest(r)
+	workspace, err := s.resolveFSWorkspace(r)
 	if err != nil {
 		s.writeFSError(w, err)
 		return
@@ -326,7 +448,7 @@ func (s *Server) fsCreateDownloadTicket(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, errors.New("path parameter is required"))
 		return
 	}
-	workspace, err := s.resolveRequestWorkspaceFromRequest(r)
+	workspace, err := s.resolveFSWorkspace(r)
 	if err != nil {
 		s.writeFSError(w, err)
 		return
@@ -377,12 +499,12 @@ func (s *Server) fsSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := r.URL.Query().Get("path")
-	fs, err := s.getFilesystem(r)
+	fs, workspaceID, err := s.getFilesystemWithWorkspace(r)
 	if err != nil {
 		s.writeFSError(w, err)
 		return
 	}
-	entries, err := fs.Search(r.Context(), path, query)
+	entries, err := fs.Search(fsListingContext(r), path, query)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -390,39 +512,34 @@ func (s *Server) fsSearch(w http.ResponseWriter, r *http.Request) {
 	if entries == nil {
 		entries = []FileEntry{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+	result := map[string]any{"entries": entries}
+	if r.URL.Query().Get("includeAbsolutePath") == "true" || r.URL.Query().Get("includeWorkspaceId") == "true" {
+		result["workspaceId"] = workspaceID
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 // ─── 写入操作 ───────────────────────────────────────────────────────────────
 
 func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
-	workspace, err := s.resolveRequestWorkspaceFromRequest(r)
-	if err != nil {
-		s.writeFSError(w, err)
-		return
-	}
-	// 写入操作需要实际目录级 workspace lease。
-	release, ok := s.acquireWorkspace(workspaceLeaseKey(workspace.Project, workspace.Workspace), "fs:"+uuid.NewString())
-	if !ok {
-		writeError(w, http.StatusConflict, s.workspaceOccupiedError(workspaceLeaseKey(workspace.Project, workspace.Workspace)))
-		return
-	}
-	defer release()
-
-	fs, err := s.filesystemForWorkspace(r.Context(), workspace)
-	if err != nil {
-		s.writeFSError(w, err)
-		return
-	}
-
 	var req struct {
 		Path            string `json:"path"`
+		WorkspaceID     string `json:"workspaceId"`
 		Content         string `json:"content"`
 		Encoding        string `json:"encoding"`
 		ExpectedVersion string `json:"expectedVersion"`
 		CreateOnly      bool   `json:"createOnly"`
 	}
 	if !decode(w, r, &req) {
+		return
+	}
+	workspace, err := s.resolveFSWorkspace(r)
+	if err != nil {
+		s.writeFSError(w, err)
+		return
+	}
+	if req.WorkspaceID != "" && req.WorkspaceID != workspace.Workspace.ID {
+		s.writeFSError(w, errFSWorkspaceChanged)
 		return
 	}
 	if req.Path == "" {
@@ -450,6 +567,19 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("内容过大（%d 字节），最大支持 10 MiB", len(content)))
 		return
 	}
+	// 使用已校验的工作区快照取得写入租约并解析文件系统。
+	key := workspaceLeaseKey(workspace.Project, workspace.Workspace)
+	release, ok := s.acquireWorkspace(key, "fs:"+uuid.NewString())
+	if !ok {
+		writeError(w, http.StatusConflict, s.workspaceOccupiedError(key))
+		return
+	}
+	defer release()
+	fs, err := s.filesystemForWorkspace(r.Context(), workspace)
+	if err != nil {
+		s.writeFSError(w, err)
+		return
+	}
 	if err := fs.WriteFile(r.Context(), req.Path, content, req.ExpectedVersion, req.CreateOnly); err != nil {
 		if errors.Is(err, errFileVersionConflict) || errors.Is(err, errFileAlreadyExists) {
 			writeError(w, http.StatusConflict, err)
@@ -462,7 +592,7 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) fsMkdir(w http.ResponseWriter, r *http.Request) {
-	workspace, err := s.resolveRequestWorkspaceFromRequest(r)
+	workspace, err := s.resolveFSWorkspace(r)
 	if err != nil {
 		s.writeFSError(w, err)
 		return
@@ -499,7 +629,7 @@ func (s *Server) fsMkdir(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) fsRemove(w http.ResponseWriter, r *http.Request) {
-	workspace, err := s.resolveRequestWorkspaceFromRequest(r)
+	workspace, err := s.resolveFSWorkspace(r)
 	if err != nil {
 		s.writeFSError(w, err)
 		return
@@ -531,7 +661,7 @@ func (s *Server) fsRemove(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) fsRename(w http.ResponseWriter, r *http.Request) {
-	workspace, err := s.resolveRequestWorkspaceFromRequest(r)
+	workspace, err := s.resolveFSWorkspace(r)
 	if err != nil {
 		s.writeFSError(w, err)
 		return
@@ -550,8 +680,9 @@ func (s *Server) fsRename(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		OldPath string `json:"oldPath"`
-		NewPath string `json:"newPath"`
+		OldPath   string   `json:"oldPath"`
+		NewPath   string   `json:"newPath"`
+		OpenPaths []string `json:"openPaths"`
 	}
 	if !decode(w, r, &req) {
 		return
@@ -578,6 +709,36 @@ func (s *Server) fsRename(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if local, ok := fs.(*LocalFilesystem); ok && len(req.OpenPaths) > 0 && req.OldPath != req.NewPath {
+		parent, err := local.resolvePath(oldDir)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		if directoryIgnoresPathCase(parent) {
+			depth := strings.Count(req.NewPath, "/") + 1
+			newName := filepath.Base(req.NewPath)
+			for _, openPath := range req.OpenPaths {
+				openParts := strings.SplitN(openPath, "/", depth+1)
+				if len(openParts) < depth || !strings.EqualFold(openParts[depth-1], newName) {
+					continue
+				}
+				openParent := filepath.Dir(strings.Join(openParts[:depth], "/"))
+				if openParent != oldDir {
+					resolved, err := local.resolvePath(openParent)
+					if err != nil || resolved != parent {
+						continue
+					}
+				}
+				writeJSON(w, http.StatusConflict, map[string]string{
+					"error": "目标路径下仍有打开的文件，请先关闭对应标签再重命名。",
+					"code":  "file_tab_conflict",
+				})
+				return
+			}
+		}
+	}
+
 	if err := fs.Rename(r.Context(), req.OldPath, req.NewPath); err != nil {
 		if errors.Is(err, errFileAlreadyExists) {
 			writeError(w, http.StatusConflict, err)
@@ -593,6 +754,10 @@ func (s *Server) fsRename(w http.ResponseWriter, r *http.Request) {
 
 // writeFSError 处理 Filesystem 相关错误，区分 runner 离线和其他错误。
 func (s *Server) writeFSError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errFSWorkspaceChanged) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error(), "code": "workspace_changed"})
+		return
+	}
 	if offline, ok := err.(*runnerOfflineError); ok {
 		// code 是给客户端的稳定判据；error 那句英文留着当兼容（旧客户端按它匹配）。
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{

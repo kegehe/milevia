@@ -42,29 +42,31 @@ test("每条消息（用户与 AI 回复）都能从图标按钮复制", () => {
   assert.match(conversationPage, /const copy = async \(content = contentRef\.current\) => \{/);
   assert.match(conversationPage, /if \(!\(await copyToClipboard\(content\)\)\) \{/);
   // 复制按钮不区分角色：用户消息与 AI 回复都带一个（AI 回复此前只能靠框选整段复制）。
-  // 2026-10-23 改版：按钮从伪元素画法换成与回退箭头同一支 SVG 描边图标，
-  // 并住进气泡下方的 .message-actions 动作行（显形策略在 css 的 hover 媒体查询里）。
+  // 2026-11-17 改版（F′ 常驻琉璃座）：按钮常驻在磨砂玻璃动作条里，显形策略
+  // （reveal / data-keep）与行内轮数小字已死，代价说明走 data-tip 提示卡。
   assert.doesNotMatch(conversationPage, /isUser && <button className=\{`message-copy/);
-  assert.match(conversationPage, /<div className="message-actions" data-keep=\{persistent \? "" : undefined\}><button type="button" className=\{`message-copy reveal\$\{copied \? " copied" : ""\}`\}/);
-  assert.match(conversationPage, /title=\{copied \? "已复制" : "复制消息"\}/);
+  assert.doesNotMatch(conversationPage, /message-copy reveal/);
+  assert.doesNotMatch(conversationPage, /data-keep/);
+  assert.match(conversationPage, /<div className="message-actions glass"><button type="button" className=\{`message-copy\$\{copied \? " copied" : ""\}`\}/);
+  assert.match(conversationPage, /data-tip=\{copied \? "已复制" : "复制消息"\}/);
   assert.match(conversationPage, /\{copied \? <CopyDoneIcon \/> : <CopyIcon \/>\}/);
-  // 「已复制」除了换勾再给一行文字反馈（1.5s 后随 copied 态一起消失）。
-  assert.match(conversationPage, /\{copied && <span className="copy-feedback" role="status">已复制<\/span>\}/);
+  // 「已复制」小签挂在按钮内（绝对定位到按钮上方），1.5s 后随 copied 态一起消失。
+  assert.match(conversationPage, /\{copied && <span className="copy-toast" role="status">已复制<\/span>\}/);
   // 伪元素画法已死：css 里不再有 ::before/::after 画的双矩形。
   assert.doesNotMatch(stylesheet, /\.message-copy::before/);
   assert.doesNotMatch(stylesheet, /\.message-copy::after/);
-  assert.match(stylesheet, /\.message-copy,\s*\n\.message-rewind \{[\s\S]*?width: 28px;[\s\S]*?height: 28px;/);
-  assert.match(stylesheet, /\.message-copy\.copied \{ color: #287a48; background: #e2f4e8; \}/);
+  assert.match(stylesheet, /\.message-copy,\s*\n\.message-rewind \{[\s\S]*?width: 26px;[\s\S]*?height: 26px;/);
+  assert.match(stylesheet, /\.message-copy\.copied \{ opacity: 1; color: #287a48; \}/);
   assert.match(stylesheet, /\.message-action-icon \{ width: 15px; height: 15px;/);
 });
 
 test("stopping an unanswered direct prompt restores it to the composer", () => {
-  assert.match(conversationPage, /\{run && <button className="runner-stop" type="button" disabled=\{readOnly\} onClick=\{onStop\}/);
+  assert.match(conversationPage, /\{run && <button className="runner-stop" type="button" disabled=\{readOnly \|\| finalizing\} onClick=\{onStop\}/);
   // 2026-10-26 起输入区是 contenteditable 的 .composer-edit；禁用态走 data-disabled
   // （变体优先 data-*），状态集合与旧 textarea 的 disabled 完全一致，一条不许少。
   assert.match(conversationPage, /data-disabled=\{\(readOnlyConversation \|\| sending \|\| clearing \|\| handingOff \|\| changingModel \|\| Boolean\(shortcutBusy\)\) \|\| undefined\}/);
   // 卡外细语行的调用点：usage 读数与 runner 状态同行呈现，三者的顺序必须固定。
-  assert.match(conversationPage, /usage=\{usage\} readOnly=\{readOnlyConversation\} stopping=\{stopping\} onStop=\{\(\) => void stopRun\(\)\}/);
+  assert.match(conversationPage, /usage=\{usage\} readOnly=\{readOnlyConversation\} stopping=\{stopping\} finalizing=\{savingCheckpoint\} onStop=\{\(\) => void stopRun\(\)\}/);
   // 分支胶囊挂在 meta 行 runner 之后，数据来自会话级 git summary（conversationId 决定读哪个工作区）。
   // 但它必须**只对 Git 项目**渲染：`/api/projects/{id}/git/summary` 对非 Git 目录一律 409
   // （后端 writeGitReadError），画出来就是一条永远「读取失败」、点了也永远失败的胶囊。
@@ -743,8 +745,8 @@ test("clearing context closes the current tab and starts a fresh conversation wi
   assert.match(taskQueue, /setDispatching\(false\);\s*setRedispatchingTaskID\(null\);/);
   assert.match(taskQueue, /const redispatchRequest = useRef\(0\);/);
   assert.match(conversationPage, /<button className="composer-icon-btn danger composer-clear" type="button" title="清空内容并新建对话" aria-label="清空内容并新建对话" disabled=\{readOnlyConversation \|\| sending \|\| clearing \|\| stopping \|\| Boolean\(shortcutBusy\) \|\| handingOff\} onClick=\{clearConversationContext\}><ComposerActionIcon action="clear" \/><\/button>/);
-  assert.match(conversationPage, /<button className="composer-icon-btn composer-continue" type="button" title="继续任务" aria-label="继续任务" disabled=\{readOnlyConversation \|\| sending \|\| clearing \|\| stopping \|\| handingOff\} onClick=\{\(\) => void sendContent\("继续", false\)\}><ComposerActionIcon action="continue" \/><\/button>/);
-  assert.match(conversationPage, /<button className="primary composer-action composer-send" disabled=\{readOnlyConversation \|\| \(!text\.trim\(\) && skillRefs\.length === 0 && attachments\.length === 0\) \|\| attachmentBusy \|\| workspaceBusy \|\| sending \|\| clearing \|\| stopping \|\| Boolean\(shortcutBusy\) \|\| handingOff\}><ComposerActionIcon action="send" \/>/);
+  assert.match(conversationPage, /<button className="composer-icon-btn composer-continue" type="button" title="继续任务" aria-label="继续任务" disabled=\{readOnlyConversation \|\| savingCheckpoint \|\| sending \|\| clearing \|\| stopping \|\| handingOff\} onClick=\{\(\) => void sendContent\("继续", false\)\}><ComposerActionIcon action="continue" \/><\/button>/);
+  assert.match(conversationPage, /<button className="primary composer-action composer-send" disabled=\{readOnlyConversation \|\| \(!text\.trim\(\) && skillRefs\.length === 0 && attachments\.length === 0\) \|\| attachmentBusy \|\| workspaceBusy \|\| savingCheckpoint \|\| sending \|\| clearing \|\| stopping \|\| Boolean\(shortcutBusy\) \|\| handingOff\}><ComposerActionIcon action="send" \/>/);
 });
 
 test("/clear in the composer and the 清屏 shortcut route through the app clear flow", () => {
@@ -847,7 +849,7 @@ test("agent work is progressive: primary chat stays clean and trace details rema
   assert.match(utilsLib, /function mergeConversationItems<T extends \{ id: string; createdAt: string \}>/);
   assert.match(utilsLib, /function websocketAssistantMessageID\(eventID: string, index: number\)/);
   assert.match(conversationPage, /const primaryMessages = useMemo\(\(\) => messages\.filter\(\(message\) => !isSubagentMessage\(message, knownSubagentTexts\)\)/);
-  assert.match(conversationPage, /const agentExecutions = useMemo\(\(\) => buildAgentExecutions\(events\)/);
+  assert.match(conversationPage, /const agentExecutions = useMemo\(\(\) => buildAgentExecutions\(timelineEvents\)/);
   assert.match(timelineLib, /\["completed", "failed", "stopped", "interrupted", "cancelled"\]\.includes\(execution\.status\)/);
   assert.match(conversationPage, /loadOlderHistory/);
   assert.match(conversationPage, /<AgentExecutionCard key=\{execution\.runId\}/);
@@ -896,7 +898,7 @@ test("run indicator stage word joins the per-run text-variant lottery", () => {
   // 文字位变体（K 高亮扫过 / L 填色擦除 / M 弹跳字符 / N 双色脉冲 / O 液态填充）：
   // 与图形位同一套 runId 哈希机制的第二条随机轴 —— 判据在 lib/run-indicator.ts
   //（pickRunTextVariant，种子加 ":text" 后缀与图形位抽取独立），页面只消费不另判。
-  assert.match(conversationPage, /import \{ formatStageClock, indicatorClockStart, latestActiveStage, pickRunIndicatorVariant, pickRunTextVariant, splitLabelChars, type RunIndicatorVariant, type RunTextVariant \} from "\.\.\/lib\/run-indicator";/);
+  assert.match(conversationPage, /import \{[^}]*\bformatStageClock\b[^}]*\bindicatorClockStart\b[^}]*\blatestActiveStage\b[^}]*\bpickRunIndicatorVariant\b[^}]*\bpickRunTextVariant\b[^}]*\bsplitLabelChars\b[^}]*\} from "\.\.\/lib\/run-indicator";/);
   assert.match(conversationPage, /const runTextVariant = run \? pickRunTextVariant\(run\) : null;/);
   assert.match(conversationPage, /indicatorClockStart\(\{ runId: run, stage: stageItem, messages, events, startedAt: currentRun \}\)/);
   assert.match(conversationPage, /<RunIndicatorView variant=\{runIndicatorVariant\} textVariant=\{runTextVariant\} label=\{stageLabel\} stageStartMs=\{clock\.stageStartMs\} totalStartMs=\{clock\.totalStartMs\} \/>/);

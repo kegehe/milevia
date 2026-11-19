@@ -38,7 +38,7 @@
 
 ### 2.3 GitHub Pages（静态站点，托管 latest.json）
 
-> **更新（2026-09）**：GitHub Pages 现在是**兜底端点**，不再是主源。主源已迁至自建服务器 `https://keyanjia.info:8443/updates/latest.json`（国内可达），`tauri.conf.json` 的 `endpoints` 把 keyanjia 放在首位。发版时 `scripts/release.mjs` 默认生成指向自建服务器的清单，并用 `--deploy`（或 `scp -r release/updates/. host:/var/www/milevia/dist/updates/`）上传；Pages 上的 `latest.json` 仍会同步（release.mjs 同时写仓库根 `latest.json`），供 GitHub 可达网络兜底。下方是原 GitHub Pages 方案的说明，仍适用于兜底链路。
+> **更新（2026-09）**：主源是自建服务器 `https://keyanjia.info:8443/updates/latest.json`，GitHub Pages 提供兜底。正式发版使用 `--deploy`，脚本以线上主清单为基线合并本平台。GitHub Release 资产上传成功后，脚本更新仓库根 `latest.json`，供同步到 Pages。当前发布步骤见《发布操作手册》§2 和 §5.3。
 
 - **是什么**：GitHub 免费提供的静态网页托管，URL 形如 `https://<用户名>.github.io/<仓库名>/`。适合放不依赖后端的静态文件。
 - **为什么 latest.json 要放这里**：updater 需要一个**固定、不随版本变化**的地址去查询"最新版本"。如果 endpoint 指向 `releases/download/v0.1.0/latest.json`，那永远只查 0.1.0，升级就废了。而 `https://kegehe.github.io/milevia/latest.json` 是固定地址，内容由每次发布更新——updater 永远查这同一个地址，就能发现新版本。
@@ -93,17 +93,15 @@ pnpm release 0.1.1 "修复了…\n新增了…"
 1. 将 `tauri.conf.json` / `Cargo.toml` / `apps/desktop/package.json` 三处的版本号同步成 0.1.1；
 2. `tauri build`（前端 + sidecar + Rust，产出 NSIS 与 MSI）；
 3. `signer sign` 对 NSIS 安装包签名（取私钥 + 口令）；
-4. 生成 `release/latest.json`（含新版本号、签名、指向本版本 Release 的下载 URL）；
-5. 打印接下来要手动执行的 git 与 `gh` 命令（**不自动 push / 上传**）。
+4. 生成本地预览 `release/updates/latest.json`。正式发布和上传 Release 资产使用 `--deploy`，详见《发布操作手册》§2。
 
 > 变体：`pnpm release:bump 0.1.1` 只同步版本号；`node scripts/release.mjs 0.1.1 --no-build` 不重新出包、签现有安装包。
 
-### 第 2 步：把新的 latest.json 同步到 Pages 根目录并 push
+### 第 2 步：同步正式生成的 Pages 清单
 
-`release.mjs` 生成的清单在 `release/latest.json`，需要**覆盖到仓库根**、提交、推送到 `main`，Pages 才会换成新签名：
+`--deploy` 在确认 GitHub Release 资产可下载后会更新仓库根 `latest.json`。审核这份清单后，可将它提交并推送到 `main`：
 
 ```powershell
-Copy-Item release\latest.json .\latest.json -Force
 git add latest.json apps/desktop/src-tauri/tauri.conf.json
 git commit -m "chore: 更新 latest.json 到 v0.1.1"
 git push origin main
@@ -111,14 +109,14 @@ git push origin main
 
 > 若 push 因网络连不上，先设代理：`$env:HTTPS_PROXY="http://127.0.0.1:10808"; $env:HTTP_PROXY="http://127.0.0.1:10808"` 再 push。
 
-### 第 3 步：打 tag 并推送
+### 手动发布 GitHub Release 时打 tag 并推送
 
 ```powershell
 git tag v0.1.1
 git push origin v0.1.1
 ```
 
-### 第 4 步：网页发布 GitHub Release
+### 手动发布 GitHub Release 时上传安装包
 
 1. 打开 `https://github.com/kegehe/milevia/releases/new`
 2. `Tag`：`v0.1.1`；`Target`：`main`；`Title`：`Milevia v0.1.1`

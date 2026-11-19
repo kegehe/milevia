@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>对话动作行重设计 · 第二轮（质感版）</title>
+<style>
+:root {
+  --accent: #2c7567;
+  --accent-hover: #245d52;
+  --ink: #19332c;
+  --ink-soft: #536079;
+  --ink-faint: #8a95a7;
+  --line: #e3ede7;
+  --bg: #f3f8f4;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --tip-bg: #22332c;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; padding: 32px 24px 80px; background: var(--bg); color: var(--ink);
+  font-family: "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+  font-size: 14px; line-height: 1.65;
+}
+.page-head { max-width: 980px; margin: 0 auto 10px; }
+.page-head h1 { margin: 0 0 6px; font-size: 22px; }
+.page-head p { margin: 0; color: var(--ink-soft); }
+.page-head .changelog { margin-top: 8px; padding: 10px 14px; border: 1px solid #cae1d5; border-radius: 10px; background: #eff8f2; font-size: 13px; color: #294f43; }
+.jump { max-width: 980px; margin: 14px auto 0; display: flex; gap: 8px; flex-wrap: wrap; }
+.jump a { padding: 5px 14px; border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--ink-soft); text-decoration: none; font-size: 12.5px; }
+.jump a:hover { border-color: #cae1d5; color: #1e6657; background: #eff8f2; }
+
+section.block { max-width: 980px; margin: 36px auto 0; }
+.block > h2 { margin: 0 0 4px; font-size: 17px; display: flex; align-items: center; gap: 10px; }
+.block > .sub { margin: 0 0 14px; color: var(--ink-soft); font-size: 13px; }
+.tag { flex: none; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; color: #fff; background: var(--accent); letter-spacing: .5px; }
+.tag.ghost { color: #56776d; background: #e2efe9; }
+
+/* ---------- 演示舞台骨架（同第一轮） ---------- */
+.stage { position: relative; border: 1px solid #dfe8e3; border-radius: 14px; background: var(--bg); padding: 30px 22px 14px; }
+.stage-cap { margin: 0 0 12px; color: var(--ink-faint); font-size: 12px; }
+.tl { position: relative; }
+.tl::before { content: ""; position: absolute; top: 24px; bottom: 30px; left: 42px; width: 1px; background: #dbe1eb; }
+.entry { position: relative; padding-left: 34px; margin-bottom: 34px; }
+.entry:last-child { margin-bottom: 8px; }
+.entry::before { content: ""; position: absolute; top: 17px; left: 35px; width: 11px; height: 11px; border: 2px solid #8a97ad; border-radius: 50%; background: #fff; z-index: 1; }
+.entry.u { display: flex; justify-content: flex-end; }
+.entry.u::before { left: auto; right: 24px; border-color: var(--accent); background: var(--accent); }
+.m { position: relative; display: flex; flex-direction: column; align-items: flex-start; width: min(560px, 100%); }
+.m.u { align-items: flex-end; }
+.m > header { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; color: var(--ink-soft); font-size: 12px; }
+.m > header b { color: #294f43; font-weight: 700; }
+.m > header time { color: var(--ink-faint); font-size: 10.5px; }
+.avatar { width: 24px; height: 24px; border-radius: 50%; background: #315d50; color: #f7fcf8; display: grid; place-items: center; font-size: 10px; font-weight: 700; }
+.m.u .avatar { background: var(--accent); }
+.bubble {
+  width: fit-content; max-width: 100%; border: 1px solid var(--line); border-radius: 12px;
+  padding: 12px 15px; background: #fff; color: #29443a; font-size: 13.5px; line-height: 1.7;
+  box-shadow: 0 1px 2px #17362c0d, 0 3px 12px #17362c0f;
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+.m:hover .bubble { border-color: #bdd8ca; box-shadow: 0 7px 18px #17362c12; }
+.m.u .bubble { border-color: var(--accent); background: var(--accent); color: #f4faf6; box-shadow: 0 1px 2px #1c4a3a1f, 0 4px 14px #1c4a3a2e; }
+.m.u:hover .bubble { border-color: var(--accent-hover); }
+.i { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+.ic-check { display: none; }
+.copied .ic-check { display: block; }
+.copied .ic-copy { display: none; }
+/* 勾「画出来」的动效：stroke-dashoffset 从满到空 */
+.ic-check path { stroke-dasharray: 26; stroke-dashoffset: 26; }
+.copied .ic-check path { animation: draw 280ms var(--ease) forwards; }
+@keyframes draw { to { stroke-dashoffset: 0; } }
+
+/* ---------- 自定义悬浮提示（替代原生 title，含小箭头） ---------- */
+[data-tip] { position: relative; }
+[data-tip]::after {
+  content: attr(data-tip);
+  position: absolute; z-index: 30; bottom: calc(100% + 8px); left: 50%;
+  transform: translate(-50%, 3px);
+  padding: 5px 10px; border-radius: 7px; background: var(--tip-bg); color: #f2f7f4;
+  font-size: 11px; line-height: 1.45; white-space: nowrap; font-weight: 500;
+  box-shadow: 0 4px 14px #10201a40;
+  opacity: 0; pointer-events: none;
+  transition: opacity 160ms var(--ease), transform 160ms var(--ease);
+}
+[data-tip]::before {
+  content: ""; position: absolute; z-index: 30; bottom: calc(100% + 4px); left: 50%;
+  transform: translate(-50%, 3px);
+  border: 4px solid transparent; border-top-color: var(--tip-bg);
+  opacity: 0; pointer-events: none;
+  transition: opacity 160ms var(--ease), transform 160ms var(--ease);
+}
+[data-tip]:hover::after, [data-tip]:hover::before,
+[data-tip]:focus-visible::after, [data-tip]:focus-visible::before { opacity: 1; transform: translate(-50%, 0); }
+/* 向下弹出的变体（时间线锚点用） */
+.tip-b[data-tip]::after { bottom: auto; top: calc(100% + 8px); }
+.tip-b[data-tip]::before { bottom: auto; top: calc(100% + 4px); border-top-color: transparent; border-bottom-color: var(--tip-bg); }
+
+/* 复制成功的浮动小签 */
+.copy-toast {
+  position: absolute; z-index: 31; bottom: calc(100% + 8px); left: 50%;
+  transform: translate(-50%, 0);
+  padding: 3px 9px; border-radius: 999px; background: #287a48; color: #fff;
+  font-size: 10.5px; font-weight: 600; white-space: nowrap;
+  box-shadow: 0 4px 12px #17362c30;
+  animation: toast-in 220ms var(--ease);
+}
+@keyframes toast-in { from { opacity: 0; transform: translate(-50%, 4px); } to { opacity: 1; transform: translate(-50%, 0); } }
+
+/* 按钮微交互基座：hover 轻抬、按下轻压 */
+.abtn {
+  position: relative; display: grid; place-items: center; border: 0; padding: 0; cursor: pointer;
+  background: transparent; color: #56776d; border-radius: 7px; font-family: inherit;
+  transition: transform 150ms var(--ease), background-color 150ms ease, color 150ms ease, opacity 190ms var(--ease);
+}
+.abtn:hover:not(:disabled) { transform: translateY(-1px); }
+.abtn:active:not(:disabled) { transform: scale(.92); transition-duration: 80ms; }
+.abtn:focus-visible { outline: 2px solid #2b7b68; outline-offset: 2px; }
+.abtn.copied { color: #287a48; }
+
+/* ============ 方案 A′ 「琉璃」· 磨砂玻璃浮层 ============ */
+.pa2 .actions {
+  position: absolute; z-index: 6; top: 100%; margin-top: -17px;
+  display: flex; align-items: center; padding: 3px; border-radius: 10px;
+  background: rgba(255, 255, 255, .68);
+  backdrop-filter: blur(14px) saturate(1.5);
+  -webkit-backdrop-filter: blur(14px) saturate(1.5);
+  border: 1px solid rgba(255, 255, 255, .75);
+  box-shadow: 0 1px 2px rgba(23,54,44,.08), 0 10px 28px rgba(23,54,44,.16), inset 0 1px 0 rgba(255,255,255,.85);
+  opacity: 0; transform: translateY(6px) scale(.96); transform-origin: bottom;
+  pointer-events: none;
+  transition: opacity 220ms var(--ease), transform 220ms var(--ease);
+}
+.pa2 .m:not(.u) .actions { left: -2px; }
+.pa2 .m.u .actions { right: -2px; }
+.pa2 .m:hover .actions, .pa2 .m:focus-within .actions { opacity: 1; transform: none; pointer-events: auto; }
+/* 逐项错峰入场 */
+.pa2 .actions > * { opacity: 0; transform: translateY(4px); transition: opacity 190ms var(--ease), transform 190ms var(--ease); }
+.pa2 .m:hover .actions > :nth-child(1) { transition-delay: 0ms; }
+.pa2 .m:hover .actions > :nth-child(2) { transition-delay: 45ms; }
+.pa2 .m:hover .actions > :nth-child(3) { transition-delay: 80ms; }
+.pa2 .m:hover .actions > *, .pa2 .m:focus-within .actions > * { opacity: 1; transform: none; }
+.pa2 .abtn { width: 27px; height: 27px; color: #4e6d62; }
+.pa2 .abtn:hover { color: #1e6657; background: rgba(44,117,103,.08); }
+.pa2 .sep { width: 1px; height: 15px; margin: 0 3px; background: rgba(23,54,44,.14); flex: none; }
+/* 回退点生成中：玻璃小签骑在气泡下缘，常显（跑动中的临时状态） */
+.pa2 .pending {
+  position: absolute; z-index: 6; top: 100%; margin-top: -15px; right: -2px;
+  display: inline-flex; align-items: center; gap: 6px; height: 25px; padding: 0 10px;
+  border-radius: 999px; font-size: 10.5px; color: #63756d; white-space: nowrap;
+  background: rgba(255,255,255,.6); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255,255,255,.7);
+  box-shadow: 0 1px 2px rgba(23,54,44,.06), 0 6px 18px rgba(23,54,44,.10);
+}
+.pa2 .pending .dot {
+  width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
+  animation: breathe 1.8s var(--ease) infinite;
+}
+@keyframes breathe { 0%,100% { opacity: .3; transform: scale(.85); } 50% { opacity: 1; transform: scale(1); } }
+
+/* ============ 方案 B′ 「玄墨」· 深色浮层 ============ */
+.pb2 .actions {
+  position: absolute; z-index: 6; top: 100%; margin-top: -17px;
+  display: flex; align-items: center; padding: 3px; border-radius: 10px;
+  background: linear-gradient(180deg, #2c4138, #22332c);
+  border: 1px solid rgba(255,255,255,.09);
+  box-shadow: 0 1px 2px rgba(10,20,16,.28), 0 12px 30px rgba(16,34,27,.35), inset 0 1px 0 rgba(255,255,255,.07);
+  opacity: 0; transform: translateY(6px) scale(.96); transform-origin: bottom;
+  pointer-events: none;
+  transition: opacity 220ms var(--ease), transform 220ms var(--ease);
+}
+.pb2 .m:not(.u) .actions { left: -2px; }
+.pb2 .m.u .actions { right: -2px; }
+.pb2 .m:hover .actions, .pb2 .m:focus-within .actions { opacity: 1; transform: none; pointer-events: auto; }
+.pb2 .actions > * { opacity: 0; transform: translateY(4px); transition: opacity 190ms var(--ease), transform 190ms var(--ease); }
+.pb2 .m:hover .actions > :nth-child(1) { transition-delay: 0ms; }
+.pb2 .m:hover .actions > :nth-child(2) { transition-delay: 45ms; }
+.pb2 .m:hover .actions > :nth-child(3) { transition-delay: 80ms; }
+.pb2 .m:hover .actions > *, .pb2 .m:focus-within .actions > * { opacity: 1; transform: none; }
+.pb2 .abtn { width: 27px; height: 27px; color: #c3d6cc; }
+.pb2 .abtn:hover { color: #fff; background: rgba(255,255,255,.1); }
+.pb2 .abtn.copied { color: #86e3bd; }
+.pb2 .sep { width: 1px; height: 15px; margin: 0 3px; background: rgba(255,255,255,.14); flex: none; }
+.pb2 .pending {
+  position: absolute; z-index: 6; top: 100%; margin-top: -15px; right: -2px;
+  display: inline-flex; align-items: center; gap: 6px; height: 25px; padding: 0 10px;
+  border-radius: 999px; font-size: 10.5px; color: #b9cdc2; white-space: nowrap;
+  background: rgba(34,51,44,.88); border: 1px solid rgba(255,255,255,.08);
+  box-shadow: 0 1px 2px rgba(10,20,16,.25), 0 8px 22px rgba(16,34,27,.28);
+}
+.pb2 .pending .dot { width: 6px; height: 6px; border-radius: 50%; background: #86e3bd; animation: breathe 1.8s var(--ease) infinite; }
+
+/* ============ 方案 C′ 「无相」· 裸图标极简 ============ */
+.pc2 .actions {
+  position: absolute; z-index: 6; top: 100%; margin-top: 3px;
+  display: flex; align-items: center; gap: 1px;
+  opacity: 0; transform: translateY(4px); pointer-events: none;
+  transition: opacity 200ms var(--ease), transform 200ms var(--ease);
+}
+.pc2 .m:not(.u) .actions { left: 0; }
+.pc2 .m.u .actions { right: 0; }
+.pc2 .m:hover .actions, .pc2 .m:focus-within .actions { opacity: 1; transform: none; pointer-events: auto; }
+.pc2 .abtn { width: 26px; height: 26px; background: transparent; color: #628074; }
+.pc2 .abtn:hover { color: #1e6657; background: rgba(44,117,103,.07); }
+.pc2 .sep { width: 3px; height: 3px; margin: 0 5px; border-radius: 50%; background: #b9c9c0; flex: none; }
+.pc2 .pending {
+  position: absolute; z-index: 6; top: 100%; margin-top: 3px; right: 0;
+  display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 4px;
+  font-size: 10.5px; color: #7c8f86; white-space: nowrap;
+}
+.pc2 .pending .dot { width: 6px; height: 6px; border-radius: 50%; border: 1.5px solid var(--accent); animation: breathe 1.8s var(--ease) infinite; }
+.pc2 .entry:last-child { margin-bottom: 34px; }
+
+/* ============ 方案 D′ 「司南」· 精修时间线锚点 ============ */
+.pd2 .m.u > header { justify-content: flex-end; padding-right: 44px; }
+.pd2 .copy-inline {
+  position: relative; width: 22px; height: 22px; border-radius: 6px; border: 0; padding: 0; cursor: pointer;
+  background: transparent; color: #56776d; opacity: .42; display: grid; place-items: center;
+  transition: opacity 150ms var(--ease), background-color 150ms ease, transform 150ms var(--ease);
+}
+.pd2 .copy-inline .i { width: 13px; height: 13px; }
+.pd2 .copy-inline:hover { opacity: 1; color: #1e6657; background: rgba(44,117,103,.08); transform: translateY(-1px); }
+.pd2 .copy-inline:active { transform: scale(.92); }
+.pd2 .copy-inline.copied { opacity: 1; color: #287a48; }
+.pd2 .anchor {
+  position: absolute; z-index: 6; top: 9px; right: 14px;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 27px; height: 27px; border-radius: 50%; padding: 0;
+  background: rgba(255,255,255,.72); backdrop-filter: blur(12px) saturate(1.4); -webkit-backdrop-filter: blur(12px) saturate(1.4);
+  border: 1px solid #cae1d5; color: #1e6657;
+  box-shadow: 0 1px 2px rgba(23,54,44,.10), 0 6px 16px rgba(23,54,44,.14), inset 0 1px 0 rgba(255,255,255,.8);
+  cursor: pointer; font-family: inherit;
+  transition: transform 160ms var(--ease), box-shadow 160ms var(--ease), background-color 160ms ease;
+}
+.pd2 .anchor:hover { background: #fff; transform: translateY(-1px) scale(1.04); box-shadow: 0 2px 4px rgba(23,54,44,.12), 0 10px 24px rgba(23,54,44,.18); }
+.pd2 .anchor:active { transform: scale(.94); }
+.pd2 .anchor .i { width: 13px; height: 13px; }
+/* 跑动中的轮次：虚线空心锚点 + 呼吸 */
+.pd2 .anchor.wait {
+  border-style: dashed; color: #7b8f88; cursor: default;
+  animation: breathe 1.8s var(--ease) infinite;
+}
+.pd2 .anchor.wait:hover { transform: none; background: rgba(255,255,255,.72); }
+/* 锚点上的圆点本体收进徽章背后（徽章即圆点的化身） */
+.pd2 .entry:has(.anchor)::before { opacity: 0; }
+
+/* ---------- 评价区 ---------- */
+.verdict { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
+.verdict .col { border-radius: 10px; padding: 12px 14px; font-size: 13px; }
+.verdict .pros { border: 1px solid #cfe6d8; background: #f0f8f2; }
+.verdict .cons { border: 1px solid #ead9c8; background: #fbf6ee; }
+.verdict b { display: block; margin-bottom: 4px; font-size: 12.5px; }
+.verdict .pros b { color: #1e6657; }
+.verdict .cons b { color: #8a6514; }
+.verdict ul { margin: 0; padding-left: 18px; }
+.impl { margin: 10px 0 0; padding: 10px 14px; border: 1px dashed #c8d8d0; border-radius: 10px; background: #f7faf8; color: #536079; font-size: 12.5px; }
+.impl code { background: #eaf2ee; padding: 1px 5px; border-radius: 4px; font-size: 11.5px; }
+
+/* ---------- 共性质感规格 ---------- */
+.spec { max-width: 980px; margin: 36px auto 0; }
+.spec-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.spec-item { border: 1px solid var(--line); border-radius: 10px; background: #fff; padding: 12px 14px; font-size: 12.5px; color: #42544c; }
+.spec-item b { display: block; color: #294f43; font-size: 12.5px; margin-bottom: 4px; }
+.spec-item code { background: #eaf2ee; padding: 1px 5px; border-radius: 4px; font-size: 11px; }
+
+/* ---------- 对比矩阵 ---------- */
+table.matrix { width: 100%; border-collapse: collapse; background: #fff; border-radius: 12px; overflow: hidden; box-shadow: 0 1px 2px #17362c0d; font-size: 13px; }
+.matrix th, .matrix td { border: 1px solid #e8efe9; padding: 9px 12px; text-align: left; vertical-align: top; }
+.matrix th { background: #eef5f0; color: #294f43; font-size: 12.5px; }
+.matrix td:first-child { color: var(--ink-soft); width: 150px; }
+.matrix .good { color: #1e6657; font-weight: 600; }
+.matrix .bad { color: #a84130; font-weight: 600; }
+.matrix .mid { color: #8a6514; }
+
+.pick { max-width: 980px; margin: 28px auto 0; padding: 16px 20px; border: 1px solid #cae1d5; border-radius: 12px; background: #eff8f2; font-size: 13.5px; }
+.pick b { color: #1e6657; }
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation-duration: 1ms !important; transition-duration: 1ms !important; }
+}
+</style>
+</head>
+<body>
+
+<header class="page-head">
+  <h1>对话动作行 · 第二轮（质感版）</h1>
+  <p>四个方案全部零占位（静止时不留任何空白），并按你的要求去掉了「之后 N 轮不再显示」的内联显示——回退代价只保留在悬浮提示与确认框里。</p>
+  <div class="changelog">相比第一轮的变化：① 删掉所有内联的轮数小字与展开标签；② 动作元素全部浮层化/锚点化，静止时气泡下方完全干净；③ 质感重做——磨砂玻璃/深色墨面材质、错峰入场、勾「画出来」的复制反馈、深色悬浮提示卡、统一的缓动曲线。每个舞台都可 hover、可点复制。</div>
+</header>
+<nav class="jump">
+  <a href="#pa2">A′ 琉璃 · 磨砂玻璃</a>
+  <a href="#pb2">B′ 玄墨 · 深色浮层</a>
+  <a href="#pc2">C′ 无相 · 裸图标</a>
+  <a href="#pd2">D′ 司南 · 时间线锚点</a>
+  <a href="#spec">共性质感规格</a>
+  <a href="#matrix">对比矩阵</a>
+</nav>
+
+<!-- ================= 方案 A′ ================= -->
+<section class="block" id="pa2">
+  <h2><span class="tag">A′</span>琉璃 · 磨砂玻璃浮层</h2>
+  <p class="sub">白色磨砂小胶囊骑在气泡下缘，hover 错峰浮出；图标墨绿、悬停轻抬。整体气质与浅色界面同源，质感靠材质而非颜色。</p>
+  <div class="stage pa2" data-demo="pa2">
+    <p class="stage-cap">hover 消息 → 玻璃胶囊错峰浮出；图标悬停有各自的深色提示卡；点复制看勾的画入动效</p>
+    <div class="tl">
+      <div class="entry u"><article class="m u">
+        <header><span class="avatar">你</span><b>你</b><time>14:02</time></header>
+        <div class="bubble">把设置页的保存按钮改成加载状态，保存中禁止重复点击。</div>
+        <div class="actions">
+          <button class="abtn copy-btn" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button>
+          <span class="sep"></span>
+          <button class="abtn" data-tip="回退到本轮结束：代码与对话都回到这一刻"><svg class="i" viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg></button>
+        </div>
+      </article></div>
+      <div class="entry"><article class="m">
+        <header><span class="avatar">M</span><b>Milevia</b><time>14:02</time></header>
+        <div class="bubble">已改好：保存按钮点击后进入加载态，请求期间置为 disabled，完成后恢复。改动在 <code>settings/SaveButton.tsx</code>。</div>
+        <div class="actions">
+          <button class="abtn copy-btn" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button>
+        </div>
+      </article></div>
+      <div class="entry u"><article class="m u">
+        <header><span class="avatar">你</span><b>你</b><time>14:03</time></header>
+        <div class="bubble">顺便把错误提示也改成同样的样式。</div>
+        <span class="pending"><span class="dot"></span>本轮结束后可回退到此处</span>
+      </article></div>
+    </div>
+  </div>
+  <div class="verdict">
+    <div class="col pros"><b>优点</b><ul>
+      <li>磨砂玻璃材质与浅色气泡同一气质，「浮起但很轻」，最不容易显得突兀</li>
+      <li>错峰入场 + 底部为原点的缩放，动效有层次不廉价</li>
+      <li>复制/回退之间的细分隔线让两颗钮读起来是一组动作</li>
+    </ul></div>
+    <div class="col cons"><b>代价</b><ul>
+      <li>backdrop-filter 在 WebView2 上有 GPU 开销，满屏多条消息 hover 时需留意帧率（可用纯色降级）</li>
+      <li>玻璃胶囊压在绿色用户气泡上时对比度略弱，需按消息角色微调胶囊底色</li>
+    </ul></div>
+  </div>
+  <p class="impl">落地：<code>conversation.css</code> 的 <code>.message-actions</code> 改 absolute + 玻璃材质；删除 notes 小字与 reveal 规则；<code>ConversationPage.tsx</code> 摘掉 notes/labels。<code>conversation-checkpoint-rewind.test.mjs</code> / <code>conversation-layout.test.mjs</code> 断言同步改。</p>
+</section>
+
+<!-- ================= 方案 B′ ================= -->
+<section class="block" id="pb2">
+  <h2><span class="tag">B′</span>玄墨 · 深色浮层</h2>
+  <p class="sub">同一套浮层机制，材质换成深墨绿渐变面板——浅色界面里的一块「墨」，对比强、存在感高，质感靠明暗反差。</p>
+  <div class="stage pb2" data-demo="pb2">
+    <p class="stage-cap">hover 消息 → 墨色胶囊浮出；复制成功变薄荷绿勾</p>
+    <div class="tl">
+      <div class="entry u"><article class="m u">
+        <header><span class="avatar">你</span><b>你</b><time>14:02</time></header>
+        <div class="bubble">把设置页的保存按钮改成加载状态，保存中禁止重复点击。</div>
+        <div class="actions">
+          <button class="abtn copy-btn" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button>
+          <span class="sep"></span>
+          <button class="abtn" data-tip="回退到本轮结束：代码与对话都回到这一刻"><svg class="i" viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg></button>
+        </div>
+      </article></div>
+      <div class="entry"><article class="m">
+        <header><span class="avatar">M</span><b>Milevia</b><time>14:02</time></header>
+        <div class="bubble">已改好：保存按钮点击后进入加载态，请求期间置为 disabled，完成后恢复。改动在 <code>settings/SaveButton.tsx</code>。</div>
+        <div class="actions">
+          <button class="abtn copy-btn" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button>
+        </div>
+      </article></div>
+      <div class="entry u"><article class="m u">
+        <header><span class="avatar">你</span><b>你</b><time>14:03</time></header>
+        <div class="bubble">顺便把错误提示也改成同样的样式。</div>
+        <span class="pending"><span class="dot"></span>本轮结束后可回退到此处</span>
+      </article></div>
+    </div>
+  </div>
+  <div class="verdict">
+    <div class="col pros"><b>优点</b><ul>
+      <li>四个方案里视觉存在感最强，浮层一眼可辨，不会和气泡糊在一起</li>
+      <li>深色面板上白色图标对比度最高，可点击性最明确</li>
+      <li>不依赖 backdrop-filter，性能与降级最稳</li>
+    </ul></div>
+    <div class="col cons"><b>代价</b><ul>
+      <li>浅色界面里每条消息下悬一块「墨」，hover 前看不见、hover 后很重——密度高的时间线里可能显得吵</li>
+      <li>与现有浅色设计语言的距离最远，需要顺带校准提示卡/确认框的颜色关系</li>
+    </ul></div>
+  </div>
+  <p class="impl">落地：与 A′ 同一套结构，只换材质变量；建议把墨色收进主题 token（如 <code>--action-panel</code>），浅/深主题各给一份。</p>
+</section>
+
+<!-- ================= 方案 C′ ================= -->
+<section class="block" id="pc2">
+  <h2><span class="tag">C′</span>无相 · 裸图标极简</h2>
+  <p class="sub">不要任何容器——两颗裸图标直接浮在气泡下方，中间一颗小圆点分隔。质感全靠留白与克制的墨色，hover 时才有极轻的底色。</p>
+  <div class="stage pc2" data-demo="pc2">
+    <p class="stage-cap">hover 消息 → 裸图标浮现；提示卡照常工作</p>
+    <div class="tl">
+      <div class="entry u"><article class="m u">
+        <header><span class="avatar">你</span><b>你</b><time>14:02</time></header>
+        <div class="bubble">把设置页的保存按钮改成加载状态，保存中禁止重复点击。</div>
+        <div class="actions">
+          <button class="abtn copy-btn" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button>
+          <span class="sep"></span>
+          <button class="abtn" data-tip="回退到本轮结束：代码与对话都回到这一刻"><svg class="i" viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg></button>
+        </div>
+      </article></div>
+      <div class="entry"><article class="m">
+        <header><span class="avatar">M</span><b>Milevia</b><time>14:02</time></header>
+        <div class="bubble">已改好：保存按钮点击后进入加载态，请求期间置为 disabled，完成后恢复。改动在 <code>settings/SaveButton.tsx</code>。</div>
+        <div class="actions">
+          <button class="abtn copy-btn" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button>
+        </div>
+      </article></div>
+      <div class="entry u"><article class="m u">
+        <header><span class="avatar">你</span><b>你</b><time>14:03</time></header>
+        <div class="bubble">顺便把错误提示也改成同样的样式。</div>
+        <span class="pending"><span class="dot"></span>本轮结束后可回退到此处</span>
+      </article></div>
+    </div>
+  </div>
+  <div class="verdict">
+    <div class="col pros"><b>优点</b><ul>
+      <li>视觉噪音最低，时间线整体最干净，质感来自克制</li>
+      <li>没有任何材质依赖，性能最好，触屏降级也最简单（常显裸图标）</li>
+      <li>与现有 ghost 按钮语言延续性最好，改动几乎纯 CSS</li>
+    </ul></div>
+    <div class="col cons"><b>代价</b><ul>
+      <li>没有容器，「这是一组按钮」的暗示最弱，可发现性低于 A′/B′</li>
+      <li>图标悬在气泡与下一条消息之间，视觉归属要靠间距精调</li>
+    </ul></div>
+  </div>
+  <p class="impl">落地：最轻的一案——<code>.message-actions</code> absolute 化 + 删容器样式；JSX 只摘 notes。</p>
+</section>
+
+<!-- ================= 方案 D′ ================= -->
+<section class="block" id="pd2">
+  <h2><span class="tag">D′</span>司南 · 精修时间线锚点</h2>
+  <p class="sub">复制收进消息头部（零新增高度），回退做成挂在圆点上的玻璃圆徽——「回到此处」在时间轴上有确切的位置。跑动中的轮次用虚线呼吸锚点占位。</p>
+  <div class="stage pd2" data-demo="pd2">
+    <p class="stage-cap">复制在头部行右侧；hover 用户消息圆点上的玻璃锚徽，提示卡向下弹；末条虚线锚点呼吸中</p>
+    <div class="tl">
+      <div class="entry u"><article class="m u">
+        <header><span class="avatar">你</span><b>你</b><time>14:02</time><button class="copy-inline" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button></header>
+        <div class="bubble">把设置页的保存按钮改成加载状态，保存中禁止重复点击。</div>
+        <button class="anchor tip-b" data-tip="回退到本轮结束：代码与对话都回到这一刻"><svg class="i" viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg></button>
+      </article></div>
+      <div class="entry"><article class="m">
+        <header><span class="avatar">M</span><b>Milevia</b><time>14:02</time><button class="copy-inline" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button></header>
+        <div class="bubble">已改好：保存按钮点击后进入加载态，请求期间置为 disabled，完成后恢复。改动在 <code>settings/SaveButton.tsx</code>。</div>
+      </article></div>
+      <div class="entry u"><article class="m u">
+        <header><span class="avatar">你</span><b>你</b><time>14:03</time><button class="copy-inline" data-copy data-tip="复制消息"><svg class="i ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg><svg class="i ic-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></button></header>
+        <div class="bubble">顺便把错误提示也改成同样的样式。</div>
+        <button class="anchor wait tip-b" data-tip="本轮结束后可回退到此处"><svg class="i" viewBox="0 0 24 24"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg></button>
+      </article></div>
+    </div>
+  </div>
+  <div class="verdict">
+    <div class="col pros"><b>优点</b><ul>
+      <li>回退的语义表达最好：锚在时间轴圆点上，「回到此处」有位置感</li>
+      <li>气泡下方一行都不剩，也不需要浮层遮挡；跑动轮次的呼吸虚线锚点把「回退点生成中」讲得最清楚</li>
+      <li>玻璃圆徽单颗存在，比整条浮层更精致</li>
+    </ul></div>
+    <div class="col cons"><b>代价</b><ul>
+      <li>JSX 改动最大：动作行拆掉，回退挪到 timeline 层，手机端同构部分要跟着改</li>
+      <li>头部复制钮半透明常显（42%），与 C′ 一样有轻微常驻噪音</li>
+      <li>提示卡向下弹，要处理与气泡文字的短暂重叠（z-index + 位移已处理，长文案需换行策略）</li>
+    </ul></div>
+  </div>
+  <p class="impl">落地：<code>MessageCard</code> 重排 + <code>MessageList</code> 层挂锚点；手机端对齐；测试改动量最大。</p>
+</section>
+
+<!-- ================= 共性质感规格 ================= -->
+<section class="block spec" id="spec">
+  <h2><span class="tag ghost">规格</span>四个方案共用的质感细节（选定后一并落地）</h2>
+  <div class="spec-grid">
+    <div class="spec-item"><b>缓动曲线</b>统一 <code>cubic-bezier(0.22, 1, 0.36, 1)</code>（快出缓停），入场 200–220ms、按压 80ms；尊重 <code>prefers-reduced-motion</code>。</div>
+    <div class="spec-item"><b>浮层阴影配方</b>三层：<code>0 1px 2px</code> 贴地 + <code>0 10–12px 28–30px</code> 环境 + <code>inset 0 1px 0</code> 顶部高光，避免单层大阴影的「漂浮感失真」。</div>
+    <div class="spec-item"><b>复制反馈</b>图标换勾 + 勾以 <code>stroke-dashoffset</code> 画入（280ms），上方弹深色「已复制」小签，1.5s 后淡出。</div>
+    <div class="spec-item"><b>悬浮提示卡</b>深墨底 <code>#22332c</code> + 小箭头，替代原生 title；回退的完整代价（含丢几轮、有无代码快照）只在这里和确认框出现。</div>
+    <div class="spec-item"><b>错峰入场</b>浮层内多个元素按 0/45/80ms 依次入场，避免「整块砸出来」。</div>
+    <div class="spec-item"><b>零占位</b>所有动作元素 absolute 化，静止时气泡下方只有正常间距；触屏端（无 hover）统一降级为常显。</div>
+  </div>
+</section>
+
+<!-- ================= 对比矩阵 ================= -->
+<section class="block" id="matrix">
+  <h2><span class="tag ghost">汇总</span>对比矩阵</h2>
+  <table class="matrix">
+    <tr><th>维度</th><th>A′ 琉璃</th><th>B′ 玄墨</th><th>C′ 无相</th><th>D′ 司南</th></tr>
+    <tr><td>材质气质</td><td>磨砂玻璃，轻</td><td>深色墨面，重</td><td>裸图标，最轻</td><td>玻璃圆徽，精致</td></tr>
+    <tr><td>视觉存在感</td><td>中</td><td class="good">最高</td><td>低</td><td>低–中</td></tr>
+    <tr><td>静止时占位</td><td class="good">零</td><td class="good">零</td><td class="good">零</td><td class="good">零</td></tr>
+    <tr><td>性能风险</td><td class="mid">backdrop-filter</td><td class="good">无</td><td class="good">无</td><td class="mid">backdrop-filter（单颗，小）</td></tr>
+    <tr><td>JSX / 测试改动量</td><td class="good">小</td><td class="good">小</td><td class="good">最小</td><td class="bad">最大（含手机端）</td></tr>
+    <tr><td>回退语义表达</td><td class="mid">挂消息上</td><td class="mid">挂消息上</td><td class="mid">挂消息上</td><td class="good">挂时间轴上</td></tr>
+  </table>
+  <div class="pick">
+    <b>我的排序：A′ ＞ D′ ＞ B′ ＞ C′。</b>
+    这台机器跑的是 WebView2，磨砂玻璃的 GPU 开销可以接受，A′ 的「轻」和现有浅色设计语言最搭；
+    D′ 的语义和呼吸锚点最讲究，但要把手机端拖进来，适合二期。
+    B′ 存在感强但和浅色界面有点打架；C′ 太素，可发现性弱。
+    你挑一个（或者「A′ 打底 + 借 D′ 的呼吸锚点表达 pending」也行），我再动真实代码。
+  </div>
+</section>
+
+<script>
+document.addEventListener("click", function (e) {
+  var btn = e.target.closest("[data-copy]");
+  if (!btn) return;
+  var card = btn.closest(".m");
+  if (!card) return;
+  card.querySelectorAll(".copied").forEach(function (b) { if (b !== btn) b.classList.remove("copied"); });
+  card.querySelectorAll(".copy-toast").forEach(function (el) { el.remove(); });
+  btn.classList.add("copied");
+  var toast = document.createElement("span");
+  toast.className = "copy-toast";
+  toast.setAttribute("role", "status");
+  toast.textContent = "已复制";
+  btn.appendChild(toast);
+  setTimeout(function () {
+    btn.classList.remove("copied");
+    if (toast.parentNode) toast.parentNode.removeChild(toast);
+  }, 1500);
+});
+</script>
+</body>
+</html>

@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+const supervisionIdempotencyHeader = "Idempotency-Key"
+
 type supervisionRequestContextKey struct{}
 type supervisionRequestIdentity struct{ Scope, Key, Hash string }
 
@@ -79,7 +81,7 @@ func (s *Server) withSupervisionRequestTx(ctx context.Context, id string, now ti
 
 func (s *Server) supervisionRequestMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		key := r.Header.Get("Idempotency-Key")
+		key := r.Header.Get(supervisionIdempotencyHeader)
 		if key == "" {
 			next.ServeHTTP(w, r)
 			return

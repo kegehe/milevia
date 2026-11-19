@@ -83,7 +83,7 @@ export default function DashboardPage() {
   }, [refreshProjects]);
 
   const onRealtime = useCallback(() => { void refreshProjects().catch(() => undefined); }, [refreshProjects]);
-  useLiveStateEventsFor("projects", undefined, onRealtime);
+  // "all" 是通配订阅，已经包含 projects；重复订阅会多补刷一次。
   useLiveStateEventsFor("all", undefined, onRealtime);
 
   // 首屏三态：projects 为空可能只是"还没拉到"或"拉失败了"，不能一律当成"没有项目"。

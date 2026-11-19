@@ -225,6 +225,16 @@
 .git-stash-list button, .git-stash-panel > header button { flex-shrink: 0; padding: 5px 9px; font-size: 12px; }
 .git-stash-message { display: grid; gap: 8px; font-size: 13px; }
 .git-stash-message input { width: 100%; min-width: 0; }
+.git-stash-message select { width: 100%; min-width: 0; padding: 8px; }
+.git-stash-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.git-stash-actions .danger { color: #a54a39; }
+.git-stash-panel > header { flex-wrap: wrap; gap: 8px; }
+.git-stash-file-options { display: grid; gap: 8px; max-height: 200px; overflow: auto; }
+.git-stash-file-options code, .git-stash-clear-list { overflow-wrap: anywhere; }
+.git-stash-clear-list { max-height: 220px; overflow: auto; padding-left: 20px; font-size: 12px; line-height: 1.8; }
+.git-stash-detail-dialog { width: min(960px, calc(100vw - 24px)); }
+.git-confirmation-body > small { overflow-wrap: anywhere; }
+.git-confirmation-body .git-stash-patch { white-space: pre; overflow: auto; max-height: 55dvh; font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .git-group-actions > span { display: grid; min-width: 20px; height: 20px; place-items: center; border-radius: 10px; color: #507367; background: #eaf3ed; font: 700 10px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .git-icon-btn { width: 28px; height: 28px; }
 .git-icon-btn.danger { color: #a54a39; border-color: #e0c4be; background: #fff7f4; }
@@ -1024,3 +1034,80 @@ code.git-oid .git-oid-copied { border-radius: 4px; padding: 1px 6px; color: #fff
 .git-commit-menu-text { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
 .git-commit-menu-text b { font-size: 12px; font-weight: 700; }
 .git-commit-menu-text small { font-size: 11px; font-weight: 700; color: #6b8a7a; line-height: 1.35; }
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   暂存 tab 与变更侧栏的布局改造（2026-11-16，桌面端专用；手机端契约不动）。
+
+   · 变更侧栏（VS Code 式）：提交信息在最上面，「已暂存」「工作区」合并进
+     同一个块（.git-changes-groups），两分组只是块里的两节；列表区吃满剩余高度。
+   · 暂存 tab（GitStashesView）：左列表右详情两栏，列表对齐变更页的分组卡样式
+     （细边框圆角、行间 hairline、选中行左侧 2px 强调条）；行内操作图标化
+     （.git-icon-btn + title），点行本体展开 patch。
+   全部以 `.git-workbench:not([data-mobile="true"])` 或结构类名限定，
+   手机端 DOM 不含这些新容器，天然不受影响。
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* ── 变更侧栏：提交面板置顶 + 分组合并块 ── */
+.git-workbench:not([data-mobile="true"]) .git-changes-sidebar { display: flex; flex-direction: column; gap: 12px; overflow: hidden; }
+.git-workbench:not([data-mobile="true"]) .git-changes-sidebar > .git-commit-panel { flex: none; }
+.git-workbench:not([data-mobile="true"]) .git-changes-sidebar > .git-commit-panel textarea { min-height: 64px; }
+.git-workbench:not([data-mobile="true"]) .git-changes-groups { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; border: 1px solid #d5e4dc; border-radius: 10px; background: #fff; box-shadow: 0 4px 14px -2px rgb(19 46 37 / 7%); }
+/* 分组在块里降级为"节"：去掉自身的卡片外观，节与节之间用 hairline 分隔。 */
+.git-workbench:not([data-mobile="true"]) .git-changes-groups .git-change-group { border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+.git-workbench:not([data-mobile="true"]) .git-changes-groups .git-change-group > header { border-bottom: 1px solid #eef3ef; background: transparent; }
+.git-workbench:not([data-mobile="true"]) .git-changes-groups .git-change-group + .git-change-group > header { border-top: 1px solid #eef3ef; }
+.git-workbench:not([data-mobile="true"]) .git-changes-groups .git-change-group:last-child { border-bottom: 0; }
+/* 列表在块里整体滚动：放开原来的 42dvh 封顶（容器才是滚动边界）。 */
+.git-workbench:not([data-mobile="true"]) .git-changes-groups .git-change-list { max-height: none; overflow: visible; }
+.git-workbench:not([data-mobile="true"]) .git-changes-groups .git-list-empty { min-height: 64px; padding: 16px; }
+/* ── 暂存 tab：左窗格（分组卡）+ 右窗格（详情面板）──
+   两窗格等高（grid stretch），右窗格的 patch 区吃满剩余高度，与 .git-diff 同款深色。 */
+.git-stashes-view { display: grid; min-width: 0; gap: 0; padding: 16px 20px 24px; }
+.git-stashes-body { display: grid; min-width: 0; grid-template-columns: minmax(320px, 36%) minmax(0, 1fr); gap: 14px; align-items: start; min-height: 440px; }
+/* 右窗格 sticky：列表很长时它不再被拉成等高的大深块，而是跟随滚动、以视口为界
+   （patch 区内部滚动）。两窗格各自自然高度，谁短谁留白。 */
+.git-stashes-detail { position: sticky; top: 14px; max-height: calc(100dvh - 170px); }
+/* 桌面窗口拖到极窄（<680px，命中原有断点）时两栏降级为上下。 */
+@media (max-width: 680px) {
+  .git-stashes-body { grid-template-columns: minmax(0, 1fr); min-height: 0; }
+  .git-stashes-detail { position: static; max-height: none; }
+}
+.git-stashes-pane { display: flex; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden; border: 1px solid #d5e4dc; border-radius: 10px; background: #fff; box-shadow: 0 4px 14px -2px rgb(19 46 37 / 7%); }
+.git-stashes-head { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid #eef3ef; padding: 8px 10px 8px 14px; }
+.git-stashes-head h3 { margin: 0; color: #355e51; font-size: 13px; }
+.git-stashes-head .git-stash-actions { display: flex; gap: 7px; }
+.git-stashes-head .git-stash-actions button { min-height: 28px; padding: 4px 11px; font-size: 12px; }
+.git-stash-hint { margin: 0; padding: 12px 14px; color: #71887e; font-size: 12px; line-height: 1.6; }
+.git-stashes-empty { display: grid; flex: 1; min-height: 220px; place-content: center; justify-items: center; gap: 6px; color: #70877d; text-align: center; }
+.git-stashes-empty b { color: #355e51; font-size: 14px; }
+.git-stashes-empty span { max-width: 340px; font-size: 12px; line-height: 1.6; }
+.git-stashes-list { flex: 1; min-height: 0; margin: 0; padding: 0; overflow: auto; list-style: none; }
+.git-stashes-list > li { border-bottom: 1px solid #f0f5f1; transition: background 150ms ease, box-shadow 150ms ease; }
+.git-stashes-list > li:last-child { border-bottom: 0; }
+.git-stashes-list > li.open { background: #eef7f2; box-shadow: inset 2px 0 0 #2c7567; }
+.git-stash-card-head { display: flex; align-items: center; gap: 8px; padding: 7px 8px 7px 12px; }
+.git-stash-card-toggle { display: flex; min-width: 0; flex: 1; align-items: center; gap: 8px; border: 0; padding: 2px; background: none; text-align: left; cursor: pointer; }
+.git-stash-card-toggle:focus-visible { outline: 2px solid #2b7b68; outline-offset: 1px; border-radius: 4px; }
+.git-stash-card-chevron { display: grid; flex: none; place-items: center; color: #93a89d; }
+.git-stash-card-text { display: grid; min-width: 0; flex: 1; gap: 1px; }
+.git-stash-card-text b { overflow: hidden; color: #294f43; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.git-stash-card-text small { overflow: hidden; color: #8aa096; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; }
+.git-stash-card-toggle:hover .git-stash-card-text b { color: #1e6858; }
+/* 行内图标按钮：hover 行（或键盘聚焦）才浮现，减噪；hover 用语义色。 */
+.git-stash-card-head .git-stash-actions { display: flex; flex: none; gap: 2px; opacity: 0; transition: opacity 140ms ease; }
+.git-stashes-list > li:hover .git-stash-actions, .git-stashes-list > li.open .git-stash-actions, .git-stash-card-head .git-stash-actions:focus-within { opacity: 1; }
+.git-stash-card-head .git-stash-actions .git-icon-btn { width: 26px; height: 26px; border: 0; border-radius: 6px; background: transparent; color: #54736a; }
+.git-stash-card-head .git-stash-actions .git-icon-btn:hover:not(:disabled) { background: #ddf1e5; color: #1e6858; }
+.git-stash-card-head .git-stash-actions .git-icon-btn.danger:hover:not(:disabled) { background: #ffe9e3; color: #a54a39; }
+.git-stash-card-head .git-stash-actions .git-icon-btn:disabled { color: #a7bcb2; }
+/* 右窗格：详情面板 = 浅底头行 + 深色 patch 区（与 .git-diff 同款配色），patch 吃满剩余高度。
+   ⚠️ 本类自带 display:flex，会盖掉 UA 的 [hidden]{display:none} —— 未选中任何 stash 时
+   组件靠 hidden 隐藏这格，必须显式补一条，否则首屏是一个空的圆角边框盒子。 */
+.git-stashes-detail[hidden] { display: none; }
+.git-stashes-detail { display: flex; min-width: 0; min-height: 0; flex-direction: column; overflow: hidden; border: 1px solid #d5e4dc; border-radius: 10px; background: #fff; box-shadow: 0 4px 14px -2px rgb(19 46 37 / 7%); }
+.git-stashes-detail > header { display: flex; flex: none; align-items: baseline; gap: 10px; border-bottom: 1px solid #d9e8df; padding: 9px 14px; background: #f5faf7; }
+.git-stashes-detail > header b { overflow: hidden; min-width: 0; color: #294f43; text-overflow: ellipsis; white-space: nowrap; font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.git-stashes-detail > header small { flex: none; color: #638177; font-size: 10px; }
+.git-stash-truncated { flex: none; margin-left: auto; border-radius: 4px; padding: 1px 7px; color: #8a6a1d; background: #f7edd8; font-size: 10px; font-weight: 700; }
+.git-stash-inline-patch { flex: 1; min-height: 0; max-height: none; margin: 0; overflow: auto; border-radius: 0; padding: 10px 14px; color: #dbe9e2; background: #1d3933; font: var(--git-code-font-size, 12px)/1.65 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre; tab-size: 2; }
+.git-stashes-detail .git-stash-hint { flex: 1; display: grid; place-content: center; }

@@ -47,6 +47,7 @@ async function verify(mobile) {
   ];
   let loseInstructionResponse = true; let appliedInstructions = 0; const instructionReceipts = new Map();
   let delayDetail = false, releaseDetail, detailEntered;
+  const schedulerError = "调度 CLI 未建立无工具、无 MCP、无插件的运行环境";
   const delayed = new Promise(resolve => { releaseDetail = resolve; });
   const entered = new Promise(resolve => { detailEntered = resolve; });
   const detail = () => ({ protection: { state: session.state === "draft" ? "not_acquired" : ["stopped", "completed", "completed_with_issues", "failed"].includes(session.state) ? protectionReleased ? "released" : "releasing" : "owned", target: false, finalization: "" }, wait: session.state === "running" ? { condition: "等待测试环境准备", nextCheckAt: "2026-11-03T02:00:00Z", rounds: 1 } : null, storage: { bytes: 3145728, limitBytes: 2147483648, diskFreeBytes: 10737418240, diskReserveBytes: 268435456, accounting: "logical_payload" }, session, tasks: [{ taskId: "t1", phase: session.state === "draft" ? "pending" : "implemented", requirementsRevision: 1, planRevision: 1, evidenceFreshness: "stale", fixRounds: 0, taskSnapshot: { title: "修复加法与边界条件", description: "完成选中的任务并独立验收" } }], plans: [{ taskId: "t1", revision: 1, status: "ready", plan: { goal: "加法行为符合需求", scope: ["src/math.cjs"], dependsOn: [], environment: ["Node"], limitations: [], acceptance: [{ id: "behavior", requirement: "正负数加法正确", kind: "command", verification: "真实断言", critical: true }] } }], jobs: [], evidence: session.state === "draft" ? [] : [{ id: "e1", taskId: "t1", executionId: "x1", kind: "browser", passed: true, revisionId: "current", requirementsRevision: 1, planRevision: 1, details: { exitCode: 0, stdout: "behavior checked" }, createdAt: "2026-11-03T01:03:00Z" }], questions: session.state !== "draft" && !answered ? [{ id: "q1", taskId: "t1", question: "失败边界是否包括负数？", answered: false }] : [], events: [{ seq: 1, type: session.state === "failed" ? "session.failed" : "work_item.dispatched", payload: { instruction: "修复选中的加法任务" }, createdAt: "2026-11-03T01:01:00Z" }], eventsTruncated: false, projectContext: { id: "pc1", revisionId: "current", rulesHash: "rules", rules: [], entries: 2 }, artifacts: [{ executionId: "x1", asset: "screenshot.png", state: cleaned ? "cleaned" : "present", sha256: "hash" }] });
@@ -100,6 +101,7 @@ async function verify(mobile) {
     if (pathname === "/api/projects/q/supervision") return respond([]);
     if (pathname === "/api/supervision/s1") {
       const value = detail();
+      if (session.state === "needs_input") value.schedulerError = schedulerError;
       if (delayDetail) { detailEntered(); await delayed; }
       return respond(value);
     }
@@ -125,7 +127,7 @@ async function verify(mobile) {
   await page.goto(`${base}/projects/p/supervision?task=t-review&task=missing`, { waitUntil: "domcontentloaded", timeout: 60000 });
   await page.getByRole("heading", { name: "选择要完成的任务" }).waitFor();
   assert.equal(await page.locator(".supervision-task-picker").getByText("待验收任务不可托管", { exact: true }).count(), 0, "picker offered a task state rejected by the backend");
-  assert(await page.getByRole("button", { name: "创建托管草稿（0 项）" }).isDisabled(), "ineligible URL selections enabled creation");
+  assert(await page.getByRole("button", { name: /^创建托管草稿（0 项 ·/ }).isDisabled(), "ineligible URL selections enabled creation");
   const workspacePanel = page.locator(".supervision-workspace-operations");
   await workspacePanel.locator("summary").click();
   await workspacePanel.getByText(/退出状态待核对 ·/).waitFor();
@@ -138,7 +140,7 @@ async function verify(mobile) {
   assert.equal(workspaceOperations.length, 1, "confirmed release did not recover");
   await page.goto(`${base}/projects/p/supervision?task=t1&task=t-review&task=missing&task=t1`, { waitUntil: "domcontentloaded", timeout: 60000 });
   await page.getByText("已排除 2 项当前不可托管或已不存在的预选任务。", { exact: true }).waitFor();
-  await page.getByRole("button", { name: "管理当前目标的托管认证档案" }).click();
+  await page.getByRole("button", { name: "托管认证档案", exact: true }).click();
   const profileDialog = page.getByRole("dialog", { name: "托管认证档案" });
   await profileDialog.waitFor();
   assert.equal(await profileDialog.getByText("另一个目标的档案", { exact: true }).count(), 0, "another target's profile appeared in the editor");
@@ -163,7 +165,8 @@ async function verify(mobile) {
   await profileDialog.getByText("codex · updated-model · 已吊销", { exact: true }).waitFor();
   assert.equal(profileWrites.at(-1).path, "/api/supervision-profile-revisions/managed-v2/revoke", "revocation targeted a historical revision");
   await profileDialog.getByRole("button", { name: "关闭", exact: true }).click();
-  assert.match(await page.locator(".supervision-create").textContent(), /项目执行环境：windows · windows-local/);
+  assert.match(await page.locator(".supervision-env-line").textContent(), /执行环境windows · windows-local/);
+  await page.locator(".supervision-advanced > summary").click();
   assert.equal(await page.getByLabel("实施 Agent CLI", { exact: true }).locator("option").count(), 7, "CLI catalog was shortened");
   assert.equal(await page.getByLabel("实施 Agent CLI", { exact: true }).locator('option[value="codex"]').getAttribute("disabled"), "", "unavailable CLI option must be disabled");
   await page.getByLabel("实施 Agent CLI", { exact: true }).selectOption("codebuddy");
@@ -173,7 +176,7 @@ async function verify(mobile) {
   await page.getByLabel("实施 Agent模型", { exact: true }).fill("opus");
   await page.getByLabel("独立审查 Agent认证档案", { exact: true }).selectOption("review-profile");
   await page.getByLabel("独立审查 Agent思考强度", { exact: true }).selectOption("medium");
-  await page.getByRole("button", { name: "创建托管草稿（1 项）" }).click();
+  await page.getByRole("button", { name: /^创建托管草稿（1 项 ·/ }).click();
   assert.equal(writes[0].body.roles.implementation.model, "opus");
   assert.equal(writes[0].body.roles.review.profileId, "review-profile");
   assert.deepEqual(writes[0].body.taskIds, ["t1"]);
@@ -202,6 +205,11 @@ async function verify(mobile) {
   assert.equal(instructionWrites.length, 2); assert.equal(instructionWrites[0].key, instructionWrites[1].key);
   assert.deepEqual(instructionWrites[0].body, instructionWrites[1].body); assert.equal(appliedInstructions, 1);
   assert(writes.some(write => write.path.endsWith("/instructions") && write.body.content === "保留用户已有修改" && write.body.immediate === false));
+  session = { ...session, state: "needs_input", reason: "scheduler_execution_failed", stateVersion: session.stateVersion + 1 };
+  const diagnostic = page.getByRole("alert").filter({ hasText: schedulerError });
+  await diagnostic.waitFor();
+  await page.getByRole("button", { name: "核对并继续" }).click();
+  await diagnostic.waitFor({ state: "detached" });
   await page.getByRole("button", { name: "暂停", exact: true }).click();
   await page.locator(".supervision-wait").waitFor({ state: "detached" });
   await page.getByRole("button", { name: "角色配置", exact: true }).click();
@@ -251,7 +259,9 @@ async function verify(mobile) {
   delayDetail = true; await entered;
   await page.evaluate(() => window.switchSupervisionProject()); releaseDetail();
   await page.getByText("另一个项目的任务", { exact: true }).waitFor();
-  assert.equal(await page.locator(".supervision-create select").first().inputValue(), "codex", "unavailable configured CLI silently fell back to another tool");
+  const configuredAgent = page.getByRole("group", { name: "项目环境 Agent" }).getByRole("button", { name: /^Codex/ });
+  assert.equal(await configuredAgent.getAttribute("aria-pressed"), "true", "unavailable configured CLI silently fell back to another tool");
+  assert(await configuredAgent.isDisabled(), "unavailable configured CLI became selectable");
   assert.equal(await page.locator(".supervision-status").count(), 0, "old session response overwrote new project");
   assert.deepEqual(errors, []); await context.close();
 }

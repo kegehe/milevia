@@ -6,10 +6,12 @@ import { changeState, commitFileStatusLabel, commitPushFailureDetail, commitPush
 import { CommitPushMenu } from "./CommitPushMenu";
 import { ConflictSolveView } from "./ConflictSolveView";
 import { GitStashPanel } from "./GitStashPanel";
+import { GitStashesView } from "./GitStashesView";
+import { GitStashDialog, isStashConfirmation, type GitStashAction, type GitStashConfirmation } from "./GitStashDialog";
 import { useCodeFontSize } from "../files/useCodeFontSize";
 
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
-type Tab = "changes" | "branches";
+type Tab = "changes" | "stashes" | "branches";
 type ResolveAction = "ours" | "theirs" | "delete" | "working";
 
 /**
@@ -62,8 +64,7 @@ type Confirmation =
   | { type: "commit" }
   | { type: "commit-push"; remote: string; branch: string; setUpstream: boolean }
   | { type: "amend" }
-  | { type: "stash-create" }
-  | { type: "stash-apply"; stash: GitStash }
+  | GitStashConfirmation
   | { type: "discard-worktree"; path: string; untracked: boolean }
   | { type: "discard-all" }
   | { type: "fetch"; remote: string }
@@ -99,11 +100,12 @@ interface RemoteOp {
 const HISTORY_PAGE_SIZE = 50;
 const OPS_PAGE_SIZE = 50;
 // 操作记录的筛选选项（types 与 git-model 的 GitOperationType 对齐）。
-const OPERATION_TYPE_VALUES = ["stage", "unstage", "stage_all", "unstage_all", "commit", "commit_amend", "discard_worktree", "discard_all", "fetch", "pull", "push", "create_branch", "switch_branch", "stash_create", "stash_apply", "resolve_conflict", "conflict_abort", "conflict_continue"];
+const OPERATION_TYPE_VALUES = ["stage", "unstage", "stage_all", "unstage_all", "commit", "commit_amend", "discard_worktree", "discard_all", "fetch", "pull", "push", "create_branch", "switch_branch", "stash_create", "stash_apply", "stash_pop", "stash_drop", "stash_clear", "stash_branch", "resolve_conflict", "conflict_abort", "conflict_continue"];
 const OPERATION_STATUS_VALUES = ["queued", "running", "succeeded", "failed", "cancelled", "needs_attention"];
 
 const tabs: { id: Tab; label: string }[] = [
   { id: "changes", label: "变更" },
+  { id: "stashes", label: "暂存" },
   { id: "branches", label: "分支" },
 ];
 
@@ -309,6 +311,7 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
   const failRef = useRef(fail);
   useEffect(() => { failRef.current = fail; }, [fail]);
   const withWorkspace = (path: string) => `${path}${path.includes("?") ? "&" : "?"}${conversationId ? `conversationId=${encodeURIComponent(conversationId)}` : ""}`;
+  const base = `/api/projects/${projectID}/git`;
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
@@ -326,15 +329,18 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
     // （而且没有任何东西会去纠正它）。带上 branches 明确要它，不靠 tabRef
     // —— 那一刻 tabRef 还没同步到新值。
     if (next === "branches") void reloadRef.current("reconcile", { branches: true });
+    // 同理「暂存」：stashes 不走 probe 对账（probe 连 operations 都不取），
+    // 用户停在别的 tab 期间电脑上新建/清空的 stash 不会自己冒出来，切过来补一次。
+    if (next === "stashes") void reloadRef.current("reconcile");
   };
-  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, current: Tab) => {
-    const currentIndex = tabs.findIndex((item) => item.id === current);
-    const targetIndex = event.key === "ArrowRight" ? (currentIndex + 1) % tabs.length
-      : event.key === "ArrowLeft" ? (currentIndex - 1 + tabs.length) % tabs.length
-        : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : -1;
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, current: Tab, list: { id: Tab; label: string }[]) => {
+    const currentIndex = list.findIndex((item) => item.id === current);
+    const targetIndex = event.key === "ArrowRight" ? (currentIndex + 1) % list.length
+      : event.key === "ArrowLeft" ? (currentIndex - 1 + list.length) % list.length
+        : event.key === "Home" ? 0 : event.key === "End" ? list.length - 1 : -1;
     if (targetIndex < 0) return;
     event.preventDefault();
-    const next = tabs[targetIndex].id;
+    const next = list[targetIndex].id;
     selectTab(next);
     requestAnimationFrame(() => document.getElementById(`git-tab-${next}`)?.focus());
   };
@@ -510,7 +516,7 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
     } catch (cause) { if (mountedRef.current) fail(cause instanceof Error ? cause.message : "无法读取差异"); }
   };
 
-  const mutate = async (key: string, endpoint: string, payload: Record<string, unknown>, success?: () => void, options?: ReloadOptions, remote?: RemoteOp) => {
+  const mutate = async (key: string, endpoint: string, payload: Record<string, unknown>, success?: () => void, options?: ReloadOptions, remote?: RemoteOp, onError?: (message: string) => void) => {
     if (!mountedRef.current) return;
     if (!snapshot?.stateToken) {
       fail("Git 状态尚未准备完成，请刷新后重试");
@@ -529,7 +535,8 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
     // 这次写到底成没成 —— 决定 busy 要不要等对账（见 finally）。
     let wrote = false;
     try {
-      const result = await request<GitOperationResult>(withWorkspace(`/api/projects/${projectID}/git/${endpoint}`), { method: "POST", body: JSON.stringify({ ...payload, stateToken: snapshot.stateToken }) });
+      const confirmedToken = typeof payload.stateToken === "string" ? payload.stateToken : snapshot.stateToken;
+      const result = await request<GitOperationResult>(withWorkspace(`/api/projects/${projectID}/git/${endpoint}`), { method: "POST", body: JSON.stringify({ ...payload, stateToken: confirmedToken }) });
       if (!mountedRef.current) return;
       if (result.status === "needs_attention") {
         closeDiff();
@@ -552,6 +559,7 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
         if (mountedRef.current) {
           // 手机适配器已发送可恢复提示，沿用原文让宿主去重。
           const message = (cause as { code?: string }).code === "stale_state" && cause instanceof Error ? cause.message : "仓库状态已经变化，已刷新变更列表，请确认后再操作";
+          onError?.(message);
           // 远端操作同样要把读数落到"结束"上。**不能停在这一档**：这一趟已经结束了
           // （服务端在执行前就拒了），而读数还写着"正在推送到 origin/main…" ——
           // 一条永远转着的提示比没有提示更糟，它会让人以为推送还在跑。
@@ -560,6 +568,7 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
         }
       } else if (mountedRef.current) {
         const message = cause instanceof Error ? cause.message : "无法执行 Git 操作";
+        onError?.(message);
         // 远端失败的落点是**工作台内部**的那条读数，不是页面级红条：
         //  · 红条在窗口右上角、6 秒后自动消失，而远端失败的善后（先 fetch 再推送、
         //    去配凭据、处理历史分叉）往往要花几分钟；
@@ -610,8 +619,13 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
   const mutatePath = (action: "stage" | "unstage", path: string) => mutate(`${action}:${path}`, action, { paths: [path] });
   const stageAll = () => mutate("stage-all", "stage-all", {});
   const unstageAll = () => mutate("unstage-all", "unstage-all", {});
-  const stashCreate = (message: string) => mutate("stash-create", "stashes", { message }, () => setConfirmation(null));
-  const stashApply = (oid: string, restoreIndex: boolean) => mutate("stash-apply", "stashes/apply", { oid, restoreIndex }, () => setConfirmation(null));
+  const stashAction = (action: GitStashAction, payload: Record<string, unknown>, onError: (message: string) => void) => {
+    const endpoint = action === "create" ? "stashes" : `stashes/${action}`;
+    const key = `stash-${action}`;
+    return mutate(key, endpoint, payload, () => setConfirmation(null), action === "branch" ? { branches: true, history: true } : undefined, undefined, onError);
+  };
+  const loadStashDetail = async (stash: GitStash) => request<{ content: string; truncated: boolean }>(withWorkspace(`${base}/stashes/show?oid=${encodeURIComponent(stash.oid)}&ref=${encodeURIComponent(stash.ref)}`));
+  const openStashConfirmation = (item: GitStashConfirmation): void => setConfirmation({ ...item, stateToken: snapshot?.stateToken });
   const commit = () => mutate("commit", "commits", { message: commitMessage }, () => { setCommitMessage(""); setConfirmation(null); }, { history: true });
 
   /**
@@ -826,8 +840,11 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
   // 页签在桌面端挪进 GitBar 的同一条工具栏（方案 C：分段控件 + 概览统计卡）；
   // 手机端保持原来的「工具栏一行 + 页签一行」DOM 不动 —— 手机端那段 CSS（docs/41 §6.2）
   // 全是按这个结构写的，动它就等于动手机端发版。
+  // 「暂存」tab 是桌面端专属：手机端页签仍是两项（filter 掉），Stash 依旧在侧栏
+  // 面板里（GitStashPanel）—— 手机端 DOM 是定稿契约（docs/41 §6.2）。
+  const visibleTabs = mobile ? tabs.filter((item) => item.id !== "stashes") : tabs;
   const tabsNav = <nav className="git-tabs" aria-label="Git工作台视图">
-      <div className="git-tab-list" role="tablist" aria-label="Git工作台视图">{tabs.map((item) => <button type="button" key={item.id} id={`git-tab-${item.id}`} role="tab" aria-controls={`git-view-${item.id}`} className={tab === item.id ? "active" : ""} aria-selected={tab === item.id} tabIndex={tab === item.id ? 0 : -1} onClick={() => selectTab(item.id)} onKeyDown={(event) => handleTabKeyDown(event, item.id)}>{item.label}{item.id === "changes" && changeCount > 0 ? <b>{changeCount}</b> : null}</button>)}</div>
+      <div className="git-tab-list" role="tablist" aria-label="Git工作台视图">{visibleTabs.map((item) => <button type="button" key={item.id} id={`git-tab-${item.id}`} role="tab" aria-controls={`git-view-${item.id}`} className={tab === item.id ? "active" : ""} aria-selected={tab === item.id} tabIndex={tab === item.id ? 0 : -1} onClick={() => selectTab(item.id)} onKeyDown={(event) => handleTabKeyDown(event, item.id, visibleTabs)}>{item.label}{item.id === "changes" && changeCount > 0 ? <b>{changeCount}</b> : item.id === "stashes" && stashes?.length ? <b>{stashes.length}</b> : null}</button>)}</div>
     </nav>;
   // 概览统计卡（仅桌面端、仅「变更」页、且已有完整读数）：loading 档交给骨架屏，
   // 后台对账不置 loading，统计卡跟着 snapshot 原地更新，不闪。
@@ -861,11 +878,12 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
           `loading` 只由首屏那一档置位（后台对账一概不置），所以它本身就等于
           "屏幕上这份数据不属于当前工作区"，不需要再加一个 snapshot 非空的限定。 */}
       {loading ? <GitSkeleton /> : !snapshot ? <div className="git-empty">无法读取仓库状态</div> : <>
-        {tab === "changes" && <div id="git-view-changes" role="tabpanel" aria-labelledby="git-tab-changes"><Changes stashPanel={<GitStashPanel stashes={stashes} busy={Boolean(mutating)} dirty={changeCount > 0} blocked={stashBlocked} hasHead={/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(snapshot.head.oid)} requestCreate={() => setConfirmation({ type: "stash-create" })} requestApply={(stash) => setConfirmation({ type: "stash-apply", stash })} />} grouped={grouped} selectedDiff={selectedDiff} openDiff={openDiff} closeDiff={closeDiff} conflictOverview={conflictOverview} conflictsState={conflictsState} conflictPath={conflictPath} openConflict={openConflict} closeConflict={closeConflict} resolveConflict={resolveConflict} requestAbortConflict={requestAbortConflict} requestFinishConflict={requestFinishConflict} projectID={projectID} conversationId={conversationId} request={request} fail={fail} mobile={mobile} mutatePath={mutatePath} stageAll={stageAll} unstageAll={unstageAll} requestDiscardWorktree={(path, untracked) => setConfirmation({ type: "discard-worktree", path, untracked })} requestDiscardAll={() => setConfirmation({ type: "discard-all" })} requestCommit={() => setConfirmation({ type: "commit" })} requestAmend={() => setConfirmation({ type: "amend" })} requestCommitPush={requestCommitPush} pushOption={pushOption} commitMessage={commitMessage} setCommitMessage={setCommitMessage} mutating={mutating} changeCount={changeCount} /></div>}
+        {tab === "changes" && <div id="git-view-changes" role="tabpanel" aria-labelledby="git-tab-changes"><Changes stashPanel={mobile ? <GitStashPanel stashes={stashes} busy={Boolean(mutating)} dirty={changeCount > 0} blocked={stashBlocked} hasHead={/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(snapshot.head.oid)} request={openStashConfirmation} /> : null} grouped={grouped} selectedDiff={selectedDiff} openDiff={openDiff} closeDiff={closeDiff} conflictOverview={conflictOverview} conflictsState={conflictsState} conflictPath={conflictPath} openConflict={openConflict} closeConflict={closeConflict} resolveConflict={resolveConflict} requestAbortConflict={requestAbortConflict} requestFinishConflict={requestFinishConflict} projectID={projectID} conversationId={conversationId} request={request} fail={fail} mobile={mobile} mutatePath={mutatePath} stageAll={stageAll} unstageAll={unstageAll} requestDiscardWorktree={(path, untracked) => setConfirmation({ type: "discard-worktree", path, untracked })} requestDiscardAll={() => setConfirmation({ type: "discard-all" })} requestCommit={() => setConfirmation({ type: "commit" })} requestAmend={() => setConfirmation({ type: "amend" })} requestCommitPush={requestCommitPush} pushOption={pushOption} commitMessage={commitMessage} setCommitMessage={setCommitMessage} mutating={mutating} changeCount={changeCount} /></div>}
+        {tab === "stashes" && <div id="git-view-stashes" role="tabpanel" aria-labelledby="git-tab-stashes"><GitStashesView stashes={stashes} busy={Boolean(mutating)} dirty={changeCount > 0} blocked={stashBlocked} hasHead={/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(snapshot.head.oid)} request={openStashConfirmation} loadDetail={loadStashDetail} /></div>}
         {tab === "branches" && <div id="git-view-branches" role="tabpanel" aria-labelledby="git-tab-branches"><Branches branches={branches} historyRevision={historyRevision} mutating={mutating} projectID={projectID} conversationId={conversationId} request={request} fail={fail} requestSwitchBranch={(branch, remote) => setConfirmation({ type: "switch-branch", branch, remote })} requestCreateBranch={(name, startPoint) => void createBranch(name, startPoint)} /></div>}
       </>}
     </main>
-    {confirmation && <GitConfirmation stashBlocked={stashBlocked} key={confirmation.type} stashCreate={stashCreate} stashApply={stashApply} requestStash={() => setConfirmation({ type: "stash-create" })} confirmation={confirmation} snapshot={snapshot} conflictOverview={conflictOverview} stagedCount={grouped.staged.length} trackedChangeCount={trackedChangeCount} untrackedChangeCount={untrackedChangeCount} commitMessage={commitMessage} busy={Boolean(mutating)} close={() => setConfirmation(null)} commit={commit} commitAmend={commitAmend} commitAndPush={commitAndPush} discardWorktree={discardWorktree} discardAll={discardAll} fetchRemote={fetchRemote} pullRemote={pullRemote} pushBranch={pushBranch} switchBranch={switchBranch} abortConflict={abortConflict} finishConflict={finishConflict} remoteFeedback={remoteFeedback} />}
+    {confirmation ? (isStashConfirmation(confirmation) ? <GitStashDialog key={confirmation.type} confirmation={confirmation} changes={changes} blocked={stashBlocked} busy={Boolean(mutating)} branch={snapshot?.head.branch || ""} close={() => setConfirmation(null)} loadDetail={loadStashDetail} execute={stashAction} /> : <GitConfirmation stashBlocked={stashBlocked} key={confirmation.type} requestStash={() => openStashConfirmation({ type: "stash-create" })} confirmation={confirmation} snapshot={snapshot} conflictOverview={conflictOverview} stagedCount={grouped.staged.length} trackedChangeCount={trackedChangeCount} untrackedChangeCount={untrackedChangeCount} commitMessage={commitMessage} busy={Boolean(mutating)} close={() => setConfirmation(null)} commit={commit} commitAmend={commitAmend} commitAndPush={commitAndPush} discardWorktree={discardWorktree} discardAll={discardAll} fetchRemote={fetchRemote} pullRemote={pullRemote} pushBranch={pushBranch} switchBranch={switchBranch} abortConflict={abortConflict} finishConflict={finishConflict} remoteFeedback={remoteFeedback} />) : null}
   </section>;
 });
 
@@ -1073,10 +1091,21 @@ function Changes({ stashPanel, grouped, selectedDiff, openDiff, closeDiff, confl
         : context?.canFinish
           ? <div className="git-conflict-banner finished" role="status"><b>✓ 冲突已全部解决</b><span>{operationVerb}可完成，提交后将结束本次操作</span><div className="git-conflict-banner-actions"><button type="button" className="primary" disabled={mutating !== ""} onClick={requestFinishConflict}>完成{operationVerb}</button><button type="button" className="secondary danger" disabled={mutating !== ""} onClick={requestAbortConflict}>中止并还原</button></div></div>
           : null}
-      <section className="git-change-group"><header><h3>已暂存</h3><div className="git-group-actions"><span>{grouped.staged.length}</span><button type="button" className={`git-icon-btn${mutating === "unstage-all" ? " spinning" : ""}`} title={mutating === "unstage-all" ? "取消暂存中" : "全部取消暂存"} aria-label="全部取消暂存" disabled={mutating !== "" || grouped.staged.length === 0} onClick={unstageAll}>{mutating === "unstage-all" ? <PendingIcon /> : <UndoIcon />}</button></div></header><ChangeList changes={grouped.staged} stage="index" openDiff={openFile} mutatePath={mutatePath} requestDiscard={requestDiscardWorktree} mutating={mutating} empty="没有已暂存变更" /></section>
-      <CommitPanel stagedCount={grouped.staged.length} value={commitMessage} setValue={setCommitMessage} open={requestCommit} openAmend={requestAmend} disabled={mutating !== ""} mobile={mobile} pushOption={pushOption} requestCommitPush={requestCommitPush} />
-      <section className="git-change-group"><header><h3>工作区</h3><div className="git-group-actions"><span>{grouped.worktree.length}</span><button type="button" className={`git-icon-btn${mutating === "stage-all" ? " spinning" : ""}`} title={mutating === "stage-all" ? "暂存中" : conflictedCount > 0 ? "存在冲突文件，请先逐个解决" : "全部暂存"} aria-label="全部暂存" disabled={mutating !== "" || grouped.worktree.length === 0 || conflictedCount > 0} onClick={stageAll}>{mutating === "stage-all" ? <PendingIcon /> : <PlusIcon />}</button><button type="button" className="git-icon-btn danger" title="撤销全部未提交改动" aria-label="撤销全部未提交改动" disabled={mutating !== "" || changeCount === 0} onClick={requestDiscardAll}><UndoIcon /></button></div></header><ChangeList changes={grouped.worktree} stage="worktree" openDiff={openFile} mutatePath={mutatePath} requestDiscard={requestDiscardWorktree} mutating={mutating} empty="工作区没有变更" /></section>
-      {stashPanel}
+      {mobile ? <>
+        {/* 手机端 DOM 是定稿契约（docs/41 §6.2）：顺序与层级保持原样，动它就等于动手机端发版。 */}
+        <section className="git-change-group"><header><h3>已暂存</h3><div className="git-group-actions"><span>{grouped.staged.length}</span><button type="button" className={`git-icon-btn${mutating === "unstage-all" ? " spinning" : ""}`} title={mutating === "unstage-all" ? "取消暂存中" : "全部取消暂存"} aria-label="全部取消暂存" disabled={mutating !== "" || grouped.staged.length === 0} onClick={unstageAll}>{mutating === "unstage-all" ? <PendingIcon /> : <UndoIcon />}</button></div></header><ChangeList changes={grouped.staged} stage="index" openDiff={openFile} mutatePath={mutatePath} requestDiscard={requestDiscardWorktree} mutating={mutating} empty="没有已暂存变更" /></section>
+        <CommitPanel stagedCount={grouped.staged.length} value={commitMessage} setValue={setCommitMessage} open={requestCommit} openAmend={requestAmend} disabled={mutating !== ""} mobile={mobile} pushOption={pushOption} requestCommitPush={requestCommitPush} />
+        <section className="git-change-group"><header><h3>工作区</h3><div className="git-group-actions"><span>{grouped.worktree.length}</span><button type="button" className={`git-icon-btn${mutating === "stage-all" ? " spinning" : ""}`} title={mutating === "stage-all" ? "暂存中" : conflictedCount > 0 ? "存在冲突文件，请先逐个解决" : "全部暂存"} aria-label="全部暂存" disabled={mutating !== "" || grouped.worktree.length === 0 || conflictedCount > 0} onClick={stageAll}>{mutating === "stage-all" ? <PendingIcon /> : <PlusIcon />}</button><button type="button" className="git-icon-btn danger" title="撤销全部未提交改动" aria-label="撤销全部未提交改动" disabled={mutating !== "" || changeCount === 0} onClick={requestDiscardAll}><UndoIcon /></button></div></header><ChangeList changes={grouped.worktree} stage="worktree" openDiff={openFile} mutatePath={mutatePath} requestDiscard={requestDiscardWorktree} mutating={mutating} empty="工作区没有变更" /></section>
+        {stashPanel}
+      </> : <>
+        {/* 桌面端 VS Code 式：提交信息在最上面，已暂存/工作区合并进同一个块
+            （.git-changes-groups），两个分组只是块里的两节。功能不动，只挪位置。 */}
+        <CommitPanel stagedCount={grouped.staged.length} value={commitMessage} setValue={setCommitMessage} open={requestCommit} openAmend={requestAmend} disabled={mutating !== ""} mobile={mobile} pushOption={pushOption} requestCommitPush={requestCommitPush} />
+        <div className="git-changes-groups">
+          <section className="git-change-group"><header><h3>已暂存</h3><div className="git-group-actions"><span>{grouped.staged.length}</span><button type="button" className={`git-icon-btn${mutating === "unstage-all" ? " spinning" : ""}`} title={mutating === "unstage-all" ? "取消暂存中" : "全部取消暂存"} aria-label="全部取消暂存" disabled={mutating !== "" || grouped.staged.length === 0} onClick={unstageAll}>{mutating === "unstage-all" ? <PendingIcon /> : <UndoIcon />}</button></div></header><ChangeList changes={grouped.staged} stage="index" openDiff={openFile} mutatePath={mutatePath} requestDiscard={requestDiscardWorktree} mutating={mutating} empty="没有已暂存变更" /></section>
+          <section className="git-change-group"><header><h3>工作区</h3><div className="git-group-actions"><span>{grouped.worktree.length}</span><button type="button" className={`git-icon-btn${mutating === "stage-all" ? " spinning" : ""}`} title={mutating === "stage-all" ? "暂存中" : conflictedCount > 0 ? "存在冲突文件，请先逐个解决" : "全部暂存"} aria-label="全部暂存" disabled={mutating !== "" || grouped.worktree.length === 0 || conflictedCount > 0} onClick={stageAll}>{mutating === "stage-all" ? <PendingIcon /> : <PlusIcon />}</button><button type="button" className="git-icon-btn danger" title="撤销全部未提交改动" aria-label="撤销全部未提交改动" disabled={mutating !== "" || changeCount === 0} onClick={requestDiscardAll}><UndoIcon /></button></div></header><ChangeList changes={grouped.worktree} stage="worktree" openDiff={openFile} mutatePath={mutatePath} requestDiscard={requestDiscardWorktree} mutating={mutating} empty="工作区没有变更" /></section>
+        </div>
+      </>}
     </div>
     <section className="git-changes-content" aria-label="文件内容">
       {/* 手机端是「列表 ⇄ 详情」两级推进（桌面端两栏并排，不需要这颗按钮）。
@@ -1200,12 +1229,10 @@ export function CommitPanel({ stagedCount, value, setValue, open, openAmend, dis
       )}</footer></section>;
 }
 
-function GitConfirmation({ stashBlocked, stashCreate, stashApply, requestStash, confirmation, snapshot, conflictOverview, stagedCount, trackedChangeCount, untrackedChangeCount, commitMessage, busy, close, commit, commitAmend, commitAndPush, discardWorktree, discardAll, fetchRemote, pullRemote, pushBranch, switchBranch, abortConflict, finishConflict, remoteFeedback }: {
+function GitConfirmation({ stashBlocked, requestStash, confirmation, snapshot, conflictOverview, stagedCount, trackedChangeCount, untrackedChangeCount, commitMessage, busy, close, commit, commitAmend, commitAndPush, discardWorktree, discardAll, fetchRemote, pullRemote, pushBranch, switchBranch, abortConflict, finishConflict, remoteFeedback }: {
   stashBlocked: boolean;
-  stashCreate: (message: string) => void;
-  stashApply: (oid: string, restoreIndex: boolean) => void;
   requestStash: () => void;
-  confirmation: Confirmation;
+  confirmation: Exclude<Confirmation, GitStashConfirmation>;
   snapshot: GitSnapshot | null;
   conflictOverview: GitConflictOverview | null;
   stagedCount: number;
@@ -1241,11 +1268,6 @@ function GitConfirmation({ stashBlocked, stashCreate, stashApply, requestStash, 
   remoteFeedback?: RemoteFeedback | null;
 }) {
   const [includeUntracked, setIncludeUntracked] = useState(confirmation.type === "discard-all" && untrackedChangeCount > 0 && trackedChangeCount === 0);
-  const [stashMessage, setStashMessage] = useState("");
-  const [restoreIndex, setRestoreIndex] = useState(true);
-  const isStashCreate = confirmation.type === "stash-create";
-  const isStashApply = confirmation.type === "stash-apply";
-  const isStash = isStashCreate || isStashApply;
   const dirty = trackedChangeCount + untrackedChangeCount > 0;
   const isCommit = confirmation.type === "commit";
   // 「提交并推送」是**两段**的复合操作：本地提交 + 推送远端。
@@ -1262,15 +1284,13 @@ function GitConfirmation({ stashBlocked, stashCreate, stashApply, requestStash, 
   const isDestructive = confirmation.type === "discard-worktree" || confirmation.type === "discard-all" || isAbort;
   const operationVerb = conflictOperationVerb(conflictOverview?.context?.operationType);
   const context = conflictOverview?.context;
-  const title = isStashCreate ? "收起改动（Stash）" : isStashApply ? "恢复收起的改动" : isCommitPush ? "提交并推送" : isCommit ? "确认提交" : isAmend ? "确认修改提交" : isFetch ? "获取远端更新" : isPull ? "拉取远端更新" : isPush ? "推送到远端" : isSwitch ? "切换分支" : isAbort ? `中止${operationVerb}并还原` : isFinish ? `完成${operationVerb}` : confirmation.type === "discard-all" ? "丢弃全部未提交改动" : confirmation.type === "discard-worktree" && confirmation.untracked ? "删除未跟踪文件" : "撤销工作区更改";
+  const title = isCommitPush ? "提交并推送" : isCommit ? "确认提交" : isAmend ? "确认修改提交" : isFetch ? "获取远端更新" : isPull ? "拉取远端更新" : isPush ? "推送到远端" : isSwitch ? "切换分支" : isAbort ? `中止${operationVerb}并还原` : isFinish ? `完成${operationVerb}` : confirmation.type === "discard-all" ? "丢弃全部未提交改动" : confirmation.type === "discard-worktree" && confirmation.untracked ? "删除未跟踪文件" : "撤销工作区更改";
   const isUntracked = confirmation.type === "discard-worktree" && confirmation.untracked;
   const discardPath = confirmation.type === "discard-worktree" ? confirmation.path : "";
   const riskLabel = confirmation.type === "discard-worktree" && !confirmation.untracked ? "工作区内容将恢复到暂存版本" : isAbort ? `当前${operationVerb}产生的所有改动都会丢弃，仓库将还原到操作前状态` : "此操作无法在页面中撤销";
-  const categoryLabel = isCommitPush ? "提交与推送" : isStash ? "临时保存" : isCommit || isAmend ? "本地提交" : isFetch || isPull ? "远端操作" : isPush ? "远端操作" : isSwitch ? "分支操作" : isAbort || isFinish ? "冲突处理" : "高风险操作";
+  const categoryLabel = isCommitPush ? "提交与推送" : isCommit || isAmend ? "本地提交" : isFetch || isPull ? "远端操作" : isPush ? "远端操作" : isSwitch ? "分支操作" : isAbort || isFinish ? "冲突处理" : "高风险操作";
   const confirm = () => {
-    if (confirmation.type === "stash-create") stashCreate(stashMessage);
-    else if (confirmation.type === "stash-apply") stashApply(confirmation.stash.oid, restoreIndex);
-    else if (confirmation.type === "commit") commit();
+    if (confirmation.type === "commit") commit();
     else if (confirmation.type === "commit-push") commitAndPush(confirmation.remote, confirmation.branch, confirmation.setUpstream, commitMessage);
     else if (confirmation.type === "amend") commitAmend();
     else if (confirmation.type === "discard-all") discardAll(includeUntracked);
@@ -1290,11 +1310,9 @@ function GitConfirmation({ stashBlocked, stashCreate, stashApply, requestStash, 
   // 推送到远端可能要几十秒（慢网络 / 大仓库 / 要握手），"处理中"只说得出
   // "有东西在跑"，说不出"在等什么"。
   const remoteBusy = busy && confirmOp !== null && remoteFeedback?.kind === "running" && remoteFeedback.op === confirmOp;
-  const confirmLabel = remoteBusy ? remoteFeedback.title : busy ? "处理中" : isStashCreate ? "确认收起" : isStashApply ? "确认恢复" : isCommitPush ? "确认提交并推送" : isCommit ? "确认提交" : isAmend ? "确认修改" : isFetch ? "确认获取" : isPull ? "确认拉取" : isPush ? "确认推送" : isSwitch ? "确认切换" : isAbort ? "确认中止" : isFinish ? `确认完成${operationVerb}` : isUntracked ? "确认删除" : "确认撤销";
+  const confirmLabel = remoteBusy ? remoteFeedback.title : busy ? "处理中" : isCommitPush ? "确认提交并推送" : isCommit ? "确认提交" : isAmend ? "确认修改" : isFetch ? "确认获取" : isPull ? "确认拉取" : isPush ? "确认推送" : isSwitch ? "确认切换" : isAbort ? "确认中止" : isFinish ? `确认完成${operationVerb}` : isUntracked ? "确认删除" : "确认撤销";
   return <div className="backdrop git-confirmation-backdrop" role="dialog" aria-modal="true" aria-labelledby="git-confirmation-title"><section className={`modal git-confirmation-dialog${isDestructive ? " destructive" : ""}`}><header><div><span>{categoryLabel}</span><h2 id="git-confirmation-title">{title}</h2></div><button type="button" className="git-confirmation-close" title="关闭" aria-label="关闭" disabled={busy} onClick={close}><CloseIcon /></button></header><div className="git-confirmation-body">
-    {confirmation.type === "stash-create" ? <><p className="git-confirmation-lead">将保存已暂存、未暂存改动及未跟踪文件，并从当前工作区收起。忽略文件不会收起。</p><div className="git-confirmation-scope"><span>保存内容</span><b>{trackedChangeCount} 个受跟踪文件、{untrackedChangeCount} 个未跟踪文件</b><small>之后可在同一仓库的 Stash 列表中恢复，包括原来的暂存状态。</small></div><label className="git-stash-message">说明（可选）<input value={stashMessage} maxLength={200} disabled={busy} placeholder="例如：切换分支前的进行中改动" onChange={(event) => setStashMessage(event.target.value)} /></label></>
-      : confirmation.type === "stash-apply" ? <><p className="git-confirmation-lead">将以下 Stash 恢复到 <b>{snapshot?.head.branch || "当前 HEAD"}</b>{restoreIndex ? "，并还原暂存状态。" : "，不要求还原原来的暂存区。"}</p><pre>{confirmation.stash.subject}</pre><label className="git-confirmation-check"><input type="checkbox" checked={restoreIndex} disabled={busy} onChange={(event) => setRestoreIndex(event.target.checked)} />恢复原有暂存状态</label><div className="git-confirmation-scope"><span>操作说明</span><b>恢复后保留 Stash 备份</b><small>跨分支恢复时，如果原有暂存状态无法还原，可取消勾选后重试。如果出现冲突，请在工作区解决；备份仍可用于找回改动。</small></div></>
-      : confirmation.type === "commit" ? <><p className="git-confirmation-lead">将在 <b>{snapshot?.head.branch || "当前 HEAD"}</b> 创建本地提交，包含 {stagedCount} 个已暂存文件。</p><pre>{commitMessage}</pre></>
+    {confirmation.type === "commit" ? <><p className="git-confirmation-lead">将在 <b>{snapshot?.head.branch || "当前 HEAD"}</b> 创建本地提交，包含 {stagedCount} 个已暂存文件。</p><pre>{commitMessage}</pre></>
       : confirmation.type === "commit-push" ? <><p className="git-confirmation-lead">将在 <b>{snapshot?.head.branch || "当前 HEAD"}</b> 创建本地提交（{stagedCount} 个已暂存文件），随后推送到 <b>{confirmation.remote}/{confirmation.branch}</b>。</p><pre>{commitMessage}</pre><div className="git-confirmation-scope"><span>操作说明</span><b>先创建提交，再推送，两步合成一次操作</b><small>推送失败时提交仍会留在本地（可在工具栏用「推送」补推），不会重复提交</small></div>{confirmation.setUpstream ? <div className="git-confirmation-scope"><span>上游跟踪</span><b>将同时设置 {confirmation.remote}/{confirmation.branch} 为上游</b></div> : null}</>
       : confirmation.type === "amend" ? <><div className="git-confirmation-risk"><span>注意</span><p>修改最近一次提交会改写本地历史。若已推送到远端，普通推送会被拒绝（需强制推送）。</p></div><p className="git-confirmation-lead">将 <b>{snapshot?.head.branch || "当前 HEAD"}</b> 的最近一次提交改写为：</p><pre>{commitMessage}</pre>{stagedCount > 0 ? <div className="git-confirmation-scope"><span>操作说明</span><b>已暂存的 {stagedCount} 个文件改动会一并并入该提交</b></div> : <div className="git-confirmation-scope"><span>操作说明</span><b>无已暂存改动，仅重写提交信息</b></div>}</>
       : confirmation.type === "fetch" ? <><p className="git-confirmation-lead">从 <b>{confirmation.remote}</b> 获取最新更新。</p><div className="git-confirmation-scope"><span>操作说明</span><b>更新远端引用并清理已删除的分支引用</b><small>工作树不会改变</small></div></>
@@ -1309,7 +1327,7 @@ function GitConfirmation({ stashBlocked, stashCreate, stashApply, requestStash, 
         工作台那条读数被模态遮罩挡着（遮罩 z-index 30，盖住整屏），
         只靠它的话失败原因等于没告诉用户。 */}
     {remoteError ? <div className="git-confirmation-error" role="alert"><b>{remoteError.title}</b><span>{remoteError.detail}</span></div> : null}
-  </div><footer><button type="button" className="secondary" disabled={busy} onClick={close}>取消</button>{isSwitch && dirty ? <button type="button" className="secondary" disabled={busy || stashBlocked} onClick={requestStash}>先收起改动</button> : null}<button type="button" className={isDestructive ? "primary danger" : "primary"} disabled={busy || (isStash && stashBlocked) || (isStashApply && dirty) || (isStashCreate && !dirty)} onClick={confirm}>{confirmLabel}</button></footer></section></div>;
+  </div><footer><button type="button" className="secondary" disabled={busy} onClick={close}>取消</button>{isSwitch && dirty ? <button type="button" className="secondary" disabled={busy || stashBlocked} onClick={requestStash}>先收起改动</button> : null}<button type="button" className={isDestructive ? "primary danger" : "primary"} disabled={busy} onClick={confirm}>{confirmLabel}</button></footer></section></div>;
 }
 
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -1586,6 +1604,6 @@ function Branches({ branches, historyRevision, mutating, projectID, conversation
 
 function operationStatusLabel(status: string): string { return ({ queued: "等待中", running: "进行中", succeeded: "已完成", failed: "失败", cancelled: "已取消", needs_attention: "需检查" })[status] || status; }
 
-function operationTypeLabel(type: string): string { return ({ stage: "暂存", unstage: "取消暂存", stage_all: "全部暂存", unstage_all: "全部取消暂存", commit: "提交", commit_amend: "修改提交", discard_worktree: "撤销工作区改动", discard_all: "丢弃全部改动", fetch: "获取", pull: "拉取", push: "推送", create_branch: "创建分支", switch_branch: "切换分支", stash_create: "收起改动", stash_apply: "恢复 Stash", resolve_conflict: "解决冲突", conflict_abort: "中止操作", conflict_continue: "完成操作" })[type] || type; }
+function operationTypeLabel(type: string): string { return ({ stage: "暂存", unstage: "取消暂存", stage_all: "全部暂存", unstage_all: "全部取消暂存", commit: "提交", commit_amend: "修改提交", discard_worktree: "撤销工作区改动", discard_all: "丢弃全部改动", fetch: "获取", pull: "拉取", push: "推送", create_branch: "创建分支", switch_branch: "切换分支", stash_create: "收起改动", stash_apply: "应用 Stash", stash_pop: "弹出 Stash", stash_drop: "删除 Stash", stash_clear: "清空 Stash", stash_branch: "从 Stash 创建分支", resolve_conflict: "解决冲突", conflict_abort: "中止操作", conflict_continue: "完成操作" })[type] || type; }
 
 function Operations({ operations, loading = false }: { operations: GitOperation[]; loading?: boolean }) { if (loading && operations.length === 0) return <div className="git-empty">正在读取操作记录</div>; if (operations.length === 0) return <div className="git-empty">暂无操作记录</div>; return <div className="git-operations">{operations.map((operation) => <article key={operation.id}><span className={`git-operation-status ${operation.status}`}>{operationStatusLabel(operation.status)}</span><div><b>{operationTypeLabel(operation.type)}</b><p>{operation.requestSummary}</p>{operation.errorMessage ? <small>{operation.errorMessage}</small> : null}</div><time title={operation.finishedAt || operation.startedAt || operation.requestedAt}>{formatGitTime(operation.finishedAt || operation.startedAt || operation.requestedAt)}</time></article>)}</div>; }

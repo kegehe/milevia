@@ -6,15 +6,17 @@ interface FileEditorProps {
   content: string;
   stat: FileInfo;
   isSaving: boolean;
+  saveBlocked?: boolean;
   onChange: (content: string) => void;
   onSave: () => void;
   onCancel: () => void;
+  readOnly?: boolean;
   fontSize?: number;
   /** 手机端：软换行 + 软键盘避让。 */
   mobile?: boolean;
 }
 
-export function FileEditor({ content, stat, isSaving, onChange, onSave, onCancel, fontSize = 13, mobile = false }: FileEditorProps) {
+export function FileEditor({ content, stat, isSaving, saveBlocked, onChange, onSave, onCancel, readOnly = false, fontSize = 13, mobile = false }: FileEditorProps) {
   const editorRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
@@ -61,7 +63,11 @@ export function FileEditor({ content, stat, isSaving, onChange, onSave, onCancel
   }, [mobile]);
 
   return <div className={`file-editor${mobile ? " file-editor-mobile" : ""}`} ref={editorRef}>
-    <CodeFileView content={content} filename={stat.name} fontSize={fontSize} editable onChange={onChange} wrap={mobile} />
-    <div className="file-editor-toolbar"><button className="file-editor-save primary" onClick={onSave} disabled={isSaving}>{isSaving ? "保存中..." : "保存"}{!mobile && " (Ctrl+S)"}</button><button className="file-editor-cancel" onClick={onCancel}>取消</button></div>
+    <CodeFileView content={content} filename={stat.name} fontSize={fontSize} editable={!readOnly} onChange={readOnly ? undefined : onChange} wrap={mobile} />
+    <div className="file-editor-toolbar">
+      {readOnly && <span className="file-editor-readonly" role="status">AI 运行中，编辑已锁定，未保存草稿已保留。</span>}
+      <button className="file-editor-save primary" onClick={onSave} disabled={isSaving || readOnly || saveBlocked} title={readOnly ? "AI 运行期间无法保存" : saveBlocked ? "请等待文件移动完成" : undefined}>{isSaving ? "保存中..." : "保存"}{!mobile && " (Ctrl+S)"}</button>
+      <button className="file-editor-cancel" onClick={onCancel} disabled={isSaving}>取消</button>
+    </div>
   </div>;
 }

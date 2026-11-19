@@ -35,6 +35,7 @@ type sshClient struct {
 	config               ssh.ClientConfig
 	host                 string
 	port                 int
+	pinnedHostFingerprint string
 	client               *ssh.Client
 	lastHostKey          string // set after the first successful dial
 	tunnel               net.Listener
@@ -111,6 +112,7 @@ var newSSHClient = func(conn SSHConnection, trustOnFirstUse bool) (*sshClient, e
 			return nil, err
 		}
 		storedCallback = ssh.FixedHostKey(pubKey)
+		c.pinnedHostFingerprint = ssh.FingerprintSHA256(pubKey)
 		// A host commonly offers RSA, ECDSA and Ed25519 together. Negotiate
 		// the saved key's type rather than rejecting the same host just because
 		// another client preferred a different algorithm during preflight.
@@ -2011,7 +2013,13 @@ type sshAgentSession struct {
 	toolResultTimeout      time.Duration
 	// mcpCleanup 删除远端 MCP 临时配置；Stop 的 SIGKILL 与正常退出都可能触发，
 	// 由 cleanupMCP 保证只执行一次。
-	mcpCleanup func()
+	mcpCleanup           func()
+	lastTurnSink         AgentRunSink
+	backgroundTasks      claudeBackgroundTaskMap
+	pendingResult        *claudePendingResult
+	backgroundGeneration uint64
+	backgroundTimer      *time.Timer
+	finishingTurn        bool // TurnFinished may still be saving the previous workspace snapshot.
 }
 
 func (s *sshAgentSession) Send(request AgentRunRequest, sink AgentRunSink) error {
@@ -2021,7 +2029,7 @@ func (s *sshAgentSession) Send(request AgentRunRequest, sink AgentRunSink) error
 		s.mu.Unlock()
 		return errors.New("session is stopped")
 	}
-	if s.current != nil {
+	if s.current != nil || s.finishingTurn {
 		s.queued = append(s.queued, turn)
 		s.mu.Unlock()
 		return nil
@@ -2043,6 +2051,7 @@ func (s *sshAgentSession) Stop() {
 		return
 	}
 	s.stopped = true
+	s.clearBackgroundWaitLocked()
 	s.stopTurnTimerLocked(s.current)
 	session := s.session
 	s.mu.Unlock()
@@ -2093,15 +2102,22 @@ func (s *sshAgentSession) readOutputLoop() error {
 			continue
 		}
 		s.noteStreamEvent(envelope.Type, envelope.Message.Content)
+		if envelope.Type == "assistant" || envelope.Type == "user" || envelope.Type == "stream_event" {
+			s.renewBackgroundWait()
+		}
 		// Partial-message envelopes arrive once per token. Consume them into
 		// coalesced deltas rather than emitting one relay event per token.
 		if envelope.Type == "stream_event" {
 			handleClaudePartialMessage(line, s.turnSink())
 			continue
 		}
+		backgroundTurn := s.prepareBackgroundTaskEvent(envelope.Type, envelope.Subtype, line)
 		s.emit(envelope.Type, line, envelope.Type == "system" && envelope.Subtype == "init")
+		if backgroundTurn != nil {
+			s.releaseTurnIfBackgroundTasksSettled(backgroundTurn)
+		}
 		if envelope.Type == "result" {
-			s.finishCurrent(resultError(line))
+			s.finishTurnOrWaitForBackground(resultError(line))
 			continue
 		}
 		if envelope.Type != "assistant" {
@@ -2134,6 +2150,7 @@ func (s *sshAgentSession) readStderrLoop() {
 func (s *sshAgentSession) startCurrentLocked(turn *claudeSessionTurn) error {
 	pending := s.pending
 	s.pending = nil
+	s.lastTurnSink = turn.sink
 	startTurn(turn, s.initSeen)
 	for _, event := range pending {
 		turn.sink.Event(event.typ, event.payload)
@@ -2220,6 +2237,9 @@ func (s *sshAgentSession) noteStreamEvent(eventType string, content json.RawMess
 	default:
 		return
 	}
+	if s.pendingResult != nil {
+		return
+	}
 	s.startTurnTimerLocked(turn)
 }
 
@@ -2228,14 +2248,17 @@ func (s *sshAgentSession) emit(eventType string, payload json.RawMessage, initia
 	if initialized {
 		s.initSeen = true
 	}
-	turn := s.current
-	if turn == nil {
+	sink := s.lastTurnSink
+	if s.current != nil {
+		sink = s.current.sink
+	}
+	if sink == nil {
 		s.pending = append(s.pending, claudeSessionEvent{typ: eventType, payload: payload})
 		s.mu.Unlock()
 		return
 	}
 	s.mu.Unlock()
-	turn.sink.Event(eventType, payload)
+	sink.Event(eventType, payload)
 	if initialized {
 		// The init event carries the CLI-assigned session_id. Persist it so a
 		// later process restart resumes the exact session instead of falling
@@ -2244,18 +2267,21 @@ func (s *sshAgentSession) emit(eventType string, payload json.RawMessage, initia
 			SessionID string `json:"session_id"`
 		}
 		if json.Unmarshal(payload, &init) == nil && init.SessionID != "" {
-			turn.sink.SessionIdentified(init.SessionID)
+			sink.SessionIdentified(init.SessionID)
 		}
-		turn.sink.SessionInitialized()
+		sink.SessionInitialized()
 	}
 }
 
 func (s *sshAgentSession) assistantText(content, parentToolUseID string) {
 	s.mu.Lock()
-	turn := s.current
+	sink := s.lastTurnSink
+	if s.current != nil {
+		sink = s.current.sink
+	}
 	s.mu.Unlock()
-	if turn != nil {
-		turn.sink.AssistantText(content, parentToolUseID)
+	if sink != nil {
+		sink.AssistantText(content, parentToolUseID)
 	}
 }
 
@@ -2272,31 +2298,174 @@ func (s *sshAgentSession) turnSink() AgentRunSink {
 	return s.current.sink
 }
 
+// prepareBackgroundTaskEvent 在可能阻塞的落库/广播之前采纳任务信息并续期，
+// 但不收尾；调用方下发通知后，须按返回的回合检查是否可以释放。
+func (session *sshAgentSession) prepareBackgroundTaskEvent(eventType, subtype string, payload json.RawMessage) *claudeSessionTurn {
+	if eventType != "system" {
+		return nil
+	}
+	session.mu.Lock()
+	if session.current == nil || session.stopped {
+		session.mu.Unlock()
+		return nil
+	}
+	next, changed := updateClaudeBackgroundTasks(session.backgroundTasks, subtype, payload)
+	if !changed {
+		session.mu.Unlock()
+		return nil
+	}
+	session.backgroundTasks = next
+	current := session.current
+	generation := session.renewBackgroundWaitLocked()
+	session.mu.Unlock()
+	if generation != 0 {
+		session.armBackgroundWaitTimer(generation)
+	}
+	return current
+}
+
+// renewBackgroundWait 按空闲时限续期；任务持续报告进度时不能宣告完成。
+func (session *sshAgentSession) renewBackgroundWait() {
+	session.mu.Lock()
+	generation := session.renewBackgroundWaitLocked()
+	session.mu.Unlock()
+	if generation != 0 {
+		session.armBackgroundWaitTimer(generation)
+	}
+}
+
+// 调用方须持锁；先使旧定时器失效，再解锁创建替代定时器。0 表示无需续期。
+func (session *sshAgentSession) renewBackgroundWaitLocked() uint64 {
+	if session.stopped || session.current == nil || session.pendingResult == nil {
+		return 0
+	}
+	if session.backgroundTimer != nil {
+		session.backgroundTimer.Stop()
+	}
+	session.backgroundGeneration++
+	return session.backgroundGeneration
+}
+
+// finishTurnOrWaitForBackground 处理 result：还有后台任务在跑就先记下结果，
+// 等它们收敛后再收尾（Claude Code 在 run_in_background 下正是这个顺序）。
+func (session *sshAgentSession) finishTurnOrWaitForBackground(err error) {
+	session.mu.Lock()
+	if session.stopped {
+		session.mu.Unlock()
+		return
+	}
+	current := session.current
+	if current == nil {
+		session.mu.Unlock()
+		return
+	}
+	if !session.backgroundTasks.hasActive() {
+		session.mu.Unlock()
+		session.finishTurnIfCurrent(current, err)
+		return
+	}
+	session.pendingResult = &claudePendingResult{err: err}
+	if session.backgroundTimer != nil {
+		session.backgroundTimer.Stop()
+	}
+	session.backgroundGeneration++
+	generation := session.backgroundGeneration
+	session.stopTurnTimerLocked(session.current)
+	session.mu.Unlock()
+	session.armBackgroundWaitTimer(generation)
+}
+
+// releaseTurnIfBackgroundTasksSettled 在后台任务收敛后补上被推迟的回合终点。
+func (session *sshAgentSession) releaseTurnIfBackgroundTasksSettled(expected *claudeSessionTurn) {
+	session.mu.Lock()
+	if session.pendingResult == nil || session.backgroundTasks.hasActive() || session.current == nil || session.current != expected {
+		session.mu.Unlock()
+		return
+	}
+	pending := session.pendingResult
+	current := session.current
+	session.clearBackgroundWaitLocked()
+	session.mu.Unlock()
+	session.finishTurnIfCurrent(current, pending.err)
+}
+
+// armBackgroundWaitTimer 给"等后台任务回报"上兜底：后台任务可能永远不回报
+// （上游记录的完成记录丢失场景），到点就放弃等待、按主回合的结果正常收尾。
+// 放弃之后迟到的事件仍会沿 lastTurnSink 落库，所以这里只失去"状态还亮着"，不丢内容。
+//
+// 空闲时限复用 AUTO_CLAUDE_TURN_IDLE_TIMEOUT，持续活动时由 renewBackgroundWait 续期。
+func (session *sshAgentSession) armBackgroundWaitTimer(generation uint64) {
+	timeout := session.turnIdleTimeout
+	if timeout <= 0 {
+		timeout = defaultClaudeTurnIdleTimeout
+	}
+	timer := time.AfterFunc(timeout, func() {
+		session.mu.Lock()
+		if session.stopped || session.backgroundGeneration != generation || session.pendingResult == nil {
+			session.mu.Unlock()
+			return
+		}
+		pending := session.pendingResult
+		current := session.current
+		session.clearBackgroundWaitLocked()
+		session.mu.Unlock()
+		session.finishTurnIfCurrent(current, pending.err)
+	})
+	// 挂上去必须在锁内：clearBackgroundWaitLocked 与 releaseTurnIfBackgroundTasksSettled
+	// 都在锁内读写这个字段，锁外赋值构成数据竞争（`go test -race` 会当场报）。
+	session.mu.Lock()
+	if session.stopped || session.backgroundGeneration != generation {
+		// 建计时器与挂上去之间会话已收尾或被重新武装：这一个立刻作废。
+		session.mu.Unlock()
+		timer.Stop()
+		return
+	}
+	session.backgroundTimer = timer
+	session.mu.Unlock()
+}
+
+// clearBackgroundWaitLocked 放弃等待后台任务，并让已挂起的等待定时器失效。
+// 调用方须持有 session.mu。
+func (session *sshAgentSession) clearBackgroundWaitLocked() {
+	session.backgroundGeneration++
+	session.pendingResult = nil
+	// 跟踪表一并清掉：残留的任务会让**下一个回合**的 result 被幽灵任务再次推迟。
+	session.backgroundTasks = nil
+	if session.backgroundTimer != nil {
+		session.backgroundTimer.Stop()
+		session.backgroundTimer = nil
+	}
+}
+
 func (s *sshAgentSession) finishCurrent(err error) {
 	s.mu.Lock()
 	current := s.current
-	if current == nil {
+	s.mu.Unlock()
+	s.finishTurnIfCurrent(current, err)
+}
+
+func (s *sshAgentSession) finishTurnIfCurrent(expected *claudeSessionTurn, err error) {
+	s.mu.Lock()
+	current := s.current
+	if current == nil || current != expected {
 		s.mu.Unlock()
 		return
 	}
+	s.clearBackgroundWaitLocked()
 	s.stopTurnTimerLocked(current)
 	s.current = nil
-	var next *claudeSessionTurn
-	if !s.stopped && len(s.queued) > 0 {
-		next = s.queued[0]
-		s.queued = s.queued[1:]
-		s.current = next
-	}
+	s.finishingTurn = true
 	s.mu.Unlock()
 	finishTurn(current, err)
-	if next == nil {
-		return
-	}
 	s.mu.Lock()
-	if s.stopped || s.current != next {
+	s.finishingTurn = false
+	if s.stopped || len(s.queued) == 0 {
 		s.mu.Unlock()
 		return
 	}
+	next := s.queued[0]
+	s.queued = s.queued[1:]
+	s.current = next
 	writeErr := s.startCurrentLocked(next)
 	s.mu.Unlock()
 	if writeErr != nil {
@@ -2307,6 +2476,7 @@ func (s *sshAgentSession) finishCurrent(err error) {
 func (s *sshAgentSession) finish(err error) {
 	s.mu.Lock()
 	s.stopped = true
+	s.clearBackgroundWaitLocked()
 	turns := make([]*claudeSessionTurn, 0, 1+len(s.queued))
 	if s.current != nil {
 		s.stopTurnTimerLocked(s.current)
@@ -2327,6 +2497,7 @@ func (s *sshAgentSession) abortFailedStart(current *claudeSessionTurn, err error
 		s.current = nil
 	}
 	s.stopped = true
+	s.clearBackgroundWaitLocked()
 	queued := s.queued
 	s.queued = nil
 	s.mu.Unlock()
@@ -2345,6 +2516,7 @@ func (s *sshAgentSession) failStalledTurn(current *claudeSessionTurn, generation
 		return
 	}
 	s.stopped = true
+	s.clearBackgroundWaitLocked()
 	current.idleGeneration++
 	current.idleTimer = nil
 	timeout := claudeTimeoutForPhase(current.waitPhase, s.initialResponseTimeout, s.toolResultTimeout, s.turnIdleTimeout)

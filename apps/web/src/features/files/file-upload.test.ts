@@ -42,6 +42,30 @@ test("同名或写入失败不阻止后续文件，返回逐文件失败原因",
   assert.deepEqual(result, { uploaded: ["next.bin"], failures: [{ name: "same.txt", message: "文件已存在" }] });
 });
 
+test("批量上传锁定工作区，切换后保留已完成结果并停止读取待传文件", async () => {
+  const pending = new File([], "not-read.txt");
+  pending.arrayBuffer = async () => assert.fail("工作区切换后无需读取剩余文件");
+  const writes: string[] = [];
+  const message = "工作区已切换，请刷新文件树后重试。";
+  const result = await uploadFiles({
+    files: [new File(["done"], "done.txt"), new File(["stale"], "stale.txt"), pending],
+    dirPath: "assets", workspaceId: "workspace-a", endpoint: "/write", signal: new AbortController().signal,
+    request: async <T>(_path: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      assert.equal(body.workspaceId, "workspace-a");
+      writes.push(body.path);
+      if (body.path.endsWith("/stale.txt")) throw Object.assign(new Error(message), { code: "workspace_changed" });
+      return {} as T;
+    },
+  });
+  assert.deepEqual(writes, ["assets/done.txt", "assets/stale.txt"]);
+  assert.deepEqual(result, {
+    uploaded: ["assets/done.txt"],
+    failures: [{ name: "stale.txt", message }, { name: "not-read.txt", message }],
+    workspaceChanged: true,
+  });
+});
+
 test("桌面和手机的大小上限在读取内容和发送请求前检查，非法文件名不会写入", async () => {
   for (const mobile of [false, true]) {
     const file = { name: "large.pdf", size: (mobile ? MOBILE_FILE_UPLOAD_LIMIT : FILE_UPLOAD_LIMIT) + 1,

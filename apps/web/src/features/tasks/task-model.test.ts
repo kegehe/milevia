@@ -484,12 +484,13 @@ test("resets runner state only when changing workspaces", () => {
 
 test("keeps file tabs in sync with renamed and removed paths", () => {
   const source = readFileSync(new URL("../files/FilesPanel.tsx", import.meta.url), "utf8");
+  const paths = readFileSync(new URL("../files/file-move.ts", import.meta.url), "utf8");
 
-  assert.match(source, /function remapPath\(path: string, oldPath: string, newPath: string\)/);
-  assert.match(source, /path\.startsWith\(`\$\{oldPath\}\/`\)/);
+  assert.match(paths, /function remapPath\(path: string, oldPath: string, newPath: string\)/);
+  assert.match(paths, /path\.startsWith\(`\$\{directory\}\/`\)/);
   assert.match(source, /stat: \{ \.\.\.file\.stat, path: nextPath, name \}/);
-  assert.match(source, /function isPathAtOrBelow\(path: string, directory: string\)/);
-  assert.match(source, /prev\.filter\(\(file\) => !isPathAtOrBelow\(file\.path, removedPath\)\)/);
+  assert.match(paths, /function isPathAtOrBelow\(path: string, directory: string\)/);
+  assert.match(source, /prev\.filter\(\(file\) => file\.movePathUnconfirmed \|\| !isPathAtOrBelow\(file\.path, removedPath\)\)/);
 });
 
 test("loads orchestration configuration for single-task enqueue", () => {

@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "test": "tsx --test \"src/**/*.test.ts\" \"src/**/*.test.mjs\"",
+    "test:state-events": "node scripts/verify-state-events.mjs",
     "test:history-deletion": "node scripts/verify-history-deletion.mjs",
     "test:notification-retention": "node scripts/verify-notification-retention.mjs",
     "test:mobile-notifications": "node scripts/verify-mobile-notifications.mjs",

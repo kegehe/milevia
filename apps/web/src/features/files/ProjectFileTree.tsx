@@ -1,20 +1,32 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes, type CSSProperties, type HTMLAttributes } from "react";
 import {
   Tree,
   TreeItem,
   TreeItemIndex,
   UncontrolledTreeEnvironment,
 } from "react-complex-tree";
-import type { TreeEnvironmentRef } from "react-complex-tree";
+import type { TreeEnvironmentRef, TreeRenderProps } from "react-complex-tree";
 import type { FileEntry, TreeResponse, SearchResponse } from "./file-model";
 import { getDirPath, getFileIcon } from "./file-model";
 import { FileIcon } from "./FileIcon";
+import { topLevelMoveSources, type FileMoveSource } from "./file-move";
+import { useFileTreeDrag } from "./use-file-tree-drag";
+import type { DownloadSelection } from "./use-project-download";
 
 // sessionStorage key：暂存要添加到对话的文件路径
 const ADD_TO_CHAT_KEY = "milevia_add_file_to_chat";
 
 // 树 id，用于向环境查询/修改视图状态（展开项、选中项、焦点项）
 const TREE_ID = "file-tree";
+
+// React Complex Tree uses item IDs as object keys and in CSS selectors.
+export function treeItemIndex(path: string): string {
+  return path ? `~${encodeURIComponent(path)}` : "root";
+}
+
+function treeItemPath(index: string): string {
+  return index.startsWith("~") ? decodeURIComponent(index.slice(1)) : "";
+}
 
 // 搜索结果列表的 id 与列表项 id 前缀：输入框按 combobox 的写法指向它们
 // （aria-controls / aria-activedescendant），键盘选中的那条才能被读屏念出来。
@@ -33,19 +45,31 @@ async function copyToClipboard(text: string): Promise<boolean> {
       // fall through to legacy method
     }
   }
+  let textarea: HTMLTextAreaElement | undefined;
+  let needsExactCopy = false;
+  let exactCopy = false;
+  const writeOriginalText = (event: ClipboardEvent) => {
+    event.preventDefault();
+    if (!event.clipboardData) return;
+    event.clipboardData.setData("text/plain", text);
+    exactCopy = true;
+  };
   try {
-    const textarea = document.createElement("textarea");
+    textarea = document.createElement("textarea");
     textarea.value = text;
+    needsExactCopy = textarea.value !== text;
     textarea.setAttribute("readonly", "");
     textarea.style.position = "fixed";
     textarea.style.opacity = "0";
     document.body.append(textarea);
     textarea.select();
-    const ok = document.execCommand("copy");
-    textarea.remove();
-    return ok;
+    if (needsExactCopy) document.addEventListener("copy", writeOriginalText);
+    return document.execCommand("copy") && (!needsExactCopy || exactCopy);
   } catch {
     return false;
+  } finally {
+    if (needsExactCopy) document.removeEventListener("copy", writeOriginalText);
+    textarea?.remove();
   }
 }
 
@@ -54,15 +78,25 @@ async function copyToClipboard(text: string): Promise<boolean> {
 interface ProjectFileTreeProps {
   projectId: string;
   conversationId?: string;
+  copyAbsolutePath?: boolean;
   request: <T>(path: string, init?: RequestInit) => Promise<T>;
-  onFileSelect: (path: string, name: string) => void;
-  onCreateFile: (dirPath: string) => void;
-  onCreateDir: (dirPath: string) => void;
-  onUpload?: (dirPath: string) => void;
+  onFileSelect: (path: string, name: string, workspaceId?: string) => void;
+  onCreateFile: (dirPath: string, workspaceId?: string) => void;
+  onCreateDir: (dirPath: string, workspaceId?: string) => void;
+  onWorkspaceLoaded?: (workspaceId?: string) => void;
+  onUpload?: (target: FileUploadTarget) => void;
+  uploadToSelection?: boolean;
   uploading?: boolean;
-  onRename: (path: string, name: string) => void;
-  onDelete: (path: string, name: string, isDir: boolean) => void;
+  dropPath?: string;
+  resolveUploadTargetRef?: React.RefObject<ResolveTreeUploadTarget | null>;
+  onRename: (path: string, name: string, workspaceId?: string) => void;
+  onMove?: (sources: FileMoveSource[], target?: FileMoveSource) => void;
+  moveBlocked?: boolean;
+  onDelete: (path: string, name: string, isDir: boolean, workspaceId?: string) => void;
   onAddToChat?: (path: string) => void;
+  onOpenInExplorer?: (path: string, workspaceId: string) => Promise<unknown>;
+  onDownload?: (entry: DownloadSelection) => void;
+  onDragDownload?: (entry: DownloadSelection) => void;
   readOnly: boolean;
   // 刷新文件树。传 dirPath 表示只重新拉取该目录的子项（删除/新建/重命名等
   // 定点更新用，保留其它目录的展开状态）；preferPath 是刷新后希望保持焦点的路径
@@ -75,9 +109,18 @@ interface ProjectFileTreeProps {
   activePath?: string;
 }
 
+export interface FileUploadTarget {
+  dirPath: string;
+  workspaceId?: string;
+}
+
+export type ResolveTreeUploadTarget = (itemId: string) => (FileUploadTarget & { itemPath: string }) | undefined;
+
 interface FileTreeItemData {
   name: string;
   path: string;
+  absolutePath?: string;
+  workspaceId?: string;
   isDir: boolean;
   icon: string;
   /**
@@ -88,6 +131,10 @@ interface FileTreeItemData {
    * 这正是本项目明令禁止的那种写法：把"读不到"写成"没有"。
    */
   unreadable?: boolean;
+}
+
+function uploadDirectory(entry: Pick<FileTreeItemData, "path" | "isDir">): string {
+  return entry.isDir ? entry.path : getDirPath(entry.path);
 }
 
 function TreeActionIcon({ name }: { name: "new-file" | "new-folder" | "upload" | "refresh" }) {
@@ -108,9 +155,10 @@ function TreeActionIcon({ name }: { name: "new-file" | "new-folder" | "upload" |
 export class FileTreeProvider {
   private items: Map<string, TreeItem<FileTreeItemData>> = new Map();
   private listeners: Set<(changedItemIds: TreeItemIndex[]) => void> = new Set();
-  private fetchFn: (path: string) => Promise<FileEntry[]>;
+  private fetchFn: (path: string) => Promise<TreeResponse>;
   private onLoadingChange?: (loading: boolean) => void;
   private onError?: (message: string) => void;
+  private onRootLoaded?: (response: TreeResponse) => void;
   // 记录每个目录正在进行的请求，防止重复请求与旧请求覆盖新数据
   private pendingLoads = new Map<string, Promise<void>>();
   private pendingLoadIDs = new Map<string, number>();
@@ -119,13 +167,15 @@ export class FileTreeProvider {
   private dirEpochs = new Map<string, number>();
 
   constructor(
-    fetchFn: (path: string) => Promise<FileEntry[]>,
+    fetchFn: (path: string) => Promise<TreeResponse>,
     onLoadingChange?: (loading: boolean) => void,
-    onError?: (message: string) => void
+    onError?: (message: string) => void,
+    onRootLoaded?: (response: TreeResponse) => void
   ) {
     this.fetchFn = fetchFn;
     this.onLoadingChange = onLoadingChange;
     this.onError = onError;
+    this.onRootLoaded = onRootLoaded;
     this.items.set("root", {
       index: "root",
       data: { name: "/", path: "", isDir: true, icon: "folder" },
@@ -179,7 +229,7 @@ export class FileTreeProvider {
    * - 强制刷新时丢弃旧请求结果（epoch 机制）
    */
   async loadChildren(parentPath: string, parentIndex: string, force = false): Promise<void> {
-    const cacheKey = parentPath || "__root__";
+    const cacheKey = parentPath;
 
     // 已有进行中的请求：强制刷新则跳过旧 Promise 重新发起，否则复用
     const existing = this.pendingLoads.get(cacheKey);
@@ -187,20 +237,33 @@ export class FileTreeProvider {
 
     const myEpoch = (this.dirEpochs.get(cacheKey) || 0) + 1;
     const loadID = ++this.nextLoadID;
+    const requestedWorkspace = this.items.get("root")?.data.workspaceId;
     this.dirEpochs.set(cacheKey, myEpoch);
     const promise = (async () => {
       this.setLoading(true);
       try {
-        const entries = await this.fetchFn(parentPath);
+        const listing = await this.fetchFn(parentPath);
+        const { entries, workspaceId } = listing;
         // 过期请求：同一目录有更新的请求发起，丢弃本次结果
         if (this.dirEpochs.get(cacheKey) !== myEpoch) return;
+        const root = this.items.get("root");
+        if (requestedWorkspace !== root?.data.workspaceId) return;
+        // 首次加载或手动全量刷新可以接纳新工作区，上传后的定点根刷新沿用原工作区。
+        if ((parentPath || requestedWorkspace !== undefined) && workspaceId !== requestedWorkspace) {
+          throw new Error("工作区已切换，请刷新文件树后重试。");
+        }
+        if (!parentPath && root) {
+          root.data = { ...root.data, workspaceId };
+        }
 
         const childIndices: TreeItemIndex[] = [];
-        for (const entry of entries) {
-          const index = entry.path;
+        for (const entry of entries || []) {
+          const index = treeItemIndex(entry.path);
           const data: FileTreeItemData = {
             name: entry.name,
             path: entry.path,
+            absolutePath: entry.absolutePath,
+            workspaceId,
             isDir: entry.isDir,
             icon: getFileIcon(entry),
             unreadable: entry.unreadable,
@@ -210,7 +273,7 @@ export class FileTreeProvider {
           // onExpandItem 不会再触发，只能靠手动折叠再展开救回来）。
           const previous = this.items.get(String(index));
           const treeItem: TreeItem<FileTreeItemData> =
-            previous && previous.isFolder === entry.isDir
+            previous && previous.isFolder === entry.isDir && previous.data.workspaceId === workspaceId
               ? { ...previous, data, isFolder: entry.isDir }
               : {
                   index,
@@ -236,6 +299,7 @@ export class FileTreeProvider {
         this.pruneUnreachable();
         // 同时通知 parent 和所有子项，让 UncontrolledTreeEnvironment 一次性写入 currentItems
         this.notifyChange([parentIndex, ...childIndices]);
+        if (!parentPath) this.onRootLoaded?.(listing);
       } catch (err) {
         if (this.dirEpochs.get(cacheKey) !== myEpoch) return;
         this.onError?.(err instanceof Error ? err.message : "加载目录失败");
@@ -278,14 +342,15 @@ export class FileTreeProvider {
    * - **已有内容的目录跳过**，否则每次展开都会把它重复拉一遍。
    */
   async restoreExpandedDirs(expandedPaths: TreeItemIndex[], skipPath?: string): Promise<void> {
-    const ordered = [...new Set(expandedPaths.map(String))]
+    const ordered = [...new Set(expandedPaths.map((index) => treeItemPath(String(index))))]
       .filter((path) => path && path !== skipPath)
       .sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
     for (const path of ordered) {
-      const item = this.items.get(path);
+      const index = treeItemIndex(path);
+      const item = this.items.get(index);
       if (!item?.isFolder) continue;
       if ((item.children?.length ?? 0) > 0) continue;
-      await this.loadChildren(path, path);
+      await this.loadChildren(path, index);
     }
   }
 
@@ -319,16 +384,20 @@ export class FileTreeProvider {
     for (const key of new Set([...this.dirEpochs.keys(), ...this.pendingLoads.keys()])) {
       this.dirEpochs.set(key, (this.dirEpochs.get(key) || 0) + 1);
     }
+    // 新树重新展开同名目录时，需要立即发出新请求。
+    this.pendingLoads.clear();
+    this.pendingLoadIDs.clear();
     const root = this.items.get("root");
     this.items.clear();
     if (root) {
       root.children = [];
+      root.data = { ...root.data, workspaceId: undefined };
       this.items.set("root", root);
     }
   }
 
-  getItem(path: string): TreeItem<FileTreeItemData> | undefined {
-    return this.items.get(path);
+  getItem(index: string): TreeItem<FileTreeItemData> | undefined {
+    return this.items.get(index);
   }
 }
 
@@ -390,15 +459,25 @@ export function splitSearchMatch(text: string, query: string): { text: string; h
 export function ProjectFileTree({
   projectId,
   conversationId,
+  copyAbsolutePath,
   request,
   onFileSelect,
   onCreateFile,
   onCreateDir,
+  onWorkspaceLoaded,
   onUpload,
+  uploadToSelection,
   uploading,
+  dropPath,
+  resolveUploadTargetRef,
   onRename,
+  onMove,
+  moveBlocked,
   onDelete,
   onAddToChat,
+  onOpenInExplorer,
+  onDownload,
+  onDragDownload,
   readOnly,
   refreshRef,
   activePath,
@@ -415,6 +494,7 @@ export function ProjectFileTree({
     /** 这份结果对应的查询词，用来在列表标题里说清"列的是什么的匹配"。 */
     query: string;
     entries: FileEntry[];
+    workspaceId?: string;
     activeIndex: number;
   } | null>(null);
   const [loading, setLoading] = useState(false);
@@ -436,19 +516,26 @@ export function ProjectFileTree({
   const [treeSummary, setTreeSummary] = useState<string | null>(null);
   // 全量刷新时递增，强制 UncontrolledTreeEnvironment 重建以清除内部 currentItems/viewState 残留
   const [treeKey, setTreeKey] = useState(0);
+  const [selectedItems, setSelectedItems] = useState<TreeItemIndex[]>([]);
+  const downloadDragStarted = useRef(false);
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
     path: string;
+    absolutePath?: string;
+    workspaceId?: string;
     name: string;
     isDir: boolean;
+    copiedKind?: "relative" | "absolute";
   } | null>(null);
-  const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const [copyingPath, setCopyingPath] = useState(false);
+  const explorerScopeRef = useRef(0);
   // 菜单中的路径属于打开菜单时的工作区，切换后不能交给新工作区的操作回调。
-  useEffect(() => {
+  useLayoutEffect(() => {
     setContextMenu(null);
-    setCopiedPath(null);
-  }, [projectId, conversationId, request]);
+    setError(null);
+    return () => { explorerScopeRef.current += 1; };
+  }, [projectId, conversationId, request, onOpenInExplorer]);
   const environmentRef = useRef<TreeEnvironmentRef<FileTreeItemData, never> | null>(null);
   // 结果列表容器。键盘上下选中的那条要跟着滚进可视区，否则用 ↑↓ 选到列表外的项时看不见。
   const searchListRef = useRef<HTMLDivElement | null>(null);
@@ -499,29 +586,59 @@ export function ProjectFileTree({
   }, []);
 
   const fetchDir = useCallback(
-    async (path: string): Promise<FileEntry[]> => {
+    (path: string): Promise<TreeResponse> => {
       const params = new URLSearchParams();
       if (path) params.set("path", path);
 		if (conversationId) params.set("conversationId", conversationId);
-      const res = await request<TreeResponse>(
+      if (copyAbsolutePath) params.set("includeAbsolutePath", "true");
+      else if (uploadToSelection) params.set("includeWorkspaceId", "true");
+      if (uploadToSelection) params.set("pathSeparator", "slash");
+      return request<TreeResponse>(
         `/api/projects/${projectId}/fs/tree?${params.toString()}`
       );
-      // 只有根那一次带 depth（手机端），也就只有它知道"这次是不是取全了"。
-      // 子目录是命中适配器缓存的切片，读它们的 truncated/skippedDirs 没有意义。
-      if (!path) setTreeSummary(treeSummaryText(res));
-      return res.entries || [];
     },
-    [projectId, request, conversationId]
+    [projectId, request, conversationId, copyAbsolutePath, uploadToSelection]
   );
 
-  const provider = useMemo(
-    () => new FileTreeProvider(fetchDir, setLoading, showError),
-    [fetchDir, showError]
-  );
+  const currentProviderRef = useRef<FileTreeProvider | null>(null);
+  const provider = useMemo(() => {
+    const next = new FileTreeProvider(
+      fetchDir,
+      (loading) => { if (currentProviderRef.current === next) setLoading(loading); },
+      (message) => { if (currentProviderRef.current === next) showError(message); },
+      (listing) => {
+        if (currentProviderRef.current !== next) return;
+        setTreeSummary(treeSummaryText(listing));
+        onWorkspaceLoaded?.(listing.workspaceId);
+      },
+    );
+    return next;
+  }, [fetchDir, onWorkspaceLoaded, showError]);
+
+  // 展开状态可以跨工作区恢复，上传所用的选中项只属于当前工作区。
+  useLayoutEffect(() => {
+    currentProviderRef.current = provider;
+    setTreeSummary(null);
+    if (resolveUploadTargetRef) {
+      resolveUploadTargetRef.current = (itemId) => {
+        const entry = provider.getItem(itemId)?.data;
+        return entry && { dirPath: uploadDirectory(entry), workspaceId: entry.workspaceId, itemPath: entry.path };
+      };
+    }
+    const environment = environmentRef.current;
+    if (uploadToSelection && environment?.viewState[TREE_ID]?.selectedItems?.length) {
+      environment.selectItems([], TREE_ID);
+    }
+    return () => {
+      currentProviderRef.current = null;
+      if (resolveUploadTargetRef) resolveUploadTargetRef.current = null;
+    };
+  }, [provider, resolveUploadTargetRef, uploadToSelection]);
 
   // 补拉「环境认为已展开、但缓存里还没内容」的目录，见 provider.restoreExpandedDirs。
   const restoreExpandedDirs = useCallback(
     async (skipPath?: string) => {
+      if (currentProviderRef.current !== provider) return;
       const expanded = environmentRef.current?.viewState[TREE_ID]?.expandedItems ?? [];
       if (expanded.length === 0) return;
       await provider.restoreExpandedDirs(expanded, skipPath);
@@ -551,6 +668,7 @@ export function ProjectFileTree({
   const settleEnvironmentSelection = useCallback(
     (dirPath: string, preferPath?: string) => {
       window.setTimeout(() => {
+        if (currentProviderRef.current !== provider) return;
         const environment = environmentRef.current;
         const state = environment?.viewState[TREE_ID];
         if (!environment || !state) return;
@@ -565,12 +683,13 @@ export function ProjectFileTree({
         if (state.focusedItem === undefined || alive(state.focusedItem)) return;
         // 落点：改名后的新路径（改名时传进来）→ 仍被选中的条目 →
         // 刚刷新的目录里第一个条目 → 该目录本身
-        const parentIndex = dirPath || "root";
+        const parentIndex = treeItemIndex(dirPath);
+        const preferredIndex = preferPath === undefined ? undefined : treeItemIndex(preferPath);
         const fallback =
-          (preferPath !== undefined && alive(preferPath) ? preferPath : undefined) ??
+          (preferredIndex !== undefined && alive(preferredIndex) ? preferredIndex : undefined) ??
           keptSelected[0] ??
           provider.getItem(parentIndex)?.children?.[0] ??
-          (dirPath || undefined);
+          (dirPath ? parentIndex : undefined);
         if (fallback !== undefined && environment.items[fallback] !== undefined) {
           environment.focusItem(fallback, TREE_ID, false);
         }
@@ -595,12 +714,15 @@ export function ProjectFileTree({
       invalidateSearch(); // 顺手作废还在飞的那次搜索，免得它把旧结果又挂回来
       if (dirPath === undefined) {
         provider.refreshAll();
+        setError(null);
+        setTreeSummary(null);
+        setSelectedItems([]);
         setTreeKey((k) => k + 1);
         void provider.loadChildren("", "root", true);
         return;
       }
       void provider
-        .refreshDir(dirPath, dirPath || "root")
+        .refreshDir(dirPath, treeItemIndex(dirPath))
         .then(() => settleEnvironmentSelection(dirPath, preferPath));
     },
     [provider, settleEnvironmentSelection, invalidateSearch, cancelScheduledSearch]
@@ -633,11 +755,28 @@ export function ProjectFileTree({
     };
     document.addEventListener("click", close);
     document.addEventListener("contextmenu", closeOnContextMenu);
+    const timer = contextMenu.copiedKind ? window.setTimeout(close, 1000) : undefined;
     return () => {
       document.removeEventListener("click", close);
       document.removeEventListener("contextmenu", closeOnContextMenu);
+      window.clearTimeout(timer);
     };
   }, [contextMenu]);
+
+  async function copyMenuPath(event: React.MouseEvent, kind: "relative" | "absolute") {
+    event.stopPropagation();
+    if (!contextMenu || copyingPath) return;
+    const path = kind === "absolute" ? contextMenu.absolutePath : contextMenu.path;
+    if (!path) return;
+    setCopyingPath(true);
+    const copied = await copyToClipboard(path);
+    setCopyingPath(false);
+    setContextMenu((current) => {
+      if (current !== contextMenu) return current;
+      return copied ? { ...current, copiedKind: kind } : null;
+    });
+    if (!copied) showError("复制路径失败");
+  }
 
   // 打开搜索结果里的第 index 条。列表不关 —— 用户接下来多半还要切到别的匹配项上。
   const openSearchResult = useCallback(
@@ -645,7 +784,7 @@ export function ProjectFileTree({
       const entry = searchResults?.entries[index];
       if (!entry) return;
       setSearchResults({ ...searchResults, activeIndex: index });
-      onFileSelect(entry.path, entry.name);
+      onFileSelect(entry.path, entry.name, searchResults?.workspaceId);
       // 点一条不可聚焦的 div 会把焦点从输入框带走，↑↓/回车随后就没反应了 ——
       // 用完这个列表的人正是要接着切下一条的，所以把焦点还回去。
       // 触屏上不还：还了会弹出软键盘，而手机端点开文件后整棵树随即被推进去（白弹一次）。
@@ -676,11 +815,20 @@ export function ProjectFileTree({
     try {
       const params = new URLSearchParams({ query });
 		if (conversationId) params.set("conversationId", conversationId);
+      if (copyAbsolutePath) params.set("includeAbsolutePath", "true");
+      else if (uploadToSelection) params.set("includeWorkspaceId", "true");
+      if (uploadToSelection) params.set("pathSeparator", "slash");
+      const workspaceId = provider.getItem("root")?.data.workspaceId;
+      if (workspaceId) params.set("workspaceId", workspaceId);
       const res = await request<SearchResponse>(
         `/api/projects/${projectId}/fs/search?${params.toString()}`
       );
       // 等这段时间里词被改过、或又搜过一次：这份结果已经不是用户要看的了，丢掉。
       if (seq !== searchSeqRef.current) return;
+      if (provider !== currentProviderRef.current || workspaceId !== provider.getItem("root")?.data.workspaceId) return;
+      if (uploadToSelection && (!workspaceId || res.workspaceId !== workspaceId)) {
+        throw new Error("工作区已切换，请刷新文件树后重试。");
+      }
       const entries = res.entries || [];
       if (entries.length === 0) {
         setSearchResults(null);
@@ -693,11 +841,11 @@ export function ProjectFileTree({
       const only = entries[0];
       if (openSingleResult && entries.length === 1 && only) {
         setSearchResults(null);
-        onFileSelect(only.path, only.name);
+        onFileSelect(only.path, only.name, res.workspaceId);
         setError(null); // 上一次"未找到"的红条不能留在屏幕上，这次明明找到了
         return;
       }
-      setSearchResults({ query, entries, activeIndex: 0 });
+      setSearchResults({ query, entries, workspaceId: res.workspaceId, activeIndex: 0 });
       setError(null);
     } catch (err) {
       if (seq !== searchSeqRef.current) return;
@@ -708,7 +856,7 @@ export function ProjectFileTree({
       // 这里清掉会把它们的"搜索中"也一并抹掉。
       if (seq === searchSeqRef.current) setSearchPending(false);
     }
-  }, [searchQuery, projectId, request, onFileSelect, showError, conversationId]);
+  }, [searchQuery, projectId, request, onFileSelect, showError, conversationId, copyAbsolutePath, provider, uploadToSelection]);
 
   // 输入停止后立即更新匹配列表。实时搜索只展示结果，不能因为输入时恰好唯一命中就擅自跳转文件。
   useEffect(() => {
@@ -775,17 +923,84 @@ export function ProjectFileTree({
     refreshTree();
   }, [refreshTree]);
 
+  const toolbarUploadTarget = (): FileUploadTarget | { error: string } => {
+    const [first, ...others] = uploadToSelection ? selectedItems : [];
+    const source = provider.getItem(String(first ?? "root"))?.data;
+    if (!source) return { error: "所选条目已失效，请重新选择上传位置" };
+    const dirPath = uploadDirectory(source);
+    for (const index of others) {
+      const entry = provider.getItem(String(index))?.data;
+      if (!entry || entry.workspaceId !== source.workspaceId) return { error: "所选条目已失效，请重新选择上传位置" };
+      if (dirPath !== uploadDirectory(entry)) return { error: "所选条目指向多个目录，请选定一个上传位置" };
+    }
+    return { dirPath, workspaceId: source.workspaceId };
+  };
+  const uploadTarget = toolbarUploadTarget();
+  const awaitingUploadWorkspace = uploadToSelection && !("error" in uploadTarget) && !uploadTarget.workspaceId;
+
+  const rootWorkspace = provider.getItem("root")?.data.workspaceId;
+  const canMove = !!onMove && !!rootWorkspace && !readOnly && !moveBlocked;
+  const moveSources = (index: TreeItemIndex): FileMoveSource[] => {
+    const selection = environmentRef.current?.viewState[TREE_ID]?.selectedItems ?? [];
+    const items = selection.includes(index) ? selection : [index];
+    return topLevelMoveSources(items.flatMap((id) => {
+      const entry = provider.getItem(String(id))?.data;
+      return entry?.path && entry.workspaceId === rootWorkspace ? [entry] : [];
+    }));
+  };
+  const resolveMoveDirectory = (target: EventTarget | null) => {
+    if (!(target instanceof Element)) return;
+    if (target.closest("[data-file-move-root]")) return provider.getItem("root")?.data;
+    const row = target.closest("[data-rct-item-container]");
+    const item = row?.querySelector("[data-rct-item-id]")?.getAttribute("data-rct-item-id");
+    const entry = item ? provider.getItem(item)?.data : undefined;
+    const title = row?.querySelector<HTMLElement>("[data-file-upload-path]");
+    return entry?.isDir && !entry.unreadable && entry.workspaceId === title?.dataset.fileUploadWorkspace ? entry : undefined;
+  };
+  const expandMoveDirectory = useCallback((path: string) => {
+    const index = treeItemIndex(path);
+    const environment = environmentRef.current;
+    if (currentProviderRef.current !== provider || !environment?.items[index]?.isFolder) return;
+    if (!environment.viewState[TREE_ID]?.expandedItems?.includes(index)) environment.expandItem(index, TREE_ID);
+  }, [provider]);
+  const moveDrag = useFileTreeDrag(canMove, provider, treeKey, resolveMoveDirectory, expandMoveDirectory,
+    (sources, target) => {
+      if (sources.some(({ path, workspaceId, isDir }) => {
+        const entry = provider.getItem(treeItemIndex(path))?.data;
+        return !entry || entry.workspaceId !== workspaceId || entry.isDir !== isDir;
+      })) {
+        setError("部分拖拽条目已失效，请重新选择。");
+        return;
+      }
+      onMove?.(sources, target);
+    });
+
   return (
-    <div className="file-tree-container">
+    <div className="file-tree-container" onDragEnter={moveDrag.over} onDragOver={moveDrag.over}
+      onDragLeave={moveDrag.leave} onDrop={moveDrag.drop} onDragEnd={moveDrag.reset}>
       {/* 树头：标题与操作钮一行（方案B 卡片化改版）。手机页自带「项目文件」标题胶囊，
           所以 .mobile-files 下只藏标题文字、保留操作钮 —— 藏整行会让手机端失去新建与刷新。 */}
       <div className="file-tree-head">
-        <span className="file-tree-title">项目文件</span>
+        <span className="file-tree-title" data-file-move-root={moveDrag.dragging ? "true" : undefined}
+          data-file-move-active={moveDrag.hoveredPath === "" ? "true" : undefined}>
+          {moveDrag.dragging ? "移到项目根目录" : "项目文件"}
+        </span>
         <div className="file-tree-head-actions">
           {!readOnly && <>
-            {onUpload && <button type="button" className="file-tree-action" onClick={() => onUpload("")} disabled={uploading} title="上传文件到项目根目录" aria-label="上传文件"><TreeActionIcon name="upload" /></button>}
-            <button type="button" className="file-tree-action" onClick={() => onCreateFile("")} title="新建文件" aria-label="新建文件"><TreeActionIcon name="new-file" /></button>
-            <button type="button" className="file-tree-action" onClick={() => onCreateDir("")} title="新建目录" aria-label="新建目录"><TreeActionIcon name="new-folder" /></button>
+            {onUpload && <button
+              type="button"
+              className="file-tree-action"
+              onClick={() => {
+                const target = toolbarUploadTarget();
+                if ("error" in target) setError(target.error);
+                else onUpload(target);
+              }}
+              disabled={uploading || awaitingUploadWorkspace}
+              title={"error" in uploadTarget ? uploadTarget.error : awaitingUploadWorkspace ? "请先加载文件树以确认上传工作区" : uploadTarget.dirPath ? `上传文件到 ${uploadTarget.dirPath}` : "上传文件到项目根目录"}
+              aria-label="上传文件"
+            ><TreeActionIcon name="upload" /></button>}
+            <button type="button" className="file-tree-action" onClick={() => onCreateFile("", provider.getItem("root")?.data.workspaceId)} title="新建文件" aria-label="新建文件"><TreeActionIcon name="new-file" /></button>
+            <button type="button" className="file-tree-action" onClick={() => onCreateDir("", provider.getItem("root")?.data.workspaceId)} title="新建目录" aria-label="新建目录"><TreeActionIcon name="new-folder" /></button>
           </>}
           <button
             type="button"
@@ -880,6 +1095,8 @@ export function ProjectFileTree({
                       x: e.clientX,
                       y: e.clientY,
                       path: entry.path,
+                      absolutePath: entry.absolutePath,
+                      workspaceId: searchResults.workspaceId,
                       name: entry.name,
                       isDir: false,
                     });
@@ -927,6 +1144,23 @@ export function ProjectFileTree({
           再用被点中的行反查条目 —— 整条（含内边距与缩进）都能右键。 */}
       <div
         className="file-tree-body"
+        ref={moveDrag.bodyRef}
+        aria-keyshortcuts={canMove ? "Control+Shift+M" : undefined}
+        onKeyDown={(event) => {
+          if (!canMove || !event.ctrlKey || !event.shiftKey || event.code !== "KeyM") return;
+          if (event.target instanceof Element && event.target.closest("input, textarea")) return;
+          const index = environmentRef.current?.viewState[TREE_ID]?.focusedItem;
+          if (index === undefined) return;
+          const sources = moveSources(index);
+          if (!sources.length) return;
+          event.preventDefault();
+          onMove?.(sources);
+        }}
+        onClick={uploadToSelection ? (e) => {
+          if (selectedItems.length && e.target instanceof Element && !e.target.closest("[data-rct-item-container]")) {
+            environmentRef.current?.selectItems([], TREE_ID);
+          }
+        } : undefined}
         onContextMenu={(e) => {
           const target = e.target as HTMLElement | null;
           // 改名时行里是输入框，那里的右键该留给它自己（粘贴等）。
@@ -938,12 +1172,16 @@ export function ProjectFileTree({
           // 以数据源为准：环境里的条目只增不减，被删掉的旧行仍可能挂在 DOM 上。
           const entry = provider.getItem(id)?.data;
           if (!entry) return;
+          const title = row.querySelector<HTMLElement>("[data-file-upload-path]");
+          if (entry.workspaceId !== title?.dataset.fileUploadWorkspace) return;
           e.preventDefault();
           e.stopPropagation();
           setContextMenu({
             x: e.clientX,
             y: e.clientY,
             path: entry.path,
+            absolutePath: entry.absolutePath,
+            workspaceId: entry.workspaceId,
             name: entry.name,
             isDir: entry.isDir,
           });
@@ -955,18 +1193,67 @@ export function ProjectFileTree({
           dataProvider={provider}
           // 文件侧栏较窄，显式保留清晰的层级缩进。
           renderDepthOffset={16}
+          {...(onDragDownload && onDownload ? { renderItem: ({ item, depth, children, title, context, arrow }) => (
+            <li {...context.itemContainerWithChildrenProps} className={context.isSelected ? "rct-tree-item-li rct-tree-item-li-selected" : "rct-tree-item-li"}>
+              <div {...context.itemContainerWithoutChildrenProps} className="rct-tree-item-title-container"
+                style={{ "--depthOffset": (depth + 1) * 16 + "px" } as CSSProperties}>
+                {arrow}
+                {context.isRenaming
+                  ? <div {...context.interactiveElementProps as HTMLAttributes<HTMLDivElement>} className="rct-tree-item-button">{title}</div>
+                  : <button {...context.interactiveElementProps as ButtonHTMLAttributes<HTMLButtonElement>} type="button" className="rct-tree-item-button">{title}</button>}
+                {!context.isRenaming && rootWorkspace && item.data.workspaceId === rootWorkspace && !item.data.unreadable && (
+                  <button
+                    type="button"
+                    className="file-tree-download-handle"
+                    draggable
+                    title="拖到桌面或资源管理器下载，点击可选择保存位置"
+                    aria-label={"下载 " + item.data.name}
+                    onPointerDown={() => { downloadDragStarted.current = false; }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+                    }}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      if (event.detail && downloadDragStarted.current) return;
+                      onDownload({ ...item.data, workspaceId: rootWorkspace });
+                    }}
+                    onDragStart={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      downloadDragStarted.current = true;
+                      onDragDownload({ ...item.data, workspaceId: rootWorkspace });
+                    }}
+                  >
+                    <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
+                      <path d="M8 2v8m-3-3 3 3 3-3M3 10v4h10v-4" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </button>
+                )}
+              </div>
+              {children}
+            </li>
+          ) } satisfies TreeRenderProps<FileTreeItemData> : {})}
           getItemTitle={(item) => item.data.name}
           viewState={{}}
           canRename={!readOnly}
           canReorderItems={false}
           canDropOnFolder={false}
           canDragAndDrop={false}
+          onSelectItems={uploadToSelection ? setSelectedItems : undefined}
+          onCollapseItem={uploadToSelection ? (item) => {
+            const prefix = `${item.data.path}/`;
+            const visibleSelection = selectedItems.filter((index) => !treeItemPath(String(index)).startsWith(prefix));
+            if (visibleSelection.length !== selectedItems.length) {
+              environmentRef.current?.selectItems(visibleSelection, TREE_ID);
+            }
+          } : undefined}
           onPrimaryAction={(item) => {
             // 环境里的 items 只增不减：被删掉的条目可能还留着旧引用，
             // 这里以数据源为准，避免回车打开一个已经不存在的文件。
-            const entry = item?.data;
-            if (!entry || entry.isDir || !provider.getItem(entry.path)) return;
-            onFileSelect(entry.path, entry.name);
+            if (!item) return;
+            const entry = provider.getItem(String(item.index))?.data;
+            if (!entry || entry.isDir || entry.workspaceId !== item.data.workspaceId) return;
+            onFileSelect(entry.path, entry.name, entry.workspaceId);
           }}
           onExpandItem={(item) => {
             // item 是 TreeItem<FileTreeItemData> 对象
@@ -987,7 +1274,13 @@ export function ProjectFileTree({
             return (
               <div
                 className={`file-tree-item ${isFocused ? "selected" : ""}`}
-                data-file-upload-directory={item.data.isDir ? item.data.path : getDirPath(item.data.path)}
+                draggable={canMove && item.data.workspaceId === rootWorkspace}
+                onDragStart={(event) => moveDrag.start(event, moveSources(item.index))}
+                data-file-move-active={moveDrag.hoveredPath === item.data.path ? "true" : undefined}
+                data-file-upload-directory={uploadDirectory(item.data)}
+                data-file-upload-path={item.data.path}
+                data-file-upload-workspace={item.data.workspaceId}
+                data-file-upload-active={dropPath === item.data.path ? "true" : undefined}
               >
                 <span className="file-tree-item-icon">
                   <FileIcon iconKey={item.data.icon} expanded={item.data.isDir && context.isExpanded} size={16} />
@@ -1023,19 +1316,19 @@ export function ProjectFileTree({
         <div
           className="file-tree-context-menu"
           style={{
-            left: Math.min(contextMenu.x, window.innerWidth - 160),
-            top: Math.min(contextMenu.y, window.innerHeight - 320),
+            left: Math.max(0, Math.min(contextMenu.x, window.innerWidth - 160)),
+            top: Math.max(0, Math.min(contextMenu.y, window.innerHeight - 320)),
           }}
         >
           {contextMenu.isDir && !readOnly && (
             <>
               {onUpload && <button disabled={uploading} onClick={() => {
-                onUpload(contextMenu.path);
+                onUpload({ dirPath: contextMenu.path, workspaceId: contextMenu.workspaceId });
                 setContextMenu(null);
               }}>上传文件到此目录</button>}
               <button
                 onClick={() => {
-                  onCreateFile(contextMenu.path);
+                  onCreateFile(contextMenu.path, contextMenu.workspaceId);
                   setContextMenu(null);
                 }}
               >
@@ -1043,7 +1336,7 @@ export function ProjectFileTree({
               </button>
               <button
                 onClick={() => {
-                  onCreateDir(contextMenu.path);
+                  onCreateDir(contextMenu.path, contextMenu.workspaceId);
                   setContextMenu(null);
                 }}
               >
@@ -1064,17 +1357,47 @@ export function ProjectFileTree({
           {!contextMenu.isDir && (
             <button
               onClick={() => {
-                onFileSelect(contextMenu.path, contextMenu.name);
+                onFileSelect(contextMenu.path, contextMenu.name, contextMenu.workspaceId);
                 setContextMenu(null);
               }}
             >
               打开
             </button>
           )}
+          {onOpenInExplorer && contextMenu.workspaceId && (
+            <button
+              type="button"
+              onClick={() => {
+                const workspaceId = contextMenu.workspaceId;
+                if (!workspaceId) return;
+                const scope = explorerScopeRef.current;
+                setContextMenu(null);
+                void onOpenInExplorer(contextMenu.path, workspaceId).catch((error: unknown) => {
+                  if (scope !== explorerScopeRef.current) return;
+                  showError(typeof error === "string" ? error : "无法在资源管理器中打开。");
+                });
+              }}
+            >
+              在资源管理器中打开
+            </button>
+          )}
+          {onDownload && rootWorkspace && contextMenu.workspaceId === rootWorkspace && (
+            <button type="button" onClick={() => {
+              onDownload({ ...contextMenu, workspaceId: rootWorkspace });
+              setContextMenu(null);
+            }}>下载到本机…</button>
+          )}
+          {onMove && !readOnly && (
+            <button type="button" disabled={!canMove} onClick={() => {
+              const sources = moveSources(treeItemIndex(contextMenu.path));
+              setContextMenu(null);
+              if (sources.length) onMove(sources);
+            }}>移动到…</button>
+          )}
           {!readOnly && (
             <button
               onClick={() => {
-                onRename(contextMenu.path, contextMenu.name);
+                onRename(contextMenu.path, contextMenu.name, contextMenu.workspaceId);
                 setContextMenu(null);
               }}
             >
@@ -1085,7 +1408,7 @@ export function ProjectFileTree({
             <button
               className="danger"
               onClick={() => {
-                onDelete(contextMenu.path, contextMenu.name, contextMenu.isDir);
+                onDelete(contextMenu.path, contextMenu.name, contextMenu.isDir, contextMenu.workspaceId);
                 setContextMenu(null);
               }}
             >
@@ -1093,22 +1416,20 @@ export function ProjectFileTree({
             </button>
           )}
           <div className="file-tree-context-menu-separator" />
-          <button
-            onClick={async () => {
-              const ok = await copyToClipboard(contextMenu.path);
-              if (!ok) {
-                setContextMenu(null);
-                return;
-              }
-              setCopiedPath(contextMenu.path);
-              setTimeout(() => {
-                setContextMenu(null);
-                setCopiedPath(null);
-              }, 1000);
-            }}
-          >
-            {copiedPath === contextMenu.path ? "已复制路径" : "复制路径"}
+          <button type="button" disabled={copyingPath} onClick={(event) => void copyMenuPath(event, "relative")}>
+            {contextMenu.copiedKind === "relative"
+              ? (copyAbsolutePath ? "已复制相对路径" : "已复制路径")
+              : (copyAbsolutePath ? "复制相对路径" : "复制路径")}
           </button>
+          {copyAbsolutePath && (
+            <button
+              type="button"
+              disabled={copyingPath || !contextMenu.absolutePath}
+              onClick={(event) => void copyMenuPath(event, "absolute")}
+            >
+              {contextMenu.copiedKind === "absolute" ? "已复制绝对路径" : "复制绝对路径"}
+            </button>
+          )}
           {!contextMenu.isDir && (
             <button
               onClick={() => {

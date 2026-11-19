@@ -36,11 +36,12 @@ type Filesystem interface {
 
 // FileEntry 目录列表中的条目。
 type FileEntry struct {
-	Name    string `json:"name"`
-	Path    string `json:"path"`
-	IsDir   bool   `json:"isDir"`
-	Size    int64  `json:"size,omitempty"`
-	ModTime string `json:"modTime,omitempty"`
+	Name         string `json:"name"`
+	Path         string `json:"path"`
+	AbsolutePath string `json:"absolutePath,omitempty"`
+	IsDir        bool   `json:"isDir"`
+	Size         int64  `json:"size,omitempty"`
+	ModTime      string `json:"modTime,omitempty"`
 
 	// Children 只在 /fs/tree 带 depth>1 时出现（见 fs_tree.go）。桌面端的扁平
 	// 调用不传 depth，这两个字段都不会出现，行为逐字节不变。
@@ -50,6 +51,16 @@ type FileEntry struct {
 	// 为 false 就是**空目录**，unreadable 为 true 才是**读不到**。
 	Children   []FileEntry `json:"children,omitempty"`
 	Unreadable bool        `json:"unreadable,omitempty"`
+}
+
+type fsAbsolutePathContextKey struct{}
+type fsSlashPathsContextKey struct{}
+
+func requestedAbsolutePath(ctx context.Context, absolutePath string) string {
+	if ctx.Value(fsAbsolutePathContextKey{}) == true {
+		return absolutePath
+	}
+	return ""
 }
 
 // FileInfo 文件元信息。
@@ -102,11 +113,12 @@ func (fs *LocalFilesystem) ReadDir(ctx context.Context, path string) ([]FileEntr
 			continue
 		}
 		result = append(result, FileEntry{
-			Name:    entry.Name(),
-			Path:    fs.relativePath(absPath, entry.Name()),
-			IsDir:   entry.IsDir(),
-			Size:    info.Size(),
-			ModTime: info.ModTime().Format(time.RFC3339),
+			Name:         entry.Name(),
+			Path:         fs.relativeListingPath(ctx, absPath, entry.Name()),
+			AbsolutePath: requestedAbsolutePath(ctx, filepath.Join(absPath, entry.Name())),
+			IsDir:        entry.IsDir(),
+			Size:         info.Size(),
+			ModTime:      info.ModTime().Format(time.RFC3339),
 		})
 	}
 	sort.Slice(result, func(i, j int) bool {
@@ -207,6 +219,9 @@ func (fs *LocalFilesystem) Search(ctx context.Context, rootPath, query string) (
 	var limitErr = errors.New("search limit reached")
 	err = filepath.WalkDir(absRoot, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
+			if path == absRoot {
+				return err
+			}
 			return nil
 		}
 		if len(result) >= limit {
@@ -218,12 +233,12 @@ func (fs *LocalFilesystem) Search(ctx context.Context, rootPath, query string) (
 			return ctx.Err()
 		default:
 		}
-		// 跳过隐藏目录和常见忽略目录
-		if d.IsDir() && strings.HasPrefix(d.Name(), ".") {
-			return filepath.SkipDir
-		}
-		if d.IsDir() && (d.Name() == "node_modules" || d.Name() == ".git" || d.Name() == "vendor" || d.Name() == "__pycache__") {
-			return filepath.SkipDir
+		// 排除规则只应用到搜索根目录下的子目录。
+		if d.IsDir() && path != absRoot {
+			name := d.Name()
+			if strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" || name == "__pycache__" {
+				return filepath.SkipDir
+			}
 		}
 		if !d.IsDir() && strings.Contains(strings.ToLower(d.Name()), query) {
 			info, _ := d.Info()
@@ -234,11 +249,12 @@ func (fs *LocalFilesystem) Search(ctx context.Context, rootPath, query string) (
 				modTime = info.ModTime().Format(time.RFC3339)
 			}
 			result = append(result, FileEntry{
-				Name:    d.Name(),
-				Path:    fs.relativePath(filepath.Dir(path), d.Name()),
-				IsDir:   false,
-				Size:    size,
-				ModTime: modTime,
+				Name:         d.Name(),
+				Path:         fs.relativeListingPath(ctx, filepath.Dir(path), d.Name()),
+				AbsolutePath: requestedAbsolutePath(ctx, path),
+				IsDir:        false,
+				Size:         size,
+				ModTime:      modTime,
 			})
 		}
 		return nil
@@ -524,10 +540,24 @@ func (fs *LocalFilesystem) resolvePathUNC(path string) (string, error) {
 	return joined, nil
 }
 
+func (fs *LocalFilesystem) relativeListingPath(ctx context.Context, absDir, name string) string {
+	path := fs.relativePath(absDir, name)
+	if ctx.Value(fsSlashPathsContextKey{}) == true {
+		return filepath.ToSlash(path)
+	}
+	return path
+}
+
 // relativePath 返回相对于项目根路径的相对路径。
 func (fs *LocalFilesystem) relativePath(absDir, name string) string {
 	full := filepath.Join(absDir, name)
 	rel, err := filepath.Rel(fs.projectPath, full)
+	// resolvePath may expand a Windows short name or symlink in the workspace root.
+	if !isWSLUncPath(fs.projectPath) && (err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator))) {
+		if root, rootErr := filepath.EvalSymlinks(fs.projectPath); rootErr == nil {
+			rel, err = filepath.Rel(root, full)
+		}
+	}
 	if err != nil {
 		return full
 	}
@@ -576,11 +606,12 @@ func (fs *SFTPFilesystem) ReadDir(ctx context.Context, path string) ([]FileEntry
 	for _, entry := range entries {
 		absEntryPath := pathpkg.Join(absPath, entry.Name())
 		result = append(result, FileEntry{
-			Name:    entry.Name(),
-			Path:    fs.relativePath(absEntryPath),
-			IsDir:   entry.IsDir(),
-			Size:    entry.Size(),
-			ModTime: entry.ModTime().Format(time.RFC3339),
+			Name:         entry.Name(),
+			Path:         fs.relativePath(absEntryPath),
+			AbsolutePath: requestedAbsolutePath(ctx, absEntryPath),
+			IsDir:        entry.IsDir(),
+			Size:         entry.Size(),
+			ModTime:      entry.ModTime().Format(time.RFC3339),
 		})
 	}
 	sort.Slice(result, func(i, j int) bool {
@@ -682,42 +713,83 @@ func (fs *SFTPFilesystem) Stat(ctx context.Context, path string) (FileInfo, erro
 	return fs.makeFileInfo(absPath, info, sample), nil
 }
 
+const (
+	remoteFileSearchLimit  = 100
+	remoteFileSearchDone   = "find-complete\x00"
+	remoteFileSearchFailed = "\n[milevia:find-failed]\n"
+)
+
 func (fs *SFTPFilesystem) Search(ctx context.Context, rootPath, query string) ([]FileEntry, error) {
 	absRoot, err := fs.resolvePath(ctx, rootPath)
 	if err != nil {
 		return nil, err
 	}
-	// 远程搜索：使用 find 命令
-	// query 在单引号内，只需转义单引号，不能用 shellQuote
-	escapedQuery := strings.ReplaceAll(query, "'", `'\''`)
-	cmd := fmt.Sprintf(
-		"find %s -type d \\( -name '.*' -o -name node_modules -o -name .git -o -name vendor -o -name __pycache__ \\) -prune -o -type f -iname '*%s*' -print | head -100",
-		shellQuote(absRoot),
-		escapedQuery,
-	)
-	output, err := fs.client.execCommand(workspaceCommandContext(ctx, fs.rootPath), cmd)
+	const outputLimit = 1 << 20
+	output, stderr, err := fs.client.execCommandSeparate(workspaceCommandContext(ctx, fs.rootPath), remoteFileSearchCommand(absRoot, query), outputLimit)
 	if err != nil {
 		return nil, fmt.Errorf("远程搜索失败：%w", err)
 	}
-	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
-	result := make([]FileEntry, 0, len(lines))
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" {
+	if len(output) > outputLimit {
+		return nil, errors.New("远程搜索结果过大")
+	}
+	return fs.remoteFileSearchResults(ctx, output, stderr)
+}
+
+func remoteFileSearchCommand(root, query string) string {
+	// Leave room for the completion marker after exactly 100 paths. Both GNU and
+	// BusyBox head can count LF records. An early pipe close gives find SIGPIPE
+	// (141), which is only accepted when the result contains all capped records.
+	return fmt.Sprintf(
+		`{
+  if find %s -mindepth 1 -type d \( -name '.*' -o -name node_modules -o -name .git -o -name vendor -o -name __pycache__ \) -prune -o -type f -iname %s -print0; then
+    printf 'find-complete\000'
+  elif [ "$?" -ne 141 ]; then
+    printf '%%s' %s >&2
+  fi
+} | tr '\000\n' '\n\000' | head -n %d | tr '\000\n' '\n\000'`,
+		shellQuote(root),
+		shellQuote("*"+query+"*"),
+		shellQuote(remoteFileSearchFailed),
+		remoteFileSearchLimit+1,
+	)
+}
+
+func (fs *SFTPFilesystem) remoteFileSearchResults(ctx context.Context, output, stderr []byte) ([]FileEntry, error) {
+	separator := []byte{0}
+	beforeFailure, afterFailure, findFailed := strings.Cut(string(stderr), remoteFileSearchFailed)
+	// The completion marker occupies its own record. Every path starts with '/'.
+	lastRecord := bytes.LastIndexByte(bytes.TrimSuffix(output, separator), 0) + 1
+	if string(output[lastRecord:]) == remoteFileSearchDone {
+		return fs.searchEntries(ctx, output[:lastRecord]), nil
+	}
+	if !findFailed && len(output) > 0 && output[len(output)-1] == 0 && bytes.Count(output, separator) == remoteFileSearchLimit+1 {
+		return fs.searchEntries(ctx, output), nil
+	}
+	if detail := strings.TrimSpace(beforeFailure + "\n" + afterFailure); detail != "" {
+		return nil, fmt.Errorf("远程搜索失败：%s", detail)
+	}
+	return nil, errors.New("远程搜索未完成")
+}
+
+func (fs *SFTPFilesystem) searchEntries(ctx context.Context, output []byte) []FileEntry {
+	result := make([]FileEntry, 0)
+	for len(output) > 0 && len(result) < remoteFileSearchLimit {
+		entry, remaining, complete := bytes.Cut(output, []byte{0})
+		if !complete {
+			break
+		}
+		output = remaining
+		absolutePath := string(entry)
+		if !remotePathWithinRoot(fs.rootPath, absolutePath) {
 			continue
 		}
-		// 验证路径在 rootPath 内
-		if !remotePathWithinRoot(fs.rootPath, line) {
-			continue
-		}
-		name := pathpkg.Base(line)
 		result = append(result, FileEntry{
-			Name:  name,
-			Path:  fs.relativePath(line),
-			IsDir: false,
+			Name:         pathpkg.Base(absolutePath),
+			Path:         fs.relativePath(absolutePath),
+			AbsolutePath: requestedAbsolutePath(ctx, absolutePath),
 		})
 	}
-	return result, nil
+	return result
 }
 
 func (fs *SFTPFilesystem) WriteFile(ctx context.Context, path string, content []byte, expectedVersion string, createOnly bool) error {

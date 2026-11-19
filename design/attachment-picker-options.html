@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>手机端附件选择弹窗 · 四个方案</title>
+<style>
+:root {
+  --accent: #2c7567;
+  --accent-deep: #256a5b;
+  --ink: #19332c;
+  --ink-soft: #536079;
+  --ink-faint: #8a95a7;
+  --line: #dfeae4;
+  --line-strong: #cfe0d7;
+  --bg: #f3f8f4;
+  --chip: #eaf4ef;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+* { box-sizing: border-box; }
+body { margin: 0; padding: 32px 24px 90px; background: var(--bg); color: var(--ink);
+  font-family: "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+  font-size: 14px; line-height: 1.7; }
+.page-head { max-width: 1060px; margin: 0 auto 10px; }
+.page-head h1 { margin: 0 0 8px; font-size: 22px; }
+.page-head p { margin: 0 0 8px; color: var(--ink-soft); }
+.facts { max-width: 1060px; margin: 14px auto 0; padding: 12px 16px; border: 1px solid #cae1d5;
+  border-radius: 12px; background: #eff8f2; font-size: 13px; color: #294f43; }
+.facts b { color: #1e6657; }
+.gap-note { max-width: 1060px; margin: 10px auto 0; padding: 12px 16px; border: 1px solid #ecd9c3;
+  border-radius: 12px; background: #fdf6ec; font-size: 13px; color: #7a5b2e; }
+.jump { max-width: 1060px; margin: 16px auto 0; display: flex; gap: 8px; flex-wrap: wrap; }
+.jump a { padding: 5px 14px; border: 1px solid var(--line); border-radius: 999px; background: #fff;
+  color: var(--ink-soft); text-decoration: none; font-size: 12.5px; }
+.jump a:hover { border-color: #cae1d5; color: #1e6657; background: #eff8f2; }
+
+section.block { max-width: 1060px; margin: 44px auto 0; }
+.block > h2 { margin: 0 0 4px; font-size: 17px; display: flex; align-items: center; gap: 10px; }
+.block > .sub { margin: 0 0 16px; color: var(--ink-soft); font-size: 13px; }
+.tag { flex: none; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;
+  color: #fff; background: var(--accent); letter-spacing: .5px; }
+.tag.now { background: #8a95a7; }
+.tag.rec { background: #b07d2b; }
+
+/* ---------- 手机骨架 ---------- */
+.stage { display: flex; gap: 26px; align-items: flex-start; flex-wrap: wrap; }
+.phone { flex: none; width: 348px; border: 1px solid #d6e2db; border-radius: 34px; background: #f3f8f4;
+  box-shadow: 0 14px 40px rgba(25,51,44,.14); overflow: hidden; display: flex; flex-direction: column; }
+.p-status { display: flex; justify-content: space-between; align-items: center; padding: 10px 20px 0;
+  font-size: 11px; font-weight: 700; color: #256a5b; }
+.p-head { display: flex; align-items: center; gap: 9px; padding: 12px 14px 10px; }
+.p-head .back { width: 32px; height: 32px; border-radius: 999px; background: #eaf4ef; display: grid; place-items: center;
+  color: #256a5b; font-size: 15px; font-weight: 700; flex: none; }
+.p-head .title { font-size: 14px; font-weight: 800; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.p-head .menu { width: 32px; height: 32px; border-radius: 999px; background: #eaf4ef; display: grid; place-items: center;
+  color: #256a5b; font-weight: 800; flex: none; letter-spacing: 1px; font-size: 13px; }
+.p-body { padding: 6px 14px 10px; display: grid; gap: 9px; min-height: 168px; align-content: start; flex: 1; }
+.msg { max-width: 88%; border: 1px solid #e7f0ea; border-radius: 14px 14px 14px 4px; padding: 7px 11px;
+  background: #fff; font-size: 12.5px; color: #2c4a41; box-shadow: 0 1px 2px rgba(25,51,44,.05); }
+.msg.me { justify-self: end; border-radius: 14px 14px 4px 14px; background: #e9f6ee; border-color: #cfe8da; color: #235043; }
+.p-composer { padding: 6px 14px 16px; padding-bottom: max(16px, env(safe-area-inset-bottom)); }
+.pill-row { display: flex; gap: 6px; margin-bottom: 6px; flex-wrap: wrap; }
+.pill { display: inline-flex; align-items: center; gap: 4px; border: 1px solid #cfe3d8; border-radius: 999px;
+  padding: 3px 9px; background: #f5faf7; font-size: 11px; font-weight: 700; color: #23564a; max-width: 100%; }
+.pill span { max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pill i { font-style: normal; color: #64857a; cursor: pointer; }
+.cbox { display: flex; align-items: flex-end; gap: 6px; border: 1px solid #cfe0d7; border-radius: 22px;
+  padding: 6px; background: #fff; box-shadow: 0 4px 14px rgba(25,51,44,.1); }
+.ctool { flex: none; width: 34px; height: 34px; border: 0; border-radius: 999px; display: grid; place-items: center;
+  color: #2c7567; background: #edf5f1; cursor: pointer; }
+.ctool.open { color: #fff; background: #2c7567; }
+.ctool svg { width: 17px; height: 17px; }
+.cinput { flex: 1; min-width: 0; border: 0; outline: none; font: inherit; font-size: 13px; padding: 7px 2px; color: #19332c; }
+.cinput:empty::before { content: attr(data-ph); color: #9db3aa; }
+.csend { flex: none; width: 34px; height: 34px; border: 0; border-radius: 999px; display: grid; place-items: center;
+  color: #fff; background: #2c7567; cursor: pointer; }
+.csend svg { width: 16px; height: 16px; }
+.p-hint { margin-top: 7px; text-align: center; font-size: 11px; color: var(--ink-faint); }
+.p-hint b { color: #2c7567; }
+
+/* ---------- 通用弹层动效 ---------- */
+.pop, .sheet, .layer { transition: opacity .22s var(--ease), transform .26s var(--ease); }
+.hidden-pop { opacity: 0; pointer-events: none; }
+.hidden-pop.sheet { transform: translateY(60%) !important; }
+.hidden-pop.pop { transform: translateY(8px) scale(.96) !important; }
+.hidden-pop.layer { transform: scale(1.04) !important; }
+
+/* ---------- 现状 ---------- */
+.now-menu { position: absolute; bottom: calc(100% + 10px); left: 0; z-index: 5; display: grid; gap: 8px;
+  padding: 12px; width: 250px; border: 1px solid var(--line-strong); border-radius: 12px; background: #fff;
+  box-shadow: 0 8px 28px rgba(25,51,44,.18); font-size: 12px; }
+.now-menu button { border: 1px solid #c5dad0; border-radius: 7px; padding: 7px 9px; background: #fff;
+  color: #19332c; font: inherit; font-size: 12px; text-align: left; }
+.now-menu label { display: grid; gap: 4px; font-size: 11px; color: #536079; }
+.now-menu input { border: 1px solid #c5dad0; border-radius: 5px; padding: 6px 8px; font: inherit; font-size: 12px; }
+.now-menu small { font-size: 10px; color: #8a95a7; line-height: 1.5; }
+.now-wrap { position: relative; }
+
+/* ---------- A：底部动作面板 ---------- */
+.backdrop { position: absolute; inset: 0; z-index: 8; background: rgba(25,51,44,.38); border-radius: 0;
+  transition: opacity .24s ease; }
+.hidden-pop.backdrop { transform: none !important; }
+.sheet { position: absolute; left: 0; right: 0; bottom: 0; z-index: 9; background: #fff;
+  border-radius: 20px 20px 0 0; padding: 8px 16px 18px; box-shadow: 0 -10px 34px rgba(25,51,44,.22); }
+.sheet-handle { width: 36px; height: 4px; border-radius: 99px; background: #d5e2db; margin: 2px auto 10px; }
+.sheet-head { display: flex; align-items: center; margin-bottom: 8px; }
+.sheet-head b { font-size: 14.5px; flex: 1; }
+.sheet-head .x { border: 0; background: #eef6f1; color: #52766a; width: 26px; height: 26px; border-radius: 999px;
+  font-size: 14px; cursor: pointer; display: grid; place-items: center; }
+.act-row { display: flex; align-items: center; gap: 12px; width: 100%; border: 0; border-radius: 14px;
+  padding: 11px 10px; background: transparent; cursor: pointer; text-align: left; }
+.act-row:hover, .act-row:active { background: #eef7f2; }
+.act-ic { flex: none; width: 42px; height: 42px; border-radius: 13px; display: grid; place-items: center; background: #e5f4ea; color: #2c7567; }
+.act-ic svg { width: 20px; height: 20px; }
+.act-tx { flex: 1; min-width: 0; }
+.act-tx b { display: block; font-size: 13.5px; }
+.act-tx small { display: block; font-size: 11px; color: var(--ink-faint); margin-top: 1px; line-height: 1.45; }
+.act-chev { flex: none; color: #b7c8c0; font-size: 15px; }
+.path-row { display: flex; gap: 7px; margin: 4px 0 8px; }
+.path-row input { flex: 1; min-width: 0; border: 1px solid #c5dad0; border-radius: 9px; padding: 8px 10px;
+  font: inherit; font-size: 12.5px; background: #fbfdfc; }
+.path-row button { flex: none; border: 0; border-radius: 9px; padding: 0 13px; background: #2c7567; color: #fff;
+  font-size: 12.5px; font-weight: 700; cursor: pointer; }
+.sheet-foot { border-top: 1px solid #eef4f0; padding-top: 9px; margin-top: 6px; }
+.qline { display: flex; justify-content: space-between; font-size: 11px; color: #4c6b60; font-weight: 700; margin-bottom: 5px; }
+.qbar { height: 5px; border-radius: 99px; background: #edf3ef; overflow: hidden; }
+.qbar i { display: block; height: 100%; border-radius: 99px; background: linear-gradient(90deg, #3d8f7d, #2c7567); }
+.sheet-foot small { display: block; margin-top: 6px; font-size: 10.5px; color: var(--ink-faint); }
+
+/* ---------- B：锚定气泡 · 图标格 ---------- */
+.p-composer { position: relative; }
+.b-pop { position: absolute; bottom: calc(100% + 8px); left: 12px; z-index: 9; width: 246px;
+  border: 1px solid var(--line-strong); border-radius: 16px; background: #fff;
+  box-shadow: 0 12px 30px rgba(25,51,44,.18); padding: 10px; transform-origin: 24px bottom; }
+.b-pop::after { content: ""; position: absolute; bottom: -6px; left: 20px; width: 11px; height: 11px;
+  background: #fff; border-left: 1px solid var(--line-strong); border-bottom: 1px solid var(--line-strong);
+  transform: rotate(-45deg); }
+.b-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.b-tile { display: grid; justify-items: center; gap: 4px; border: 1px solid #e3efe8; border-radius: 13px;
+  padding: 9px 4px 7px; background: #fbfdfc; cursor: pointer; }
+.b-tile:hover, .b-tile:active { border-color: #bcd9cb; background: #eef7f2; }
+.b-tile .b-ic { width: 34px; height: 34px; border-radius: 11px; display: grid; place-items: center;
+  background: #e5f4ea; color: #2c7567; }
+.b-tile .b-ic svg { width: 17px; height: 17px; }
+.b-tile b { font-size: 12px; }
+.b-tile small { font-size: 10px; color: var(--ink-faint); }
+.b-path { display: none; margin-top: 7px; }
+.b-path.show { display: flex; gap: 6px; }
+.b-path input { flex: 1; min-width: 0; border: 1px solid #c5dad0; border-radius: 8px; padding: 6px 8px; font: inherit; font-size: 11.5px; }
+.b-path button { flex: none; border: 0; border-radius: 8px; padding: 0 10px; background: #2c7567; color: #fff; font-size: 11.5px; font-weight: 700; }
+.b-quota { display: flex; align-items: center; gap: 7px; margin-top: 8px; padding-top: 7px; border-top: 1px solid #eef4f0;
+  font-size: 10.5px; color: var(--ink-faint); }
+.b-quota .qbar { flex: 1; }
+
+/* ---------- C：输入条内嵌轨道 ---------- */
+.c-panel { border: 1px solid #dbe9e0; border-radius: 16px; background: #fff;
+  box-shadow: 0 -4px 16px rgba(25,51,44,.08); padding: 10px 10px 8px; margin-bottom: 7px;
+  transition: opacity .2s var(--ease), transform .24s var(--ease); transform-origin: bottom; }
+.c-chips { display: flex; gap: 7px; }
+.c-chip { flex: 1; min-width: 0; display: grid; justify-items: center; gap: 4px; border: 0; border-radius: 12px;
+  padding: 8px 2px 7px; background: #edf5f1; color: #2c7567; cursor: pointer; }
+.c-chip:hover, .c-chip:active { background: #e0efe7; }
+.c-chip svg { width: 17px; height: 17px; }
+.c-chip b { font-size: 11px; color: #23564a; }
+.c-atts { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; padding-top: 8px; border-top: 1px solid #eef4f0; }
+.c-path { display: none; gap: 6px; margin-top: 8px; }
+.c-path.show { display: flex; }
+.c-path input { flex: 1; min-width: 0; border: 1px solid #c5dad0; border-radius: 8px; padding: 6px 8px; font: inherit; font-size: 11.5px; background: #fbfdfc; }
+.c-path button { flex: none; border: 0; border-radius: 8px; padding: 0 10px; background: #2c7567; color: #fff; font-size: 11.5px; font-weight: 700; }
+
+/* ---------- D：全屏沉浸 ---------- */
+.layer { position: absolute; inset: 0; z-index: 12; background: #f3f8f4; display: flex; flex-direction: column;
+  padding: 18px 18px 16px; padding-top: calc(16px + 8px); }
+.layer.hidden-pop { transform-origin: 60% 90%; }
+.l-top { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+.l-top .x { width: 34px; height: 34px; border: 0; border-radius: 999px; background: #eaf4ef; color: #256a5b;
+  font-size: 16px; cursor: pointer; display: grid; place-items: center; }
+.l-top b { font-size: 17px; letter-spacing: .3px; }
+.l-sub { font-size: 12px; color: var(--ink-soft); margin-bottom: 14px; }
+.l-grid { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 12px; flex: 1; }
+.l-tile { position: relative; display: grid; align-content: end; gap: 3px; border-radius: 18px; padding: 14px;
+  min-height: 118px; border: 0; cursor: pointer; text-align: left; transition: transform .18s var(--ease); }
+.l-tile:active { transform: scale(.97); }
+.l-tile .l-ic { position: absolute; top: 13px; left: 14px; width: 40px; height: 40px; border-radius: 13px;
+  display: grid; place-items: center; background: rgba(255,255,255,.75); }
+.l-tile .l-ic svg { width: 20px; height: 20px; }
+.l-tile b { font-size: 14.5px; }
+.l-tile small { font-size: 10.5px; line-height: 1.4; opacity: .75; }
+.l-photo { background: linear-gradient(150deg, #d9efe2, #b9e2cd); color: #1d4f40; }
+.l-photo .l-ic { color: #2c7567; }
+.l-cam { background: linear-gradient(150deg, #e4eef7, #c3dcef); color: #27506b; }
+.l-cam .l-ic { color: #3c7ba1; }
+.l-file { background: linear-gradient(150deg, #f7eedd, #eed9b6); color: #6b5220; }
+.l-file .l-ic { color: #b07d2b; }
+.l-path { background: linear-gradient(150deg, #eae6f6, #d3cbeb); color: #453a6b; }
+.l-path .l-ic { color: #6d5ba6; }
+.l-ring { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 16px;
+  background: #fff; border: 1px solid #e3efe8; margin-top: 14px; }
+.l-ring svg { flex: none; }
+.l-ring .rt { flex: 1; }
+.l-ring .rt b { display: block; font-size: 12.5px; }
+.l-ring .rt small { font-size: 10.5px; color: var(--ink-faint); }
+.l-pathbar { display: none; gap: 7px; margin-top: 12px; }
+.l-pathbar.show { display: flex; }
+.l-pathbar input { flex: 1; min-width: 0; border: 1px solid #c5dad0; border-radius: 11px; padding: 10px 12px;
+  font: inherit; font-size: 12.5px; background: #fff; }
+.l-pathbar button { flex: none; border: 0; border-radius: 11px; padding: 0 15px; background: #2c7567; color: #fff;
+  font-size: 12.5px; font-weight: 700; }
+
+/* ---------- 文字评述 ---------- */
+.prose { flex: 1; min-width: 300px; }
+.prose h3 { margin: 4px 0 10px; font-size: 15px; }
+.prose ul { margin: 0; padding-left: 18px; display: grid; gap: 7px; font-size: 13px; color: #33473f; }
+.prose li b { color: #1e6657; }
+.prose .cons li b { color: #9b5e33; }
+.prose .impl { margin-top: 12px; padding: 9px 13px; border-radius: 10px; background: #eff8f2;
+  border: 1px solid #cae1d5; font-size: 12px; color: #294f43; }
+.verdict-row { max-width: 1060px; margin: 40px auto 0; padding: 16px 20px; border: 1px solid #cae1d5;
+  border-radius: 14px; background: #eff8f2; font-size: 13.5px; color: #294f43; }
+.verdict-row b { color: #1e6657; }
+</style>
+</head>
+<body>
+
+<div class="page-head">
+  <h1>手机端 · 附件选择弹窗重设计（4 个方案）</h1>
+  <p>对象：对话页输入条左下角 📎 点开的「上传图片 / 文件」弹窗（<code>MessageAttachmentPicker</code> 的 mobile 形态）。每个方案里的手机都是活的：点 📎 开关弹层，方案内的小按钮也能按。</p>
+</div>
+
+<div class="facts">
+  <b>弹层必须如实呈现的功能约束</b>（来自 <code>uploadMessageFiles</code> / <code>addPath</code>，后端不动）：
+  每条消息 ≤ <b>8 个</b>附件 · 总计 ≤ <b>20 MiB</b> · 手机上传单个 ≤ <b>256 KiB</b> ·
+  ≤ 5 MiB 的 PNG/JPEG/GIF/WebP 直接走图片输入，其余按<b>工作区路径引用</b>。
+  另外系统文件选择器只有一个 input，手机 web 层「相册 / 拍照 / 文件」的差异只能靠 <code>accept</code>/<code>capture</code> 引导，最终都落在同一个系统面板——方案里按此如实标注。
+</div>
+
+<div class="gap-note">
+  <b>顺手发现的真实缺口：</b>桌面端发送前有已选附件胶囊（<code>composer-skill-refs</code>），手机端 <b>完全没有渲染</b>——选完附件后输入条上看不到任何痕迹，只能盲发。
+  四个方案都补上了这一条（输入条上方的附件胶囊行），这不是装饰，是补功能。
+</div>
+
+<nav class="jump">
+  <a href="#now">现状</a>
+  <a href="#a">A · 底部动作面板</a>
+  <a href="#b">B · 锚定气泡格</a>
+  <a href="#c">C · 输入条内嵌轨道</a>
+  <a href="#d">D · 全屏沉浸选件</a>
+</nav>
+
+<!-- ================= 现状 ================= -->
+<section class="block" id="now">
+  <h2><span class="tag now">现状</span>锚定小卡片 · 文字堆叠</h2>
+  <p class="sub">现在的样子：320px 的绝对定位卡片挤在 📎 上方，纯文字按钮 + 路径输入 + 两行小字，手机上字小、无图标、无配额反馈。</p>
+  <div class="stage">
+    <div class="phone" style="position:relative; height:480px">
+      <div class="p-status"><span>9:41</span><span>●●●</span></div>
+      <div class="p-head"><span class="back">‹</span><span class="title">milevia · 对话</span><span class="menu">≡</span></div>
+      <div class="p-body">
+        <div class="msg">帮我把设计稿里的配色整理成 token 表</div>
+        <div class="msg me">好的，我先看看 design 目录</div>
+        <div class="msg">顺便把报错截图也发我一份</div>
+      </div>
+      <div class="p-composer now-wrap">
+        <div class="now-menu" style="opacity:1">
+          <button>上传图片 / 文件</button>
+          <label>或填写工作区相对路径<input value="docs/design.png" readonly></label>
+          <button>引用文件</button>
+          <small>上传的附件保存在当前工作区，可在文件页管理。</small>
+          <small>手机上传单个最多 256 KiB；Claude / CodeBuddy 对不超过 5 MiB 的 PNG、JPEG、GIF、WebP 使用图片输入，其他文件通过路径引用。</small>
+        </div>
+        <div class="cbox">
+          <button class="ctool open" title="添加附件"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="m8 12 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l8-8"/></svg></button>
+          <div class="cinput" data-ph="输入消息..." contenteditable="false"></div>
+          <button class="csend"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12 20 4l-4 16-5.5-6.5z"/></svg></button>
+        </div>
+      </div>
+    </div>
+    <div class="prose">
+      <h3>现状的问题</h3>
+      <ul>
+        <li>卡片左对齐在 📎 上方，<b>窄屏只占约 70% 宽</b>，两侧浪费、文字被迫变小；</li>
+        <li>无图标无分区，三个动作（上传 / 填路径 / 引用）靠纯文字区分，扫视成本高；</li>
+        <li>配额（8 个 / 20 MiB / 256 KiB）藏在两行小字里，<b>用的时候永远没人读</b>；</li>
+        <li>传完附件无胶囊回显，用户不知道有没有选上。</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ================= A ================= -->
+<section class="block" id="a">
+  <h2><span class="tag">方案 A</span>底部动作面板（Action Sheet）</h2>
+  <p class="sub">从屏幕底部滑上来，遮罩变暗。列表行 + 一行说明，拇指热区，最像原生 App 的「添加附件」。点 📎 可开关。</p>
+  <div class="stage">
+    <div class="phone" style="position:relative; height:500px">
+      <div class="p-status"><span>9:41</span><span>●●●</span></div>
+      <div class="p-head"><span class="back">‹</span><span class="title">milevia · 对话</span><span class="menu">≡</span></div>
+      <div class="p-body">
+        <div class="msg">帮我把设计稿里的配色整理成 token 表</div>
+        <div class="msg me">好的，我先看看 design 目录</div>
+      </div>
+      <div class="p-composer">
+        <div class="pill-row" id="aPills">
+          <span class="pill"><span>palette.png</span><i title="移除">×</i></span>
+          <span class="pill"><span>docs/spec.md</span><i>×</i></span>
+        </div>
+        <div class="cbox">
+          <button class="ctool" id="aBtn" onclick="toggle('a')" title="添加附件"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="m8 12 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l8-8"/></svg></button>
+          <div class="cinput" data-ph="输入消息..." contenteditable="false"></div>
+          <button class="csend"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12 20 4l-4 16-5.5-6.5z"/></svg></button>
+        </div>
+      </div>
+      <div class="backdrop" id="aBk" onclick="toggle('a')"></div>
+      <div class="sheet" id="aPop">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head"><b>添加附件</b><button class="x" onclick="toggle('a')">✕</button></div>
+        <button class="act-row" onclick="flash(this,'调起系统选择器（accept=image/*）')">
+          <span class="act-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="12" cy="12" r="3.4"/><path d="M8 5l1.2-1.6h5.6L16 5"/></svg></span>
+          <span class="act-tx"><b>照片</b><small>≤ 5 MiB 的 PNG / JPEG / GIF / WebP 直接作为图片输入</small></span>
+          <span class="act-chev">›</span>
+        </button>
+        <button class="act-row" onclick="flash(this,'调起系统选择器（任意类型，多选）')">
+          <span class="act-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a2 2 0 0 1 2-2h4l2 2.5h6a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></svg></span>
+          <span class="act-tx"><b>文件</b><small>任意类型，按工作区路径引用给 Agent</small></span>
+          <span class="act-chev">›</span>
+        </button>
+        <button class="act-row" id="aPathRow" onclick="showPath('a')">
+          <span class="act-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a3.5 3.5 0 0 0 5 0l3-3a3.5 3.5 0 0 0-5-5l-1 1"/><path d="M14 10a3.5 3.5 0 0 0-5 0l-3 3a3.5 3.5 0 0 0 5 5l1-1"/></svg></span>
+          <span class="act-tx"><b>工作区路径</b><small>已经在上面的文件，如 docs/design.png</small></span>
+          <span class="act-chev">›</span>
+        </button>
+        <div class="path-row" id="aPath" style="display:none">
+          <input placeholder="例如 docs/design.png" value="docs/design.png">
+          <button onclick="flash(this,'校验 stat → 加入胶囊')">引用</button>
+        </div>
+        <div class="sheet-foot">
+          <div class="qline"><span>已选 2 / 8 · 共 0.4 MiB</span><span>上限 20 MiB</span></div>
+          <div class="qbar"><i style="width:2%"></i></div>
+          <small>手机网络上传单个附件 ≤ 256 KiB；超出部分建议走「工作区路径」引用。</small>
+        </div>
+      </div>
+    </div>
+    <div class="prose">
+      <h3>取舍</h3>
+      <ul>
+        <li><b>优点</b>：宽度和屏宽一致，行高 64px+ 说明文字放得开；拇指热区天然；遮罩给了明确的「模态」信号，误触少；底部弹出方向和输入条的位置呼应。</li>
+        <li><b>代价</b>：遮罩盖住对话流，选完才能看上下文；比现在的浮层「重」，多一次全屏遮罩渲染。</li>
+        <li>配额可视化（进度条 + 已选计数）是四个方案里最完整的一版。</li>
+      </ul>
+      <div class="impl">实现：Picker 的 mobile 分支改为 fixed 底部 sheet + 遮罩；「照片」「文件」是两个 input（accept 引导不同），最终共用同一条上传链路；路径行内联展开，不再单独占一个按钮位。</div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= B ================= -->
+<section class="block" id="b">
+  <h2><span class="tag">方案 B</span>锚定气泡 · 图标格</h2>
+  <p class="sub">还是从 📎 上方弹出，但换成 2×2 大图标格，小箭头锚住来源按钮。轻、快、不挡对话——适合「传个图就走」的高频小动作。点 📎 可开关。</p>
+  <div class="stage">
+    <div class="phone" style="position:relative; height:500px">
+      <div class="p-status"><span>9:41</span><span>●●●</span></div>
+      <div class="p-head"><span class="back">‹</span><span class="title">milevia · 对话</span><span class="menu">≡</span></div>
+      <div class="p-body">
+        <div class="msg">帮我把设计稿里的配色整理成 token 表</div>
+        <div class="msg me">好的，我先看看 design 目录</div>
+        <div class="msg">截图发我一份现在的报错</div>
+      </div>
+      <div class="p-composer">
+        <div class="pill-row" id="bPills"><span class="pill"><span>error-shot.png</span><i>×</i></span></div>
+        <div class="cbox">
+          <button class="ctool open" id="bBtn" onclick="toggle('b')" title="添加附件"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="m8 12 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l8-8"/></svg></button>
+          <div class="cinput" data-ph="输入消息..." contenteditable="false"></div>
+          <button class="csend"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12 20 4l-4 16-5.5-6.5z"/></svg></button>
+        </div>
+        <div class="b-pop" id="bPop">
+        <div class="b-grid">
+          <button class="b-tile" onclick="flash(this,'调起系统选择器（accept=image/*）')">
+            <span class="b-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="12" cy="12" r="3.4"/><path d="M8 5l1.2-1.6h5.6L16 5"/></svg></span>
+            <b>照片</b><small>图片输入</small>
+          </button>
+          <button class="b-tile" onclick="flash(this,'调起系统选择器（任意类型）')">
+            <span class="b-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a2 2 0 0 1 2-2h4l2 2.5h6a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></svg></span>
+            <b>文件</b><small>路径引用</small>
+          </button>
+          <button class="b-tile" onclick="flash(this,'调起相机（capture=environment，Android 可用）')">
+            <span class="b-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8.5A2.5 2.5 0 0 1 6.5 6h2L10 4.5h4L15.5 6h2A2.5 2.5 0 0 1 20 8.5v8a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5z"/><circle cx="12" cy="12.5" r="3"/></svg></span>
+            <b>拍照</b><small>capture 调相机</small>
+          </button>
+          <button class="b-tile" id="bPathTile" onclick="showPath('b')">
+            <span class="b-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a3.5 3.5 0 0 0 5 0l3-3a3.5 3.5 0 0 0-5-5l-1 1"/><path d="M14 10a3.5 3.5 0 0 0-5 0l-3 3a3.5 3.5 0 0 0 5 5l1-1"/></svg></span>
+            <b>路径</b><small>引用工作区</small>
+          </button>
+        </div>
+        <div class="b-path" id="bPath">
+          <input placeholder="docs/design.png" value="docs/design.png">
+          <button onclick="flash(this,'校验 stat → 加入胶囊')">引用</button>
+        </div>
+        <div class="b-quota"><div class="qbar"><i style="width:5%"></i></div><span>1/8 · 0.3 MiB</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="prose">
+      <h3>取舍</h3>
+      <ul>
+        <li><b>优点</b>：改动最小、最轻；弹层不遮对话，选完立刻看到上下文；「拍照」是手机上真实可用的增量能力（<code>capture=environment</code>）；图标格扫视比文字快。</li>
+        <li><b>代价</b>：弹层窄（~246px），说明文字放不下，只能收成一行小字；格子里塞四个入口对第一次用的人略密；路径输入挤在小气泡里体验一般。</li>
+        <li>气质上最接近现状的「延续改良」，不是革命。</li>
+      </ul>
+      <div class="impl">实现：保留绝对定位浮层，只重写内容结构（grid + 配额行）；「拍照」按钮是唯一需要新加 input 属性（capture）的入口；其余链路零改动。</div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= C ================= -->
+<section class="block" id="c">
+  <h2><span class="tag">方案 C</span>输入条内嵌轨道</h2>
+  <p class="sub">不弹浮层：点 📎 后，输入条上方原地展开一块「附件轨道」（与工具面板 mobile-composer-tools 同语言），动作 chips + 已选附件胶囊 + 路径行都住在这里。再点 📎 或发送时收起。点 📎 可开关。</p>
+  <div class="stage">
+    <div class="phone" style="position:relative">
+      <div class="p-status"><span>9:41</span><span>●●●</span></div>
+      <div class="p-head"><span class="back">‹</span><span class="title">milevia · 对话</span><span class="menu">≡</span></div>
+      <div class="p-body">
+        <div class="msg">帮我把设计稿里的配色整理成 token 表</div>
+        <div class="msg me">好的，我先看看 design 目录</div>
+      </div>
+      <div class="p-composer">
+        <div class="c-panel" id="cPop">
+          <div class="c-chips">
+            <button class="c-chip" onclick="flash(this,'调起系统选择器（accept=image/*）')">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="12" cy="12" r="3.4"/><path d="M8 5l1.2-1.6h5.6L16 5"/></svg>
+              <b>照片</b>
+            </button>
+            <button class="c-chip" onclick="flash(this,'调起系统选择器（任意类型）')">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a2 2 0 0 1 2-2h4l2 2.5h6a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></svg>
+              <b>文件</b>
+            </button>
+            <button class="c-chip" onclick="flash(this,'调起相机（capture=environment）')">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8.5A2.5 2.5 0 0 1 6.5 6h2L10 4.5h4L15.5 6h2A2.5 2.5 0 0 1 20 8.5v8a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5z"/><circle cx="12" cy="12.5" r="3"/></svg>
+              <b>拍照</b>
+            </button>
+            <button class="c-chip" id="cPathChip" onclick="showPath('c')">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a3.5 3.5 0 0 0 5 0l3-3a3.5 3.5 0 0 0-5-5l-1 1"/><path d="M14 10a3.5 3.5 0 0 0-5 0l-3 3a3.5 3.5 0 0 0 5 5l1-1"/></svg>
+              <b>路径</b>
+            </button>
+          </div>
+          <div class="c-path" id="cPath">
+            <input placeholder="docs/design.png" value="docs/design.png">
+            <button onclick="flash(this,'校验 stat → 加入胶囊')">引用</button>
+          </div>
+          <div class="c-atts">
+            <span class="pill"><span>palette.png</span><i>×</i></span>
+            <span class="pill"><span>docs/spec.md</span><i>×</i></span>
+            <span class="pill" style="border-style:dashed;background:#fff;color:#64857a">2 / 8 · 0.4 MiB</span>
+          </div>
+        </div>
+        <div class="cbox">
+          <button class="ctool open" id="cBtn" onclick="toggle('c')" title="添加附件"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="m8 12 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l8-8"/></svg></button>
+          <div class="cinput" data-ph="输入消息..." contenteditable="false"></div>
+          <button class="csend"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12 20 4l-4 16-5.5-6.5z"/></svg></button>
+        </div>
+      </div>
+    </div>
+    <div class="prose">
+      <h3>取舍</h3>
+      <ul>
+        <li><b>优点</b>：没有遮罩、没有锚定计算，视觉上是输入框体系的一部分（和现有「＋工具」面板同构，用户已经认识这个语言）；已选附件胶囊 + 配额 chip 常驻在轨道里，<b>附件状态永远可见</b>；高度最省。</li>
+        <li><b>代价</b>：轨道展开时输入框被往下压（键盘弹起时布局跳动要调）；动作 chips 只有图标+短词，说明文字放不下，256 KiB 这类约束得另找地方交代。</li>
+        <li>和「＋工具」面板存在心智竞争：两个都是从输入条长出来的面板，需要靠图标区分。</li>
+      </ul>
+      <div class="impl">实现：面板常驻在 composer 内，用 open state 控制高度/透明度；附件胶囊行直接复用桌面端 skill-ref 胶囊的样式体系；这个形态顺带解决了「手机端没有附件胶囊」缺口的最自然位置。</div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= D ================= -->
+<section class="block" id="d">
+  <h2><span class="tag rec">方案 D</span>全屏沉浸选件</h2>
+  <p class="sub">整屏接管：大标题、四张彩色大卡片、顶环配额表。把「给消息带材料」做成一个有仪式感的动作——四个方案里视觉记忆点最强的。点 📎 可开关。</p>
+  <div class="stage">
+    <div class="phone" style="position:relative; height:520px">
+      <div class="p-status"><span>9:41</span><span>●●●</span></div>
+      <div class="p-head"><span class="back">‹</span><span class="title">milevia · 对话</span><span class="menu">≡</span></div>
+      <div class="p-body">
+        <div class="msg">帮我把设计稿里的配色整理成 token 表</div>
+        <div class="msg me">好的，我先看看 design 目录</div>
+      </div>
+      <div class="p-composer">
+        <div class="cbox">
+          <button class="ctool" id="dBtn" onclick="toggle('d')" title="添加附件"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="m8 12 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l8-8"/></svg></button>
+          <div class="cinput" data-ph="输入消息..." contenteditable="false"></div>
+          <button class="csend"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 12 20 4l-4 16-5.5-6.5z"/></svg></button>
+        </div>
+      </div>
+      <div class="layer" id="dPop">
+        <div class="l-top"><button class="x" onclick="toggle('d')">✕</button><b>带上材料</b></div>
+        <div class="l-sub">选好的东西会附在你要发的这条消息里</div>
+        <div class="l-grid">
+          <button class="l-tile l-photo" onclick="flash(this,'调起系统选择器（accept=image/*）')">
+            <span class="l-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="12" cy="12" r="3.4"/><path d="M8 5l1.2-1.6h5.6L16 5"/></svg></span>
+            <b>照片图库</b><small>≤ 5 MiB 直接给模型看<br>PNG/JPEG/GIF/WebP</small>
+          </button>
+          <button class="l-tile l-cam" onclick="flash(this,'调起相机（capture=environment）')">
+            <span class="l-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8.5A2.5 2.5 0 0 1 6.5 6h2L10 4.5h4L15.5 6h2A2.5 2.5 0 0 1 20 8.5v8a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5z"/><circle cx="12" cy="12.5" r="3"/></svg></span>
+            <b>拍照</b><small>现场拍一张<br>截图、白板、票根</small>
+          </button>
+          <button class="l-tile l-file" onclick="flash(this,'调起系统选择器（任意类型，多选）')">
+            <span class="l-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a2 2 0 0 1 2-2h4l2 2.5h6a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/></svg></span>
+            <b>文件</b><small>任意类型，按路径引用<br>手机单个 ≤ 256 KiB</small>
+          </button>
+          <button class="l-tile l-path" id="dPathTile" onclick="showPath('d')">
+            <span class="l-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a3.5 3.5 0 0 0 5 0l3-3a3.5 3.5 0 0 0-5-5l-1 1"/><path d="M14 10a3.5 3.5 0 0 0-5 0l-3 3a3.5 3.5 0 0 0 5 5l1-1"/></svg></span>
+            <b>工作区路径</b><small>引用已经在上面的文件<br>体积不限，走 stat 校验</small>
+          </button>
+        </div>
+        <div class="l-pathbar" id="dPath">
+          <input placeholder="例如 docs/design.png" value="docs/design.png">
+          <button onclick="flash(this,'校验 stat → 返回对话')">引用</button>
+        </div>
+        <div class="l-ring">
+          <svg width="40" height="40" viewBox="0 0 40 40"><circle cx="20" cy="20" r="16" fill="none" stroke="#e3efe8" stroke-width="5"/><circle cx="20" cy="20" r="16" fill="none" stroke="#2c7567" stroke-width="5" stroke-linecap="round" stroke-dasharray="100.5" stroke-dashoffset="94" transform="rotate(-90 20 20)"/><text x="20" y="24" text-anchor="middle" font-size="10" font-weight="700" fill="#19332c">2/8</text></svg>
+          <div class="rt"><b>已选 2 个 · 共 0.4 MiB</b><small>palette.png · docs/spec.md —— 上限 8 个 / 20 MiB</small></div>
+        </div>
+      </div>
+    </div>
+    <div class="prose">
+      <h3>取舍</h3>
+      <ul>
+        <li><b>优点</b>：空间管够——大卡片能同时放下「动作 + 适用场景 + 尺寸约束」，<b>教育成本最低</b>；四色卡片是这套绿系界面里少见的情绪表达，记忆点强；环形配额表一眼读懂。</li>
+        <li><b>代价</b>：最重——整屏离开对话流，只为传一个文件时显得兴师动众；离开再回来有一次上下文切换成本；四色配色需要拿捏，做不好会显得花。</li>
+        <li>气质最接近他要的「看得出区别」，但日常高频使用时不如 A/B 顺手。</li>
+      </ul>
+      <div class="impl">实现：全屏 fixed 层 + 淡入缩放过场；四色渐变是纯 CSS，不新增资源；配额环 SVG 内联。适合作为「附件多、要解释」场景的完整形态。</div>
+    </div>
+  </div>
+</section>
+
+<div class="verdict-row">
+  <b>我的读法：</b>A（底部动作面板）是<b>稳妥主力</b>——空间、拇指热区、配额可视化都最均衡，做成日常默认形态；
+  D 的<strong>四色卡片 + 环形配额</strong>是四个方案里唯一「看得出区别」的视觉资产，可以把它的配额环和卡片色移植进 A 的面板里（A 的骨架 + D 的配色），不必二选一。
+  B 是最小改动版，C 胜在「附件状态常驻」。你挑一个方向（或说「A+D 杂交」），我再出那一个的终稿细节，确认后才动真实代码。
+</div>
+
+<script>
+function toggle(key) {
+  const pop = document.getElementById(key + 'Pop');
+  const bk = document.getElementById(key + 'Bk');
+  const btn = document.getElementById(key + 'Btn');
+  if (!pop) return;
+  const closed = pop.classList.toggle('hidden-pop');
+  if (bk) bk.classList.toggle('hidden-pop', closed);
+  if (btn) btn.classList.toggle('open', !closed);
+}
+function showPath(key) {
+  const el = document.getElementById(key + 'Path');
+  if (el) { el.style.display = 'flex'; const input = el.querySelector('input'); if (input) input.focus(); }
+}
+function flash(el, text) {
+  const old = el.dataset.tip !== undefined;
+  if (old) return;
+  el.dataset.tip = text;
+  const tip = document.createElement('span');
+  tip.textContent = text;
+  tip.style.cssText = 'position:absolute;left:50%;top:-34px;transform:translateX(-50%);white-space:nowrap;background:#22332c;color:#fff;font-size:11px;padding:4px 10px;border-radius:8px;z-index:99;pointer-events:none;';
+  el.style.position = 'relative';
+  el.appendChild(tip);
+  setTimeout(() => { tip.remove(); delete el.dataset.tip; }, 1400);
+}
+</script>
+</body>
+</html>

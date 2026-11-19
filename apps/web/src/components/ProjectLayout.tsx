@@ -145,9 +145,6 @@ export default function ProjectLayout() {
 		return () => window.clearInterval(interval);
 	}, [refreshStatuses]);
 	// WS 事件驱动为主：运行起停/会话变化时实时刷新，固定轮询降为 30s 兜底。
-	useLiveStateEventsFor("projects", undefined, useCallback(() => {
-		void refreshStatuses().catch(() => undefined);
-	}, [refreshStatuses]));
 	useLiveStateEventsFor("all", undefined, useCallback(() => {
 		void refreshStatuses().catch(() => undefined);
 	}, [refreshStatuses]));

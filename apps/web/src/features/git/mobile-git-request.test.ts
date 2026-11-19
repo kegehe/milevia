@@ -63,6 +63,11 @@ test("every REST call the workbench makes maps to a git op", () => {
     { path: "/stashes", method: "GET", op: "git.stashes" },
     { path: "/stashes", method: "POST", op: "git.stashCreate" },
     { path: "/stashes/apply", method: "POST", op: "git.stashApply" },
+    { path: "/stashes/show", method: "GET", op: "git.stashShow" },
+    { path: "/stashes/pop", method: "POST", op: "git.stashPop" },
+    { path: "/stashes/drop", method: "POST", op: "git.stashDrop" },
+    { path: "/stashes/clear", method: "POST", op: "git.stashClear" },
+    { path: "/stashes/branch", method: "POST", op: "git.stashBranch" },
     { path: "/conflicts/resolve", method: "POST", op: "git.conflictResolve" },
     { path: "/conflicts/abort", method: "POST", op: "git.conflictAbort" },
     { path: "/conflicts/continue", method: "POST", op: "git.conflictContinue" },
@@ -168,7 +173,7 @@ test("stash writes retain the confirmed token, selected object ID and restore mo
 });
 
 test("stash cannot silently replace the state the user confirmed with a newer state", async () => {
-  for (const endpoint of ["/stashes", "/stashes/apply"]) {
+  for (const endpoint of ["/stashes", "/stashes/apply", "/stashes/pop", "/stashes/drop", "/stashes/clear", "/stashes/branch"]) {
     const { transport } = makeTransport((op, params) => {
       if (op === "git.summary") return ok({ stateToken: "current-state" });
       if ((params as { stateToken?: string }).stateToken === "confirmed-state") {

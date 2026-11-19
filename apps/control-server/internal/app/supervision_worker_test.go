@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -259,6 +261,25 @@ func TestSupervisionWorkerLaunchFailureClosesOnlyUnstartedFacts(t *testing.T) {
 	if current := supervisionSessionForTest(t, s, ss.ID); current.UsedTurns != 1 {
 		t.Fatal("unavailable scheduler retried indefinitely")
 	}
+	checkDiagnostic := func(blocked bool) {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		s.routes().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/supervision/"+ss.ID, nil))
+		var detail struct {
+			SchedulerError string `json:"schedulerError"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &detail); recorder.Code != http.StatusOK || err != nil || (detail.SchedulerError != "") != blocked {
+			t.Fatalf("blocked=%t status=%d diagnostic=%q err=%v", blocked, recorder.Code, detail.SchedulerError, err)
+		}
+	}
+	checkDiagnostic(true)
+	if err := s.requestSupervisionControl(context.Background(), ss.ID, current.StateVersion, "stop", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.settleSupervisionControl(context.Background(), ss.ID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	checkDiagnostic(false)
 }
 
 func TestSupervisionWorkerFailureCompensationRejectsForeignOrBoundExecution(t *testing.T) {

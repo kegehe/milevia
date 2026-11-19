@@ -68,6 +68,28 @@ func TestStateEventsWebSocketContract(t *testing.T) {
 	if raw["projectId"] != "proj-1" {
 		t.Fatalf("frame projectId = %v, want proj-1 (线上字段名必须是 projectId)", raw["projectId"])
 	}
+	if id, ok := raw["id"].(string); !ok || id == "" {
+		t.Fatalf("frame must carry a deduplication id: %v", raw)
+	}
+}
+
+func TestStateEventBroadcastIDsAreSharedAndUnique(t *testing.T) {
+	first := &stateEventSubscriber{send: make(chan StateEvent, 2)}
+	second := &stateEventSubscriber{send: make(chan StateEvent, 2)}
+	s := &Server{stateEventSubs: map[*websocket.Conn]*stateEventSubscriber{
+		new(websocket.Conn): first,
+		new(websocket.Conn): second,
+	}}
+	s.broadcastStateEvent(stEvProjects, "project")
+	a, b := <-first.send, <-second.send
+	if a.ID == "" || a.ID != b.ID {
+		t.Fatalf("one broadcast must share an id across subscribers: %q %q", a.ID, b.ID)
+	}
+	s.broadcastStateEvent(stEvProjects, "project")
+	c, d := <-first.send, <-second.send
+	if c.ID == a.ID || c.ID == "" || c.ID != d.ID {
+		t.Fatalf("successive changes must receive distinct shared ids: %q %q %q", a.ID, c.ID, d.ID)
+	}
 }
 
 // 删项目会连带删掉该项目的通知：必须通过 /ws/events 发 notifications 失效信号，

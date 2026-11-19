@@ -11,6 +11,7 @@
 //      有进行中的阶段时再给出该阶段的起点（阶段一变归零）。两颗读数同时返回，
 //      时间戳读不到的那颗是 null，不用「现在」编起点。
 import { systemItemFromEvent } from "./timeline";
+import { isFinishedRunEvent } from "./conversation-run-state";
 import type { Event, SystemItem } from "./types";
 
 export type RunIndicatorVariant = "dots" | "orbit" | "ripple" | "spark" | "chase" | "tri" | "cli";
@@ -71,7 +72,23 @@ export function splitLabelChars(label: string): string[] {
 // 同 runId 过滤：同一会话的历史里堆着之前每一轮 run 的阶段事件，不过滤的话
 // 新一轮 run 会把上一轮的阶段当成自己的（同会话跨 run 串数据，与"读不到写成
 // 没有"同级的坏）。按 createdAt 取最新（服务端合并通知时顺序不保证与时间一致）。
+export function checkpointFinalizationStage(events: ReadonlyArray<Event>, runId: string): SystemItem | null {
+  if (!runId) return null;
+  let latest: Event | null = null;
+  for (const event of events) {
+    if (event.runId !== runId) continue;
+    if (isFinishedRunEvent(event.type)) return null;
+    if (event.type === "run.finalizing" && (!latest || event.createdAt >= latest.createdAt)) latest = event;
+  }
+  return latest ? {
+    id: latest.id, runId, createdAt: latest.createdAt, variant: "task",
+    title: "执行已完成，正在保存回退快照", metadata: { state: "running", phase: "checkpoint" },
+  } : null;
+}
+
 export function latestActiveStage(events: Event[], runId: string): SystemItem | null {
+  const finalizing = checkpointFinalizationStage(events, runId);
+  if (finalizing) return finalizing;
   let best: SystemItem | null = null;
   let bestAt = -Infinity;
   // 这一轮最后一条事件的时间（不分类别）：判断"CLI 是否已经开口"用。和找 best 合并成

@@ -3512,7 +3512,7 @@ test("mobile file view is a sub-state of the conversation, wired to the relay ad
   // object URL 必须撤销：不撤销就是每张图泄漏一块内存，而 Markdown 文档里图片可能很多。
   assert.match(fileViewer, /if \(createdUrl\) URL\.revokeObjectURL\(createdUrl\);/);
   // 拿不到字节时要说**原因**，不能只说"加载失败"（用户会以为文件坏了或网络有问题）。
-  assert.match(fileViewer, /if \(mobile\.message\) return <FileMessage projectId=\{projectId\} conversationId=\{conversationId\} stat=\{stat\} disableDownload=\{disableDownload\} message=\{mobile\.message\} \/>;/);
+  assert.match(fileViewer, /if \(mobile\.message\) return <FileMessage \{\.\.\.scope\} stat=\{stat\} disableDownload=\{disableDownload\} message=\{mobile\.message\} \/>;/);
   // 内容被服务端省掉时只渲染元信息卡，不看 previewKind —— 一个大 .ts 文件会算出 "source"，
   // 按它渲染就是一个空白编辑器，用户会以为文件是空的。
   // 服务端的「能不能改」优先级最高：它知道内容发不发得回去（要减掉 JSON 转义与
@@ -3533,7 +3533,7 @@ test("mobile file view is a sub-state of the conversation, wired to the relay ad
 
   // ⑦ 编辑器：手机端必须软换行（窄屏上横向滚代码没法读，还会和边缘返回手势抢事件）。
   assert.match(codeFileView, /setExtensions\(\s*wrap\s*\? \[\.\.\.languageExtensions, module\.EditorView\.lineWrapping, \.\.\.viewExtras\]\s*: \[\.\.\.languageExtensions, \.\.\.viewExtras\]\s*\);/);
-  assert.match(fileEditor, /<CodeFileView content=\{content\} filename=\{stat\.name\} fontSize=\{fontSize\} editable onChange=\{onChange\} wrap=\{mobile\} \/>/);
+  assert.match(fileEditor, /<CodeFileView content=\{content\} filename=\{stat\.name\} fontSize=\{fontSize\} editable=\{!readOnly\} onChange=\{readOnly \? undefined : onChange\} wrap=\{mobile\} \/>/);
   // 软键盘避让：量的是"编辑器顶边到键盘顶边"，不是整个可视高度 ——
   // 编辑器上方还压着 sticky 顶栏，只按可视高度压，工具栏仍会落在键盘下面。
   assert.match(fileEditor, /const top = editorRef\.current\?\.getBoundingClientRect\(\)\.top \?\? 0;\n\s*const available = Math\.max\(200, Math\.round\(viewport\.height - top\)\);/);
@@ -3829,10 +3829,20 @@ test("mobile optimization panel is wired into the conversation view", async () =
   // 这条守的也是**接线**：面板与样式在 050dfc4 就已交付，但页面从没引用过它 ——
   // 组件存在 ≠ 用户能看到。判据层（模型/过滤）在 insights-model 的用例里，这里查七条线：
   //
-  // ① 入口：悬浮胶囊只在会话视图、且整页层（子态 / 任务队列 / ⋯菜单 / 工具面板 / 它自己）都关着时出现。
-  //    ⋯菜单必须排它之前关：返回键链里 headerMenuOpen 优先级更高，两者同开时第一次返回
-  //    会收掉被面板盖住、看不见的菜单，像"按了没反应"。
-  assert.match(page, /mobileApp && mobileView === "conversation" && project && !optimizationOpen && !subHeaderActive && !tasksOpen && !headerMenuOpen && !composerToolsOpen && <button type="button" className="mobile-optimization-trigger"/);
+  // ① 入口（2026-11-18 方案F）：悬浮胶囊已删，入口搬进顶栏 ⋯ 菜单的「会话设置」分组 ——
+  //    切换模型 / 执行权限 / 交接上下文（仅 codex）/ 优化建议四行。每行点击**先收菜单
+  //    再开目标层**：菜单是 dropdown，模型/权限/建议是整页 fixed 层，留着菜单只会被盖住。
+  //    disabled 条件与被删的药丸行逐一对应，不能因为换了位置就放宽。
+  assert.doesNotMatch(page, /mobile-optimization-trigger/);
+  assert.match(page, /<span className="mobile-header-menu-label" role="none">会话设置<\/span>/);
+  assert.match(page, /onClick=\{\(\) => \{ setHeaderMenuOpen\(false\); void openModelSheet\(\); \}\}/);
+  assert.match(page, /disabled=\{conversationPending \|\| conversationProcessing \|\| sessionControlBusy === "model"\} onClick=\{\(\) => \{ setHeaderMenuOpen\(false\); void openModelSheet\(\); \}\}/);
+  assert.match(page, /disabled=\{conversationPending \|\| conversationProcessing \|\| sessionControlBusy === "permission"\} onClick=\{\(\) => \{ setHeaderMenuOpen\(false\); setConfirmingFullControl\(false\); setPermissionSheetOpen\(true\); \}\}/);
+  assert.match(page, /conversation\.agentId === "codex" && <button type="button" role="menuitem" disabled=\{conversationPending \|\| conversationProcessing \|\| handingOff \|\| Boolean\(conversation\.isOrchestration\)\} onClick=\{\(\) => \{ setHeaderMenuOpen\(false\); void startContextHandoff\(\); \}\}/);
+  assert.match(page, /onClick=\{\(\) => \{ setHeaderMenuOpen\(false\); setOptimizationOpen\(true\); \}\}/);
+  //    输入条上方的药丸行与上下文灰字整行下线，不许留半死状态。
+  assert.doesNotMatch(page, /mobile-session-meta/);
+  assert.doesNotMatch(page, /mobile-session-context/);
   // ② 面板是整页浮层，渲染条件与入口互斥，关闭走同一个状态。
   //    project prop 用 memo 好的 optimizationProject（带非空守卫），面板本身也是
   //    memo 组件 —— 2 秒快照轮询下，内联对象会让 memo 形同虚设。

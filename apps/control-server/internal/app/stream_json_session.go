@@ -33,7 +33,7 @@ type streamJSONSession struct {
 	agentID    string
 	label      string
 	exitPrefix string
-	// turnError 把 result 帧里的原始错误翻成面向用户的说法。nil 时用原文本（截断）。
+	// turnError 把失败帧里的原始错误翻成面向用户的说法。nil 时用原文本（截断）。
 	turnError func(raw string, code string) error
 	// steer 为真时，活跃回合里可以再写一帧用户消息（Qoder 实测会在同一轮里采纳）。
 	steer bool
@@ -54,6 +54,9 @@ type streamJSONSession struct {
 	stdinMu sync.Mutex
 	sink    AgentRunSink
 	queued  []streamJSONTurn
+	// turnStarted closes after the active sink's startup callbacks return.
+	// An early process failure must not finish the turn before those callbacks.
+	turnStarted <-chan struct{}
 	// turnFinishing closes the small gap after a result has detached the
 	// current sink but before the next queued turn becomes active.
 	turnFinishing bool
@@ -166,7 +169,11 @@ func (s *streamJSONSession) Send(request AgentRunRequest, sink AgentRunSink) err
 	}
 	s.mu.Lock()
 	if s.closed || s.stopping || s.terminalErr != nil {
+		terminalErr := s.terminalErr
 		s.mu.Unlock()
+		if terminalErr != nil {
+			return terminalErr
+		}
 		return fmt.Errorf("%s 会话已结束", s.label)
 	}
 	if s.sink != nil || s.turnFinishing {
@@ -176,12 +183,37 @@ func (s *streamJSONSession) Send(request AgentRunRequest, sink AgentRunSink) err
 	}
 	s.sink = sink
 	s.currentRunID = request.RunID
+	started := make(chan struct{})
+	s.turnStarted = started
 	initFrame := append(json.RawMessage(nil), s.initFrame...)
 	s.mu.Unlock()
 	// 工具调用由 CLI 内部自执行并自己产出 tool_result（实测事件序列：
 	// assistant(tool_use) → user(tool_result) → assistant(text) → result），
 	// 所以服务器只负责：回合开始 → 收集 assistant 文本 → result 收尾。
 	// TurnStarted 放在锁外调用，避免持锁回调 sink（sink 可能反向进入本 session）造成再入死锁。
+	s.startTurn(sink, initFrame, started)
+	if _, err := s.writeFrame(append(frame, '\n')); err != nil {
+		// 写入失败时 CLI 可能仍会继续产事件；先把 sink 摘掉并结束会话，避免
+		// 一个已被调用方判失败的 Run 继续收到 assistant/result 写入。
+		s.mu.Lock()
+		terminalErr := s.terminalErr
+		if s.sink == sink {
+			s.sink = nil
+			s.currentRunID = ""
+			s.turnStarted = nil
+		}
+		s.mu.Unlock()
+		s.Stop()
+		if terminalErr != nil {
+			return terminalErr
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *streamJSONSession) startTurn(sink AgentRunSink, initFrame json.RawMessage, started chan struct{}) {
+	defer close(started)
 	if ts, ok := sink.(AgentTurnSink); ok {
 		ts.TurnStarted()
 	}
@@ -195,19 +227,6 @@ func (s *streamJSONSession) Send(request AgentRunRequest, sink AgentRunSink) err
 			sink.SessionInitialized()
 		}
 	}
-	if _, err := s.writeFrame(append(frame, '\n')); err != nil {
-		// 写入失败时 CLI 可能仍会继续产事件；先把 sink 摘掉并结束会话，避免
-		// 一个已被调用方判失败的 Run 继续收到 assistant/result 写入。
-		s.mu.Lock()
-		if s.sink == sink {
-			s.sink = nil
-			s.currentRunID = ""
-		}
-		s.mu.Unlock()
-		s.Stop()
-		return err
-	}
-	return nil
 }
 
 func (s *streamJSONSession) InjectPrompt(prompt string) (string, error) {
@@ -217,6 +236,16 @@ func (s *streamJSONSession) InjectPrompt(prompt string) (string, error) {
 func (s *streamJSONSession) writeFrame(frame []byte) (int, error) {
 	s.stdinMu.Lock()
 	defer s.stdinMu.Unlock()
+	s.mu.Lock()
+	terminalErr := s.terminalErr
+	unavailable := s.closed || s.stopping
+	s.mu.Unlock()
+	if terminalErr != nil {
+		return 0, terminalErr
+	}
+	if unavailable {
+		return 0, fmt.Errorf("%s 会话已结束", s.label)
+	}
 	if s.stdin == nil {
 		return 0, fmt.Errorf("%s 会话已结束", s.label)
 	}
@@ -290,15 +319,21 @@ func (s *streamJSONSession) finish(err error) {
 		return
 	}
 	s.closed = true
+	if s.terminalErr == nil && err != nil {
+		s.terminalErr = err
+	}
 	current := s.sink
 	queued := s.queued
+	started := s.turnStarted
 	s.sink = nil
 	s.queued = nil
-	// 先放锁再发送。done 没有缓冲，发送方会等到有人接收；若这时还握着锁，
-	// 接收方要先 Stop（Stop 也要这把锁）就会和这里互相卡住。
+	s.turnStarted = nil
+	// 回调必须在锁外执行；sink 可能反向调用会话。
 	s.mu.Unlock()
-	s.done <- err
 	close(s.stopped)
+	if started != nil {
+		<-started
+	}
 
 	// 进程可能在 result 帧之前退出。每个已接受的回合仍然必须收到终态回调，
 	// 否则它对应的 Run 会永远停在 queued/running。排队中的回合虽然还没开始，
@@ -318,6 +353,9 @@ func (s *streamJSONSession) finish(err error) {
 	for _, turn := range queued {
 		finishTurn(turn.sink)
 	}
+	// 先完成所有已接收回合的收尾，再发布进程退出。否则服务器的退出兜底
+	// 可能抢先把 Run 落成通用失败，覆盖这里保留的原始错误。
+	s.done <- err
 }
 
 // readOutput 逐行解析 NDJSON，映射 init/assistant/result 到当前 sink。
@@ -352,6 +390,18 @@ func (s *streamJSONSession) readOutput(out io.Reader) {
 		}
 		if err := json.Unmarshal(line, &ev); err != nil {
 			continue
+		}
+		// CodeBuddy 的启动/投递失败走独立 error 帧，不保证再补 result，也
+		// 不保证退出进程（2.183.0 的插件刷新超时可稳定触发）。只转发事件
+		// 会让当前 sink 永远占着回合，后续消息全部排队。该帧没有可靠的回合
+		// 归属，结束整个会话，并由 watch 在进程回收后收尾当前及排队回合。
+		if s.agentID == "codebuddy" && ev.Type == "error" {
+			turnErr := s.turnFailure(ev.Result, ev.Error)
+			s.mu.Lock()
+			s.terminalErr = errors.Join(s.terminalErr, turnErr)
+			s.mu.Unlock()
+			s.Stop()
+			return
 		}
 		// 只读拒绝不依赖当前回合是否已经挂上 sink。control_request 若被
 		// 「还没有 sink」挡掉，CodeBuddy 会一直停在 ExitPlanMode。
@@ -413,6 +463,7 @@ func (s *streamJSONSession) readOutput(out io.Reader) {
 			// cannot report the same turn again if the CLI exits concurrently.
 			s.sink = nil
 			s.currentRunID = ""
+			s.turnStarted = nil
 			s.turnFinishing = true
 			s.mu.Unlock()
 			if ts, ok := sink.(AgentTurnSink); ok {
@@ -428,13 +479,13 @@ func (s *streamJSONSession) readOutput(out io.Reader) {
 				nextTurn := s.queued[0]
 				s.sink = nextTurn.sink
 				s.currentRunID = nextTurn.runID
+				started := make(chan struct{})
+				s.turnStarted = started
 				s.queued = s.queued[1:]
 				s.turnFinishing = false
 				next := s.sink
 				s.mu.Unlock()
-				if ts, ok := next.(AgentTurnSink); ok {
-					ts.TurnStarted()
-				}
+				s.startTurn(next, nil, started)
 				if _, writeErr := s.writeFrame(nextTurn.frame); writeErr != nil {
 					s.mu.Lock()
 					s.terminalErr = errors.Join(s.terminalErr, writeErr)

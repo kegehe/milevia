@@ -26,8 +26,7 @@
 // 清单会写两份，下载地址分别指向"拿到那份清单的客户端真能下到的地方"：
 //   release/updates/latest.json → 自建源（上传到服务器的 /updates/），国内快，主用路径
 //   仓库根 latest.json           → GitHub Pages 备用源，地址指向 GitHub Release 资产
-// 详见 scripts/lib/update-manifest.mjs 顶部说明：备用源宁可表现为"没有更新"，
-// 也不要先弹"发现新版本"再在下载那一步必然失败。
+// 本地打包只生成自建源预览；正式发布从线上主清单合并，GitHub 上传成功后再更新备用清单。
 
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -35,13 +34,14 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  githubReleaseBase,
-  pruneRemoteDownloads,
-  publishGithubRelease,
+  compareDesktopVersionNumbers,
+  fileSha256,
+  publishRelease,
   readManifest,
+  readRemoteManifest,
   setPlatform,
-  toFallbackManifest,
   toSelfHostedManifest,
+  windowsPlatform,
   writeManifest,
 } from "./lib/update-manifest.mjs";
 
@@ -52,6 +52,7 @@ const args = process.argv.slice(2);
 const bumpOnly = args.includes("--bump-only");
 const noBuild = args.includes("--no-build");
 const deploy = args.includes("--deploy");
+const deployTarget = process.env.MILEVIA_DEPLOY_TARGET;
 const positional = args.filter((a) => !a.startsWith("--"));
 
 if (positional.length < 1) {
@@ -63,7 +64,7 @@ if (positional.length < 1) {
 const nextVersion = positional[0];
 const notes = positional.slice(1).join(" ") || "Milevia 新版本";
 
-if (!/^\d+\.\d+\.\d+$/.test(nextVersion)) {
+if (!/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(nextVersion)) {
   throw new Error(`版本号必须形如 0.1.1（MAJOR.MINOR.PATCH），收到：${nextVersion}`);
 }
 
@@ -112,7 +113,7 @@ function assertDesktopBuildPrerequisites() {
 }
 
 function assertDesktopReleasePrerequisites() {
-  if (deploy && !process.env.MILEVIA_DEPLOY_TARGET) {
+  if (deploy && !deployTarget) {
     throw new Error("--deploy 需要设置 MILEVIA_DEPLOY_TARGET（scp 目标目录，例如 root@host:/var/www/milevia/dist/updates/）");
   }
   const privkey = process.env.MILEVIA_PRIVKEY || join(HOME, ".tauri", "milevia-updater.key");
@@ -132,6 +133,12 @@ function assertDesktopReleasePrerequisites() {
 }
 
 const releaseBuildEnv = bumpOnly ? null : assertDesktopReleasePrerequisites();
+// 正式发布先核对主源，避免旧工作区改回过时的线上版本。
+const downloadBase = (process.env.MILEVIA_DOWNLOAD_BASE || "https://keyanjia.info:8443/updates").replace(/\/+$/, "");
+const remote = deploy && !bumpOnly ? await readRemoteManifest(downloadBase, { allowMissing: true }) : null;
+if (remote && compareDesktopVersionNumbers(nextVersion, remote.manifest.version) < 0) {
+  throw new Error(`桌面版本 ${nextVersion} 低于线上桌面版本 ${remote.manifest.version}，请使用更高版本号。`);
+}
 
 /* ── 1. 校验当前三处版本一致，然后一起升到新版本 ─────────── */
 const current = {
@@ -207,6 +214,7 @@ const tauriCli = join(repoRoot, "apps/desktop/node_modules/@tauri-apps/cli/tauri
 if (!existsSync(tauriCli)) {
   throw new Error(`找不到 tauri CLI 入口：${tauriCli}\n请确认已安装 @tauri-apps/cli。`);
 }
+const installerDigest = deploy ? fileSha256(installer) : null;
 execFileSync(
   "node", [tauriCli, "signer", "sign", installer],
   {
@@ -225,119 +233,49 @@ execFileSync(
 );
 const signature = readFileSync(`${installer}.sig`, "utf8").trim();
 
-/* ── 4. 生成两份清单 ───────────────────────────────────── */
+/* ── 4. 生成主源清单 ───────────────────────────────────── */
 // 安装包下载基地址默认为自建服务器（keyanjia.info:8443，国内可达），
 // 以摆脱对 GitHub 的强依赖（GitHub Pages / Releases 在国内网络下不稳定会“无法检查更新”）。
 // 可用 MILEVIA_DOWNLOAD_BASE 覆盖成其它源（如 Cloudflare R2 / 对象存储）。
-const downloadBase = (process.env.MILEVIA_DOWNLOAD_BASE || "https://keyanjia.info:8443/updates").replace(/\/+$/, "");
-
-// 读写与分发逻辑在 scripts/lib/update-manifest.mjs，两份清单的下载地址分别指向
-// 自建源和 GitHub Release 资产（原因见该文件顶部说明）。
-//
-// 关键点：读现有清单后【只改 windows-x86_64 段】。platforms.android 原样保留 ——
-// 它由 scripts/release-mobile.mjs 独占维护，在这里覆盖掉会让手机端的更新提示失效。
-const storedManifest = readManifest([
-  join(repoRoot, "release", "updates", "latest.json"),
-  join(repoRoot, "latest.json"),
-]);
-const manifest = storedManifest?.manifest ?? { platforms: {} };
+const updatesDir = join(releaseDir, "updates");
+const selfHostedManifestPath = join(updatesDir, "latest.json");
+const manifest = remote
+  ? { ...remote.manifest, platforms: { ...remote.manifest.platforms } }
+  : deploy ? { platforms: {} } : toSelfHostedManifest(
+    readManifest([selfHostedManifestPath, join(repoRoot, "latest.json")])?.manifest ?? { platforms: {} },
+    downloadBase,
+  );
+const platform = windowsPlatform;
 manifest.version = nextVersion;
 manifest.notes = notes;
 manifest.pub_date = new Date().toISOString(); // ISO 8601 UTC
-setPlatform(manifest, "windows-x86_64", {
+setPlatform(manifest, platform, {
   signature,
   url: `${downloadBase}/${installerName}`,
 });
 
-// 供自托管源上传的目录：把【安装包 + latest.json】放一起，scp/rsync 整个目录即可。
-const updatesDir = join(repoRoot, "release", "updates");
 mkdirSync(updatesDir, { recursive: true });
-const selfHostedManifestPath = join(updatesDir, "latest.json");
-writeManifest(selfHostedManifestPath, toSelfHostedManifest(manifest, downloadBase));
+writeManifest(selfHostedManifestPath, manifest);
 copyFileSync(installer, join(updatesDir, installerName));
 console.log(`已生成自建源清单：${selfHostedManifestPath}（url 指向 ${downloadBase}/）`);
-console.log(`已生成自托管上传目录：${updatesDir}`);
 
-/* ── 5. 发布：GitHub Release 资产 + 自建源 ───────────────── */
-const githubBase = githubReleaseBase(repoRoot);
-const publishedTags = new Set();
+/* ── 5. 发布：自建源 + GitHub Release 资产 ───────────────── */
 if (deploy) {
-  // 先把资产传到 GitHub Release，再据此写 Pages 那张备用清单 —— 只有确实传上去了，
-  // 备用源才敢宣称能下载（否则它会先弹"发现新版本"再在下载那一步失败）。
-  const uploaded = githubBase && publishGithubRelease({
+  await publishRelease({
     repoRoot,
-    tag: `v${nextVersion}`,
+    target: deployTarget,
+    downloadBase,
+    baseline: remote,
+    manifest,
+    key: platform,
     title: `${productName} v${nextVersion}`,
     notes,
-    files: [installer],
+    file: installer,
+    fileDigest: installerDigest,
+    prune: ["Milevia_*_x64-setup.exe", "Milevia_*_x64_en-US.msi"],
   });
-  if (uploaded) publishedTags.add(`v${nextVersion}`);
-  // android 段若已存在，说明手机端脚本发布过、也把它自己的 APK 传上去过；
-  // 记下它的标签，让备用源也能给出手机的下载地址。
-  const androidVersion = manifest.platforms?.android?.version;
-  if (typeof androidVersion === "string" && androidVersion) publishedTags.add(`v${androidVersion}`);
-}
-
-// 仓库根那份由 GitHub Pages 提供，是桌面端与手机端的备用检查端点。
-const fallback = toFallbackManifest(manifest, { base: githubBase, publishedTags });
-const fallbackManifestPath = join(repoRoot, "latest.json");
-writeManifest(fallbackManifestPath, fallback);
-const fallbackPlatforms = Object.keys(fallback.platforms);
-console.log(
-  `已生成 Pages 备用清单：${fallbackManifestPath}` +
-    `（可下载平台：${fallbackPlatforms.length ? fallbackPlatforms.join("、") : "无 —— 备用源只报告版本、不提供下载，表现为“没有更新”"}）`,
-);
-
-/* ── 6. 部署 + 打印后续动作 ────────────────────────────── */
-if (deploy) {
-  // 把 install 包与清单 scp 到服务器的 /updates/ 静态目录（对应 endpoints 的 keyanjia.info:8443/updates）。
-  // 需先保证远端 /var/www/milevia/dist/updates/ 存在。
-  const target = process.env.MILEVIA_DEPLOY_TARGET;
-  if (!target) {
-    throw new Error("--deploy 需要设置 MILEVIA_DEPLOY_TARGET（scp 目标目录，例如 root@host:/var/www/milevia/dist/updates/）");
-  }
-  console.log(`正在通过 scp 上传到 ${target} …`);
-  execFileSync("scp", [join(updatesDir, installerName), selfHostedManifestPath, target], { stdio: "inherit" });
-  console.log(`已上传安装包与升级清单：${target}`);
-
-  // 服务器磁盘紧张：桌面的安装包只保留本次这一份。
-  // 只清同形态的历史文件，不会碰到手机端的 APK；.msi 已不再发布，历史上若有残留一并清掉。
-  pruneRemoteDownloads({
-    target,
-    entries: [
-      { glob: "Milevia_*_x64-setup.exe", keep: installerName },
-      { glob: "Milevia_*_x64_en-US.msi", keep: null },
-    ],
-  });
-
-  // 上传后立即回读远程清单做自检：
-  //   - 若命中 SPA 兜底（文件缺失 + 未配 nginx /updates），会返回 200 + index.html，
-  //     updater 会因 JSON 解析失败【硬失败且不落到 GitHub 兜底端点】，这里必须当场拦截。
-  //   - 返回 404（已配 /updates 但文件缺失）同样拦截。
-  console.log(`正在校验远程清单 ${downloadBase}/latest.json …`);
-  const probe = await fetch(`${downloadBase}/latest.json`);
-  if (!probe.ok) {
-    throw new Error(`远程清单返回 HTTP ${probe.status}：请确认已把 release/updates 上传到服务器 /var/www/milevia/dist/updates/，且 nginx 已配置 location /updates/ 并 reload。`);
-  }
-  const probeText = await probe.text();
-  let remoteManifest;
-  try {
-    remoteManifest = JSON.parse(probeText);
-  } catch {
-    throw new Error(
-      "远程 /updates/latest.json 不是合法 JSON——很可能命中了 SPA 兜底（服务器返回了 index.html 而不是清单）。\n" +
-      "请先在服务器 Nginx 应用基础设施/nginx-keyanjia-8443.conf.example 里的 location /updates/ 并 reload，再重试 --deploy。",
-    );
-  }
-  if (remoteManifest.version !== nextVersion) {
-    throw new Error(`远程清单版本异常：期望 ${nextVersion}，实际 ${remoteManifest.version}。可能命中了旧缓存，请检查服务器文件与 CDN 缓存。`);
-  }
-  console.log(`校验通过：${downloadBase}/latest.json 已返回版本 ${nextVersion}。`);
 } else {
-  console.log("\n发布动作已完成（未上传，未加 --deploy）。下一步:");
-  console.log("  上传自托管源（国内可达，先在服务器建好 updates 目录）：scp -r release/updates/. root@<your-server>:/var/www/milevia/dist/updates/");
-  console.log(`     —— 或直接用：MILEVIA_DEPLOY_TARGET=root@host:/var/www/milevia/dist/updates/ node scripts/release.mjs ${nextVersion} --deploy`);
-  console.log("  --deploy 会自动把安装包传到 GitHub Release（标签 v" + nextVersion + "）；gh 未登录时会跳过并告警，此时备用源不提供下载地址。");
+  console.log("\n本地打包完成。正式发布请设置 MILEVIA_DEPLOY_TARGET，再加 --deploy 重跑；已有安装包可用 --no-build。");
   console.log("  手机端请改用：node scripts/release-mobile.mjs <版本> \"说明\" --deploy");
   console.log("\n注意：已安装旧版（内置 GitHub 端点）的机器无法走应用内升级，需手动安装一次新 exe 才能救活。");
 }

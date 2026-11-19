@@ -59,6 +59,17 @@
   font-weight: 700;
 }
 
+.files-drop-hint-compact {
+  inset: auto 12px 12px auto;
+  max-width: calc(100% - 24px);
+  padding: 8px 12px;
+  border: 1px solid var(--file-border-focus);
+  background: var(--file-bg);
+  box-shadow: 0 3px 10px #19332c1a;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 .files-upload-status {
   padding: 8px 12px;
   border-bottom: 1px solid var(--file-border);
@@ -294,11 +305,36 @@
   background: var(--file-accent-active);
 }
 
+.file-tree-body [data-rct-item-container]:has([data-file-upload-active]) {
+  outline: 2px solid var(--file-focus-ring);
+  outline-offset: -2px;
+  background: var(--file-accent-active);
+}
+
 .file-tree-item {
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+
+.file-tree-item[draggable="true"] {
+  flex: 1;
+}
+
+.file-tree-title[data-file-move-root] {
+  flex: 1;
+  border: 1px dashed var(--file-border-focus);
+  border-radius: 5px;
+  padding: 3px 7px;
+  color: var(--file-accent);
+}
+
+.file-tree-title[data-file-move-active],
+.file-tree-body [data-rct-item-container]:has([data-file-move-active]) {
+  outline: 2px solid var(--file-focus-ring);
+  outline-offset: -2px;
+  background: var(--file-accent-active);
 }
 
 .file-tree-item-icon {
@@ -320,6 +356,37 @@
   color: var(--file-text-secondary);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 13px;
+}
+
+.file-tree-download-handle {
+  display: inline-grid;
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  margin-left: auto;
+  padding: 3px;
+  place-items: center;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 4px;
+  opacity: 0;
+  cursor: grab;
+}
+
+[data-rct-item-container]:hover > .file-tree-download-handle,
+.file-tree-download-handle:focus-visible {
+  opacity: 1;
+}
+
+.file-tree-download-handle:hover {
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.file-tree-download-handle svg {
+  width: 15px;
+  height: 15px;
+  pointer-events: none;
 }
 
 .file-tree-item.selected .file-tree-item-name {
@@ -371,6 +438,8 @@
   position: fixed;
   z-index: 100;
   min-width: 120px;
+  max-height: min(320px, 100dvh);
+  overflow-y: auto;
   border: 1px solid var(--file-border-input);
   border-radius: 6px;
   padding: 4px 0;
@@ -734,6 +803,15 @@
   background: var(--file-bg-soft);
 }
 
+.file-editor-readonly {
+  min-width: 0;
+  flex: 1;
+  color: var(--file-text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 /* 手机端：软键盘弹出时把编辑器压进"还看得见"的那一段，让「保存」留在键盘上方。
    变量由 FileEditor 按 visualViewport 实测写入（见那边的说明：量的是编辑器顶边到
    键盘顶边的距离，不是整个可视高度）。变量没来的那一帧用 none 兜底 = 不压缩。 */
@@ -930,6 +1008,96 @@
 .files-dialog-actions button:not(.primary):not(.danger):hover {
   border-color: var(--file-primary-hover-border);
   background: var(--file-accent-soft);
+}
+
+.files-move-actions,
+.files-move-directory {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.files-move-actions button,
+.files-move-directory button,
+.files-move-directories button {
+  border: 1px solid var(--file-border-input);
+  border-radius: 5px;
+  padding: 4px 8px;
+  background: var(--file-bg);
+  color: var(--file-text-muted);
+  cursor: pointer;
+}
+
+.files-move-dialog button:disabled,
+.files-move-actions button:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
+.files-move-directory,
+.files-move-directories {
+  margin: 12px 16px 0;
+  font-size: 12px;
+}
+
+.files-move-directory span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.files-move-directory button {
+  flex-shrink: 0;
+}
+
+.files-move-directories {
+  min-height: 75px;
+  max-height: min(36vh, 280px);
+  overflow: auto;
+}
+
+.files-move-directories > button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  margin-bottom: 4px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.files-move-directories > button:hover:not(:disabled),
+.files-move-actions button:hover:not(:disabled) {
+  background: var(--file-accent-active);
+}
+
+.files-move-status li:not([data-move-error]) {
+  color: var(--file-text-muted);
+}
+
+.files-unconfirmed-file {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  gap: 10px;
+  padding: 14px;
+}
+
+.files-unconfirmed-file p {
+  margin: 0;
+  color: var(--file-error);
+}
+
+.files-unconfirmed-file textarea {
+  flex: 1;
+  min-height: 0;
+  resize: none;
+  padding: 10px;
+  border: 1px solid var(--file-border-input);
+  border-radius: 6px;
+  background: var(--file-bg-input);
+  color: var(--file-text);
+  font: 13px/1.6 monospace;
 }
 
 /* ─── 移动端响应式 ────────────────────────────────────────────────────────── */

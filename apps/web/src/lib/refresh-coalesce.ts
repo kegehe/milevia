@@ -8,27 +8,38 @@
 // 合并之后同一时刻最多只有一个在飞；期间来的调用只登记"结束后再补一次"，让最后一次
 // 事件的结果仍然能被拉回来，不会因为合并而漏掉状态变化。
 
-export type RefreshFn = () => Promise<void>;
+export type RefreshFn = (queueIfBusy?: boolean) => Promise<void>;
 
-/** 把 refresh 包成"同一时刻只跑一个 + 至多补跑一次"的入口。 */
-export function coalesceRefresh(run: RefreshFn): RefreshFn {
+/** 同一时刻只跑一个；在飞期间的变更合并补刷，queueIfBusy=false 的兜底只复用请求。 */
+export function coalesceRefresh(run: () => Promise<void>): RefreshFn {
   let inFlight: Promise<void> | null = null;
   let queued = false;
-  const start = (): Promise<void> => {
-    inFlight = run().finally(() => {
-      inFlight = null;
-      if (queued) {
-        queued = false;
-        void start();
+  return (queueIfBusy = true) => {
+    if (inFlight) {
+      if (queueIfBusy) queued = true;
+      return inFlight;
+    }
+    // 同一轮同步通知合为一次；在飞期间的新变更在结束后补刷。
+    // 整段排空共用 Promise，尾部失败也交给调用方，避免未处理的 rejection。
+    inFlight = Promise.resolve().then(async () => {
+      let failed = false;
+      let failure: unknown;
+      try {
+        do {
+          queued = false;
+          try {
+            await run();
+            failed = false;
+          } catch (cause) {
+            failed = true;
+            failure = cause;
+          }
+        } while (queued);
+        if (failed) throw failure;
+      } finally {
+        inFlight = null;
       }
     });
     return inFlight;
-  };
-  return () => {
-    if (inFlight) {
-      queued = true;
-      return inFlight;
-    }
-    return start();
   };
 }

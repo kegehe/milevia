@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>对话页整页预览 · 插件区四方案（A/B/C/D 原地切换）</title>
+<style>
+:root {
+  --rail-bg: #f8fcf9;
+  --line: #cfe0d6;
+  --prompt-bg: #e9f4ec;
+  --command-bg: #eff4dd;
+  --skill-bg: #e3f1ec;
+  --title-teal: #1f7a6b;
+  --title-olive: #556b29;
+  --title-green: #2a6a5a;
+  --ink: #243b33;
+  --muted: #5f7a6e;
+  --faint: #8aa096;
+  --ok: #2b7b68;
+  --ok-bg: #e7f4ef;
+  --off-bg: #eef1ef;
+  --unknown: #b3821c;
+  --unknown-bg: #faf3e0;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --rail-w: 252px;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { height: 100%; }
+body {
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  background: #e9efe9;
+  color: var(--ink);
+  display: flex; flex-direction: column;
+  overflow: hidden;
+}
+/* ---------- 顶部控制条 ---------- */
+.ctl {
+  display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  padding: 10px 20px; background: #243b33; color: #d7e6de;
+  font-size: 12.5px; flex: none;
+}
+.ctl b { color: #fff; font-size: 13px; margin-right: 6px; }
+.opt-tabs { display: flex; gap: 6px; }
+.opt-tabs button {
+  border: 1px solid rgba(215, 230, 222, .3); background: transparent; color: #d7e6de;
+  border-radius: 999px; padding: 4px 14px; font: 600 12px inherit; cursor: pointer;
+  transition: all .15s ease;
+}
+.opt-tabs button:hover { border-color: rgba(215,230,222,.6); }
+.opt-tabs button.on { background: #2b7b68; border-color: #2b7b68; color: #fff; }
+.ctl label { display: inline-flex; align-items: center; gap: 8px; }
+.ctl input[type="range"] { accent-color: #2b7b68; width: 150px; }
+.ctl .wval { font-family: var(--mono); font-size: 12px; min-width: 44px; color: #fff; }
+.ctl .desc { color: #a9c4b6; }
+/* ---------- 应用壳 ---------- */
+.shell {
+  flex: 1; min-height: 0;
+  display: grid;
+  grid-template-columns: var(--rail-w) 1fr;
+  background: #fff;
+  border-top: 1px solid var(--line);
+  transition: grid-template-columns .18s ease;
+}
+/* ---------- 左栏 ---------- */
+.rail {
+  background: var(--rail-bg);
+  border-right: 1px solid var(--line);
+  padding: 18px 16px;
+  overflow-y: auto; overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: #a7c3b5 transparent;
+  display: grid; gap: 12px;
+  align-content: start;
+}
+.qb { border-radius: 12px; padding: 10px; display: grid; gap: 8px; }
+.qb.prompt-block { background: var(--prompt-bg); }
+.qb.command-block { background: var(--command-bg); }
+.qb.skill-block { background: var(--skill-bg); }
+.qb-head { display: flex; min-height: 22px; align-items: center; gap: 4px; }
+.qb-title {
+  display: inline-flex; flex: 1; min-width: 0; align-items: center; gap: 3px;
+  border: 0; background: transparent; padding: 2px 4px; border-radius: 6px;
+  font: 700 11px/1.4 inherit; letter-spacing: .02em; text-align: left; cursor: pointer;
+  transition: background .16s ease;
+}
+.prompt-block .qb-title { color: var(--title-green); }
+.command-block .qb-title { color: var(--title-olive); }
+.skill-block .qb-title { color: var(--title-teal); }
+.qb-title:hover { background: rgba(23, 61, 50, .07); }
+.qb-count { margin-left: auto; opacity: .7; font: 700 9px/1 var(--mono); color: inherit; }
+.qb-add { border: 0; background: transparent; color: inherit; opacity: .6; cursor: pointer; font: 700 13px/1 inherit; padding: 0 3px; }
+.qb-add:hover { opacity: 1; }
+.chev {
+  width: 8px; height: 8px; flex: none; opacity: .7;
+  border-right: 1.6px solid currentColor; border-bottom: 1.6px solid currentColor;
+  transform: rotate(45deg); margin-top: -3px; transition: transform .16s ease;
+}
+.collapsed > .qb-head .chev, .collapsed > .qb-title .chev { transform: rotate(-135deg); margin-top: 3px; }
+/* 白胶囊（提示词/命令） */
+.caps { display: flex; flex-wrap: wrap; gap: 5px; }
+.capsule {
+  border: 0; background: #fff; border-radius: 999px; padding: 5px 11px;
+  font: 600 11px/1.3 inherit; color: var(--ink); cursor: pointer;
+  box-shadow: 0 1px 2px rgba(23,55,44,.08);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 130px;
+  transition: box-shadow .15s ease, transform .15s ease;
+}
+.capsule:hover { box-shadow: 0 2px 5px rgba(23,55,44,.14); transform: translateY(-1px); }
+.command-block .capsule { color: var(--title-olive); font-family: var(--mono); font-size: 10.5px; }
+/* 技能来源组 */
+.src-groups { display: grid; gap: 10px; }
+.src-group { display: grid; gap: 6px; }
+.src-group.closed .src-list { display: none; }
+.src-head {
+  display: flex; width: 100%; align-items: center; gap: 8px;
+  border: 0; background: transparent; padding: 2px 2px; border-radius: 6px;
+  font: inherit; text-align: left; cursor: pointer; transition: background .16s ease;
+}
+.src-head:hover { background: rgba(23, 61, 50, .05); }
+.src-head::after { content: ""; height: 1px; flex: 1; min-width: 0; background: rgba(23, 61, 50, .12); }
+.chip { display: inline-flex; align-items: center; gap: 5px; flex: none; font: 600 10px/1.6 inherit; font-style: normal; letter-spacing: .02em; white-space: nowrap; }
+.chip::before { content: ""; width: 6px; height: 6px; border-radius: 99px; }
+.chip.user { color: #4c6b60; }    .chip.user::before { background: #2c8f7d; }
+.chip.project { color: #4c6b60; } .chip.project::before { background: #8faf3c; }
+.chip.plugin { color: #4c6b60; }  .chip.plugin::before { background: #d9a92c; }
+.src-n { flex: none; color: #7b9489; font: 700 9px/1 var(--mono); }
+.src-chev { flex: none; width: 7px; height: 7px; margin-right: 6px; color: #7b9489; border-right: 1.6px solid #7b9489; border-bottom: 1.6px solid #7b9489; transform: rotate(-45deg) translateY(-2px); transition: transform .16s ease; }
+.src-head.open .src-chev, .src-group:not(.closed) > .src-head .src-chev { transform: rotate(45deg) translateY(2px); }
+.skill-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.skill-pill {
+  border: 0; background: #fff; border-radius: 8px; padding: 5px 10px; min-height: 26px;
+  font: 600 11px/1.3 inherit; color: #1f604f; cursor: pointer;
+  box-shadow: 0 1px 2px rgba(23,55,44,.06);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 118px;
+  transition: box-shadow .15s ease, transform .15s ease;
+}
+.skill-pill:hover { box-shadow: 0 2px 5px rgba(23,55,44,.13); transform: translateY(-1px); }
+/* ---------- 四个方案通用行元素 ---------- */
+.dot { width: 6px; height: 6px; border-radius: 99px; flex: none; }
+.dot.ok { background: var(--ok); box-shadow: 0 0 0 2px rgba(43,123,104,.14); }
+.dot.off { background: #9db1a8; }
+.dot.unknown { width: 5px; height: 5px; background: transparent; border: 1.5px solid #d9a92c; }
+.manage-link { border: 0; background: transparent; color: var(--ok); font: 700 10px inherit; cursor: pointer; padding: 0; }
+.manage-link:hover { text-decoration: underline; }
+.foot-note { display: flex; align-items: baseline; gap: 8px; min-width: 0; padding: 0 4px; }
+.foot-note small { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #6f8f83; font-size: 10px; }
+/* —— 方案 A：来源同构行卡 —— */
+.pkgA-list { display: grid; gap: 4px; }
+.pkgA-glimpse { flex: none; font: 700 9px/1.3 var(--mono); color: #7b9489; white-space: nowrap; }
+.pkgA-row {
+  display: flex; align-items: center; gap: 7px; width: 100%;
+  border: 0; background: #fff; border-radius: 9px; padding: 5px 9px;
+  font: 600 11px/1.4 inherit; color: #1f604f; text-align: left; cursor: default;
+  box-shadow: 0 1px 2px rgba(23,55,44,.06);
+  transition: box-shadow .16s ease, transform .16s ease;
+}
+.pkgA-row:hover { box-shadow: 0 2px 5px rgba(23,55,44,.12); transform: translateY(-1px); }
+.pkgA-row.off { opacity: .58; }
+.pkgA-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pkgA-ver { margin-left: auto; flex: none; font: 600 9px/1 var(--mono); color: #7b9489; }
+/* —— 方案 B：健康度摘要条 —— */
+.pkgB-sum {
+  display: flex; width: 100%; align-items: center; gap: 6px;
+  border: 0; background: #fff; border-radius: 10px; padding: 7px 9px;
+  font: inherit; cursor: pointer; box-shadow: 0 1px 2px rgba(23,55,44,.08);
+  transition: box-shadow .15s ease;
+}
+.pkgB-sum:hover { box-shadow: 0 2px 5px rgba(23,55,44,.14); }
+.pkgB-label { font-size: 11px; font-weight: 700; color: var(--ink); }
+.pkgB-stat { display: inline-flex; align-items: center; gap: 3px; font: 600 10px/1 var(--mono); }
+.pkgB-stat.ok { color: var(--ok); } .pkgB-stat.off { color: #8a9c93; } .pkgB-stat.unknown { color: var(--unknown); }
+.pkgB-row {
+  display: flex; align-items: center; gap: 7px;
+  background: #fff; border-radius: 9px; padding: 5px 9px;
+  font: 600 11px/1.4 inherit; color: #1f604f; box-shadow: 0 1px 2px rgba(23,55,44,.07);
+}
+.pkgB-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pkgB-badge { margin-left: auto; flex: none; border-radius: 999px; padding: 2px 7px; font: 700 9.5px/1.3 inherit; }
+.pkgB-badge.ok { background: var(--ok-bg); color: var(--ok); }
+.pkgB-badge.off { background: var(--off-bg); color: #6d7f76; }
+.pkgB-badge.unknown { background: var(--unknown-bg); color: var(--unknown); }
+/* —— 方案 C：双列迷你卡 —— */
+.pkgC-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+.pkgC-card {
+  background: #fff; border-radius: 9px; padding: 6px 8px 5px; min-width: 0;
+  box-shadow: 0 1px 2px rgba(23,55,44,.08); cursor: pointer;
+  display: grid; gap: 3px;
+  transition: box-shadow .15s ease, transform .15s ease;
+}
+.pkgC-card:hover { box-shadow: 0 2px 6px rgba(23,55,44,.15); transform: translateY(-1px); }
+.pkgC-card.off { opacity: .55; }
+.pkgC-top { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.pkgC-name { font-size: 11px; font-weight: 700; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pkgC-ver { font: 600 9px/1 var(--mono); color: #8aa096; }
+.pkgC-manage { grid-column: 1 / -1; text-align: right; }
+/* —— 方案 D：图标行卡 —— */
+.pkgD-list { display: grid; gap: 5px; }
+.pkgD-row {
+  display: flex; align-items: center; gap: 8px;
+  background: #fff; border-radius: 10px; padding: 5px 9px;
+  box-shadow: 0 1px 2px rgba(23,55,44,.08); cursor: pointer;
+  transition: box-shadow .15s ease;
+}
+.pkgD-row:hover { box-shadow: 0 2px 6px rgba(23,55,44,.15); }
+.pkgD-row.off { opacity: .6; }
+.pkgD-ic { width: 22px; height: 22px; flex: none; border-radius: 7px; display: grid; place-items: center; }
+.pkgD-ic svg { width: 12px; height: 12px; }
+.pkgD-ic.ok { background: var(--ok-bg); color: var(--ok); }
+.pkgD-ic.off { background: var(--off-bg); color: #9db1a8; }
+.pkgD-ic.unknown { background: var(--unknown-bg); color: var(--unknown); }
+.pkgD-main { min-width: 0; flex: 1; display: grid; gap: 1px; }
+.pkgD-name { font-size: 11px; font-weight: 700; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pkgD-sub { font-size: 9.5px; color: #8aa096; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pkgD-sub .v { font-family: var(--mono); }
+.pkgD-state { flex: none; font: 700 9.5px/1.3 inherit; }
+.pkgD-state.ok { color: var(--ok); } .pkgD-state.off { color: #8a9c93; } .pkgD-state.unknown { color: var(--unknown); }
+/* 旧版现状（对照） */
+.pkg-old summary { font-weight: 700; font-size: 11.5px; cursor: pointer; color: var(--ink); }
+.pkg-old p { font-size: 11px; color: var(--ink); margin: 3px 0 0; }
+.pkg-old p small { color: #6f8f83; }
+/* ---------- 中央区 ---------- */
+.center { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #fbfdfc; }
+.tabstrip { flex: none; display: flex; align-items: center; gap: 6px; padding: 8px 16px; border-bottom: 1px solid var(--line); background: #fff; }
+.tab { border: 1px solid var(--line); border-radius: 8px; padding: 4px 12px; font-size: 12px; color: var(--muted); background: #f4f9f6; }
+.tab.on { background: #fff; color: var(--ink); font-weight: 700; box-shadow: 0 1px 2px rgba(23,55,44,.08); }
+.tab.new { border-style: dashed; color: var(--muted); }
+.timeline { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 26px; display: grid; gap: 14px; align-content: start; }
+.msg { max-width: 640px; }
+.msg.user { justify-self: end; }
+.msg-bubble { border-radius: 12px; padding: 9px 13px; font-size: 13px; line-height: 1.65; }
+.msg.user .msg-bubble { background: #e3f1ec; color: #1c463a; border-bottom-right-radius: 4px; }
+.msg.ai .msg-bubble { background: #fff; border: 1px solid var(--line); border-bottom-left-radius: 4px; color: #2c4237; }
+.msg-meta { margin-top: 4px; font-size: 10px; color: var(--faint); }
+.composer { flex: none; margin: 0 26px 20px; background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; box-shadow: 0 2px 8px rgba(23,55,44,.07); }
+.composer textarea { width: 100%; border: 0; resize: none; outline: 0; font: 13px/1.6 inherit; color: var(--ink); background: transparent; height: 44px; }
+.composer-bar { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.composer-bar .hint { flex: 1; font-size: 10.5px; color: var(--faint); }
+.send { border: 0; background: #2b7b68; color: #fff; border-radius: 999px; padding: 6px 18px; font: 700 12px inherit; cursor: pointer; }
+.opt-note { padding: 8px 16px 4px; font-size: 11.5px; color: var(--muted); border-top: 1px dashed var(--line); margin-top: 10px; line-height: 1.7; }
+.opt-note b { color: var(--ink); }
+</style>
+</head>
+<body>
+
+<div class="ctl">
+  <b>插件区方案</b>
+  <div class="opt-tabs" id="tabs">
+    <button data-opt="old">旧版现状</button>
+    <button data-opt="A" class="on">A 来源同构</button>
+    <button data-opt="B">B 健康度摘要</button>
+    <button data-opt="C">C 双列迷你卡</button>
+    <button data-opt="D">D 图标行卡</button>
+  </div>
+  <label>左栏宽度 <input type="range" id="wslider" min="220" max="340" value="252" step="2"><span class="wval" id="wval">252px</span></label>
+  <span class="desc" id="optDesc">A：插件=技能的第三个来源组，与用户/项目完全同构；折叠态组头缀健康度摘要（A+B 混搭）</span>
+</div>
+
+<div class="shell">
+  <!-- ============ 左栏：完整还原方案 F 色块分区 ============ -->
+  <aside class="rail" id="rail">
+    <div class="qb prompt-block">
+      <div class="qb-head">
+        <button class="qb-title" type="button"><span>常用提示词</span><i class="chev"></i></button>
+        <b class="qb-count">4</b>
+        <button class="qb-add" type="button" title="新增常用提示词">＋</button>
+      </div>
+      <div class="caps">
+        <button class="capsule" title="按 Conventional Commits 规范生成提交信息">生成提交信息</button>
+        <button class="capsule" title="逐段解释当前文件的实现思路">讲解这段代码</button>
+        <button class="capsule" title="找出潜在缺陷并按严重程度排序">代码找茬</button>
+        <button class="capsule" title="为本轮改动写发布说明">写发布说明</button>
+      </div>
+    </div>
+
+    <div class="qb command-block">
+      <div class="qb-head">
+        <button class="qb-title" type="button"><span>常用命令</span><i class="chev"></i></button>
+        <b class="qb-count">3</b>
+        <button class="qb-add" type="button" title="新增常用命令">＋</button>
+      </div>
+      <div class="caps">
+        <button class="capsule" title="运行 web 端测试">/test-web</button>
+        <button class="capsule" title="跑 tsc 类型检查">/typecheck</button>
+        <button class="capsule" title="查看 git 工作区状态">/status</button>
+      </div>
+    </div>
+
+    <div class="qb skill-block">
+      <div class="qb-head">
+        <button class="qb-title" type="button"><span>技能 Skill</span><i class="chev"></i></button>
+        <b class="qb-count">8</b>
+      </div>
+      <div class="src-groups">
+        <div class="src-group closed" id="gUser">
+          <button class="src-head" type="button" data-toggle="gUser"><em class="chip user">用户</em><span class="src-n">6</span><i class="src-chev"></i></button>
+          <div class="skill-pills src-list">
+            <button class="skill-pill" title="按提交历史自动总结变更">commit-summary</button>
+            <button class="skill-pill" title="生成带版本号与截图位的发版说明">release-notes</button>
+            <button class="skill-pill" title="把散落的修改收敛成一次干净提交">tidy-commit</button>
+          </div>
+        </div>
+        <div class="src-group closed" id="gProject">
+          <button class="src-head" type="button" data-toggle="gProject"><em class="chip project">项目</em><span class="src-n">2</span><i class="src-chev"></i></button>
+          <div class="skill-pills src-list">
+            <button class="skill-pill" title="按 35 号手册执行三端发版流程">milevia-release</button>
+            <button class="skill-pill" title="巡检云服务器磁盘与健康检查">cloud-inspect</button>
+          </div>
+        </div>
+        <!-- 插件区：四个方案在这里原地切换 -->
+        <div id="pluginSlot" class="src-group"></div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- ============ 中央区 ============ -->
+  <main class="center">
+    <div class="tabstrip">
+      <span class="tab on">milevia · 插件区改版</span>
+      <span class="tab">keyanjia · 前端视觉</span>
+      <span class="tab new">＋ 新会话</span>
+    </div>
+    <div class="timeline">
+      <div class="msg user"><div class="msg-bubble">帮我重新设计对话页左侧插件的显示样式和布局，多给几个方案看看试试</div><div class="msg-meta">14:49</div></div>
+      <div class="msg ai"><div class="msg-bubble">现状的插件区是技能块底部一个完全没写样式的原生 &lt;details&gt;，和方案 F 的色块语言脱节。左侧预览已把四个方案放进真实左栏，顶部切换查看；折叠态与展开态都可以点开试。</div><div class="msg-meta">14:51</div></div>
+      <div class="msg user"><div class="msg-bubble">给我真实的页面，样式再优化一下</div><div class="msg-meta">15:37</div></div>
+    </div>
+    <div class="composer">
+      <textarea placeholder="回复 Milevia…（Enter 发送，Shift+Enter 换行）"></textarea>
+      <div class="composer-bar"><span class="hint">claude-code · full_control · 已启用 4 个插件</span><button class="send" type="button">发送</button></div>
+    </div>
+  </main>
+</div>
+
+<script>
+// ---------- 样例数据（字段与 /api/projects/:id/plugins 一致） ----------
+const PLUGINS = [
+  { name: "workbuddy-bridge", version: "1.4.2", description: "WorkBuddy 桌面端桥接：消息、文件与支付能力", stateKnown: true, enabled: true },
+  { name: "code-review-pack", version: "2.0.1", description: "多角色代码评审：架构 / 安全 / 性能三路并审", stateKnown: true, enabled: true },
+  { name: "web-research", version: "0.9.3", description: "网页检索与内容抽取，供引用溯源", stateKnown: true, enabled: true },
+  { name: "pdf-toolkit", version: "1.1.0", description: "PDF 解析、表格抽取与批注", stateKnown: true, enabled: false },
+  { name: "git-flow", version: "2.2.0", description: "Git 分支工作流辅助", stateKnown: true, enabled: true },
+  { name: "legacy-lint", version: "0.3.0", description: "旧版 lint 流水线（磁盘扫描发现）", stateKnown: false, enabled: false },
+];
+const stateCls = (p) => !p.stateKnown ? "unknown" : p.enabled ? "ok" : "off";
+const statusText = (p) => !p.stateKnown ? "状态未知" : p.enabled ? "已启用" : "已禁用";
+const titleOf = (p) => `${p.name} ${p.version} · ${statusText(p)}\n${p.description}`;
+const okN = PLUGINS.filter(p => p.stateKnown && p.enabled).length;
+const offN = PLUGINS.filter(p => p.stateKnown && !p.enabled).length;
+const unN = PLUGINS.filter(p => !p.stateKnown).length;
+
+const PLUG_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M9 7v4M15 7v4M7 11h10v3a5 5 0 0 1-5 5v0a5 5 0 0 1-5-5v-3zM12 19v3"/></svg>';
+const WARN_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 8v5M12 16.5v.5"/><circle cx="12" cy="12" r="9"/></svg>';
+
+const renderers = {
+  // 旧版现状：零样式 details（对照组，放进来才知道改的是哪块）
+  old: () => `
+    <button class="src-head" type="button"><em class="chip plugin">插件</em><span class="src-n">6</span><i class="src-chev"></i></button>
+    <div class="pkg-old src-list">
+      <details open><summary>插件（6）</summary><small>清单与启用状态来自 CLI；不支持插件子命令的工具只列出磁盘上发现的插件。<button class="manage-link" type="button">管理插件</button></small>
+        ${PLUGINS.map(p => `<p title="${p.description}">${p.name} ${p.version}<small> · ${statusText(p)}</small></p>`).join("")}
+      </details>
+    </div>`,
+  // 方案 A：来源同构 + 折叠态健康度摘要（A+B 混搭）
+  A: () => {
+    const glimpse = [`· ${okN} 启用`, offN ? `· ${offN} 禁用` : "", unN ? `· ${unN} 未知` : ""].filter(Boolean).join(" ");
+    return `
+    <button class="src-head open" type="button"><em class="chip plugin">插件</em><span class="src-n">6</span><span class="pkgA-glimpse">${glimpse}</span><i class="src-chev"></i></button>
+    <div class="pkgA-list src-list">
+      ${PLUGINS.map(p => `<button class="pkgA-row${p.stateKnown && !p.enabled ? " off" : ""}" type="button" title="${titleOf(p)}"><i class="dot ${stateCls(p)}"></i><span class="pkgA-name">${p.name}</span><span class="pkgA-ver">${p.version}</span></button>`).join("")}
+      <div class="foot-note"><small>清单与启用状态来自 CLI。</small><button class="manage-link" type="button">管理插件</button></div>
+    </div>`;
+  },
+  // 方案 B：健康度摘要条（默认收起一行，点击展开）
+  B: () => `
+    <button class="pkgB-sum" type="button"><em class="chip plugin">插件</em><span class="pkgB-stat ok"><i class="dot ok"></i>${okN}</span><span class="pkgB-stat off"><i class="dot off"></i>${offN}</span><span class="pkgB-stat unknown"><i class="dot unknown"></i>${unN}</span><i class="src-chev" style="margin-left:auto;margin-right:0"></i></button>
+    <div class="pkgA-list src-list" hidden>
+      ${PLUGINS.map(p => `<div class="pkgB-row" title="${titleOf(p)}"><i class="dot ${stateCls(p)}"></i><span class="pkgB-name">${p.name}</span><span class="pkgB-badge ${stateCls(p)}">${statusText(p)}</span></div>`).join("")}
+      <div class="foot-note"><small>状态来自 CLI</small><button class="manage-link" type="button">管理插件</button></div>
+    </div>`,
+  // 方案 C：双列迷你卡
+  C: () => `
+    <button class="src-head open" type="button"><em class="chip plugin">插件</em><span class="src-n">6</span><i class="src-chev"></i></button>
+    <div class="pkgC-grid src-list">
+      ${PLUGINS.map(p => `<div class="pkgC-card${p.stateKnown && !p.enabled ? " off" : ""}" title="${titleOf(p)}"><span class="pkgC-top"><i class="dot ${stateCls(p)}"></i><span class="pkgC-name">${p.name}</span></span><span class="pkgC-ver">v${p.version}</span></div>`).join("")}
+      <div class="pkgC-manage"><button class="manage-link" type="button">管理插件 →</button></div>
+    </div>`,
+  // 方案 D：图标行卡
+  D: () => `
+    <button class="src-head open" type="button"><em class="chip plugin">插件</em><span class="src-n">6</span><i class="src-chev"></i></button>
+    <div class="pkgD-list src-list">
+      ${PLUGINS.map(p => {
+        const cls = stateCls(p);
+        return `<div class="pkgD-row${p.stateKnown && !p.enabled ? " off" : ""}" title="${titleOf(p)}">
+          <span class="pkgD-ic ${cls}">${cls === "unknown" ? WARN_ICON : PLUG_ICON}</span>
+          <span class="pkgD-main"><span class="pkgD-name">${p.name}</span><span class="pkgD-sub"><span class="v">v${p.version}</span> · ${p.description}</span></span>
+          <span class="pkgD-state ${cls}">${statusText(p).replace("已", "")}</span>
+        </div>`;
+      }).join("")}
+      <div class="foot-note"><small>状态来自 CLI</small><button class="manage-link" type="button">管理插件</button></div>
+    </div>`,
+};
+
+const DESC = {
+  old: "旧版现状（对照组）：零样式的 details，粗体 summary + 纯文本行——改版就是替换它",
+  A: "A：插件=技能的第三个来源组，与用户/项目完全同构；折叠态组头缀健康度摘要（A+B 混搭），行卡带状态点+版本号",
+  B: "B：默认一行健康度摘要（●4 ●1 ●1），点摘要条展开完整清单，行尾状态徽章最明确",
+  C: "C：白卡双列网格，纵向最省，插件多时优势明显；长名截断更狠是代价",
+  D: "D：插头图标+描述露出+状态文字，信息最全；纵向最高是代价",
+};
+
+const slot = document.getElementById("pluginSlot");
+function setOpt(key) {
+  slot.innerHTML = renderers[key]();
+  slot.classList.toggle("closed", false);
+  document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.opt === key));
+  document.getElementById("optDesc").textContent = DESC[key];
+  // 方案 B 的摘要条点击展开/收起
+  const sum = slot.querySelector(".pkgB-sum");
+  if (sum) sum.addEventListener("click", () => {
+    const list = slot.querySelector(".src-list");
+    list.hidden = !list.hidden;
+    sum.querySelector(".src-chev").style.transform = list.hidden ? "rotate(-135deg)" : "";
+  });
+}
+document.getElementById("tabs").addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-opt]");
+  if (btn) setOpt(btn.dataset.opt);
+});
+// 折叠/展开
+document.addEventListener("click", (e) => {
+  const t = e.target.closest("[data-toggle]");
+  if (t) document.getElementById(t.dataset.toggle).classList.toggle("closed");
+});
+// 宽度滑杆
+const slider = document.getElementById("wslider");
+slider.addEventListener("input", () => {
+  document.documentElement.style.setProperty("--rail-w", slider.value + "px");
+  document.getElementById("wval").textContent = slider.value + "px";
+});
+setOpt("A");
+</script>
+</body>
+</html>

@@ -57,7 +57,7 @@ func TestSupervisionCodebuddyArgumentsDenyAllKnownBuiltinsAndUseStdin(t *testing
 			}
 		}
 	}
-	for _, tool := range []string{"Bash", "PowerShell", "Read", "Write", "Edit", "REPL", "Mods", "Agent", "ComputerUse", "CronCreate", "Skill"} {
+	for _, tool := range []string{"Bash", "PowerShell", "Read", "Write", "Edit", "REPL", "Mods", "Agent", "ComputerUse", "CronCreate", "Skill", "ManageChannel", "DeleteColleague", "ManageColleague"} {
 		if !strings.Contains(" "+strings.Join(settings.Permissions.Deny, " ")+" ", " "+tool+" ") {
 			t.Fatal("builtin escaped deny set", tool)
 		}

@@ -24,6 +24,12 @@ func TestSupervisionCodebuddyInstalledPermissionAndInputContract(t *testing.T) {
 	if os.Getenv("MILEVIA_RUN_SUPERVISION_CODEBUDDY_CONTRACT") != "1" {
 		t.Skip("explicit installed CodeBuddy isolation experiment")
 	}
+	runner := &codebuddyCLIRunner{}
+	installed, err := runner.supervisionCLIInfo(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("checking installed CodeBuddy %s", installed.Version)
 	root := t.TempDir()
 	original := filepath.Join(root, ".codebuddy")
 	if err := os.Mkdir(original, 0700); err != nil {
@@ -75,7 +81,7 @@ func TestSupervisionCodebuddyInstalledPermissionAndInputContract(t *testing.T) {
 	request.Container = supervisionJobPrefix + uuid.NewString()
 	resolved := false
 	request.Resolved = func(info supervisionCLIInfo) error {
-		resolved = info.AgentID == "codebuddy" && info.Version == "2.177.0" && info.Contract == supervisionCodebuddyContract && filepath.Base(info.Path) == "node.exe" && info.Entrypoint != "" && len(info.EntrypointSHA256) == 64 && info.RuntimeVersion != ""
+		resolved = info.AgentID == "codebuddy" && info.Version == installed.Version && info.Contract == supervisionCodebuddyContract && filepath.Base(info.Path) == "node.exe" && info.Entrypoint == installed.Entrypoint && info.EntrypointSHA256 == installed.EntrypointSHA256 && len(info.EntrypointSHA256) == 64 && info.RuntimeVersion != ""
 		if !resolved {
 			t.Error("runtime and entrypoint facts missing")
 		}
@@ -89,7 +95,7 @@ func TestSupervisionCodebuddyInstalledPermissionAndInputContract(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
-	receipt, err := (&codebuddyCLIRunner{}).runSupervisionScheduler(ctx, request, &claudeOutputTestSink{})
+	receipt, err := runner.runSupervisionScheduler(ctx, request, &claudeOutputTestSink{})
 	if err != nil || receipt.Output != "done" || !receipt.Initialized || !receipt.ProcessWaited || !receipt.ContainerQuiet {
 		t.Fatalf("CodeBuddy controlled protocol: %+v %v", receipt, err)
 	}

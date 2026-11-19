@@ -1,0 +1,556 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>对话页左右折叠栏 · 折叠态方案对比</title>
+<style>
+  :root {
+    --page-bg: #f3f8f4;
+    --ink: #19332c;
+    --ink-soft: #5a6f68;
+    --line: #cfe0d6;
+    --line-strong: #8fbca9;
+    --accent: #2b7b68;
+    --accent-deep: #1f5d4e;
+    --accent-soft: #e5f4ea;
+    --rail-bg: #f8fcf9;
+    --canvas-bg: #fbfdfc;
+    --hover-soft: #eaf6ee;
+    /* 方案F 色块 */
+    --block-prompt: #f2f7e5;
+    --block-command: #eff4dd;
+    --block-skill: #e3f1ec;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Avenir Next", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+    color: var(--ink);
+    background: var(--page-bg);
+    font-size: 14px;
+  }
+  header.page-head { max-width: 1180px; margin: 0 auto; padding: 28px 24px 8px; }
+  header.page-head h1 { font-size: 20px; margin: 0 0 6px; }
+  header.page-head p { margin: 0; color: var(--ink-soft); line-height: 1.7; }
+  header.page-head p b { color: var(--ink); }
+
+  /* 方案 tabs */
+  .scheme-tabs { max-width: 1180px; margin: 18px auto 0; padding: 0 24px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .scheme-tab {
+    border: 1px solid var(--line); background: #fff; color: var(--ink-soft);
+    border-radius: 999px; padding: 7px 16px; font-size: 13px; font-weight: 600; cursor: pointer;
+    transition: all .15s ease;
+  }
+  .scheme-tab:hover { border-color: var(--line-strong); color: var(--accent-deep); }
+  .scheme-tab.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .scheme-tab .tab-tag { font-size: 11px; font-weight: 500; opacity: .75; margin-left: 4px; }
+
+  .global-controls { max-width: 1180px; margin: 12px auto 0; padding: 0 24px; display: flex; gap: 20px; align-items: center; }
+  .global-controls label { display: inline-flex; gap: 7px; align-items: center; font-size: 13px; color: var(--ink-soft); cursor: pointer; }
+  .global-controls input[type=checkbox] { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; }
+  .hint-inline { font-size: 12px; color: #8aa09a; }
+
+  /* ===== 主 mock：仿 conversation-canvas ===== */
+  .stage-wrap { max-width: 1180px; margin: 14px auto 0; padding: 0 24px; }
+  .stage-frame {
+    border: 1px solid var(--line); border-radius: 14px; overflow: hidden;
+    background: var(--canvas-bg); box-shadow: 0 10px 30px #17362c14;
+  }
+  .mock-canvas { display: flex; align-items: stretch; height: 560px; position: relative; overflow: hidden; }
+
+  /* 折叠条通用骨架 */
+  .rail-collapsed { position: relative; flex: none; background: transparent; transition: width .22s ease, opacity .16s ease; }
+  .rail-collapsed .rail-inner { position: absolute; inset: 0; }
+
+  /* 展开态通用骨架（mock 简化版） */
+  .rail-expanded { position: relative; flex: none; transition: width .22s ease; overflow: hidden; background: var(--page-bg); }
+  .rail-expanded.collapse-left { border-right: 1px solid var(--line); }
+  .rail-expanded.collapse-right { border-left: 1px solid var(--line); }
+  .rail-collapse-btn {
+    position: absolute; top: 10px; right: 8px; z-index: 3;
+    width: 22px; height: 22px; border: 1px solid var(--line); border-radius: 6px;
+    background: #fff; color: var(--ink-soft); font-size: 12px; line-height: 1;
+    display: flex; align-items: center; justify-content: center; cursor: pointer;
+  }
+  .rail-collapse-btn:hover { border-color: var(--line-strong); color: var(--accent-deep); }
+
+  /* ===== 中间对话区 mock ===== */
+  .chat-mock { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; background: var(--canvas-bg); }
+  .chat-tabs { display: flex; gap: 6px; padding: 10px 14px 0; }
+  .chat-tab { border: 1px solid var(--line); border-bottom: 0; border-radius: 8px 8px 0 0; padding: 5px 14px; font-size: 12px; background: #eef4f0; color: var(--ink-soft); }
+  .chat-tab.active { background: #fff; color: var(--ink); font-weight: 600; }
+  .chat-tab.add { border-style: dashed; }
+  .chat-body { flex: 1; overflow: hidden; padding: 18px 18px 0 20px; }
+  .msg { max-width: 72%; margin-bottom: 14px; font-size: 13px; line-height: 1.6; }
+  .msg.user { margin-left: auto; background: var(--accent-soft); border: 1px solid #d3e8db; border-radius: 12px 12px 4px 12px; padding: 9px 13px; }
+  .msg.agent { background: #fff; border: 1px solid #e2ece7; border-radius: 12px 12px 12px 4px; padding: 9px 13px; color: #35504a; }
+  .msg.agent .tool-line { color: #8aa09a; font-size: 12px; margin-top: 5px; font-family: ui-monospace, monospace; }
+  .composer-mock { margin: 0 18px 16px 20px; border: 1px solid var(--line); border-radius: 12px; background: #fff; padding: 12px 14px; display: flex; align-items: center; gap: 10px; }
+  .composer-mock .ph { flex: 1; color: #a9bdb6; font-size: 13px; }
+  .composer-mock .send { width: 30px; height: 30px; border-radius: 50%; background: var(--accent); display: flex; align-items: center; justify-content: center; color: #fff; font-size: 13px; }
+
+  /* ============ 展开态 mock 内容（通用） ============ */
+  .exp-left { width: 100%; height: 100%; padding: 40px 14px 14px; display: flex; flex-direction: column; gap: 12px; overflow: hidden; }
+  .qblock { border-radius: 12px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .qblock.prompt { background: var(--block-prompt); }
+  .qblock.command { background: var(--block-command); }
+  .qblock.skill { background: var(--block-skill); }
+  .qblock-head { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; }
+  .qblock.prompt .qblock-head { color: #2a6a5a; }
+  .qblock.command .qblock-head { color: #556b29; }
+  .qblock.skill .qblock-head { color: #1f7a6b; }
+  .qblock-head .cnt { margin-left: auto; font-size: 11px; opacity: .7; font-weight: 600; }
+  .pill { background: #fff; border: 1px solid #e3ecdf; border-radius: 999px; padding: 4px 10px; font-size: 11.5px; color: #3c5850; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .exp-right { width: 100%; height: 100%; padding: 40px 14px 14px; display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
+  .exp-right h4 { margin: 0 0 2px; font-size: 12.5px; color: var(--ink-soft); display: flex; align-items: center; gap: 6px; }
+  .exp-right h4 svg.ico { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+  .tcard { border: 1px solid #e2ece7; border-radius: 10px; background: #fff; padding: 9px 11px; font-size: 12px; }
+  .tcard b { display: block; font-size: 12.5px; margin-bottom: 3px; }
+  .tcard small { color: #8aa09a; font-size: 11px; }
+  .tcard .st { float: right; font-size: 10.5px; border-radius: 999px; padding: 1px 8px; font-weight: 600; }
+  .st.run { background: #e5f4ea; color: var(--accent-deep); }
+  .st.done { background: #eef2ee; color: #7d918a; }
+
+  /* ================================================================
+     现状（对照）
+     ================================================================ */
+  .scheme-current .rail-collapsed.left { width: 40px; padding: 12px 4px; }
+  .scheme-current .rail-collapsed.left .pane-rail-expand {
+    width: 100%; min-height: 72px; display: flex; flex-direction: column; align-items: center; gap: 8px;
+    border: 1px solid var(--line); border-radius: 7px; padding: 10px 0;
+    color: #315e50; background: var(--rail-bg); font-size: 12px; font-weight: 700; cursor: pointer;
+  }
+  .scheme-current .rail-collapsed.left .pane-rail-expand:hover { border-color: var(--line-strong); color: var(--accent-deep); background: var(--hover-soft); }
+  .scheme-current .rail-collapsed.left .pane-rail-expand span { writing-mode: vertical-rl; letter-spacing: .12em; }
+  .scheme-current .rail-collapsed.right { width: 44px; padding: 12px 4px; }
+  .scheme-current .rail-collapsed.right .task-toggle {
+    width: 100%; min-height: 38px; display: flex; align-items: center; justify-content: center; gap: 4px;
+    border: 1px solid var(--line); border-radius: 8px; background: #fff; font-size: 12px; font-weight: 700; color: var(--ink-soft); cursor: pointer;
+  }
+  .scheme-current .rail-collapsed.right .task-toggle b { color: var(--accent-deep); }
+  .scheme-current .rail-collapsed .sep { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line); }
+  .scheme-current .rail-collapsed.left .sep { right: 0; }
+  .scheme-current .rail-collapsed.right .sep { left: 0; }
+
+  /* ================================================================
+     方案 A1 / A2 / A3 · 悬浮胶囊家族（A 基础上精修）
+     ================================================================ */
+  .scheme-a1 .rail-collapsed.left, .scheme-a2 .rail-collapsed.left, .scheme-a3 .rail-collapsed.left { width: 40px; }
+  .scheme-a1 .rail-collapsed.right, .scheme-a2 .rail-collapsed.right, .scheme-a3 .rail-collapsed.right { width: 44px; }
+  .scheme-a1 .rail-collapsed .sep, .scheme-a2 .rail-collapsed .sep, .scheme-a3 .rail-collapsed .sep { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line); }
+  .scheme-a1 .rail-collapsed.left .sep, .scheme-a2 .rail-collapsed.left .sep, .scheme-a3 .rail-collapsed.left .sep { right: 0; }
+  .scheme-a1 .rail-collapsed.right .sep, .scheme-a2 .rail-collapsed.right .sep, .scheme-a3 .rail-collapsed.right .sep { left: 0; }
+  .scheme-a1 .cap-handle, .scheme-a2 .cap-handle, .scheme-a3 .cap-handle {
+    position: absolute;
+    width: 26px; height: 100px; border-radius: 13px;
+    background: #fff; border: 1px solid var(--line);
+    box-shadow: 0 2px 8px #17362c1a;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+    font-size: 11.5px; font-weight: 700; color: #315e50; cursor: pointer;
+    transition: transform .18s ease, box-shadow .18s ease, border-color .18s ease, opacity .16s ease;
+  }
+  .scheme-a1 .rail-collapsed.left .cap-handle, .scheme-a2 .rail-collapsed.left .cap-handle, .scheme-a3 .rail-collapsed.left .cap-handle { left: 7px; }
+  .scheme-a1 .rail-collapsed.right .cap-handle, .scheme-a2 .rail-collapsed.right .cap-handle, .scheme-a3 .rail-collapsed.right .cap-handle { right: 7px; }
+  /* A1：垂直居中锚点；A2/A3：顶部 14px 固定锚点 */
+  .scheme-a1 .cap-handle { top: 50%; transform: translateY(-50%); }
+  .scheme-a2 .cap-handle, .scheme-a3 .cap-handle { top: 14px; }
+  /* hover：向对话区方向滑出 3px（拉拽感），不再用 scale 放大 */
+  .scheme-a1 .rail-collapsed.left .cap-handle:hover, .scheme-a2 .rail-collapsed.left .cap-handle:hover, .scheme-a3 .rail-collapsed.left .cap-handle:hover {
+    transform: translateX(3px);
+  }
+  .scheme-a1 .rail-collapsed.left .cap-handle:hover { transform: translateY(-50%) translateX(3px); }
+  .scheme-a1 .rail-collapsed.right .cap-handle:hover, .scheme-a2 .rail-collapsed.right .cap-handle:hover, .scheme-a3 .rail-collapsed.right .cap-handle:hover {
+    transform: translateX(-3px);
+  }
+  .scheme-a1 .cap-handle:hover, .scheme-a2 .cap-handle:hover, .scheme-a3 .cap-handle:hover {
+    border-color: var(--line-strong); box-shadow: 0 4px 14px #17362c2b; color: var(--accent-deep);
+  }
+  .scheme-a1 .cap-handle span, .scheme-a2 .cap-handle span, .scheme-a3 .cap-handle span { writing-mode: vertical-rl; letter-spacing: .14em; }
+  .scheme-a1 .cap-handle .chev, .scheme-a2 .cap-handle .chev, .scheme-a3 .cap-handle .chev {
+    width: 13px; height: 13px; flex: none; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round;
+  }
+  .scheme-a1 .badge, .scheme-a2 .badge, .scheme-a3 .badge {
+    min-width: 16px; height: 16px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-deep);
+    font-size: 10px; font-weight: 800; display: flex; align-items: center; justify-content: center; padding: 0 4px;
+  }
+  .scheme-a1.running .rail-collapsed.right .badge, .scheme-a2.running .rail-collapsed.right .badge, .scheme-a3.running .rail-collapsed.right .badge {
+    background: var(--accent); color: #fff; animation: badge-pulse 1.8s ease-in-out infinite;
+  }
+  /* A2/A3 运行态：分隔线一侧 3px 呼吸状态灯（吸收方案 C） */
+  .scheme-a2 .signal-strip, .scheme-a3 .signal-strip { position: absolute; top: 0; bottom: 0; width: 3px; background: transparent; }
+  .scheme-a2.running .rail-collapsed.right .signal-strip, .scheme-a3.running .rail-collapsed.right .signal-strip {
+    right: 0; background: var(--accent); animation: strip-breathe 2.2s ease-in-out infinite;
+  }
+  /* A3 悬停轻量预览浮层 */
+  .scheme-a3 .rail-pop {
+    position: absolute; top: 0; width: 200px; z-index: 20;
+    background: #fff; border: 1px solid var(--line); border-radius: 10px;
+    box-shadow: 0 10px 28px #17362c26; padding: 9px 11px; font-size: 11.5px; display: none; text-align: left;
+  }
+  .scheme-a3 .rail-collapsed.left .rail-pop { left: 42px; }
+  .scheme-a3 .rail-collapsed.right .rail-pop { right: 44px; }
+  .scheme-a3 .cap-handle:hover .rail-pop { display: block; }
+  .scheme-a3 .rail-pop b { display: block; font-size: 11.5px; margin-bottom: 4px; color: var(--accent-deep); }
+  .scheme-a3 .rail-pop .row { color: #4b645d; padding: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .scheme-a3 .rail-pop .row i { font-style: normal; color: var(--accent-deep); font-weight: 700; }
+  @keyframes badge-pulse { 0%,100% { box-shadow: 0 0 0 0 #2b7b6855; } 50% { box-shadow: 0 0 0 4px #2b7b6800; } }
+
+  /* ================================================================
+     方案 B · 全高薄条
+     ================================================================ */
+  .scheme-b .rail-collapsed { cursor: pointer; background: var(--rail-bg); transition: background .16s ease, width .22s ease; }
+  .scheme-b .rail-collapsed.left { width: 40px; }
+  .scheme-b .rail-collapsed.right { width: 44px; border-left: 1px solid var(--line); }
+  .scheme-b .rail-collapsed:hover { background: var(--hover-soft); }
+  .scheme-b .rail-collapsed:hover .strip-line { background: var(--accent); }
+  .scheme-b .strip-line { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line); transition: background .16s ease; }
+  .scheme-b .rail-collapsed.left .strip-line { right: 0; }
+  .scheme-b .rail-collapsed.right .strip-line { left: 0; }
+  .scheme-b .strip-body {
+    position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+    padding: 14px 0 12px; gap: 10px; color: #315e50;
+  }
+  .scheme-b .strip-body .ico { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+  .scheme-b .strip-body .word { writing-mode: vertical-rl; letter-spacing: .18em; font-size: 12px; font-weight: 700; }
+  .scheme-b .strip-body .tail { margin-top: auto; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .scheme-b .badge {
+    min-width: 17px; height: 17px; border-radius: 999px; background: #fff; border: 1px solid var(--line);
+    color: var(--accent-deep); font-size: 10.5px; font-weight: 800;
+    display: flex; align-items: center; justify-content: center; padding: 0 4px;
+  }
+  .scheme-b.running .rail-collapsed.right .badge { background: var(--accent); border-color: var(--accent); color: #fff; animation: badge-pulse 1.8s ease-in-out infinite; }
+  .scheme-b.running .rail-collapsed .strip-line { background: var(--accent); }
+
+  /* ================================================================
+     方案 C · 状态灯条
+     ================================================================ */
+  .scheme-c .rail-collapsed.left { width: 40px; }
+  .scheme-c .rail-collapsed.right { width: 44px; }
+  .scheme-c .rail-collapsed .sep { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line); }
+  .scheme-c .rail-collapsed.left .sep { right: 0; }
+  .scheme-c .rail-collapsed.right .sep { left: 0; }
+  .scheme-c .signal-strip { position: absolute; top: 0; bottom: 0; width: 3px; background: transparent; }
+  .scheme-c.running .rail-collapsed.right .signal-strip { right: 0; background: var(--accent); animation: strip-breathe 2.2s ease-in-out infinite; }
+  @keyframes strip-breathe { 0%,100% { opacity: .35; } 50% { opacity: 1; } }
+  .scheme-c .cap-handle {
+    position: absolute; top: 14px;
+    width: 26px; height: 84px; border-radius: 12px;
+    background: #fff; border: 1px solid var(--line);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 7px;
+    font-size: 11.5px; font-weight: 700; color: #315e50; cursor: pointer;
+    transition: border-color .16s ease, box-shadow .16s ease;
+  }
+  .scheme-c .rail-collapsed.left .cap-handle { left: 7px; }
+  .scheme-c .rail-collapsed.right .cap-handle { right: 7px; }
+  .scheme-c .cap-handle:hover { border-color: var(--line-strong); box-shadow: 0 3px 10px #17362c22; }
+  .scheme-c .cap-handle span { writing-mode: vertical-rl; letter-spacing: .14em; }
+  .scheme-c .dot { position: absolute; top: 6px; right: 6px; width: 7px; height: 7px; border-radius: 50%; background: var(--line-strong); }
+  .scheme-c.running .rail-collapsed.right .dot { background: #2fae8f; animation: dot-breathe 2.2s ease-in-out infinite; }
+  @keyframes dot-breathe { 0%,100% { opacity: .4; } 50% { opacity: 1; } }
+
+  /* ================================================================
+     方案 D · 书签耳朵
+     ================================================================ */
+  .scheme-d .rail-collapsed.left { width: 40px; }
+  .scheme-d .rail-collapsed.right { width: 44px; }
+  .scheme-d .rail-collapsed .sep { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line); }
+  .scheme-d .rail-collapsed.left .sep { right: 0; }
+  .scheme-d .rail-collapsed.right .sep { left: 0; }
+  .scheme-d .ear {
+    position: absolute; top: 12px; height: 92px; width: 24px;
+    background: #fff; border: 1px solid var(--line);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+    font-size: 11.5px; font-weight: 700; color: #315e50; cursor: pointer;
+    transition: border-color .16s ease, background .16s ease;
+  }
+  .scheme-d .rail-collapsed.left .ear { right: 0; border-right: 0; border-radius: 10px 0 0 10px; }
+  .scheme-d .rail-collapsed.right .ear { left: 0; border-left: 0; border-radius: 0 10px 10px 0; }
+  .scheme-d .ear:hover { background: var(--hover-soft); border-color: var(--line-strong); }
+  .scheme-d .ear span { writing-mode: vertical-rl; letter-spacing: .14em; }
+  .scheme-d .ear .chev { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+  .scheme-d .ear .count-dot { position: absolute; bottom: 7px; width: 15px; height: 15px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-deep); font-size: 9.5px; font-weight: 800; display: flex; align-items: center; justify-content: center; }
+  .scheme-d.running .rail-collapsed.right .count-dot { background: var(--accent); color: #fff; animation: badge-pulse 1.8s ease-in-out infinite; }
+
+  /* ================================================================
+     方案 E · 图标轨道
+     ================================================================ */
+  .scheme-e .rail-collapsed.left { width: 46px; }
+  .scheme-e .rail-collapsed.right { width: 46px; }
+  .scheme-e .rail-collapsed .sep { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line); }
+  .scheme-e .rail-collapsed.left .sep { right: 0; }
+  .scheme-e .rail-collapsed.right .sep { left: 0; }
+  .scheme-e .icon-track { position: absolute; inset: 0; padding: 12px 0; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .scheme-e .track-btn {
+    position: relative; width: 30px; height: 30px; border-radius: 9px;
+    border: 1px solid var(--line); background: #fff; color: #315e50;
+    display: flex; align-items: center; justify-content: center; cursor: pointer;
+    transition: border-color .15s ease, background .15s ease;
+  }
+  .scheme-e .track-btn:hover { border-color: var(--line-strong); background: var(--hover-soft); }
+  .scheme-e .track-btn .ico { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+  .scheme-e .track-btn .cnt {
+    position: absolute; top: -5px; right: -5px; min-width: 15px; height: 15px; border-radius: 999px;
+    background: var(--accent-soft); border: 1px solid #fff; color: var(--accent-deep);
+    font-size: 9.5px; font-weight: 800; display: flex; align-items: center; justify-content: center; padding: 0 3px;
+  }
+  .scheme-e.running .rail-collapsed.right .track-btn .cnt { background: var(--accent); border-color: #fff; color: #fff; animation: badge-pulse 1.8s ease-in-out infinite; }
+  .scheme-e .track-btn .grow { position: absolute; top: -5px; right: -5px; min-width: 15px; height: 15px; }
+  /* tooltip 浮层预览 */
+  .scheme-e .track-pop {
+    position: absolute; left: 52px; top: 0; width: 190px; z-index: 20;
+    background: #fff; border: 1px solid var(--line); border-radius: 10px;
+    box-shadow: 0 10px 28px #17362c26; padding: 9px 11px; font-size: 11.5px; display: none;
+  }
+  .scheme-e .track-btn:hover .track-pop { display: block; }
+  .scheme-e .track-pop b { display: block; font-size: 11.5px; margin-bottom: 4px; color: var(--accent-deep); }
+  .scheme-e .track-pop .row { color: #4b645d; padding: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* ===== 说明卡 ===== */
+  .scheme-notes { max-width: 1180px; margin: 14px auto 40px; padding: 0 24px; }
+  .note-card { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 16px 20px; }
+  .note-card h3 { margin: 0 0 8px; font-size: 15px; }
+  .note-card ul { margin: 0; padding-left: 18px; color: var(--ink-soft); line-height: 1.8; font-size: 13px; }
+  .note-card ul b { color: var(--ink); }
+  .note-card .cost { margin-top: 8px; font-size: 12.5px; color: var(--accent-deep); background: var(--accent-soft); border-radius: 8px; padding: 6px 10px; display: inline-block; }
+</style>
+</head>
+<body>
+<header class="page-head">
+  <h1>对话页 · 左右折叠栏折叠态方案</h1>
+  <p>现状问题：左栏折叠只剩一个竖排小按钮、右栏复用移动端的「任务 N」横条，<b>两者长得不一样，都不外显任务状态，也和展开态的色块语言没有延续</b>。已选定方案 A（悬浮胶囊），在此基础上精修出 <b>A1 / A2 / A3</b> 三个变体；点折叠把手可以看展开 ↔ 折叠的过渡，勾选「任务运行中」看状态表达。</p>
+</header>
+
+<div class="scheme-tabs" id="tabs"></div>
+<div class="global-controls">
+  <label><input type="checkbox" id="runningToggle"> 任务运行中（模拟右栏有 2 个活动任务）</label>
+  <span class="hint-inline">折叠宽 40px（左）/ 44px（右）为现有布局常量，方案 E 需放宽到 46px</span>
+</div>
+
+<div class="stage-wrap"><div class="stage-frame"><div class="mock-canvas" id="stage"></div></div></div>
+<div class="scheme-notes" id="notes"></div>
+
+<script>
+/* ---------- 图标 ---------- */
+const chevRight = '<svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg>';
+const icoSpark = '<svg class="ico" viewBox="0 0 24 24"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M18 6l-2.5 2.5M8.5 15.5 6 18"/></svg>';
+const icoTerm = '<svg class="ico" viewBox="0 0 24 24"><path d="m5 8 4 4-4 4M12 17h7"/></svg>';
+const icoList = '<svg class="ico" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/></svg>';
+const icoTask = '<svg class="ico" viewBox="0 0 24 24"><path d="M4 6h10M4 12h16M4 18h7"/><circle cx="18" cy="6" r="2"/></svg>';
+
+/* ---------- 展开态 mock（通用） ---------- */
+function expandedLeft() {
+  return `
+  <div class="rail-expanded collapse-left" style="width:300px" data-side="left">
+    <button class="rail-collapse-btn" data-action="collapse" data-side="left" title="收起">‹</button>
+    <div class="exp-left">
+      <div class="qblock prompt"><div class="qblock-head"><span>常用提示词</span><span class="cnt">6</span></div>
+        <div class="pill">审查本次改动并给出风险</div><div class="pill">为这个函数补测试</div></div>
+      <div class="qblock command"><div class="qblock-head"><span>常用命令</span><span class="cnt">4</span></div>
+        <div class="pill">/review</div><div class="pill">/test</div></div>
+      <div class="qblock skill"><div class="qblock-head"><span>技能</span><span class="cnt">12</span></div>
+        <div class="pill">docs-writer</div><div class="pill">code-review</div></div>
+    </div>
+  </div>`;
+}
+function expandedRight() {
+  return `
+  <div class="rail-expanded collapse-right" style="width:320px" data-side="right">
+    <button class="rail-collapse-btn" data-action="collapse" data-side="right" title="收起">›</button>
+    <div class="exp-right">
+      <h4>${icoTask}任务队列</h4>
+      <div class="tcard"><span class="st run">运行中</span><b>修复登录超时</b><small>claude-code · 12 分钟</small></div>
+      <div class="tcard"><span class="st run">运行中</span><b>补齐 API 文档</b><small>claude-code · 4 分钟</small></div>
+      <div class="tcard"><span class="st done">已完成</span><b>重构消息列表</b><small>今天 09:40</small></div>
+    </div>
+  </div>`;
+}
+
+/* ---------- 中间对话区 ---------- */
+function chatMock() {
+  return `
+  <div class="chat-mock">
+    <div class="chat-tabs"><span class="chat-tab active">会话 · 登录修复</span><span class="chat-tab add">＋</span></div>
+    <div class="chat-body">
+      <div class="msg user">帮我看看登录接口为什么偶发超时</div>
+      <div class="msg agent">已定位到 keep-alive 配置缺失，正在改 <span class="tool-line">▸ Edit auth/session.ts</span></div>
+    </div>
+    <div class="composer-mock"><span class="ph">描述一个任务，或从常用里挑一个…</span><span class="send">↑</span></div>
+  </div>`;
+}
+
+/* ---------- 各方案折叠条 ---------- */
+function rails(scheme) {
+  const running = document.getElementById("runningToggle").checked;
+  if (scheme === "current") return `
+    <div class="rail-collapsed left" data-side="left"><span class="sep"></span>
+      <button class="pane-rail-expand" data-action="expand" data-side="left">${chevRight}<span>常用</span></button>
+    </div>${chatMock()}
+    <div class="rail-collapsed right" data-side="right"><span class="sep"></span>
+      <button class="task-toggle" data-action="expand" data-side="right">任务 <b>${running ? 2 : 0}</b></button>
+    </div>`;
+  if (scheme === "a1") return `
+    <div class="rail-collapsed left" data-side="left"><span class="sep"></span>
+      <button class="cap-handle" data-action="expand" data-side="left">${chevRight}<span>常用</span></button>
+    </div>${chatMock()}
+    <div class="rail-collapsed right" data-side="right"><span class="sep"></span>
+      <button class="cap-handle" data-action="expand" data-side="right">${running ? '<b class="badge">2</b>' : ""}<span>任务</span></button>
+    </div>`;
+  if (scheme === "a2") return `
+    <div class="rail-collapsed left" data-side="left"><span class="sep"></span>
+      <button class="cap-handle" data-action="expand" data-side="left">${chevRight}<span>常用</span></button>
+    </div>${chatMock()}
+    <div class="rail-collapsed right" data-side="right"><span class="sep"></span><span class="signal-strip"></span>
+      <button class="cap-handle" data-action="expand" data-side="right">${running ? '<b class="badge">2</b>' : ""}<span>任务</span></button>
+    </div>`;
+  if (scheme === "a3") return `
+    <div class="rail-collapsed left" data-side="left"><span class="sep"></span>
+      <button class="cap-handle" data-action="expand" data-side="left">${chevRight}<span>常用</span>
+        <div class="rail-pop"><b>常用提示词 · 6</b><div class="row">审查本次改动并给出风险</div><div class="row">为这个函数补测试</div><div class="row">优化首屏加载</div></div>
+      </button>
+    </div>${chatMock()}
+    <div class="rail-collapsed right" data-side="right"><span class="sep"></span><span class="signal-strip"></span>
+      <button class="cap-handle" data-action="expand" data-side="right">${running ? '<b class="badge">2</b>' : ""}<span>任务</span>
+        <div class="rail-pop"><b>任务队列 · ${running ? "2 活动" : "空闲"}</b><div class="row"><i>● 运行中</i> 修复登录超时</div><div class="row"><i>● 运行中</i> 补齐 API 文档</div><div class="row" style="color:#8aa09a">悬停可预览，点击展开整栏</div></div>
+      </button>
+    </div>`;
+  if (scheme === "b") return `
+    <div class="rail-collapsed left" data-action="expand" data-side="left"><span class="strip-line"></span>
+      <div class="strip-body">${icoSpark}<span class="word">常用</span><div class="tail"><span class="badge">10</span></div></div>
+    </div>${chatMock()}
+    <div class="rail-collapsed right" data-action="expand" data-side="right"><span class="strip-line"></span>
+      <div class="strip-body">${icoTask}<span class="word">任务</span><div class="tail"><span class="badge">${running ? 2 : 0}</span></div></div>
+    </div>`;
+  if (scheme === "c") return `
+    <div class="rail-collapsed left" data-side="left"><span class="sep"></span><span class="signal-strip"></span>
+      <button class="cap-handle" data-action="expand" data-side="left"><span class="dot"></span>${chevRight}<span>常用</span></button>
+    </div>${chatMock()}
+    <div class="rail-collapsed right" data-side="right"><span class="sep"></span><span class="signal-strip"></span>
+      <button class="cap-handle" data-action="expand" data-side="right"><span class="dot"></span><span>任务</span><b class="badge">${running ? 2 : ""}</b></button>
+    </div>`;
+  if (scheme === "d") return `
+    <div class="rail-collapsed left" data-side="left"><span class="sep"></span>
+      <button class="ear" data-action="expand" data-side="left">${chevRight}<span>常用</span></button>
+    </div>${chatMock()}
+    <div class="rail-collapsed right" data-side="right"><span class="sep"></span>
+      <button class="ear" data-action="expand" data-side="right"><span>任务</span><span class="count-dot">${running ? 2 : ""}</span></button>
+    </div>`;
+  if (scheme === "e") return `
+    <div class="rail-collapsed left" data-side="left"><span class="sep"></span>
+      <div class="icon-track">
+        <button class="track-btn" data-action="expand" data-side="left">${icoSpark}<span class="cnt">6</span>
+          <div class="track-pop"><b>常用提示词 · 6</b><div class="row">审查本次改动并给出风险</div><div class="row">为这个函数补测试</div><div class="row">优化首屏加载</div></div>
+        </button>
+        <button class="track-btn" data-action="expand" data-side="left">${icoTerm}<span class="cnt">4</span>
+          <div class="track-pop"><b>常用命令 · 4</b><div class="row">/review</div><div class="row">/test</div></div>
+        </button>
+        <button class="track-btn" data-action="expand" data-side="left">${icoList}<span class="cnt">12</span>
+          <div class="track-pop"><b>技能 · 12</b><div class="row">docs-writer</div><div class="row">code-review</div></div>
+        </button>
+      </div>
+    </div>${chatMock()}
+    <div class="rail-collapsed right" data-side="right"><span class="sep"></span>
+      <div class="icon-track">
+        <button class="track-btn" data-action="expand" data-side="right">${icoTask}<span class="cnt">${running ? 2 : 0}</span>
+          <div class="track-pop"><b>任务队列 · ${running ? 2 : 0} 活动</b><div class="row">修复登录超时 · 运行中</div><div class="row">补齐 API 文档 · 运行中</div></div>
+        </button>
+      </div>
+    </div>`;
+}
+
+/* ---------- 方案说明 ---------- */
+const SCHEMES = [
+  { id: "current", tab: "现状", tag: "对照", name: "现状（对照）", notes: [
+    "左右折叠态是两套语言：左边竖排按钮、右边横排「任务 N」，形状、底色、交互目标都不一致。",
+    "都不表达状态——右栏有任务在跑时，折叠条毫无动静。",
+    "<b>保留的价值</b>：占宽 40/44px 已经很省，这套宽度常量所有方案都沿用。"
+  ], cost: "仅作对照，不动它。" },
+  { id: "a1", tab: "A1 精修胶囊", tag: "居中·安静", name: "方案 A1 · 悬浮胶囊（精修）", notes: [
+    "A 基础款的打磨：修掉<b>空徽标</b>（无任务时右栏不再渲染一个空绿圆点）。",
+    "hover 从「scale 放大」改为<b>向对话区滑出 3px</b> + 阴影加深，像「拉一下抽屉」而不是按钮膨胀。",
+    "把手淡出过渡（0.16s），展开收起的衔接不生硬。仍保持垂直居中锚点。"
+  ], cost: "小：仅样式重写 + 空徽标条件渲染，宽度常量不动。" },
+  { id: "a2", tab: "A2 顶部锚点", tag: "固定·状态灯", name: "方案 A2 · 顶部锚点 + 状态灯", notes: [
+    "把手锚在<b>顶部 14px</b>而不是垂直居中：位置固定、鼠标路径短，容易形成肌肉记忆。",
+    "吸收方案 C 的优点：运行中时<b>分隔线一侧出现 3px 呼吸色条</b>，加上徽标呼吸，远看也知道任务还在跑。",
+    "平时和 A1 一样安静，状态只在有任务时出现。"
+  ], cost: "小到中：样式为主，需要把「任务运行中」状态接入折叠栏 DOM（现有 panes 状态里没有）。" },
+  { id: "a3", tab: "A3 悬停预览", tag: "能瞄一眼", name: "方案 A3 · 悬停轻量预览", notes: [
+    "A2 的全部能力 + hover 时<b>向对话区弹出轻量浮层</b>：右栏显示前几条活动任务名，左栏显示常用提示词——不展开整栏也能瞄一眼、直接挑。",
+    "点击仍然是展开整栏；浮层比方案 E 的图标轨道轻得多，不做分块重构。",
+    "信息量和交互复杂度介于 A2 与 E 之间。"
+  ], cost: "中：新增一个浮层组件（复用现有 popover 风格），点击逻辑不变。" },
+  { id: "b", tab: "B 全高薄条", tag: "好点", name: "方案 B · 全高薄条", notes: [
+    "整条折叠栏<b>本身就是按钮</b>——没有内嵌按钮，命中区域 100%，最容易点。",
+    "内容纵向三层：顶部图标（这块栏是什么）、中间竖排字、底部数量徽标。左右完全同构。",
+    "hover 整条泛绿、分隔线变粗变绿，反馈直接。",
+    "运行中：分隔线整根变 accent 色 + 徽标呼吸，离得很远也能看到状态。"
+  ], cost: "改动小：栏容器改为可点，样式重写；宽度常量不动。" },
+  { id: "c", tab: "C 状态灯条", tag: "有状态", name: "方案 C · 状态灯条", notes: [
+    "主打<b>「折叠不是信息黑洞」</b>：右栏任务运行时，分隔线一侧出现一根 3px 的呼吸色条，把手右上角同时有一颗呼吸圆点——不看展开栏也知道还在跑。",
+    "把手比方案 A 更小更贴顶，平时几乎隐形；左栏同构，可复用这颗点表达「有未展开的新内容」。",
+    "状态表达是五个方案里最强的。"
+  ], cost: "改动小到中：样式为主，但需要在 JS 侧把「运行中」状态接到折叠栏 DOM 上（现有 panes 状态里没有）。" },
+  { id: "d", tab: "D 书签耳朵", tag: "最小", name: "方案 D · 书签耳朵", notes: [
+    "把手是一个<b>只朝内圆角的「耳朵」</b>，贴着分隔线顶部，像书签页签——视觉上是「从展开栏收起后留的一角」，语义顺。",
+    "占用面积最小（24px 宽），数量用耳朵底部的小圆徽标表达。",
+    "缺点：目标偏小，且贴边按钮对触摸不如 A/B 友好（桌面端无所谓）。"
+  ], cost: "改动小：纯样式；宽度常量不动。" },
+  { id: "e", tab: "E 图标轨道", tag: "信息多", name: "方案 E · 图标轨道", notes: [
+    "折叠条变成<b>图标轨道</b>：左栏竖排提示词 / 命令 / 技能三个图标，各带数量角标；右栏是任务图标 + 活动数。",
+    "hover 单个图标弹出<b>浮层预览</b>，不展开整栏就能看到里面有什么、直接挑一条——折叠态也能干活。",
+    "信息量最大，代价也最大：新增浮层交互、点击行为要区分「预览」与「展开」，折叠宽需放宽到 46px。"
+  ], cost: "改动大：新增浮层组件与交互逻辑，涉及布局常量（40→46px）。" },
+];
+
+let currentScheme = "a1";
+const tabsEl = document.getElementById("tabs");
+const stageEl = document.getElementById("stage");
+const notesEl = document.getElementById("notes");
+
+function render() {
+  const running = document.getElementById("runningToggle").checked;
+  tabsEl.innerHTML = "";
+  SCHEMES.forEach(s => {
+    const btn = document.createElement("button");
+    btn.className = "scheme-tab" + (s.id === currentScheme ? " active" : "");
+    btn.innerHTML = `${s.tab}<span class="tab-tag">${s.tag}</span>`;
+    btn.onclick = () => { currentScheme = s.id; render(); };
+    tabsEl.appendChild(btn);
+  });
+  stageEl.className = "mock-canvas scheme-" + currentScheme + (running ? " running" : "");
+  stageEl.innerHTML = rails(currentScheme);
+  // 展开栏插到正确位置：左展开栏紧跟左折叠条，右展开栏在对话区与右折叠条之间
+  const leftCollapsed = stageEl.querySelector(".rail-collapsed.left");
+  const rightCollapsed = stageEl.querySelector(".rail-collapsed.right");
+  if (leftCollapsed) leftCollapsed.insertAdjacentHTML("afterend", expandedLeft());
+  if (rightCollapsed) rightCollapsed.insertAdjacentHTML("beforebegin", expandedRight());
+  // 默认折叠：把展开栏设为 0 宽
+  stageEl.querySelectorAll(".rail-expanded").forEach(el => { el.style.width = "0px"; el.style.border = "none"; });
+  const s = SCHEMES.find(x => x.id === currentScheme);
+  notesEl.innerHTML = `<div class="note-card"><h3>${s.name}</h3><ul>${s.notes.map(n => "<li>" + n + "</li>").join("")}</ul><div class="cost">落地代价：${s.cost}</div></div>`;
+}
+
+stageEl.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-action]");
+  if (!btn) return;
+  const side = btn.dataset.side;
+  const collapsed = stageEl.querySelector(`.rail-collapsed.${side}`);
+  const expanded = stageEl.querySelector(`.rail-expanded[data-side="${side}"]`);
+  if (btn.dataset.action === "expand") {
+    collapsed.style.opacity = "0";
+    setTimeout(() => { collapsed.style.display = "none"; collapsed.style.opacity = ""; }, 150);
+    expanded.style.width = side === "left" ? "300px" : "320px";
+    expanded.style.border = "";
+  } else {
+    expanded.style.width = "0px";
+    expanded.style.border = "none";
+    collapsed.style.display = "";
+  }
+});
+
+document.getElementById("runningToggle").addEventListener("change", render);
+render();
+</script>
+</body>
+</html>

@@ -15,6 +15,8 @@ import { toast } from "sonner";
 import { useProjectContext } from "../stores/useProjectStore";
 import { api } from "../lib/api";
 import type { Project, RunnerInfo } from "../lib/types";
+import { AgentLogo } from "../components/AgentLogo";
+import { agentLogoKey } from "../lib/cli-tools-view";
 import "./plugins.css";
 
 type PluginCapabilities = {
@@ -580,19 +582,27 @@ export default function PluginsPage() {
 
         {agents.length > 0 && (
           <div className="plugins-agents" role="tablist" aria-label="工具">
-            {agents.map((agent) => (
-              <button
-                key={agent.id}
-                type="button"
-                role="tab"
-                aria-selected={agent.id === agentId}
-                className="plugins-agent"
-                onClick={() => setAgentId(agent.id)}
-              >
-                <span>{agent.name}</span>
-                <small>{agent.managed ? "可管理" : "只读"}</small>
-              </button>
-            ))}
+            {agents.map((agent) => {
+              // 工具 tab 带官方产品图标：判据与 Cli管理页同源（agentLogoKey 白名单），
+              // 白名单外不回落到任何已知图标（图标错了是冒充身份），只省略图标。
+              const logo = agentLogoKey(agent.id);
+              return (
+                <button
+                  key={agent.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={agent.id === agentId}
+                  className="plugins-agent"
+                  onClick={() => setAgentId(agent.id)}
+                >
+                  {logo && <AgentLogo logo={logo} size={18} />}
+                  <span className="plugins-agent-text">
+                    <span>{agent.name}</span>
+                    <small>{agent.managed ? "可管理" : "只读"}</small>
+                  </span>
+                </button>
+              );
+            })}
           </div>
         )}
 
@@ -842,7 +852,7 @@ export default function PluginsPage() {
               <div><dt>版本</dt><dd>{details.version || "—"}</dd></div>
               <div><dt>范围</dt><dd>{scopeLabel(details.scope)}</dd></div>
               <div><dt>市场</dt><dd>{details.marketplace || "—"}</dd></div>
-              <div><dt>状态</dt><dd>{details.stateKnown ? (details.enabled ? "已启用" : "已禁用") : "未知"}</dd></div>
+              <div><dt>状态</dt><dd>{details.stateKnown ? <span className="plugins-chip" data-tone={details.enabled ? "on" : "off"}>{details.enabled ? "已启用" : "已禁用"}</span> : <span className="plugins-chip" data-tone="unknown">状态未知</span>}</dd></div>
               <div><dt>组件</dt><dd>{componentLine(details.components)}</dd></div>
               {details.tokenCost && <div><dt>常驻开销</dt><dd>{details.tokenCost}</dd></div>}
               {details.manifestPath && <div><dt>清单</dt><dd className="plugins-path">{details.manifestPath}</dd></div>}

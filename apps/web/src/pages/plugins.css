@@ -22,8 +22,12 @@
 .plugins-body { width: min(1224px, 100% - 48px); margin: 0 auto; padding: 6px 0 40px; }
 
 .plugins-agents { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 4px; }
-.plugins-agent { display: grid; justify-items: start; gap: 1px; padding: 8px 14px; border-radius: 10px;
+/* 工具 tab 横排：官方图标 + 右侧「名称 / 可管理」两行文字列。
+   图标由 AgentLogo 提供（白名单外的工具无图标，只有文字列，布局不塌）。 */
+.plugins-agent { display: flex; align-items: center; gap: 9px; padding: 8px 14px; border-radius: 10px;
   border: 1px solid #cfe0d6; background: #fff; color: #31594f; text-align: left; }
+.plugins-agent img { flex: none; }
+.plugins-agent-text { display: grid; gap: 1px; justify-items: start; min-width: 0; }
 .plugins-agent span { font-size: 13px; font-weight: 700; }
 .plugins-agent small { font-size: 11px; color: #748b81; }
 .plugins-agent[aria-selected="true"] { border-color: #2c7567; background: #eaf5ee; color: #1f6055; }
@@ -51,16 +55,19 @@
 
 .plugins-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 13px; }
 .plugins-card { display: flex; flex-direction: column; gap: 9px; padding: 16px; border-radius: 13px;
-  border: 1px solid #cfe0d6; background: #fff; }
+  border: 1px solid #cfe0d6; background: #fff;
+  transition: border-color .16s ease, box-shadow .16s ease; }
+.plugins-card:hover { border-color: #a9c9bb; box-shadow: 0 2px 8px rgba(25, 51, 44, .07); }
 .plugins-card[data-disabled="true"] { background: #f7fbf8; border-style: dashed; }
 .plugins-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .plugins-card-head > div { display: grid; gap: 2px; min-width: 0; }
 .plugins-card-head b { font-size: 14px; font-weight: 700; letter-spacing: .01em; overflow-wrap: anywhere; }
 .plugins-card-id { font-size: 11.5px; color: #809188; font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
 .plugins-card-desc { margin: 0; color: #4c6b60; font-size: 12.5px; line-height: 1.6; }
-.plugins-meta { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0; }
-.plugins-meta div { display: grid; gap: 1px; }
-.plugins-meta dt { font-size: 10.5px; color: #809188; }
+/* meta 键值对改横排（dt 值同行）：三组键值占一行，比原来的上下两行结构省一半高度。 */
+.plugins-meta { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; }
+.plugins-meta div { display: flex; align-items: baseline; gap: 5px; min-width: 0; }
+.plugins-meta dt { font-size: 10.5px; color: #809188; flex: none; }
 .plugins-meta dd { margin: 0; font-size: 12.5px; font-weight: 600; color: #31594f; overflow-wrap: anywhere; }
 .plugins-components { margin: 0; font-size: 12px; color: #748b81; }
 .plugins-card-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: auto -16px -16px; padding: 11px 16px;
@@ -68,10 +75,13 @@
 .plugins-card-actions .primary, .plugins-card-actions .secondary, .plugins-card-actions .danger, .plugins-toggle {
   min-height: 30px; padding: 0 12px; font-size: 12.5px; }
 
-.plugins-chip { flex: none; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700; }
-.plugins-chip[data-tone="on"] { background: #e5f4ea; color: #1f6055; }
-.plugins-chip[data-tone="off"] { background: #f2f5f3; color: #748b81; }
-.plugins-chip[data-tone="unknown"] { border: 1px dashed #c8dcd1; color: #748b81; }
+/* chip 用 inline-block：除了卡片头（flex 容器），也会出现在抽屉 facts 的 dd（普通流）里，
+   纯 inline 的竖向 padding 不生效会把胶囊压扁。 */
+.plugins-chip { display: inline-block; flex: none; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700; }
+.plugins-chip[data-tone="on"] { background: #e5f4ea; color: #1f6055; box-shadow: inset 0 0 0 1px #b9d9c3; }
+.plugins-chip[data-tone="off"] { background: #f2f5f3; color: #6d7f76; box-shadow: inset 0 0 0 1px #dde5e1; }
+/* 状态未知要有警示感：琥珀色系（与会话页左栏 unknown 空心点同一套语义色），不再灰虚线。 */
+.plugins-chip[data-tone="unknown"] { border: 1px dashed #d9b45c; background: #faf3e0; color: #9a7d2c; }
 
 .plugins-toggle { border: 1px solid #c8dcd1; border-radius: 8px; background: #fff; color: #31594f; font-weight: 700; }
 .plugins-toggle:hover:not(:disabled) { border-color: #8eb9aa; background: #eaf5ee; color: #1f6055; }
@@ -98,7 +108,7 @@
   background: rgba(25, 51, 44, .28); }
 .plugins-drawer { width: min(440px, 100%); height: 100%; overflow: auto; padding: 20px 22px;
   background: #fff; box-shadow: -12px 0 32px rgba(25, 51, 44, .16); }
-.plugins-drawer header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.plugins-drawer header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; padding-bottom: 12px; border-bottom: 1px solid #e3ece7; }
 .plugins-drawer header > div { display: grid; gap: 3px; min-width: 0; }
 .plugins-drawer h2 { margin: 0; font-size: 16px; font-weight: 700; }
 .plugins-drawer header span { font-size: 11.5px; color: #809188; font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
@@ -106,8 +116,11 @@
   color: #4c6b60; font-size: 18px; line-height: 1; }
 .plugins-drawer-close:hover { background: #e9f1ec; color: #1f6055; }
 .plugins-drawer-desc { margin: 0 0 14px; color: #31594f; font-size: 13px; line-height: 1.7; }
-.plugins-drawer-facts { display: grid; gap: 10px; margin: 0; }
-.plugins-drawer-facts div { display: grid; gap: 2px; }
+/* facts 两列网格：版本/范围/市场/状态这类短键值两两一行；长路径项（清单/安装位置/
+   项目，带 .plugins-path）跨两列整行——抽屉不再被短值拉到一屏放不下。 */
+.plugins-drawer-facts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; margin: 0; }
+.plugins-drawer-facts div { display: grid; gap: 2px; min-width: 0; }
+.plugins-drawer-facts div:has(.plugins-path) { grid-column: 1 / -1; }
 .plugins-drawer-facts dt { font-size: 11px; color: #809188; }
 .plugins-drawer-facts dd { margin: 0; font-size: 13px; font-weight: 600; color: #31594f; }
 .plugins-drawer-tip { margin: 18px 0 0; padding-top: 12px; border-top: 1px solid #e3ece7; color: #748b81; font-size: 12px; line-height: 1.7; }
@@ -132,6 +145,30 @@
 .plugins-confirm pre { margin: 0; padding: 10px 12px; border-radius: 8px; background: #fff; border: 1px solid #f0d9a8;
   color: #19332c; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
 .plugins-confirm-hint { color: #9a7d2c; font-size: 12px; }
+
+/* ---- 覆盖层入场动画：抽屉右滑、弹窗上浮、遮罩淡入。----
+   尊重系统的"减少动态效果"设置：偏好减弱动态时完全跳过动画。 */
+@media (prefers-reduced-motion: no-preference) {
+  .plugins-drawer-backdrop { animation: plugins-fade .16s ease; }
+  .plugins-drawer-backdrop .plugins-drawer { animation: plugins-drawer-in .2s ease; }
+  .plugins-drawer-backdrop .plugins-modal { animation: plugins-modal-in .18s ease; }
+}
+@keyframes plugins-fade { from { opacity: 0; } }
+@keyframes plugins-drawer-in { from { transform: translateX(28px); } }
+@keyframes plugins-modal-in { from { transform: translateY(10px) scale(.985); opacity: .6; } }
+
+/* ---- 按钮语义与交互打磨（2026-11-17）----
+   1) .danger 全局无定义（style.css 只有 .primary.danger），卸载/移除此前与普通按钮
+      长得一样，破坏性操作没有警示——页内补红色语义，色值取 style.css 已有 danger 红，不引新色。
+   2) 全局 .secondary hover 是蓝灰色系（#aeb8d1/#e9ecf4），与本页"沿用 Cli管理页绿系"
+      的约定冲突，页内统一成绿系。
+   3) 焦点可见性：本页按钮/输入框此前没有 focus-visible 样式。 */
+.plugins-shell .secondary { border-color: #c8dcd1; color: #31594f; background: #fff; }
+.plugins-shell .secondary:hover:not(:disabled) { border-color: #8eb9aa; background: #eaf5ee; color: #1f6055; }
+.plugins-shell .danger { border-color: #e3b1a7; color: #b84431; background: #fff; }
+.plugins-shell .danger:hover:not(:disabled) { border-color: #b84431; color: #fff; background: #e25b44; }
+.plugins-shell button:focus-visible, .plugins-shell input:focus-visible, .plugins-shell select:focus-visible {
+  outline: 2px solid #2c7567; outline-offset: 1px; }
 
 @media (max-width: 720px) {
   .plugins-shell .plugins-bar { flex-wrap: wrap; }
