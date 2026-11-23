@@ -224,6 +224,12 @@ func (s *Server) pruneConversationEventsWithLimits(ctx context.Context, processL
 // 事件（outbox 有近 6 万行未 ack），等于把保留策略废掉一大半。
 func (s *Server) pruneConversationEventUsage(ctx context.Context, usage conversationEventUsage, processLimit, totalLimit int64) (int64, error) {
 	var removed int64
+	defer func() {
+		// Pruning can change a page while leaving its latest insert intact.
+		if removed > 0 {
+			s.historyPruneRevision.Add(1)
+		}
+	}()
 	if usage.process > processLimit {
 		result, err := s.db.ExecContext(ctx, `delete from events
 			where conversation_id=? and type in (`+eventsProcessEventTypesSQL()+`)

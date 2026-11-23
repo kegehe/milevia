@@ -115,7 +115,7 @@ export function TaskTransferDialog({ mode, projectID, projectName, tasks, reques
 
   const title = mode === "export" ? "导出任务" : "导入任务";
   // 派生而不是 state：勾选去重时预览要立刻跟着变。
-  const preview = importFile ? previewTaskImport(importFile, dedupe ? tasks : []) : null;
+  const preview = importFile ? previewTaskImport(importFile, tasks, dedupe) : null;
 
   return <div className="backdrop" role="dialog" aria-modal="true" aria-labelledby="task-transfer-title"><section className="modal task-dialog task-editor-dialog task-transfer-dialog">
     <header className="task-editor-header">
@@ -144,8 +144,8 @@ export function TaskTransferDialog({ mode, projectID, projectName, tasks, reques
         </div>
         <p className="task-transfer-hint">选择「全部任务」时，已完成 / 已取消的任务也会导出，但导入后会变成待处理。</p>
         <p className="task-transfer-hint">导出文件包含任务全文，请妥善保管。</p>
-        <p className={tooMany ? "error" : "task-transfer-hint"}>单次导出最多 2000 条、64MB。{tooMany ? "当前范围超过条数上限，请缩小导出范围。" : ""}</p>
-        {localError && <p className="error" role="alert">{localError}</p>}
+        <p className={tooMany ? "inline-error" : "task-transfer-hint"}>单次导出最多 2000 条、64MB。{tooMany ? "当前范围超过条数上限，请缩小导出范围。" : ""}</p>
+        {localError && <p className="inline-error" role="alert">{localError}</p>}
       </section></div>
       <footer>
         <button type="button" className="secondary" disabled={busy} onClick={close}>取消</button>
@@ -161,7 +161,7 @@ export function TaskTransferDialog({ mode, projectID, projectName, tasks, reques
         <p className="task-transfer-lead">已导入 {imported.imported} 条任务{imported.duplicates > 0 ? `，跳过 ${imported.duplicates} 条重复` : ""}。</p>
         {imported.dependencies > 0 && <p className="task-transfer-hint">重建了 {imported.dependencies} 条依赖。</p>}
         {imported.satisfiedDependencies > 0 && <p className="task-transfer-hint">{imported.satisfiedDependencies} 条依赖因前置任务已完成而不再阻塞。</p>}
-        {imported.droppedDependencies > 0 && <p className="task-transfer-hint">{imported.droppedDependencies} 条依赖因目标任务不存在被忽略。</p>}
+        {imported.droppedDependencies > 0 && <p className="task-transfer-hint">{imported.droppedDependencies} 条依赖因前置任务缺失或去重后指向自身被忽略。</p>}
         {invalid.length > 0 && <div className="task-transfer-invalid">
           <b>{invalid.length} 条任务无法导入：</b>
           <ul>{invalid.slice(0, 5).map((entry) => <li key={entry.key}>{entry.key}：{entry.reason}</li>)}</ul>
@@ -173,10 +173,10 @@ export function TaskTransferDialog({ mode, projectID, projectName, tasks, reques
       return <form className="task-editor-form" onSubmit={(event) => void runImport(event)}>
         <div className="task-form"><section className="task-form-section">
           <div className="task-form-section-head"><h3>{importName || "任务导出文件"}</h3></div>
-          <p className="task-transfer-lead">共 {preview.tasks} 条任务 · {preview.dependencies} 条依赖{preview.duplicates > 0 ? ` · ${preview.duplicates} 条与现有任务重复，将跳过` : ""}</p>
+          <p className="task-transfer-lead">共 {preview.tasks} 条任务 · 预计重建 {preview.dependencies} 条依赖{preview.duplicates > 0 ? ` · ${preview.duplicates} 条重复任务将跳过` : ""}</p>
           <p className="task-transfer-hint">导入后所有任务都是「待处理」；前置已完成的依赖不会阻塞。</p>
-          <label className="task-transfer-check"><input type="checkbox" checked={dedupe} onChange={(event) => setDedupe(event.target.checked)} />跳过与现有任务说明相同的条目</label>
-          {localError && <p className="error" role="alert">{localError}</p>}
+          <label className="task-transfer-check"><input type="checkbox" checked={dedupe} onChange={(event) => setDedupe(event.target.checked)} />按任务说明去重（含文件内重复）</label>
+          {localError && <p className="inline-error" role="alert">{localError}</p>}
         </section></div>
         <footer>
           <button type="button" className="secondary" disabled={busy} onClick={() => setImportFile(null)}>重新选择</button>
@@ -188,7 +188,7 @@ export function TaskTransferDialog({ mode, projectID, projectName, tasks, reques
       <p className="task-transfer-lead">选择从另一台电脑导出的任务文件。</p>
       <p className="task-transfer-hint">与现有任务说明完全相同的条目会被跳过；依赖会按文件内的顺序重建。</p>
       <input ref={fileInput} className="task-transfer-file" type="file" accept=".json,application/json" onChange={(event) => void pickFile(event)} />
-      {localError && <p className="error" role="alert">{localError}</p>}
+      {localError && <p className="inline-error" role="alert">{localError}</p>}
     </section></div><footer><button type="button" className="secondary" onClick={close}>取消</button></footer></div>;
   }
 }

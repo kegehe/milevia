@@ -21,7 +21,7 @@ func seedRebuildableConversation(t *testing.T, server *Server) (string, time.Tim
 	t.Helper()
 	root := t.TempDir()
 	now := time.Now().UTC().Truncate(time.Millisecond)
-	if _, err := server.db.Exec(`insert into projects (id,name,path,runner,git_branch,claude_ready,created_at) values ('rebuild-project','rebuild',?,'windows-local','main',1,?)`, root, now); err != nil {
+	if _, err := server.db.Exec(`insert into projects (id,name,path,runner,git_branch,claude_ready,created_at) values ('rebuild-project','rebuild',?,?,'main',1,?)`, root, server.localRunnerID(), now); err != nil {
 		t.Fatalf("insert project: %v", err)
 	}
 	if _, err := server.db.Exec(`insert into conversations (id,project_id,claude_session_id,agent_id,agent_session_id,agent_initialized,claude_initialized,status,is_current,created_at,last_activity_at) values ('rebuild-conversation','rebuild-project','session-before','claude-code','session-before',1,1,'idle',1,?,?)`, now, now); err != nil {
@@ -189,21 +189,31 @@ func TestFailedTurnKeepsTheContextRebuildFlag(t *testing.T) {
 		failed <- struct{}{}
 		return errors.New("CLI 起不来")
 	})
-	if _, _, _, status, err := server.startMessage(context.Background(), "rebuild-conversation", "再来一次", "", nil); err != nil || status >= 300 {
+	_, runID, _, status, err := server.startMessage(context.Background(), "rebuild-conversation", "再来一次", "", nil)
+	if err != nil || status >= 300 {
 		t.Fatalf("startMessage status=%d err=%v", status, err)
 	}
-	select {
-	case <-failed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("这一轮没有跑到 runner")
-	}
-	// 等 finishRun 收尾（失败分支不会清标记）。
-	time.Sleep(200 * time.Millisecond)
-	var pending int
-	if err := server.db.QueryRow(`select pending_context_rebuild from conversations where id='rebuild-conversation'`).Scan(&pending); err != nil {
-		t.Fatal(err)
-	}
-	if pending != 1 {
-		t.Fatal("失败的一轮把重建标记清掉了：重试时模型会在空会话里继续")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var runStatus string
+		var pending int
+		if err := server.db.QueryRow(`select r.status,c.pending_context_rebuild from runs r join conversations c on c.id=r.conversation_id where r.id=?`, runID).Scan(&runStatus, &pending); err != nil {
+			t.Fatal(err)
+		}
+		if runStatus == "failed" {
+			select {
+			case <-failed:
+			default:
+				t.Fatal("这一轮没有跑到 runner")
+			}
+			if pending != 1 {
+				t.Fatal("失败的一轮把重建标记清掉了：重试时模型会在空会话里继续")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("运行未进入失败状态，当前状态为 %q", runStatus)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

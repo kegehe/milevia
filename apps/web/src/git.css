@@ -86,20 +86,15 @@
 
 .git-bar-actions { display: flex; flex: none; align-items: center; gap: 8px; }
 .git-bar-actions button { white-space: nowrap; }
+.git-workbench-progress { display: none; flex: none; color: #3c5c74; font-size: 12px; }
 
 /* 远端操作（获取 / 拉取 / 推送）的结果读数 —— 就在工具栏下面，工作台内部。
    为什么不用页面级那条红条：它在窗口右上角、6 秒后自动消失，而远端失败的善后
    （先 fetch 再推送、去配凭据、处理历史分叉）要花几分钟；而且确认框开着时
    它被模态遮罩压在下面（遮罩 z-index 30）。
 
-   ⚠️ **三个状态类名必须带 git-op-feedback- 前缀**，不许缩写成 error / success / running。
-   全局有一条 .error（style.css）：它是**窗口右上角的固定定位红条**
-   （position: fixed; top: 16px; right: 16px; z-index: 13000）。
-   同名类会把它一并吃进来 —— 而本条的规则没有覆盖 position/top/right，
-   结果这条读数会脱离工作台、变成浮在窗口右上角的一个小方块，
-   还顺带继承全局那套边框/圆角/阴影。
-   （这不是假想：这么写过一次，探针只加载 git.css 没加载 style.css，
-   端到端跑出来一切正常，真页面上却是错的。） */
+   git-op-feedback- 前缀将状态样式限定在工作台反馈条。
+   右上角的全局错误横幅使用 style.css 中的 .error-notice。 */
 .git-op-feedback { display: flex; flex: none; align-items: flex-start; gap: 9px; border-bottom: 1px solid #dce9e1; padding: 8px 12px; font-size: 12px; line-height: 1.5; }
 .git-op-feedback-mark { display: grid; flex: none; width: 18px; height: 18px; margin-top: 1px; place-items: center; }
 .git-op-feedback-text { display: grid; flex: 1; min-width: 0; gap: 1px; }
@@ -185,7 +180,17 @@
 
 @keyframes git-skeleton-pulse { 50% { opacity: .45; } }
 
-@media (prefers-reduced-motion: reduce) { .git-skeleton-row i, .git-skeleton-row em { animation: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .git-skeleton-row i,
+  .git-skeleton-row em,
+  .git-op-feedback-running .git-op-feedback-mark svg,
+  .git-refresh.spinning svg,
+  .git-icon-btn.spinning svg,
+  .git-inline-icon.spinning svg { animation: none; }
+
+  .git-workbench-progress { display: block; }
+  .git-workbench-progress span { display: block; margin: 4px 12px; }
+}
 
 /* 非 git 项目的「初始化 Git 仓库」空态。 */
 .git-init-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; min-height: 320px; padding: 24px; text-align: center; color: #5f7a6e; }

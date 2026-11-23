@@ -41,7 +41,7 @@ export interface MobileRpcReply {
  * 所以它无从知道"push 要比读状态等更久"；而适配器知道 —— 让它提，云端只负责夹在
  * 合法区间内。省略即用云端默认值（fs 的读写都够用，所以文件适配器一直不传）。
  */
-export type MobileRpcTransport = (op: string, params: unknown, timeoutMs?: number) => Promise<MobileRpcReply>;
+export type MobileRpcTransport = (op: string, params: unknown, timeoutMs?: number, signal?: AbortSignal) => Promise<MobileRpcReply>;
 
 /**
  * 云端自己造的那条掉线失败码（cloud 的 `failRPCRequestsForInstance`）。

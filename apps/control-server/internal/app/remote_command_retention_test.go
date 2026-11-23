@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -115,9 +116,10 @@ func TestRemoteCommandRetentionCapsTerminalRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	expired := now.Add(-time.Minute)
+	replayCutoff := now.Add(-remoteCommandReplayGrace)
+	expired := replayCutoff.Add(-time.Minute)
 	for index := 0; index < 5; index++ {
-		insertRetentionCommand(t, db, "cmd-"+string(rune('a'+index)), "idem-"+string(rune('a'+index)), "completed", `{"text":"cap"}`, now.Add(-time.Duration(index+1)*time.Minute), expired)
+		insertRetentionCommand(t, db, "cmd-"+string(rune('a'+index)), "idem-"+string(rune('a'+index)), "completed", `{"text":"cap"}`, replayCutoff.Add(-time.Duration(index+1)*time.Minute), expired)
 	}
 
 	_, removed, err := s.pruneRemoteCommandsWithLimits(context.Background(), now, time.Hour, 7*24*time.Hour, 2)
@@ -145,8 +147,7 @@ func TestRemoteCommandRetentionCapsTerminalRows(t *testing.T) {
 	}
 }
 
-// expires_at 在旧版本里按云端传来的时区偏移原样入库；比较必须按真实时刻，不能按文本。
-// -05:00 的 04:xx（实际 09:xx UTC）在文本上"更早"，会把尚未到期的行提前删掉。
+// 旧版 expires_at 会保留云端给的时区偏移。负偏移转成文本会排到更早，可能让恢复窗口提前结束。
 func TestRemoteCommandRetentionComparesExpiresAtByInstant(t *testing.T) {
 	db := newRemoteTestDB(t)
 	defer db.Close()
@@ -155,14 +156,15 @@ func TestRemoteCommandRetentionComparesExpiresAtByInstant(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
+	replayCutoff := now.Add(-remoteCommandReplayGrace)
 	zone := time.FixedZone("cloud", -5*60*60)
-	// 5 行终态，上限只留 2 行；被上限选中的 3 行 expiresAt = now+5m（以 -05:00 存储）。
+	// 超出上限的三条回执，其投递截止时间离恢复窗口的边界还差 5 分钟。
 	for index := 0; index < 5; index++ {
-		expires := now.Add(-time.Minute)
+		expires := replayCutoff.Add(-time.Minute)
 		if index >= 2 {
-			expires = now.Add(5 * time.Minute).In(zone)
+			expires = replayCutoff.Add(5 * time.Minute).In(zone)
 		}
-		insertRetentionCommand(t, db, fmt.Sprintf("cmd-%d", index), fmt.Sprintf("idem-%d", index), "completed", `{}`, now.Add(-time.Duration(index+1)*time.Minute), expires)
+		insertRetentionCommand(t, db, fmt.Sprintf("cmd-%d", index), fmt.Sprintf("idem-%d", index), "completed", `{}`, replayCutoff.Add(-time.Duration(index+1)*time.Minute), expires)
 	}
 	// 钉住夹具：入库文本必须真的带负偏移，否则这条用例就只是重复了 UTC 的正常路径。
 	var stored string
@@ -177,7 +179,7 @@ func TestRemoteCommandRetentionComparesExpiresAtByInstant(t *testing.T) {
 		t.Fatal(err)
 	}
 	if removed != 0 {
-		t.Fatalf("removed=%d，负时区偏移下未到期的行被提前删掉了", removed)
+		t.Fatalf("removed=%d，负时区偏移导致可补传回执被提前清理", removed)
 	}
 }
 
@@ -216,9 +218,7 @@ func TestRemoteCommandRetentionProcessesMultipleChunks(t *testing.T) {
 	}
 }
 
-// 云端在 Agent 重连时会重投 received/executing 的命令；只要 expiresAt 还没到，
-// 本地幂等记录就不能删，否则重投会被当成新命令再执行一次。条数上限是唯一可能在
-// 15 分钟内删行的路径，必须尊重 expiresAt。
+// 条数上限应保留可补传的回执，同时清理排在它们后面的旧回执。
 func TestRemoteCommandRetentionKeepsRowsCloudCanStillRedeliver(t *testing.T) {
 	db := newRemoteTestDB(t)
 	defer db.Close()
@@ -227,29 +227,96 @@ func TestRemoteCommandRetentionKeepsRowsCloudCanStillRedeliver(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	// 5 行终态，上限只留 2 行；被上限选中的最老 3 行仍可能被云端重投（expiresAt 未到）。
-	for index := 0; index < 5; index++ {
-		expires := now.Add(-time.Minute)
-		if index >= 2 {
-			expires = now.Add(5 * time.Minute)
+	replayCutoff := now.Add(-remoteCommandReplayGrace)
+	// 最前面超过一批的回执刚过投递期限。即使超出条数上限，仍须保留。
+	const maxRows = 2
+	recentCount := remoteCommandPruneChunk + maxRows
+	for index := 0; index < recentCount; index++ {
+		commandID := fmt.Sprintf("recent-%04d", index)
+		insertRetentionCommand(t, db, commandID, commandID, "completed", `{}`, now.Add(-2*time.Minute), now.Add(-time.Minute))
+	}
+	insertRetentionCommand(t, db, "recent-completion", "recent-completion", "completed", `{}`, replayCutoff.Add(20*time.Second), replayCutoff.Add(-20*time.Second))
+	insertRetentionCommand(t, db, "old-completion", "old-completion", "completed", `{}`, replayCutoff.Add(-time.Hour), replayCutoff.Add(-time.Minute))
+	protected := recentCount + 1
+	_, removed, err := s.pruneRemoteCommandsWithLimits(context.Background(), now, time.Hour, remoteCommandRetention, maxRows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept int
+	if err := db.QueryRow(`select count(*) from processed_remote_commands where command_id <> 'old-completion'`).Scan(&kept); err != nil {
+		t.Fatal(err)
+	}
+	if removed != 1 || kept != protected {
+		t.Fatalf("removed=%d kept=%d, want 1 old row removed and %d recoverable rows kept", removed, kept, protected)
+	}
+	_, removed, err = s.pruneRemoteCommandsWithLimits(context.Background(), now.Add(remoteCommandReplayGrace), time.Hour, remoteCommandRetention, maxRows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := int64(protected - maxRows); removed != want {
+		t.Fatalf("after replay window: removed=%d want %d", removed, want)
+	}
+}
+
+func TestRemoteCommandRetentionKeepsResultAfterAnotherLostReceipt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db := newRemoteTestDB(t)
+		defer db.Close()
+		s := &Server{db: db}
+		ctx := t.Context()
+		if err := s.migrateRemoteControl(ctx); err != nil {
+			t.Fatal(err)
 		}
-		insertRetentionCommand(t, db, "cmd-"+string(rune('a'+index)), "idem-"+string(rune('a'+index)), "completed", `{}`, now.Add(-time.Duration(index+1)*time.Minute), expires)
-	}
-	_, removed, err := s.pruneRemoteCommandsWithLimits(context.Background(), now, time.Hour, 7*24*time.Hour, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if removed != 0 {
-		t.Fatalf("removed=%d，未过期行不该被条数上限删掉", removed)
-	}
-	// 16 分钟后全部过期，冗余行才被清理。
-	_, removed, err = s.pruneRemoteCommandsWithLimits(context.Background(), now.Add(16*time.Minute), time.Hour, 7*24*time.Hour, 2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if removed != 3 {
-		t.Fatalf("removed=%d", removed)
-	}
+		now := time.Now().UTC()
+		command := remoteCommand{
+			CommandID: "replayed", IdempotencyKey: "replayed", Type: "task.create", ProjectID: "project",
+			Payload: json.RawMessage(`{"description":"Create one task"}`), ExpiresAt: now.Add(-remoteCommandReplayGrace + time.Minute),
+		}
+		const result = `{"id":"original-task"}`
+		completedAt := command.ExpiresAt.Add(-time.Minute)
+		if _, err := db.Exec(`insert into processed_remote_commands(command_id,idempotency_key,type,status,result,received_at,updated_at,expires_at,request_payload,request_hash) values(?,?,?,'completed',?,?,?,?,?,?)`,
+			command.CommandID, command.IdempotencyKey, command.Type, result, completedAt, completedAt, command.ExpiresAt, string(mustJSON(command)), remoteCommandHash(command)); err != nil {
+			t.Fatal(err)
+		}
+		// 模拟装在用户机器上的旧台账，迁移后仍能补传已经保存的结果。
+		if _, err := db.Exec(`alter table processed_remote_commands drop column last_replayed_at`); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.migrateRemoteControl(ctx); err != nil {
+			t.Fatal(err)
+		}
+		insertRetentionCommand(t, db, "newer", "newer", "completed", `{}`, now, now.Add(time.Minute))
+		if scrubbed, removed, err := s.pruneRemoteCommandsWithLimits(ctx, now, time.Hour, remoteCommandRetention, 1); err != nil || scrubbed != 1 || removed != 0 {
+			t.Fatalf("before replay: scrubbed=%d removed=%d err=%v", scrubbed, removed, err)
+		}
+		response := httptest.NewRecorder()
+		s.enqueueRemoteCommand(response, httptest.NewRequest(http.MethodPost, "/api/remote/commands", strings.NewReader(string(mustJSON(command)))))
+		if response.Code != http.StatusAccepted {
+			t.Fatalf("replay after deadline: status=%d body=%s", response.Code, response.Body.String())
+		}
+
+		// 丢弃这次终态回执。原恢复窗口已经结束，但云端刚收到过一次 received。
+		time.Sleep(2 * time.Minute)
+		if _, removed, err := s.pruneRemoteCommandsWithLimits(ctx, time.Now(), time.Hour, remoteCommandRetention, 1); err != nil || removed != 0 {
+			t.Fatalf("after lost replay: removed=%d err=%v", removed, err)
+		}
+		if _, removed, err := s.pruneRemoteCommandsWithLimits(ctx, time.Now(), time.Hour, time.Hour, 0); err != nil || removed != 0 {
+			t.Fatalf("age-based retention during replay window: removed=%d err=%v", removed, err)
+		}
+		response = httptest.NewRecorder()
+		s.enqueueRemoteCommand(response, httptest.NewRequest(http.MethodPost, "/api/remote/commands", strings.NewReader(string(mustJSON(command)))))
+		if response.Code != http.StatusAccepted {
+			t.Fatalf("second replay: status=%d body=%s", response.Code, response.Body.String())
+		}
+		var status, savedResult string
+		if err := db.QueryRow(`select status,result from processed_remote_commands where command_id=?`, command.CommandID).Scan(&status, &savedResult); err != nil || status != "completed" || savedResult != result {
+			t.Fatalf("second replay: status=%q result=%s err=%v", status, savedResult, err)
+		}
+		time.Sleep(remoteCommandReplayGrace + time.Second)
+		if _, removed, err := s.pruneRemoteCommandsWithLimits(ctx, time.Now(), time.Hour, remoteCommandRetention, 1); err != nil || removed != 1 {
+			t.Fatalf("after replay window: removed=%d err=%v", removed, err)
+		}
+	})
 }
 
 // 新入库的 expires_at 必须统一成 UTC，避免再产生依赖时区偏移的文本。

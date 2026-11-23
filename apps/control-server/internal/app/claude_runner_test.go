@@ -1306,7 +1306,7 @@ func TestClaudeReadOutputSilencesPipeClosed(t *testing.T) {
 // TestCodexReadOutputSilencesPipeClosed 同理验证 codex 一次性读循环。
 func TestCodexReadOutputSilencesPipeClosed(t *testing.T) {
 	sink := &claudeOutputTestSink{}
-	readCodexJSONL(errClosedReader{}, sink, "")
+	readCodexJSONL(t.Context(), errClosedReader{}, sink, "")
 	for _, e := range sink.events {
 		var errEv struct {
 			Error string `json:"error"`

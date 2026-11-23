@@ -75,7 +75,7 @@ type taskTransferImportResult struct {
 	Duplicates int                   `json:"duplicates"`
 	Invalid    []taskTransferInvalid `json:"invalid"`
 	// SatisfiedDependencies 是「前置在源项目里已完成」而没有重建的依赖；
-	// DroppedDependencies 是前置不存在（未导出 / 无效条目）被丢弃的依赖。
+	// DroppedDependencies 是前置未导入或去重后指向自身而被忽略的依赖。
 	SatisfiedDependencies int                   `json:"satisfiedDependencies"`
 	DroppedDependencies   int                   `json:"droppedDependencies"`
 	Dependencies          int                   `json:"dependencies"`
@@ -272,7 +272,7 @@ func (s *Server) importTasks(w http.ResponseWriter, r *http.Request) {
 			doneKeys[item.Key] = true
 		}
 	}
-	if taskTransferGraphHasCycle(file.Tasks, invalidKeys, doneKeys) {
+	if taskTransferSourceHasCycle(file.Tasks, invalidKeys, doneKeys) {
 		writeError(w, http.StatusBadRequest, errors.New("task export dependencies form a cycle"))
 		return
 	}
@@ -386,6 +386,10 @@ func (s *Server) importTasks(w http.ResponseWriter, r *http.Request) {
 	}
 
 	dependencies, satisfied, dropped := 0, 0, 0
+	var dependenciesByID map[string][]string
+	if duplicates > 0 {
+		dependenciesByID = make(map[string][]string)
+	}
 	for _, item := range file.Tasks {
 		if duplicateKeys[item.Key] {
 			// 重复任务的依赖整体跳过：不计数、不落库。目标项目里那条任务的依赖
@@ -409,6 +413,11 @@ func (s *Server) importTasks(w http.ResponseWriter, r *http.Request) {
 				satisfied++
 				continue
 			}
+			// 不同的文件 key 去重后可能指向同一个任务。
+			if taskID == predecessorID {
+				dropped++
+				continue
+			}
 			result, err := tx.ExecContext(ctx, `insert or ignore into task_dependencies (task_id,predecessor_task_id,created_at) values (?,?,?)`, taskID, predecessorID, now)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, err)
@@ -418,8 +427,16 @@ func (s *Server) importTasks(w http.ResponseWriter, r *http.Request) {
 			// 会被忽略；按影响行数计数，别把没落库的依赖算进结果。
 			if affected, err := result.RowsAffected(); err == nil && affected > 0 {
 				dependencies++
+				if dependenciesByID != nil {
+					dependenciesByID[taskID] = append(dependenciesByID[taskID], predecessorID)
+				}
 			}
 		}
+	}
+	// 已有任务的依赖不会改写，因此新出现的环只能由本次插入的边构成。
+	if taskTransferGraphHasCycle(dependenciesByID) {
+		writeError(w, http.StatusBadRequest, errors.New("task import dedupe creates a dependency cycle"))
+		return
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -508,21 +525,9 @@ func normalizeTaskTransferTitle(title string) string {
 	return string(runes[:taskTransferTitleLimit]) + "..."
 }
 
-// taskTransferGraphHasCycle 在内存里做 Kahn 拓扑排序。任务此刻还没入库，
-// wouldCreateTaskCycleTx 用不了；只统计**文件内可以判定的边**：前置已完成（done）
-// 或条目无效时依赖不会建，不能把它们算进环里。是否去重要到事务里查库才知道，
-// 所以这里按文件全图保守判定——导出的原文件本身不可能有环。
-func taskTransferGraphHasCycle(items []taskTransferItem, invalid, done map[string]bool) bool {
-	indegree := map[string]int{}
-	edges := map[string][]string{}
-	for _, item := range items {
-		if invalid[item.Key] {
-			continue
-		}
-		if _, ok := indegree[item.Key]; !ok {
-			indegree[item.Key] = 0
-		}
-	}
+// taskTransferSourceHasCycle 检查文件里的依赖，排除无效条目和已完成的前置。
+func taskTransferSourceHasCycle(items []taskTransferItem, invalid, done map[string]bool) bool {
+	dependencies := map[string][]string{}
 	for _, item := range items {
 		if invalid[item.Key] {
 			continue
@@ -531,8 +536,21 @@ func taskTransferGraphHasCycle(items []taskTransferItem, invalid, done map[strin
 			if invalid[predecessor] || done[predecessor] {
 				continue
 			}
-			edges[predecessor] = append(edges[predecessor], item.Key)
-			indegree[item.Key]++
+			dependencies[item.Key] = append(dependencies[item.Key], predecessor)
+		}
+	}
+	return taskTransferGraphHasCycle(dependencies)
+}
+
+// taskTransferGraphHasCycle 对任务到前置的依赖边做 Kahn 拓扑排序。
+func taskTransferGraphHasCycle(dependencies map[string][]string) bool {
+	indegree := make(map[string]int, len(dependencies))
+	for task, predecessors := range dependencies {
+		if _, ok := indegree[task]; !ok {
+			indegree[task] = 0
+		}
+		for _, predecessor := range predecessors {
+			indegree[predecessor]++
 		}
 	}
 	queue := make([]string, 0, len(indegree))
@@ -546,7 +564,7 @@ func taskTransferGraphHasCycle(items []taskTransferItem, invalid, done map[strin
 		key := queue[0]
 		queue = queue[1:]
 		visited++
-		for _, next := range edges[key] {
+		for _, next := range dependencies[key] {
 			indegree[next]--
 			if indegree[next] == 0 {
 				queue = append(queue, next)

@@ -26,5 +26,5 @@ export function useMobileConversationHistory<M, I>(options: HistoryAdapters<M, I
     controller.activate();
     return () => controller.dispose();
   }, [controller]);
-  return { ...state, load: controller.load, loadDirectory: controller.loadDirectory };
+  return { ...state, load: controller.load, reload: controller.reload, loadDirectory: controller.loadDirectory };
 }

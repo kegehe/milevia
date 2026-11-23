@@ -325,7 +325,7 @@ func TestProjectMCPAllowMcpJsonControlsStrictMode(t *testing.T) {
 	insertTestMCPServer(t, s, "fs", mcpScopeGlobal, "", mcpTransportStdio, "npx", nil,
 		[]string{string(agentTargetEnvWindows)}, []string{"claude-code"})
 
-	injection := s.prepareMCPInjection(ctx, projectID, projectPath, "claude-code", s.localRunnerID(), "run-1")
+	injection := s.prepareMCPInjection(ctx, projectID, projectPath, "claude-code", "windows-local", "run-1")
 	defer injection.done()
 	if !injection.Strict {
 		t.Fatal("strict mode must be on by default")
@@ -334,7 +334,7 @@ func TestProjectMCPAllowMcpJsonControlsStrictMode(t *testing.T) {
 	if err := s.setProjectMCPAllowMcpJson(ctx, projectID, true); err != nil {
 		t.Fatalf("allow mcp.json: %v", err)
 	}
-	injection2 := s.prepareMCPInjection(ctx, projectID, projectPath, "claude-code", s.localRunnerID(), "run-2")
+	injection2 := s.prepareMCPInjection(ctx, projectID, projectPath, "claude-code", "windows-local", "run-2")
 	defer injection2.done()
 	if injection2.Strict {
 		t.Fatal("strict mode should be off after allowing project .mcp.json")

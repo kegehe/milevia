@@ -119,7 +119,7 @@ test("手机端的回退入口在消息 ⋯ 菜单里，且破坏性动作要有
   // 回退走中继上那条与桌面端同形的端点，只发 mode（"从节点分支"是电脑端才有的动作）。
   assert.match(mobilePage, /rpcTransport\("conversation\.rewind", \{ checkpointId: target\.id, mode: request\.mode \}, checkpointRewindRPCTimeoutMs\)/);
   // 回退改了电脑端的工作区与对话：必须重读权威快照，否则手机端还停在旧内容上。
-  assert.match(mobilePage, /void loadSnapshot\(\{ force: true \}\);\s*void loadConversationHistory\(projectID, target\.conversationId\);\s*void loadCheckpoints\(\);/);
+  assert.match(mobilePage, /void loadSnapshot\(\{ force: true \}\);\s*void reloadConversationHistory\(projectID, target\.conversationId\);\s*void loadCheckpoints\(\);/);
 });
 
 test("conversation.css 承载常驻玻璃动作行（F′）与提示卡", () => {

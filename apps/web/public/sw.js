@@ -8,26 +8,75 @@
 // 这份脚本仍然要写得足够安全，原因同上：网页那边服务端也可能对缺失路径返回
 // SPA 兜底的 index.html，缓存与兜底策略一旦写松，同样的白屏会在网页上重演。
 //
-// CACHE 版本号规则：改动本文件任何逻辑时都要往上抬一位。名字不变浏览器就不会重装 SW，
-// 旧缓存也就永远不会被 activate 清掉（这正是历史版本踩坑的地方）。
-const CACHE = "milevia-shell-v2";
+// Vite 构建时写入对应的版本和入口依赖。修改缓存策略时递增下面的缓存版本。
+const BUILD = { id: "dev", assets: [] };
+const CACHE = `milevia-shell-v6-${BUILD.id}`;
 // 只清理本应用自己的缓存：同一个 origin 上可能有别的页面也用 CacheStorage，
 // 不能因为版本升级就把别人的东西删掉。
 const CACHE_PREFIX = "milevia-shell-";
-const SHELL = ["/", "/mobile", "/manifest.webmanifest", "/milevia-mark.svg"];
+const SHELL = "/index.html";
+const STATIC_DESTINATIONS = new Set(["script", "style", "image", "font", "manifest", "worker", "sharedworker"]);
+const SCRIPT_TYPES = /^(?:application|text)\/(?:x-)?(?:java|ecma)script$|^text\/(?:javascript1\.[0-5]|jscript|livescript)$/;
+
+function mediaType(response) {
+  return (response.headers.get("content-type") || "").split(";", 1)[0].trim().toLowerCase();
+}
+
+function isHTML(type) {
+  return type === "text/html" || type === "application/xhtml+xml";
+}
+
+function isAssetType(type, path) {
+  if (/\.m?js$/.test(path)) return SCRIPT_TYPES.test(type);
+  if (path.endsWith(".css")) return type === "text/css";
+  return !isHTML(type);
+}
+
+async function precacheShell(repair = false) {
+  const cache = await caches.open(CACHE).catch((cause) => {
+    // 无法建立新缓存时保留已有 Worker。首次安装仍可接管并提供在线访问。
+    if (!repair && self.registration.active) throw cause;
+    return null;
+  });
+  if (!cache) return;
+  const savedShell = repair ? await cache.match(SHELL) : undefined;
+  const cachedShell = savedShell && isHTML(mediaType(savedShell)) ? savedShell : undefined;
+  let assets = BUILD.assets;
+  if (repair) {
+    const cachedAssets = await Promise.all(assets.map((url) => cache.match(url)));
+    assets = assets.filter((url, index) => {
+      const cached = cachedAssets[index];
+      return !cached || !isAssetType(mediaType(cached), url);
+    });
+    if (cachedShell && assets.length === 0) return;
+  }
+  const shell = cachedShell || await fetch(SHELL, { cache: "reload" });
+  if (!shell.ok || shell.type !== "basic" || !isHTML(mediaType(shell))) throw new Error("milevia: invalid app shell");
+  if (BUILD.shellHash) {
+    // 发布交接时 HTML 与 Worker 可能来自不同构建，确认为同一版本后再接管。
+    const digest = await crypto.subtle.digest("SHA-256", await shell.clone().arrayBuffer());
+    const shellHash = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    if (shellHash !== BUILD.shellHash) throw new Error("milevia: app shell version mismatch");
+  }
+
+  // 首次加载的脚本和样式可能早于 Worker 接管，安装时主动下载同一版本的入口依赖。
+  await Promise.all(assets.map(async (url) => {
+    const response = await fetch(url, { cache: "reload" });
+    if (!response.ok || response.type !== "basic" || !isAssetType(mediaType(response), url)) {
+      throw new Error(`milevia: invalid startup asset ${url}`);
+    }
+    await cache.put(url, response);
+  }));
+  if (!cachedShell) await cache.put(SHELL, shell);
+  if (!repair) {
+    await Promise.all(["/manifest.webmanifest", "/milevia-mark.svg"].map((url) => cache.add(url).catch(() => undefined)));
+  }
+}
+
+let shellRepair;
 
 self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches
-      .open(CACHE)
-      // 逐个预缓存而不是 addAll：任何一个 URL 失败都不该让整次安装失败 ——
-      // 装不上 SW 会退化成「旧 SW 永远留着」，那比缺一个预缓存条目糟得多。
-      .then((cache) => Promise.all(SHELL.map((url) => cache.add(url).catch(() => undefined))))
-      // 连缓存都打不开（配额/存储被禁用）时也要让 SW 装完并接管，
-      // 否则旧 SW 会一直留着继续喂旧外壳——那才是白屏的源头。
-      .catch(() => undefined)
-      .then(() => self.skipWaiting()),
-  );
+  event.waitUntil(precacheShell().then(() => self.skipWaiting()));
 });
 
 self.addEventListener("activate", (event) => {
@@ -50,40 +99,37 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const request = event.request;
-  if (request.method !== "GET" || new URL(request.url).origin !== self.location.origin) return;
-  const path = new URL(request.url).pathname;
-  if (path.startsWith("/api/") || path.startsWith("/v1/") || path.startsWith("/ws/")) return;
+  const url = new URL(request.url);
+  if (request.method !== "GET" || url.origin !== self.location.origin) return;
+  if (/^\/(api|v1|ws|health|updates)(\/|$)/.test(url.pathname)) return;
 
   const isNavigation = request.mode === "navigate";
+  if (!isNavigation && !url.pathname.startsWith("/assets/") && !STATIC_DESTINATIONS.has(request.destination)) return;
 
-  event.respondWith(
-    fetch(request)
-      .then((response) => {
-        // 只缓存「正常、同源、类型对得上」的响应。
-        // 关键一条：非导航请求如果拿到 text/html，说明服务端把 HTML 兜底给了资源请求
-        // （Tauri 对缺失路径就是这么做的），这种响应绝不能进缓存 ——
-        // 否则一个 .js key 下会长期躺着一份 HTML，后续任何一次兜底都会直接白屏。
-        const isHtmlForAsset = !isNavigation && (response.headers.get("content-type") || "").includes("text/html");
-        if (response.ok && response.type === "basic" && !isHtmlForAsset) {
-          const copy = response.clone();
-          caches.open(CACHE).then((cache) => cache.put(request, copy)).catch(() => undefined);
-        }
-        return response;
-      })
-      .catch(() => {
-        // 兜底只对导航生效：资源请求失败就让它失败，由页面自己报错，
-        // 而不是拿缓存里的 HTML 去冒充 JS/CSS（那正是白屏的最后一环）。
-        if (!isNavigation) throw new Error("milevia: offline");
-        return caches
-          .match(request)
-          .then((cached) => cached || caches.match("/"))
-          // 缓存里也没有外壳（首次离线访问）：明确失败。
-          // 不能 resolve 成 undefined —— respondWith 收到非 Response 会抛一条
-          // 与真实原因无关的 TypeError，排查时很误导。
-          .then((cached) => {
-            if (!cached) throw new Error("milevia: offline");
-            return cached;
-          });
-      }),
-  );
+  event.respondWith(fetch(request).then((response) => {
+    const type = mediaType(response);
+    if (isNavigation) {
+      if (response.ok && response.type === "basic" && isHTML(type)) {
+        // CacheStorage 可能单独被清理，联网打开页面时补齐当前版本的缺失条目。
+        shellRepair ||= precacheShell(true).catch(() => undefined).finally(() => { shellRepair = undefined; });
+        event.waitUntil(shellRepair);
+      }
+      return response;
+    }
+    // 服务器的 SPA 兜底也可能把 HTML 返回给缺失的资源。
+    if (isHTML(type)) return Response.error();
+    if (response.ok && response.type === "basic" && isAssetType(type, url.pathname)) {
+      const copy = response.clone();
+      event.waitUntil(caches.open(CACHE).then((cache) => cache.put(request, copy)).catch(() => undefined));
+    }
+    return response;
+  }, async (cause) => {
+    // 导航统一使用安装时保存的外壳，资源只查当前版本下的完整 URL。
+    const cached = await caches.match(isNavigation ? SHELL : request, { cacheName: CACHE }).catch(() => undefined);
+    if (cached) {
+      const type = mediaType(cached);
+      if (isNavigation ? isHTML(type) : isAssetType(type, url.pathname)) return cached;
+    }
+    throw cause;
+  }));
 });

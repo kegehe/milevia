@@ -997,7 +997,7 @@ func TestInsightFindingsCap(t *testing.T) {
 func TestTriggerInsightScanPersistsThemeAndFocusTypes(t *testing.T) {
 	server := newTestServer(t)
 	projectID := insightTestProject(t, server)
-	server.runner = &insightScriptRunner{outputs: []string{`[]`, `{"findings":[]}`}}
+	server.codexRunner = &insightScriptRunner{outputs: []string{`[]`, `{"findings":[]}`}}
 
 	body := strings.NewReader(`{"agent":"codex","theme":"security","types":["bug","style"]}`)
 	rec := httptest.NewRecorder()

@@ -185,6 +185,33 @@ test("业务失败抛出带状态码的错误，文案原样保留", async () =>
   );
 });
 
+test("SQLite 文件预览收到中继返回的非数据库错误码", async () => {
+  const { transport } = makeTransport(() => ({
+    ok: false, status: 400, code: "sqlite_not_database", error: "不是 SQLite 数据库文件",
+  }));
+  const adapter = createMobileFsRequest({ transport });
+  await assert.rejects(() => adapter.request(`${PROJECT}/fs/sqlite/tables?path=sample.db`), {
+    code: "sqlite_not_database",
+    status: 400,
+  });
+});
+
+test("SQLite 预览将取消信号交给中继且跳过已取消的读取", async () => {
+  const controller = new AbortController();
+  const calls: Array<{ op: string; signal?: AbortSignal }> = [];
+  const adapter = createMobileFsRequest({
+    transport: async (op, _params, _timeoutMs, signal) => {
+      calls.push({ op, signal });
+      return ok({});
+    },
+  });
+  const pending = adapter.request(`${PROJECT}/fs/sqlite/rows?path=sample.db&table=people`, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  await assert.rejects(adapter.request(`${PROJECT}/fs/sqlite/schema?path=sample.db&table=people`, { signal: controller.signal }), { name: "AbortError" });
+  assert.deepEqual(calls, [{ op: "fs.sqlite.rows", signal: controller.signal }]);
+});
+
 // 请求进行中电脑掉线（中继断开 / 被新连接顶替）：云端就地判死在途请求，回包是
 // HTTP 200 + ok:false，`error` 里是云端写的机器串。适配器会原样显示它，所以必须
 // 按 code 翻成中文 —— 用户不知道 "instance_offline" 是什么，也不知道该等还是该重试。

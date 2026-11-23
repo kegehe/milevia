@@ -275,7 +275,7 @@ export default function DashboardPage() {
   // onDragOver 挂在 <main>（不是 grid）上：拖拽途中指针常常落在页头或留白里，
   // 只有挂在整页上才记得到那些位置的纵坐标，贴边滚动才不会在半路「断线」。
   return <main className="app-shell" onDragOver={trackDragPointer}>
-    {error && <div className="error"><span>{error}</span><button title="关闭错误提示" onClick={() => setError("")}>x</button></div>}
+    {error && <div className="error-notice"><span>{error}</span><button title="关闭错误提示" onClick={() => setError("")}>x</button></div>}
     <header className={`dashboard-bar${desktop ? " dashboard-bar-fixed" : ""}`}>
       <a className="brand" href="/"><img className="brand-mark" src="/milevia-mark.svg" width="42" height="42" alt="" /><span className="brand-word"><strong>Mile</strong><em>via</em></span></a>
       <div className="dashboard-actions">

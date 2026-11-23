@@ -84,6 +84,19 @@ test("keeps a Chinese-led runner failure verbatim instead of re-wrapping it", ()
   assert.deepEqual(details, ["Codex 运行失败：exit status 1"]);
 });
 
+test("explains Windows paging-file errors saved by older Codex runs", () => {
+  for (const error of [
+    "任务执行失败，请查看任务日志后重试。：start Codex: The paging file is too small for this operation to complete.",
+    "start Codex: 页面文件太小，无法完成操作。",
+  ]) {
+    const diagnostic = eventDiagnostic(event("terminal", "run.failed", { error }));
+    assert.equal(diagnostic?.detail, "Windows 虚拟内存不足（错误 1455）。请关闭占用内存的程序，或增大系统分页文件后重试。");
+    assert.equal(diagnostic?.deferFallback, false);
+  }
+  const otherError = eventDiagnostic(event("terminal", "run.failed", { error: "start Codex: access denied" }));
+  assert.match(otherError?.detail || "", /start Codex: access denied$/);
+});
+
 test("defers a bare Codex exit status in both wordings", () => {
   // 这个判据原先没有任何用例守着。它必须同时认中文与英文两种措辞：英文那份是 events 表里
   // 的历史事件（回放时原文不变），中文那份是新服务端产出的形态。
@@ -109,6 +122,73 @@ test("coalesces multiple CLI stderr events from one run into one diagnostic", ()
   assert.match(errors[0].detail, /@milevia\/web@0\.0\.1 build/);
   assert.match(errors[0].detail, /TS2554/);
   assert.match(errors[0].detail, /\n/);
+});
+
+test("explains Codex tool notices and keeps an otherwise unexplained run failure", () => {
+  const notion = String.raw`2026-11-19T11:49:01.877789Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: "Bearer realm=\"OAuth\", resource_metadata=\"https://mcp.notion.com/.well-known/oauth-protected-resource/mcp\", scope=\"default\"" })`;
+  const staleSession = "2026-11-19T11:49:12.455095Z ERROR codex_core::tools::router: error=write_stdin failed: Unknown process id 66765";
+  const timeline = buildTimeline([], [
+    event("notion", "stderr", { message: notion }),
+    event("session", "stderr", { message: staleSession }),
+    event("terminal", "run.failed", { error: "Codex 运行失败：exit status 1" }),
+  ]);
+
+  const errors = timeline.filter((item) => item.kind === "error");
+  assert.deepEqual(errors.map((item) => item.detail), [
+    "Notion MCP 需要 OAuth 授权，请检查当前运行使用的 Notion 连接。\nCodex 命令会话 66765 已失效。需要该命令的结果时，请重新运行该命令。",
+    "Codex 运行失败：exit status 1",
+  ]);
+  const mixed = buildTimeline([], [
+    event("notion", "stderr", { message: notion }),
+    event("internal", "stderr", { message: "panic: internal diagnostic" }),
+    event("terminal", "run.failed", { error: "Codex 运行失败：exit status 1" }),
+  ]).filter((item) => item.kind === "error");
+  assert.match(mixed[0]?.detail || "", /Notion MCP 需要 OAuth 授权/);
+  assert.doesNotMatch(mixed[0]?.detail || "", /panic: internal diagnostic/);
+  assert.equal(mixed[1]?.detail, "Codex 运行失败：exit status 1");
+});
+
+test("coalesces repeated Notion transport errors without mislabeling them as OAuth", () => {
+  const message = (time: string) => `2026-11-19T${time}Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when Client(HttpRequest(HttpRequest("http/request failed: error sending request for url (https://mcp.notion.com/mcp)")))`;
+  const events = ["11:51:24.351658", "11:51:24.891718", "11:51:26.124513"].map((time) => event(time, "stderr", { message: message(time) }));
+  const timeline = buildTimeline([], [...events, event("completed", "run.completed", { status: "completed" })]);
+  assert.deepEqual(timeline.filter((item) => item.kind === "error").map((item) => item.detail), [
+    "Notion MCP 请求发送异常。请检查网络或代理，并在 MCP 管理中测试连接。",
+  ]);
+});
+
+test("shows the Codex memory error on the terminal card while preserving other CLI output", () => {
+  const message = "memory allocation of 32768 bytes failed";
+  const exit = "Codex 运行失败：托管进程退出码 3221226505";
+  const terminal = {
+    ...event("terminal", "run.failed", { error: exit, taskId: "task-1" }),
+    createdAt: "2026-07-30T11:34:00.000Z",
+  };
+  const warning = event("warning", "stderr", { message: "MCP authentication required" });
+  const stderr = event("stderr", "stderr", { message });
+
+  const errors = buildTimeline([], [warning, terminal, stderr]).filter((item) => item.kind === "error");
+  assert.deepEqual(errors.map((item) => item.id), ["warning", "terminal"]);
+  assert.match(errors[0].detail, /MCP authentication required/);
+  assert.doesNotMatch(errors[0].detail, /memory allocation/);
+  assert.equal(errors[1].title, "执行失败");
+  assert.equal(errors[1].createdAt, terminal.createdAt);
+  assert.equal(errors[1].taskId, "task-1");
+  assert.equal(errors[1].detail, `Codex 内存分配失败（${message}）`);
+});
+
+test("keeps the managed process exit when the run has no confirmed Codex memory error", () => {
+  const exit = "Codex 运行失败：托管进程退出码 3221226505";
+  const terminal = event("terminal", "run.failed", { error: exit });
+  const warning = event("warning", "stderr", { message: "MCP authentication required" });
+  const retry = event("retry", "error", { message: "Reconnecting... 2/5" });
+  const otherRun = { ...event("oom", "stderr", { message: "memory allocation of 32768 bytes failed" }), runId: "run-2" };
+
+  for (const events of [[terminal], [warning, retry, otherRun, terminal]]) {
+    const terminalError = buildTimeline([], events).find((item) => item.kind === "error" && item.id === terminal.id);
+    assert.ok(terminalError?.kind === "error");
+    assert.equal(terminalError.detail, exit);
+  }
 });
 
 test("renders decoded WSL launcher warning as readable detail, no fallback prefix", () => {

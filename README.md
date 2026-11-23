@@ -197,7 +197,7 @@ milevia/
 
 ```bash
 cd apps/control-server
-go test -race ./...
+go test -race -timeout 30m ./...
 go vet ./...
 ```
 
@@ -212,6 +212,7 @@ pnpm --filter @milevia/web test
 ```bash
 # 类型检查
 pnpm --filter @milevia/web exec tsc --noEmit
+pnpm --filter @milevia/web exec tsc --noEmit -p ../../packages/sdk/tsconfig.json
 
 # 生产构建
 pnpm --filter @milevia/web build
@@ -243,6 +244,10 @@ node apps/desktop/scripts/build-sidecar.mjs --force
 2. 新增功能包含相应测试
 3. Go 代码通过 `go vet` 检查
 4. TypeScript 代码通过 `tsc --noEmit` 类型检查
+
+所有 PR 都会自动运行「合并前回归检查」，包括前端测试、前端与 SDK 类型检查，以及 Linux / Windows 上的本地控制服务 `go test -race -count=1 -timeout 30m ./...` 和 `go vet ./...`。检查结果会显示在 PR 的 Checks 中，也可在 Actions 页面手动运行。
+
+如需让检查失败时阻止合并，仓库管理员可在工作流首次成功运行后，将「回归检查结果」设为 `main` 的必需状态检查。
 
 ## 许可证
 

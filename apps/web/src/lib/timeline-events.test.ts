@@ -15,6 +15,9 @@ test("不改变可见内容的遥测复用时间线输入，真实事件仍使�
   const first = select([agent]);
   assert.equal(select([agent, event("u1", "usage.updated", 4)]), first);
   assert.equal(select([agent, event("u2", "usage.updated", 5)]), first);
+  assert.equal(select([agent, event("tool", "tool_progress", 5), event("task", "system", 6, { subtype: "task_progress" }),
+    event("pulse", "system", 7, { subtype: "status", status: "requesting" })]), first);
+  assert.notEqual(select([agent, event("compact", "system", 7, { subtype: "status", status: "requesting", compact_result: "success" })]), first);
   assert.notEqual(select([agent, event("done", "run.completed", 6)]), first);
 });
 
@@ -33,6 +36,9 @@ test("投影与完整事件在时间线、Agent 起始时间及子代理索引�
   const laterStarting = event("later-start", "system", 6, { subtype: "session_starting" });
   const cases = [
     [earlyUsage], [earlyUsage, agent], [starting, event("u1", "usage.updated", 2)],
+    [starting, event("tool", "tool_progress", 2)],
+    [event("task", "system", 0, { subtype: "task_progress" }), agent],
+    [starting, event("pulse", "system", 2, { subtype: "status", status: "requesting" })],
     [starting, event("u1", "usage.updated", 0)],
     [earlyUsage, starting, agent, event("u2", "usage.updated", 4), laterStarting],
     [earlyUsage, starting, agent, laterStarting, event("u3", "usage.updated", 7), event("u4", "usage.updated", 8)],

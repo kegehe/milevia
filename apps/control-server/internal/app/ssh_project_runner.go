@@ -1,11 +1,11 @@
 package app
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -350,14 +350,15 @@ func (pr *sshProjectRunner) start(parentCtx context.Context, projectPath string)
 }
 
 func (pr *sshProjectRunner) readPipe(r io.Reader, stream string) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-	for scanner.Scan() {
+	err := readProjectRunOutput(r, projectRunOutputUTF8, func(text string, _ bool) {
 		pr.emitLog(LogEntry{
 			Timestamp: time.Now(),
 			Stream:    stream,
-			Text:      scanner.Text(),
+			Text:      text,
 		})
+	})
+	if err != nil {
+		log.Printf("project run %s: read %s: %v", pr.projectID, stream, err)
 	}
 }
 

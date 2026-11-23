@@ -210,6 +210,7 @@ export default function McpManagerPage() {
   // 手动配置、导入、项目视图的项目下拉才有内容。refreshProjects 是合并刷新，重复调用无副作用。
   useEffect(() => { void refreshProjects(); }, [refreshProjects]);
   const [servers, setServers] = useState<MCPServer[]>([]);
+  const serversRequestVersion = useRef(0);
   const [presets, setPresets] = useState<MCPPreset[]>([]);
   // 表单来自哪个模板：用于在表单里展示「模板要求」（运行时依赖 + 需要填的凭据）。
   const [presetMeta, setPresetMeta] = useState<MCPPreset | null>(null);
@@ -319,6 +320,7 @@ export default function McpManagerPage() {
   // 高级设置：手动配置 / 从现有配置导入 / 项目视图 / 调用审计。
   // 这些是排障与治理入口，不是「连一个服务」的必经步骤，默认收起。
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const advancedToggleRef = useRef<HTMLButtonElement>(null);
   // 关闭向导的同步闸（防同 tick 双击发出两个 DELETE）。
   const wizardClosingRef = useRef(false);
   const wizardOAuthFlowRef = useRef("");
@@ -366,13 +368,16 @@ export default function McpManagerPage() {
   }, [api]);
 
   const loadServers = useCallback(async () => {
+    const version = ++serversRequestVersion.current;
     setLoading(true);
     try {
       const list = await api<MCPServer[]>("/api/mcp/servers");
+      if (version !== serversRequestVersion.current) return;
       setServers(Array.isArray(list) ? list : []);
       setServersError("");
       setLocalError("");
     } catch (cause) {
+      if (version !== serversRequestVersion.current) return;
       const message = cause instanceof Error ? cause.message : "无法加载 MCP 配置";
       // 两处都要落：serversError 服务「空态 vs 读失败」的判据，localError 是页面顶部那条横幅。
       // 分开是因为 localError 还有第二个写入点（取消向导时清理失败，见 closeWizard）——
@@ -380,7 +385,7 @@ export default function McpManagerPage() {
       setServersError(message);
       setLocalError(message);
     } finally {
-      setLoading(false);
+      if (version === serversRequestVersion.current) setLoading(false);
     }
   }, [api]);
 
@@ -1038,14 +1043,16 @@ export default function McpManagerPage() {
 
   const confirmDelete = async () => {
     if (!deleteTarget) return;
+    const { id } = deleteTarget;
     setDeleting(true);
     try {
-      await api(`/api/mcp/servers/${deleteTarget.id}`, { method: "DELETE" });
+      await api(`/api/mcp/servers/${id}`, { method: "DELETE" });
+      setServers((current) => current.filter((server) => server.id !== id));
       toast.success("MCP 配置已删除");
       setDeleteTarget(null);
       await loadServers();
     } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : "删除失败");
+      throw cause instanceof Error ? cause : new Error("删除失败");
     } finally {
       setDeleting(false);
     }
@@ -1452,7 +1459,7 @@ export default function McpManagerPage() {
       <header className="mcp-bar">
         <button className="secondary" type="button" onClick={() => navigate("/")}>返回</button>
         <h1 className="mcp-title">MCP连接</h1>
-        <div className="mcp-bar-actions"><button className="secondary" type="button" onClick={() => setShowAdvanced((value) => !value)}>{showAdvanced ? "收起高级设置" : "高级设置"}</button></div>
+        <div className="mcp-bar-actions"><button ref={advancedToggleRef} className="secondary" type="button" onClick={() => setShowAdvanced((value) => !value)}>{showAdvanced ? "收起高级设置" : "高级设置"}</button></div>
       </header>
       <main className="mcp-body">
         {localError && <div className="ssh-error mcp-error" role="alert"><span>{localError}</span><button type="button" title="关闭提示" aria-label="关闭提示" onClick={() => setLocalError("")}><CloseIcon /></button></div>}
@@ -1729,7 +1736,7 @@ export default function McpManagerPage() {
         <footer><button className="secondary" type="button" disabled={saving} onClick={closeForm}>取消</button><button className="primary" type="button" disabled={!canSubmit} onClick={() => void submit()}>{saving ? "保存中" : "保存"}</button></footer>
       </section>
     </div>}
-    {deleteTarget && <ConfirmDialog title="删除 MCP server" message={<>确定要删除 <b>{deleteTarget.displayName || deleteTarget.name}</b> 吗？相关凭据会一并吊销。</>} confirmLabel="删除" danger busy={deleting} onConfirm={confirmDelete} onCancel={() => { if (!deleting) setDeleteTarget(null); }} />}
+    {deleteTarget && <ConfirmDialog title="删除 MCP server" message={<>确定要删除 <b>{deleteTarget.displayName || deleteTarget.name}</b> 吗？相关凭据会一并吊销。</>} confirmLabel="删除" danger busy={deleting} fallbackFocus={() => advancedToggleRef.current} onConfirm={confirmDelete} onCancel={() => { if (!deleting) setDeleteTarget(null); }} />}
     {autoApproveConfirm && <ConfirmDialog title="确认自动放行范围" message={<>
       你为 <b>{form.displayName.trim() || form.name.trim()}</b> 配置了自动放行模式：
       <br /><code>{parseLines(form.autoApproveText).join("、")}</code><br />

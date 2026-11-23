@@ -70,7 +70,7 @@ export function TrayPanel() {
   const [version, setVersion] = useState<string>(""); // 当前版本（从检查结果回填）
   const [available, setAvailable] = useState<string>(""); // 检测到的新版本
   const [message, setMessage] = useState<string>(""); // 失败/说明文案
-  const [recentConversations, setRecentConversations] = useState<RecentConversation[]>([]); // 最近历史会话
+  const [recentConversations, setRecentConversations] = useState<RecentConversation[] | null>(null);
   const [showMore, setShowMore] = useState(false); // “更多会话”是否展开
   const [panelSide, setPanelSide] = useState<"right" | "left">("right"); // 打开面板时按屏幕空间一次性决定的子菜单方向（hover 阶段不再改）
   const laidRef = useRef(false); // 本次面板是否已完成“一次性布局”（打开时让位一次，hover 不再移动）
@@ -86,15 +86,6 @@ export function TrayPanel() {
 
   const runRef = useRef(0); // 每代自增：辨别我们自己发起的检查 vs 过期/被他者覆盖的结果
   const pollTimer = useRef<number | undefined>(undefined); // 协作轮询的定时器句柄
-
-  // 每次面板打开拉取最近历史会话（跨项目，附带项目名）。失败静默隐藏该区块。
-  const loadRecentConversations = useCallback(() => {
-    void api<RecentConversation[]>("/api/conversations/recent?limit=13")
-      .then((list) => {
-        setRecentConversations(Array.isArray(list) ? list : []);
-      })
-      .catch(() => setRecentConversations([]));
-  }, []);
 
   // 点击会话：收起面板并唤起主窗口跳转到对应项目里的这条会话。
   const openConversation = useCallback((rc: RecentConversation) => {
@@ -302,27 +293,36 @@ export function TrayPanel() {
   useEffect(() => {
     let unlisten: UnlistenFn | undefined;
     let cancelled = false;
+    let recentRequest: AbortController | undefined;
     void listen("tray://panel-opened", () => {
-      if (!cancelled) {
-        // 每次重新打开都重置展开态：方向 panelSide 重新按屏幕判定、一次性布局重做一次
-        // （layout 由 recentConversations 变化后的 effect 触发）。收起不依赖 mouseleave，
-        // 靠面板失焦自动隐藏来关闭。
-        laidRef.current = false;
-        growShiftedRef.current = false;
-        setPanelSide("right");
-        setShowMore(false);
-        runCheck();
-        void loadRecentConversations();
-      }
+      if (cancelled) return;
+      laidRef.current = false;
+      growShiftedRef.current = false;
+      setPanelSide("right");
+      setShowMore(false);
+      setRecentConversations(null);
+      runCheck();
+
+      recentRequest?.abort();
+      recentRequest = new AbortController();
+      const { signal } = recentRequest;
+      void api<RecentConversation[]>("/api/conversations/recent?limit=13", { signal })
+        .then((list) => {
+          if (!signal.aborted) setRecentConversations(Array.isArray(list) ? list : []);
+        })
+        .catch(() => {
+          if (!signal.aborted) setRecentConversations([]);
+        });
     }).then((fn) => {
       if (cancelled) fn();
       else unlisten = fn;
     });
     return () => {
       cancelled = true;
+      recentRequest?.abort();
       unlisten?.();
     };
-  }, [runCheck, loadRecentConversations]);
+  }, [runCheck]);
 
   // 安装更新：先隐藏面板，再调用 Rust 的 install_update，成功后 Rust 会重启应用。
   const applyUpdate = useCallback(() => {
@@ -358,12 +358,7 @@ export function TrayPanel() {
   // 子菜单（「更多会话…」的浮层）只在会话超过 3 条时才可能出现，它占的是**窗口**宽度的一截。
   // 托盘窗口是 transparent + always_on_top 的：白留的那截会吞掉点击（点它既到不了后面的
   // 窗口、也不会让面板失焦关闭）—— 所以只在它可能出现时才预留。
-  //
-  // ⚠️ 会话列表**还没回来时保守预留**（首次打开那一瞬间它是空的）：`layFinalSide` 每次打开
-  // 只布局一次，若那时按"没有子菜单"收窄，晚到的第 4 条会把子菜单裁在窗口外 ——
-  // 裁掉的代价比多留一截大得多。列表到了若 ≤3 条，remeasure 会用 resizeKeep 把那截收掉
-  // （只改尺寸、不重新定位，所以不会抖）。
-  const submenuReserve = recentConversations.length === 0 || recentConversations.length > 3;
+  const submenuReserve = recentConversations !== null && recentConversations.length > 3;
 
   // 一次性布局：窗口宽度 = 一级宽 + 子菜单宽；左侧时用 margin 把一级钉在鼠标点、
   // 子菜单让到窗口左侧。此后 hover 只显隐，再不发 resize 移动。
@@ -481,9 +476,11 @@ export function TrayPanel() {
     const subW = SUBMENU_EXTRA_W + 16; // 子菜单宽 + 边距，留出余量
     const sx = window.screenX || 0;
     const mainW = rootRef.current?.clientWidth ?? 0;
-    const avail = window.screen?.availWidth ?? sx + subW;
-    const rightOK = sx + mainW + subW <= avail;
-    const leftOK = sx - subW >= 0;
+    // WebView2 的 availLeft 与 screenX 都使用虚拟桌面坐标。
+    const screen = window.screen as Screen & { availLeft?: number };
+    const left = screen.availLeft ?? 0;
+    const rightOK = sx + mainW + subW <= left + screen.availWidth;
+    const leftOK = sx - subW >= left;
     if (rightOK) return "right";
     return leftOK ? "left" : "right";
   }, []);
@@ -511,28 +508,34 @@ export function TrayPanel() {
     }
   }, [decideSide, submenuReserve]);
 
-  // 等最近会话渲染完成且本次尚未布局时，执行一次性布局（每次打开面板只会做一次）。
+  // 会话请求结束后再确定方向，空列表或请求失败时只显示一级面板。
   useEffect(() => {
-    if (laidRef.current) return;
+    if (recentConversations === null || laidRef.current) return;
     const raf = requestAnimationFrame(layFinalSide);
     return () => cancelAnimationFrame(raf);
   }, [recentConversations, layFinalSide]);
 
   // 最近会话条目（主列与二级子菜单共用）。
-  const renderRecentItem = (rc: RecentConversation) => (
-    <button
-      key={rc.id}
-      type="button"
-      className="tray-panel-item tray-panel-item--recent"
-      onClick={() => openConversation(rc)}
-      title={`${rc.title} - ${rc.projectName}`}
-    >
-      <span className="tray-recent-row">
-        <span className="tray-recent-title">{rc.title || "未命名会话"}</span>
-        <span className="tray-recent-project">{rc.projectName}</span>
-      </span>
-    </button>
-  );
+  const renderRecentItem = (rc: RecentConversation) => {
+    const title = rc.title || "未命名会话";
+    const projectName = typeof rc.projectName === "string" ? rc.projectName.trim() : "";
+    const showProjectName = projectName !== "" && projectName.toLowerCase() !== "milevia";
+
+    return (
+      <button
+        key={rc.id}
+        type="button"
+        className="tray-panel-item tray-panel-item--recent"
+        onClick={() => openConversation(rc)}
+        title={showProjectName ? `${title} - ${projectName}` : title}
+      >
+        <span className="tray-recent-row">
+          <span className="tray-recent-title">{title}</span>
+          {showProjectName && <span className="tray-recent-project">{projectName}</span>}
+        </span>
+      </button>
+    );
+  };
 
   // 检查中与后台预下载中都是"只读、不可点"，共用同一套淡色观感。
   const busy = phase === "checking" || phase === "downloading";
@@ -642,7 +645,7 @@ export function TrayPanel() {
         </span>
       </header>
 
-      {recentConversations.length > 0 && (
+      {recentConversations !== null && recentConversations.length > 0 && (
         <>
           <div className="tray-panel-section-label">最近会话</div>
           <div className="tray-panel-sessions">

@@ -129,7 +129,7 @@ const UNSUPPORTED: Record<string, string> = {
 
 /** 带机器可读 `code` 的错误，让调用方能按种类分支，而不是去匹配中文文案。 */
 export class MobileFsError extends Error {
-  readonly code: "content_omitted" | "unsupported" | "operation_failed" | "wiring";
+  readonly code: "content_omitted" | "unsupported" | "operation_failed" | "sqlite_not_database" | "wiring";
   readonly status: number;
   readonly payload?: MobileOpenPayload;
 
@@ -237,15 +237,18 @@ export function createMobileFsRequest(options: MobileFsRequestOptions): MobileFs
     }
   }
 
-  async function call(route: FsRoute, params: unknown): Promise<unknown> {
+  async function call(route: FsRoute, params: unknown, signal?: AbortSignal): Promise<unknown> {
     const descriptor = ROUTES[route];
-    const reply = await transport(descriptor.op, params);
+    signal?.throwIfAborted();
+    const reply = await transport(descriptor.op, params, undefined, signal);
+    signal?.throwIfAborted();
     if (reply?.ok) return reply.data;
     // 业务失败：把服务端那句面向用户的中文**原样**抛出去（它已经是给用户看的），
     // 同时带上 status —— `FilesPanel` 靠 `status === 409` 走版本冲突分支。
     // 例外是"请求进行中电脑掉线"：那是**云端**自己造的失败，文案得由通道层翻译
     // （见 rpcFailureMessage），否则用户看到的是 instance_offline 那串英文。
-    throw new MobileFsError("operation_failed", rpcFailureMessage(reply), reply?.status ?? 0);
+    const code = reply?.code === "sqlite_not_database" ? reply.code : "operation_failed";
+    throw new MobileFsError(code, rpcFailureMessage(reply), reply?.status ?? 0);
   }
 
   async function openFile(path: string): Promise<MobileOpenPayload> {
@@ -437,7 +440,7 @@ export function createMobileFsRequest(options: MobileFsRequestOptions): MobileFs
         case "/sqlite/tables":
         case "/sqlite/schema":
         case "/sqlite/rows":
-          return (await call(parsed.route, queryObject(parsed.query))) as T;
+          return (await call(parsed.route, queryObject(parsed.query), init?.signal ?? undefined)) as T;
 
         case "/write":
         case "/mkdir":

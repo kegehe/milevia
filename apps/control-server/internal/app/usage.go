@@ -166,7 +166,10 @@ func (s *Server) collectUsageEvent(runID, conversationID, eventType string, payl
 		s.runUsage[runID] = accumulator
 	}
 	changed := accumulator.collect(eventType, payload)
-	snapshot := accumulator.snapshot("running", nil)
+	var snapshot RunUsage
+	if changed {
+		snapshot = accumulator.snapshot("running", nil)
+	}
 	s.usageMu.Unlock()
 	if changed {
 		s.appendEvent(runID, conversationID, "usage.updated", mustJSON(snapshot))
@@ -494,6 +497,10 @@ func (s *Server) getConversationUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response := ConversationUsageResponse{ConversationID: conversationID, Available: true}
+	if r.URL.Query().Get("summaryOnly") == "true" {
+		s.getConversationUsageSummary(w, r.Context(), response)
+		return
+	}
 	if err := s.db.QueryRowContext(r.Context(), `select count(*),coalesce(sum(agent_turns),0),coalesce(sum(model_steps),0),coalesce(sum(tool_calls),0),coalesce(sum(subagent_count),0),coalesce(sum(input_tokens),0),coalesce(sum(output_tokens),0),coalesce(sum(cache_read_tokens),0),coalesce(sum(cache_creation_tokens),0),coalesce(sum(estimated_cost_usd),0) from runs r left join run_usage u on u.run_id=r.id where r.conversation_id=?`, conversationID).Scan(&response.Session.TaskCount, &response.Session.AgentTurns, &response.Session.ModelSteps, &response.Session.ToolCalls, &response.Session.SubagentCount, &response.Session.InputTokens, &response.Session.OutputTokens, &response.Session.CacheReadTokens, &response.Session.CacheCreationTokens, &response.Session.EstimatedCostUSD); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -513,66 +520,115 @@ func (s *Server) getConversationUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.Models = models
-	var runID, status string
-	if err := s.db.QueryRowContext(r.Context(), `select id,status from runs where conversation_id=? and status='running' order by created_at desc limit 1`, conversationID).Scan(&runID, &status); err == nil {
-		response.CurrentRun = s.liveRunUsage(runID, status)
-		if response.CurrentRun != nil {
-			// Fill contextWindow from model history when the run hasn't
-			// produced a result event yet.
-			if response.CurrentRun.ContextWindow == 0 && response.CurrentRun.Model != "" {
-				for _, model := range response.Models {
-					if model.Model == response.CurrentRun.Model {
-						response.CurrentRun.ContextWindow = model.ContextWindow
+	response.CurrentRun, err = s.currentConversationRunUsage(r.Context(), conversationID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if response.CurrentRun != nil {
+		// Fill contextWindow from model history when the run hasn't
+		// produced a result event yet.
+		if response.CurrentRun.ContextWindow == 0 && response.CurrentRun.Model != "" {
+			for _, model := range response.Models {
+				if model.Model == response.CurrentRun.Model {
+					response.CurrentRun.ContextWindow = model.ContextWindow
+					break
+				}
+			}
+		}
+		response.Context = *response.CurrentRun
+
+		// A completion persists usage immediately before changing the run
+		// status. During that small window the SQL aggregate already
+		// contains this run, so do not add its live snapshot a second time.
+		persisted, err := s.hasPersistedRunUsage(r.Context(), response.CurrentRun.RunID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		if !persisted {
+			response.Session.AgentTurns += response.CurrentRun.AgentTurns
+			response.Session.ModelSteps += response.CurrentRun.ModelSteps
+			response.Session.ToolCalls += response.CurrentRun.ToolCalls
+			response.Session.SubagentCount += response.CurrentRun.SubagentCount
+			response.Session.InputTokens += response.CurrentRun.InputTokens
+			response.Session.OutputTokens += response.CurrentRun.OutputTokens
+			response.Session.CacheReadTokens += response.CurrentRun.CacheReadTokens
+			response.Session.CacheCreationTokens += response.CurrentRun.CacheCreationTokens
+			response.Session.EstimatedCostUSD += response.CurrentRun.EstimatedCostUSD
+
+			// Merge live model usage so the per-model breakdown stays current.
+			for _, m := range response.CurrentRun.Models {
+				found := false
+				for i, existing := range response.Models {
+					if existing.Model == m.Model {
+						response.Models[i].InputTokens += m.InputTokens
+						response.Models[i].OutputTokens += m.OutputTokens
+						response.Models[i].CacheReadTokens += m.CacheReadTokens
+						response.Models[i].CacheCreationTokens += m.CacheCreationTokens
+						response.Models[i].EstimatedCostUSD += m.EstimatedCostUSD
+						found = true
 						break
 					}
 				}
+				if !found {
+					response.Models = append(response.Models, m)
+				}
 			}
-			response.Context = *response.CurrentRun
+		}
+	}
+	writeJSON(w, http.StatusOK, response)
+}
 
-			// A completion persists usage immediately before changing the run
-			// status. During that small window the SQL aggregate already
-			// contains this run, so do not add its live snapshot a second time.
-			persisted, err := s.hasPersistedRunUsage(r.Context(), runID)
+// The conversation footer reads the round count and context. Model totals and
+// cumulative usage are fetched by the details panel.
+func (s *Server) getConversationUsageSummary(w http.ResponseWriter, ctx context.Context, response ConversationUsageResponse) {
+	id := response.ConversationID
+	if err := s.db.QueryRowContext(ctx, `select count(*) from runs where conversation_id=?`, id).Scan(&response.Session.TaskCount); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	current, err := s.currentConversationRunUsage(ctx, id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if current != nil {
+		if current.ContextWindow == 0 && current.Model != "" {
+			err := s.db.QueryRowContext(ctx, `select coalesce(max(m.context_window),0)
+				from run_usage u join run_model_usage m on m.run_id=u.run_id and m.model=?
+				where u.conversation_id=?`, current.Model, id).Scan(&current.ContextWindow)
 			if err != nil {
 				writeError(w, http.StatusInternalServerError, err)
 				return
 			}
-			if !persisted {
-				response.Session.AgentTurns += response.CurrentRun.AgentTurns
-				response.Session.ModelSteps += response.CurrentRun.ModelSteps
-				response.Session.ToolCalls += response.CurrentRun.ToolCalls
-				response.Session.SubagentCount += response.CurrentRun.SubagentCount
-				response.Session.InputTokens += response.CurrentRun.InputTokens
-				response.Session.OutputTokens += response.CurrentRun.OutputTokens
-				response.Session.CacheReadTokens += response.CurrentRun.CacheReadTokens
-				response.Session.CacheCreationTokens += response.CurrentRun.CacheCreationTokens
-				response.Session.EstimatedCostUSD += response.CurrentRun.EstimatedCostUSD
-
-				// Merge live model usage so the per-model breakdown stays current.
-				for _, m := range response.CurrentRun.Models {
-					found := false
-					for i, existing := range response.Models {
-						if existing.Model == m.Model {
-							response.Models[i].InputTokens += m.InputTokens
-							response.Models[i].OutputTokens += m.OutputTokens
-							response.Models[i].CacheReadTokens += m.CacheReadTokens
-							response.Models[i].CacheCreationTokens += m.CacheCreationTokens
-							response.Models[i].EstimatedCostUSD += m.EstimatedCostUSD
-							found = true
-							break
-						}
-					}
-					if !found {
-						response.Models = append(response.Models, m)
-					}
-				}
-			}
 		}
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		writeError(w, http.StatusInternalServerError, err)
-		return
+		response.CurrentRun = current
+		response.Context = *current
+	} else {
+		latest, err := s.loadLatestTerminalRunUsage(ctx, id)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		if latest != nil {
+			response.LatestRun = latest
+			response.Context = *latest
+		}
 	}
 	writeJSON(w, http.StatusOK, response)
+}
+
+func (s *Server) currentConversationRunUsage(ctx context.Context, conversationID string) (*RunUsage, error) {
+	var runID string
+	err := s.db.QueryRowContext(ctx, `select id from runs where conversation_id=? and status='running' order by created_at desc limit 1`, conversationID).Scan(&runID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.liveRunUsage(runID, "running"), nil
 }
 
 func (s *Server) getRunUsage(w http.ResponseWriter, r *http.Request) {

@@ -351,7 +351,7 @@ func TestInteractionServerIsInjectedForWindowsRun(t *testing.T) {
 	seedConversation(t, server, "project", "conversation")
 
 	injection := server.prepareMCPInjectionWith(context.Background(), "project", t.TempDir(), "claude-code",
-		server.localRunnerID(), "run-ask", mcpInteractionIdentity{ConversationID: "conversation", ApprovalToken: "token"})
+		"windows-local", "run-ask", mcpInteractionIdentity{ConversationID: "conversation", ApprovalToken: "token"})
 	if !strings.Contains(injection.JSON, interactionServerName) {
 		t.Fatalf("注入内容里没有内置提问 server：%s", injection.JSON)
 	}

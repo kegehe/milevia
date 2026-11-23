@@ -92,7 +92,7 @@ test("every markdown entry point wires the code block components", () => {
     assert.match(source, /import \{ markdownCodeComponents \} from "[^"]*MarkdownCodeBlock";/, `${name} 缺少组件导入`);
     // 共享映射必须展开在前面：入口自己的 a/img（以及将来可能的 pre）要能覆盖它，
     // 否则单点定制会被静默吃掉。
-    assert.match(source, /components=\{\{ \.\.\.markdownCodeComponents, /, `${name} 未把复制按钮并进 components`);
+    assert.match(source, /components=\{\{\s*\.\.\.markdownCodeComponents,\s*/, `${name} 未把复制按钮并进 components`);
   }
 });
 

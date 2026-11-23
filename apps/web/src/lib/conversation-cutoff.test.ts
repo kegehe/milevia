@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { dropAfterCutoff, hasCutoff } from "./conversation-cutoff";
+import { dropAfterCutoff, hasCutoff, latestCheckpointVisibility } from "./conversation-cutoff";
 
 type Item = { id: string; createdAt: string };
 
@@ -44,9 +44,32 @@ test("时间戳无效的条目保留", () => {
   assert.deepEqual(dropAfterCutoff(items, cutoff, rewoundAt).map((entry) => entry.id), ["broken"]);
 });
 
+test("回退边界保留纳秒精度并比较同一时刻的时区偏移", () => {
+  const items = [
+    item("at-cutoff", "2026-10-20T08:10:00.000000123+08:00"),
+    item("after-cutoff", "2026-10-20T00:10:00.000000124Z"),
+    item("at-rewind", rewoundAt),
+    item("after-rewind", "2026-10-20T00:30:00.000000001Z"),
+  ];
+  assert.deepEqual(dropAfterCutoff(items, cutoff, rewoundAt).map((entry) => entry.id), ["at-cutoff", "after-rewind"]);
+  const sameMillisecondRewind = "2026-10-20T00:10:00.000000124Z";
+  const sameMillisecondItems = [items[0], items[1], item("after-rewind", "2026-10-20T00:10:00.000000125Z")];
+  assert.deepEqual(dropAfterCutoff(sameMillisecondItems, cutoff, sameMillisecondRewind).map((entry) => entry.id), ["at-cutoff", "after-rewind"]);
+  assert.deepEqual(dropAfterCutoff(items, cutoff, T0).map((entry) => entry.id), ["at-cutoff"]);
+});
+
 test("hasCutoff 认得出有效时间", () => {
   assert.equal(hasCutoff(cutoff), true);
   assert.equal(hasCutoff(undefined), false);
   assert.equal(hasCutoff(""), false);
   assert.equal(hasCutoff("nope"), false);
+});
+
+test("历史和快照合并时使用发生时间更晚的回退边界", () => {
+  const old = { messagesCutoff: cutoff, messagesVisibleAfter: "2026-10-20T00:30:00.000000001Z" };
+  const latest = { messagesCutoff: T0, messagesVisibleAfter: "2026-10-20T08:30:00.000000002+08:00" };
+  assert.equal(latestCheckpointVisibility(old, latest), latest);
+  assert.equal(latestCheckpointVisibility(latest, old), latest);
+  assert.equal(latestCheckpointVisibility({}, latest), latest);
+  assert.equal(latestCheckpointVisibility(old, { messagesCutoff: T0 }), old);
 });

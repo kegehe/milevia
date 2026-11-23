@@ -38,8 +38,10 @@ async function verifyMobileConversation(browser, base) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, permissions: ["clipboard-read", "clipboard-write"] });
   const page = await context.newPage();
   const errors = [], sent = [];
-  let snapshotRequests = 0, releaseFailure;
+  let snapshotRequests = 0, releaseFailure, releaseSnapshot;
+  let holdSnapshotRefresh = false;
   const failureGate = new Promise(resolve => { releaseFailure = resolve; });
+  const snapshotGate = new Promise(resolve => { releaseSnapshot = resolve; });
   const files = [{ path: "docs/existing.txt", mediaType: "text/plain", size: 7 }];
   const createdAt = new Date().toISOString();
   const messages = [
@@ -47,12 +49,29 @@ async function verifyMobileConversation(browser, base) {
     { id: "old-text", clientRequestId: "old-text-request", role: "user", content: "再试试", attachments: files, createdAt },
   ];
   const conversation = { id: "c1", title: "当前会话", status: "idle", agentId: "codex", isCurrent: true, lastActivityAt: createdAt, messages };
-  const project = { id: "p1", name: "远程附件回归", runner: "local", environment: "windows", gitBranch: "main", tasks: [], conversations: [conversation], skills: [] };
+  const otherConversation = { ...conversation, id: "c2", isCurrent: false, status: "running", messages: [] };
+  const project = { id: "p1", name: "远程附件回归", runner: "local", environment: "windows", gitBranch: "main", tasks: [], conversations: [conversation, otherConversation], skills: [] };
   page.on("pageerror", error => errors.push(error.message));
   await page.addInitScript(() => {
     localStorage.setItem("milevia.cloud.devices", JSON.stringify([{ token: "fixture-token", instanceId: "pc1", name: "回归电脑" }]));
     localStorage.setItem("milevia.cloud.active", "fixture-token");
     localStorage.setItem("milevia.cloud.token", "fixture-token");
+    const fetchOriginal = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (!new URL(url, location.href).pathname.endsWith("/v1/stream")) return fetchOriginal(input, init);
+      const body = new ReadableStream({
+        start(controller) {
+          const encoder = new TextEncoder();
+          window.sendFixtureEvents = (events) => {
+            const frames = events.map((event) => `id: ${event.eventId}\ndata: ${JSON.stringify(event)}\n\n`);
+            controller.enqueue(encoder.encode(frames.join("")));
+          };
+          init?.signal?.addEventListener("abort", () => controller.close(), { once: true });
+        },
+      });
+      return Promise.resolve(new Response(body, { headers: { "Content-Type": "text/event-stream" } }));
+    };
   });
   await page.route("**/api/**", route => route.fulfill({ contentType: "application/json", body: "[]" }));
   await page.route("**/v1/**", async route => {
@@ -61,6 +80,7 @@ async function verifyMobileConversation(browser, base) {
     if (p === "/v1/instances") data = [{ instanceId: "pc1", name: "回归电脑", status: "online", lastAgentSequence: 1 }];
     else if (p.endsWith("/snapshot")) {
       snapshotRequests++;
+      if (holdSnapshotRefresh) await snapshotGate;
       data = { snapshotRevision: 1, observedAt: createdAt, projects: [project] };
     } else if (p.endsWith("/commands")) {
       sent.push(request.postDataJSON()); data = { commandId: "failed-message", status: "queued" };
@@ -74,8 +94,6 @@ async function verifyMobileConversation(browser, base) {
       else if (body.op === "conversation.usage") value = { context: { model: "" }, session: { taskCount: 0 } };
       else if (body.op === "conversation.checkpoints") value = { checkpoints: [] };
       data = { ok: true, status: 200, data: value };
-    } else if (p.endsWith("/stream")) {
-      await route.fulfill({ contentType: "text/event-stream", body: ": fixture\n\n" }); return;
     }
     await route.fulfill({ contentType: "application/json", body: JSON.stringify(data) });
   });
@@ -115,9 +133,16 @@ async function verifyMobileConversation(browser, base) {
     await page.getByRole("button", { name: "移除附件 docs/existing.txt", exact: true }).waitFor();
     await page.getByText(/消息执行失败/).waitFor();
     assert.equal(await page.locator(".mobile-message.user[data-transient=true]").count(), 0);
+    holdSnapshotRefresh = true;
+    await page.waitForFunction(() => typeof window.sendFixtureEvents === "function");
+    await page.evaluate((createdAt) => window.sendFixtureEvents([
+      { eventId: "2", type: "assistant.delta", createdAt, payload: { conversationId: "c1", messageId: "streamed", delta: "同批流式回复" } },
+      { eventId: "3", type: "run.completed", createdAt, payload: { conversationId: "c2", status: "completed" } },
+    ]), createdAt);
+    await page.getByText("同批流式回复", { exact: true }).waitFor();
     assert.deepEqual(errors, []);
-    console.log("PASS MobileRemotePage: attachment-only copy/quote/resend/clear, old history does not confirm repeated send, explicit failure restores text and attachments");
-  } finally { releaseFailure(); await context.close(); }
+    console.log("PASS MobileRemotePage: attachment round trip, failure restores draft, terminal event preserves another conversation's same-batch delta");
+  } finally { releaseFailure(); releaseSnapshot(); await context.close(); }
 }
 async function verifyConversationPage(browser, base) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });

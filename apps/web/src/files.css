@@ -1159,6 +1159,30 @@
 .sqlite-viewer { display: grid; min-height: 0; flex: 1; grid-template-columns: minmax(150px, 220px) minmax(0, 1fr); overflow: hidden; }.sqlite-objects { overflow: auto; border-right: 1px solid #dce9e1; padding: 8px; background: #f8fcf9; }.sqlite-objects button { display: flex; width: 100%; min-height: 30px; align-items: center; gap: 6px; border: 0; border-radius: 4px; padding: 4px 7px; overflow: hidden; color: #365d51; background: transparent; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }.sqlite-objects button span { flex: none; color: #789087; font-size: 10px; }.sqlite-objects button.active { color: #1e5145; background: #dff1e7; font-weight: 700; }.sqlite-data { display: flex; min-width: 0; min-height: 0; flex-direction: column; }.sqlite-columns { display: flex; gap: 6px; overflow-x: auto; border-bottom: 1px solid #dce9e1; padding: 7px 10px; color: #607b71; background: #fbfefb; font: 10px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }.sqlite-columns span { border: 1px solid #d5e4dc; border-radius: 3px; padding: 2px 4px; }.sqlite-table-wrap { min-height: 0; flex: 1; overflow: auto; }.sqlite-table-wrap table { min-width: 100%; border-collapse: collapse; color: #294e43; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }.sqlite-table-wrap th, .sqlite-table-wrap td { max-width: 380px; border-right: 1px solid #e1ece5; border-bottom: 1px solid #e1ece5; padding: 7px 9px; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; }.sqlite-table-wrap th { position: sticky; top: 0; color: #31594f; background: #edf8f1; font-weight: 700; }.sqlite-table-wrap tr:hover td { background: #f5faf6; }.sqlite-pagination { display: flex; align-items: center; justify-content: flex-end; gap: 8px; border-top: 1px solid #dce9e1; padding: 7px 10px; color: #698379; font-size: 11px; background: #f8fcf9; }.file-preview-message { display: grid; min-height: 0; flex: 1; place-items: center; padding: 24px; color: #607b71; font-size: 13px; text-align: center; }.file-preview-message.error { color: #a24230; }
 @media (max-width: 700px) { .sqlite-viewer { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }.sqlite-objects { display: flex; gap: 4px; overflow-x: auto; border-right: 0; border-bottom: 1px solid #dce9e1; }.sqlite-objects button { width: auto; flex: none; } }
 
+.sqlite-preview-error {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  border-bottom: 1px solid #dce9e1;
+  padding: 7px 10px;
+  color: var(--file-error);
+  font-size: 12px;
+}
+
+.sqlite-preview-error > span {
+  flex: 1;
+  min-width: 0;
+  max-height: 4.5em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.sqlite-preview-error > button {
+  flex: none;
+}
+
 /* react-complex-tree 算层级缩进时对可视顶层也 +1（──(depth+1)*offset），
    把第一级目录/文件也推进了 16px。这里把每行的深度缩进统一左移一级作为修正：
    顶层贴边（不再多缩进），每深一层仍相对上一级缩进 16px；行基准边距保留 7px。 */

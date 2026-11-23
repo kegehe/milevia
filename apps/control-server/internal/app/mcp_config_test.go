@@ -260,7 +260,7 @@ func TestPrepareMCPInjectionWindows(t *testing.T) {
 		map[string]string{"GITHUB_PERSONAL_ACCESS_TOKEN": secretRef, "LOG_LEVEL": "info"},
 		[]string{"windows"}, []string{"claude-code"})
 
-	injection := s.prepareMCPInjection(ctx, projectID, projectPath, "claude-code", s.localRunnerID(), "run-abc")
+	injection := s.prepareMCPInjection(ctx, projectID, projectPath, "claude-code", "windows-local", "run-abc")
 	defer injection.done()
 	if injection.JSON == "" {
 		t.Fatal("expected MCP JSON to be generated")
@@ -328,13 +328,13 @@ func TestPrepareMCPInjectionFiltersEnvironmentButNotAgent(t *testing.T) {
 	}
 	// 仅适用于 ssh 远端 → 在 windows 目标下不注入。
 	insertTestMCPServer(t, s, "remote-only", mcpScopeGlobal, "", mcpTransportStdio, "npx", nil, []string{"remote-linux"}, []string{"claude-code"})
-	injection := s.prepareMCPInjection(ctx, projectID, projectPath, "claude-code", s.localRunnerID(), "run-1")
+	injection := s.prepareMCPInjection(ctx, projectID, projectPath, "claude-code", "windows-local", "run-1")
 	if injection.JSON != "" {
 		t.Fatalf("expected no injection for non-matching environment, got %s", injection.JSON)
 	}
 	// 旧数据只标了 codex，Claude 会话也要注入。CLI 名单不再做筛选。
 	insertTestMCPServer(t, s, "codex-only", mcpScopeGlobal, "", mcpTransportStdio, "npx", nil, []string{"windows"}, []string{"codex"})
-	injection = s.prepareMCPInjection(ctx, projectID, projectPath, "claude-code", s.localRunnerID(), "run-2")
+	injection = s.prepareMCPInjection(ctx, projectID, projectPath, "claude-code", "windows-local", "run-2")
 	if !strings.Contains(injection.JSON, "codex-only") {
 		t.Fatalf("已连接的 MCP 应按环境注入到当前 CLI，got %s", injection.JSON)
 	}

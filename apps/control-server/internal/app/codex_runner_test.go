@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -183,7 +184,7 @@ func (sink *codexPayloadSink) Event(eventType string, payload json.RawMessage) {
 
 func TestReadCodexJSONLStoresThreadAndAssistantText(t *testing.T) {
 	sink := &recordingSink{}
-	readCodexJSONL(strings.NewReader("{\"type\":\"thread.started\",\"thread_id\":\"thread-1\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}\n"), sink, "")
+	readCodexJSONL(t.Context(), strings.NewReader("{\"type\":\"thread.started\",\"thread_id\":\"thread-1\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}\n"), sink, "")
 	if len(sink.sessions) != 1 || sink.sessions[0] != "thread-1" {
 		t.Fatalf("sessions = %#v", sink.sessions)
 	}
@@ -194,7 +195,7 @@ func TestReadCodexJSONLStoresThreadAndAssistantText(t *testing.T) {
 
 func TestReadCodexJSONLSignalsTurnCompletion(t *testing.T) {
 	completion := newCodexTurnCompletion()
-	readCodexJSONL(strings.NewReader(`{"type":"turn.completed"}`+"\n"), &recordingSink{}, "", completion)
+	readCodexJSONL(t.Context(), strings.NewReader(`{"type":"turn.completed"}`+"\n"), &recordingSink{}, "", completion)
 	if !completion.finished() {
 		t.Fatal("turn.completed did not signal completion")
 	}
@@ -231,7 +232,7 @@ func TestCodexOutputSchemaRejectsNonObjectRoot(t *testing.T) {
 
 func TestCodexOutputRedactsSensitiveValues(t *testing.T) {
 	sink := &codexPayloadSink{}
-	readCodexJSONL(strings.NewReader(`{"type":"item.completed","item":{"type":"agent_message","text":"OPENAI_API_KEY=sk-message-secret-value Authorization: Bearer bearer-message-secret"},"api_key":"json-secret","auth_path":"/home/alice/.codex/auth.json","environment":{"CODEX_HOME":"/home/alice/.codex"}}`+"\n"), sink, "")
+	readCodexJSONL(t.Context(), strings.NewReader(`{"type":"item.completed","item":{"type":"agent_message","text":"OPENAI_API_KEY=sk-message-secret-value Authorization: Bearer bearer-message-secret"},"api_key":"json-secret","auth_path":"/home/alice/.codex/auth.json","environment":{"CODEX_HOME":"/home/alice/.codex"}}`+"\n"), sink, "")
 	readCodexStderr(strings.NewReader("OPENAI_API_KEY=stderr-secret\nAuthorization: Bearer bearer-stderr-secret\nCODEX_HOME=/home/alice/.codex\n"), sink)
 
 	sink.mu.Lock()
@@ -552,6 +553,8 @@ func TestCodexRunForceTerminatesCancelledProcess(t *testing.T) {
 }
 
 func TestCodexRunFinishesAfterTurnCompletedWhenProcessStaysAlive(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	path := filepath.Join(t.TempDir(), "terminal-event-codex")
 	script := "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"turn.completed\"}'\ntrap '' TERM\nwhile :; do sleep 1; done\n"
 	if runtime.GOOS == "windows" {
@@ -563,15 +566,16 @@ func TestCodexRunFinishesAfterTurnCompletedWhenProcessStaysAlive(t *testing.T) {
 	}
 	runner := newCodexCLIRunner(Config{CodexPath: path}, nil)
 	done := make(chan error, 1)
+	projectPath := t.TempDir()
 	go func() {
-		done <- runner.Run(context.Background(), AgentRunRequest{ProjectPath: t.TempDir(), PermissionMode: "read_only"}, &recordingSink{})
+		done <- runner.Run(ctx, AgentRunRequest{ProjectPath: projectPath, PermissionMode: "read_only"}, &recordingSink{})
 	}()
 	select {
 	case err := <-done:
 		if err != nil {
 			t.Fatalf("completed Codex turn returned error: %v", err)
 		}
-	case <-time.After(7 * time.Second):
+	case <-time.After(2*agentProcessTeardownGrace + 5*time.Second):
 		t.Fatal("Codex process was not reclaimed after turn.completed")
 	}
 }
@@ -582,7 +586,7 @@ func TestEnrichCodexFileChangeAttachesContentForAdd(t *testing.T) {
 		t.Fatalf("write file: %v", err)
 	}
 	payload := json.RawMessage(`{"type":"item.completed","item":{"id":"item_1","type":"file_change","changes":[{"path":"hello.txt","kind":"add"}],"status":"completed"}}`)
-	enriched := enrichCodexFileChange(payload, dir)
+	enriched := enrichCodexFileChange(t.Context(), payload, dir)
 	if enriched == nil {
 		t.Fatal("enrichCodexFileChange returned nil")
 	}
@@ -603,11 +607,105 @@ func TestEnrichCodexFileChangeAttachesContentForAdd(t *testing.T) {
 	}
 }
 
+func TestCodexFilePreviewCapsLargeFilesAtUTF8Boundary(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "preview.txt")
+	const marker = "\n... [已截断]"
+	prefix := strings.Repeat("x", maxCodexFileDiffBytes-1)
+	for _, tc := range []struct{ input, want string }{
+		{prefix + "x", prefix + "x"},
+		{prefix + "你好" + strings.Repeat("x", 2*maxCodexFileDiffBytes), prefix + marker},
+		{"binary\x00" + prefix, "（二进制文件，无法预览）"},
+	} {
+		if err := os.WriteFile(path, []byte(tc.input), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := codexFileChangeDiff(t.Context(), dir, filepath.Join(dir, ".git"), path, "add")
+		if got != tc.want || !utf8.ValidString(got) {
+			t.Fatalf("preview for %d bytes: got %d bytes, want %d", len(tc.input), len(got), len(tc.want))
+		}
+	}
+}
+
+func TestEnrichCodexFileChangeBoundsCombinedPreview(t *testing.T) {
+	dir := t.TempDir()
+	content := []byte(strings.Repeat("长文本\n", 10_000))
+	changes := make([]map[string]string, 12)
+	for i := range changes {
+		path := fmt.Sprintf("preview-%d.txt", i)
+		if err := os.WriteFile(filepath.Join(dir, path), content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		changes[i] = map[string]string{"path": path, "kind": "add"}
+	}
+	payload := mustJSON(map[string]any{"item": map[string]any{"changes": changes}})
+	var decoded struct {
+		Item struct{ Changes []map[string]string }
+	}
+	if err := json.Unmarshal(enrichCodexFileChange(t.Context(), payload, dir), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Item.Changes) != len(changes) {
+		t.Fatalf("got %d file changes, want %d", len(decoded.Item.Changes), len(changes))
+	}
+	total := 0
+	for i, change := range decoded.Item.Changes {
+		if change["path"] != changes[i]["path"] || change["kind"] != "add" || !utf8.ValidString(change["diff"]) {
+			t.Fatalf("invalid metadata or preview for change %d", i)
+		}
+		total += len(change["diff"])
+	}
+	if total < maxCodexFileDiffBytes || total > maxCodexChangePreviewBytes || decoded.Item.Changes[len(changes)-1]["diff"] != "" {
+		t.Fatalf("combined preview size = %d bytes, want a bounded preview with full file metadata", total)
+	}
+}
+
+func TestCodexGitDiffKeepsOnlyBoundedPreview(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("Git unavailable")
+	}
+	dir := t.TempDir()
+	git := func(input string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = gitCommandEnvironment(os.Environ())
+		cmd.Stdin = strings.NewReader(input)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("", "init", "-q")
+	blob := git("baseline\n", "hash-object", "-w", "--stdin")
+	tree := git("100644 blob "+blob+"\tpreview.txt\n", "mktree")
+	commit := git("", "-c", "user.name=Milevia Test", "-c", "user.email=milevia@example.test", "commit-tree", tree, "-m", "preview fixture")
+	git("", "update-ref", "HEAD", commit)
+	git("", "read-tree", "HEAD")
+	path := filepath.Join(dir, "preview.txt")
+	if err := os.WriteFile(path, []byte("small change\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_WORK_TREE", t.TempDir())
+	if got := codexGitDiff(t.Context(), filepath.Join(dir, ".git"), dir, "preview.txt"); !strings.Contains(got, "+small change\n") || strings.Contains(got, "[已截断]") {
+		t.Fatalf("small diff = %q", got)
+	}
+	if err := os.WriteFile(path, []byte(strings.Repeat("长文本\n", maxCodexFileDiffBytes)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const marker = "\n... [已截断]"
+	got := codexGitDiff(t.Context(), filepath.Join(dir, ".git"), dir, "preview.txt")
+	if !strings.Contains(got, "+长文本\n") || !strings.HasSuffix(got, marker) || len(got) > maxCodexFileDiffBytes+len(marker) || !utf8.ValidString(got) {
+		t.Fatalf("expected a bounded UTF-8 diff with a truncation marker, got %d bytes", len(got))
+	}
+}
+
 func TestEnrichCodexFileChangeRejectsPathEscape(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "secret.txt"), []byte("secret\n"), 0o644)
 	payload := json.RawMessage(`{"type":"item.completed","item":{"id":"item_1","type":"file_change","changes":[{"path":"../secret.txt","kind":"add"}],"status":"completed"}}`)
-	enriched := enrichCodexFileChange(payload, dir)
+	enriched := enrichCodexFileChange(t.Context(), payload, dir)
 	var decoded struct {
 		Item struct {
 			Changes []struct {
@@ -627,11 +725,27 @@ func TestEnrichCodexFileChangeSkipsWhenProjectPathEmpty(t *testing.T) {
 	payload := json.RawMessage(`{"type":"item.completed","item":{"id":"item_1","type":"file_change","changes":[{"path":"hello.txt","kind":"add"}],"status":"completed"}}`)
 	// readCodexJSONL with empty projectPath should NOT enrich — the event stays verbatim.
 	sink := &codexPayloadSink{}
-	readCodexJSONL(strings.NewReader(string(payload)+"\n"), sink, "")
+	readCodexJSONL(t.Context(), strings.NewReader(string(payload)+"\n"), sink, "")
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
 	if len(sink.payloads) != 1 || strings.Contains(sink.payloads[0], `"diff"`) {
 		t.Fatalf("empty projectPath should not enrich, payloads=%#v", sink.payloads)
+	}
+}
+
+func TestReadCodexJSONLSkipsPreviewsAfterCancellation(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "preview.txt"), []byte("file preview\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	payload := `{"type":"item.completed","item":{"type":"file_change","changes":[{"path":"preview.txt","kind":"add"}]}}`
+	sink := &codexPayloadSink{}
+	completion := newCodexTurnCompletion()
+	readCodexJSONL(ctx, strings.NewReader(payload+"\n"+`{"type":"turn.completed"}`+"\n"), sink, dir, completion)
+	if len(sink.payloads) != 2 || strings.Contains(sink.payloads[0], `"diff"`) || !completion.finished() {
+		t.Fatalf("cancellation must skip the preview while retaining file metadata and turn completion, got %v", sink.payloads)
 	}
 }
 
@@ -643,7 +757,7 @@ func TestEnrichCodexFileChangeRedactsSecretsInDiff(t *testing.T) {
 		t.Fatalf("write file: %v", err)
 	}
 	payload := json.RawMessage(`{"type":"item.completed","item":{"id":"item_1","type":"file_change","changes":[{"path":".env","kind":"add"}],"status":"completed"}}`)
-	enriched := enrichCodexFileChange(payload, dir)
+	enriched := enrichCodexFileChange(t.Context(), payload, dir)
 	if enriched == nil {
 		t.Fatal("enrichCodexFileChange returned nil")
 	}
@@ -672,7 +786,7 @@ func TestEnrichCodexFileChangeRejectsSymlinkEscape(t *testing.T) {
 		t.Fatalf("create symlink: %v", err)
 	}
 	payload := json.RawMessage(`{"type":"item.completed","item":{"id":"item_1","type":"file_change","changes":[{"path":"leaked.txt","kind":"add"}],"status":"completed"}}`)
-	enriched := enrichCodexFileChange(payload, dir)
+	enriched := enrichCodexFileChange(t.Context(), payload, dir)
 	if enriched == nil {
 		t.Fatal("enrichCodexFileChange returned nil")
 	}

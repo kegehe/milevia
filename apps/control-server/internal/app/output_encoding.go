@@ -109,6 +109,10 @@ func decodeRunOutputBytes(line []byte, transcode bool) []byte {
 	if !transcode || utf8.Valid(line) || len(line) == 0 {
 		return line
 	}
+	return decodeGBKOutputBytes(line)
+}
+
+func decodeGBKOutputBytes(line []byte) []byte {
 	decoded, err := gbkDecoder.Bytes(line)
 	if err != nil {
 		return line

@@ -4,13 +4,17 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
@@ -55,7 +59,8 @@ const (
 	// 因此用一个较短的共享超时，避免不支持的实现把测试拖长。
 	mcpProbeOptionalTimeout = 4 * time.Second
 	// mcpMaxProbeBytes 限制读回的响应体大小。
-	mcpMaxProbeBytes = 4 << 20
+	mcpMaxProbeBytes          = 4 << 20
+	mcpMaxProbeErrorBodyBytes = 4 << 10
 )
 
 type jsonrpcError struct {
@@ -719,16 +724,103 @@ func mcpToolRequiresInteraction(meta json.RawMessage) bool {
 	return false
 }
 
+type mcpProbeHTTPStatusError struct {
+	code           int
+	body           string
+	oauthChallenge bool
+}
+
+func (err *mcpProbeHTTPStatusError) Error() string {
+	status := fmt.Sprintf("MCP server 返回 HTTP %d", err.code)
+	if err.body != "" {
+		return status + "：" + err.body
+	}
+	return status
+}
+
+var mcpOAuthChallenge = regexp.MustCompile(`(?i)\bBearer\b.*\bresource_metadata\s*=`)
+
+func mcpProbeServerErrorDetail(req mcpProbeRequest, detail string) string {
+	if len(detail) > mcpMaxProbeErrorBodyBytes {
+		return "服务端错误详情过长，已省略。"
+	}
+	var credentials []string
+	addCredential := func(value string) {
+		if value = strings.TrimSpace(value); value != "" {
+			credentials = append(credentials, value)
+		}
+	}
+	for key, value := range req.Headers {
+		if looksLikeSecretKey(key) {
+			addCredential(value)
+			if strings.EqualFold(key, "Authorization") {
+				if parts := strings.Fields(value); len(parts) == 2 {
+					addCredential(parts[1])
+				}
+			}
+		}
+	}
+	if endpoint, err := url.Parse(req.URL); err == nil {
+		if endpoint.User != nil {
+			addCredential(endpoint.User.Username())
+			password, _ := endpoint.User.Password()
+			addCredential(password)
+		}
+		for key, values := range endpoint.Query() {
+			if looksLikeSecretKey(key) || strings.EqualFold(key, "key") {
+				for _, value := range values {
+					addCredential(value)
+					addCredential(url.QueryEscape(value))
+				}
+			}
+		}
+	}
+	// Prefer the complete credential when values share a prefix.
+	sort.Slice(credentials, func(i, j int) bool { return len(credentials[i]) > len(credentials[j]) })
+	pairs := make([]string, 0, len(credentials)*2)
+	for _, value := range credentials {
+		pairs = append(pairs, value, "[REDACTED]")
+	}
+	detail = strings.NewReplacer(pairs...).Replace(detail)
+	return strings.TrimSpace(truncateProbeText(redactAgentText(redactMCPURLUserinfo(detail))))
+}
+
+func validateMCPHTTPResponse(message jsonrpcMessage, wantID, method string) error {
+	if string(message.ID) != wantID {
+		return fmt.Errorf("%s 失败：JSON-RPC 响应 ID 与请求不匹配", method)
+	}
+	if message.Error != nil {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(message.Result)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return fmt.Errorf("%s 失败：JSON-RPC result 缺失或格式无效", method)
+	}
+	return nil
+}
+
+func redactMCPProbeRequestError(err error) error {
+	requestErr, ok := err.(*url.Error)
+	if !ok {
+		return err
+	}
+	// Keep the wrapped cause so the test can still diagnose DNS, TLS, and timeout errors.
+	redacted := *requestErr
+	redacted.URL = redactCLIBaseURL(redacted.URL)
+	return &redacted
+}
+
 // probeMCPHTTP 以 Streamable HTTP 形式直连远端 server。
 func probeMCPHTTP(ctx context.Context, req mcpProbeRequest, client *http.Client) (mcpProbeOutcome, error) {
 	if client == nil {
 		client = &http.Client{Timeout: mcpDefaultProbeTimeout}
 	}
 	sessionID := ""
-	send := func(payload []byte) (jsonrpcMessage, error) {
-		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, req.URL, bytes.NewReader(payload))
+	protocolVersion := ""
+	send := func(requestCtx context.Context, payload []byte, wantID string) (jsonrpcMessage, error) {
+		httpReq, err := http.NewRequestWithContext(requestCtx, http.MethodPost, req.URL, bytes.NewReader(payload))
 		if err != nil {
-			return jsonrpcMessage{}, err
+			return jsonrpcMessage{}, redactMCPProbeRequestError(err)
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", "application/json, text/event-stream")
@@ -738,56 +830,162 @@ func probeMCPHTTP(ctx context.Context, req mcpProbeRequest, client *http.Client)
 		if sessionID != "" {
 			httpReq.Header.Set("mcp-session-id", sessionID)
 		}
+		if protocolVersion != "" {
+			httpReq.Header.Set("MCP-Protocol-Version", protocolVersion)
+		}
 		resp, err := client.Do(httpReq)
 		if err != nil {
-			return jsonrpcMessage{}, err
+			return jsonrpcMessage{}, redactMCPProbeRequestError(err)
 		}
 		defer resp.Body.Close()
 		if id := resp.Header.Get("mcp-session-id"); id != "" {
 			sessionID = id
 		}
+		if resp.StatusCode >= 400 {
+			status := &mcpProbeHTTPStatusError{code: resp.StatusCode}
+			if resp.StatusCode == http.StatusUnauthorized && slices.ContainsFunc(resp.Header.Values("WWW-Authenticate"), mcpOAuthChallenge.MatchString) {
+				status.oauthChallenge = true
+				return jsonrpcMessage{}, status
+			}
+			// An incomplete body might cut an echoed credential before it can be redacted.
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, mcpMaxProbeErrorBodyBytes+1))
+			if readErr == nil && len(body) <= mcpMaxProbeErrorBodyBytes {
+				status.body = mcpProbeServerErrorDetail(req, string(body))
+			}
+			return jsonrpcMessage{}, status
+		}
+		if wantID == "" {
+			return jsonrpcMessage{}, nil
+		}
+		mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if mediaType == "text/event-stream" {
+			message, err := readMCPHTTPEventStream(resp.Body, wantID)
+			if err != nil {
+				return jsonrpcMessage{}, err
+			}
+			if err := validateMCPHTTPResponse(message, wantID, "MCP 请求"); err != nil {
+				return jsonrpcMessage{}, err
+			}
+			return message, nil
+		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, mcpMaxProbeBytes))
 		if err != nil {
 			return jsonrpcMessage{}, err
 		}
-		if resp.StatusCode >= 400 {
-			return jsonrpcMessage{}, fmt.Errorf("MCP server 返回 HTTP %d：%s", resp.StatusCode, strings.TrimSpace(truncateProbeText(string(body))))
+		message, err := parseHTTPJSONRPC(body)
+		if err != nil {
+			return jsonrpcMessage{}, err
 		}
-		return parseHTTPJSONRPC(body)
+		if err := validateMCPHTTPResponse(message, wantID, "MCP 请求"); err != nil {
+			return jsonrpcMessage{}, err
+		}
+		return message, nil
 	}
 
-	initMsg, err := send(mcpInitializeMessage())
+	initMsg, err := send(ctx, mcpInitializeMessage(), "1")
 	if err != nil {
 		return mcpProbeOutcome{}, fmt.Errorf("initialize 失败：%w", err)
 	}
 	if initMsg.Error != nil {
-		return mcpProbeOutcome{}, fmt.Errorf("MCP server 返回错误：%s", initMsg.Error.Message)
+		return mcpProbeOutcome{}, fmt.Errorf("initialize 返回错误：%s", mcpProbeServerErrorDetail(req, initMsg.Error.Message))
 	}
-	if _, err := send(mcpInitializedNotification()); err != nil {
-		// 通知类消息对端可能不返回 body，忽略其解析失败。
-		_ = err
+	var negotiated struct {
+		ProtocolVersion string `json:"protocolVersion"`
 	}
-	toolsMsg, err := send(mcpToolsListMessage())
+	if json.Unmarshal(initMsg.Result, &negotiated) == nil {
+		protocolVersion = strings.TrimSpace(negotiated.ProtocolVersion)
+	}
+	// The initialized notification has no JSON-RPC response.
+	_, _ = send(ctx, mcpInitializedNotification(), "")
+	toolsMsg, err := send(ctx, mcpToolsListMessage(), "2")
 	if err != nil {
 		return mcpProbeOutcome{}, fmt.Errorf("tools/list 失败：%w", err)
 	}
 	if toolsMsg.Error != nil {
-		return mcpProbeOutcome{}, fmt.Errorf("MCP server 返回错误：%s", toolsMsg.Error.Message)
+		return mcpProbeOutcome{}, fmt.Errorf("tools/list 返回错误：%s", mcpProbeServerErrorDetail(req, toolsMsg.Error.Message))
 	}
 	outcome, err := buildProbeOutcome(initMsg, toolsMsg)
 	if err != nil {
 		return mcpProbeOutcome{}, err
 	}
 	// 可选原语：失败（含 -32601 method not found）不影响已拿到的工具列表。
+	optionalCtx, cancel := context.WithTimeout(ctx, mcpProbeOptionalTimeout)
+	defer cancel()
 	optional := map[string]jsonrpcMessage{}
-	if msg, err := send(mcpResourcesListMessage()); err == nil {
+	if msg, err := send(optionalCtx, mcpResourcesListMessage(), "3"); err == nil {
 		optional["3"] = msg
 	}
-	if msg, err := send(mcpPromptsListMessage()); err == nil {
+	if msg, err := send(optionalCtx, mcpPromptsListMessage(), "4"); err == nil {
 		optional["4"] = msg
 	}
 	applyMCPOptionalLists(&outcome, optional)
 	return outcome, nil
+}
+
+// SSE can stay open after delivering the requested response. Read complete events
+// until the expected ID arrives, ignoring notifications and other responses.
+func readMCPHTTPEventStream(reader io.Reader, wantID string) (jsonrpcMessage, error) {
+	scanner := bufio.NewScanner(io.LimitReader(reader, mcpMaxProbeBytes))
+	scanner.Buffer(make([]byte, 4096), mcpMaxProbeBytes)
+	// SSE accepts LF, CRLF, and CR. End a line immediately at CR, even when
+	// the optional LF has not arrived yet.
+	skipLF := false
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		if len(data) == 0 {
+			return 0, nil, nil
+		}
+		start := 0
+		if skipLF {
+			skipLF = false
+			if data[0] == '\n' {
+				start = 1
+			}
+		}
+		line := data[start:]
+		if end := bytes.IndexAny(line, "\r\n"); end >= 0 {
+			skipLF = line[end] == '\r'
+			return start + end + 1, line[:end], nil
+		}
+		if atEOF && len(line) > 0 {
+			return len(data), line, nil
+		}
+		return start, nil, nil
+	})
+	var eventData bytes.Buffer
+	readEvent := func() (jsonrpcMessage, bool) {
+		var msg jsonrpcMessage
+		matched := eventData.Len() > 0 && json.Unmarshal(eventData.Bytes(), &msg) == nil &&
+			string(msg.ID) == wantID && (len(msg.Result) > 0 || msg.Error != nil)
+		eventData.Reset()
+		return msg, matched
+	}
+	firstLine := true
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if firstLine {
+			line = bytes.TrimPrefix(line, []byte("\uFEFF"))
+			firstLine = false
+		}
+		if len(line) == 0 {
+			if msg, matched := readEvent(); matched {
+				return msg, nil
+			}
+			continue
+		}
+		if data, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			if eventData.Len() > 0 {
+				eventData.WriteByte('\n')
+			}
+			eventData.Write(bytes.TrimPrefix(data, []byte(" ")))
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return jsonrpcMessage{}, err
+	}
+	if msg, matched := readEvent(); matched {
+		return msg, nil
+	}
+	return jsonrpcMessage{}, errors.New("未从事件流中解析到与请求匹配的 JSON-RPC 响应")
 }
 
 // parseHTTPJSONRPC 解析可能是 JSON、也可能是 SSE 的响应体，取其中最后一条 JSON-RPC。
@@ -1129,10 +1327,9 @@ func (s *Server) testMCPServer(w http.ResponseWriter, r *http.Request) {
 	}
 	if probeErr != nil {
 		response.Error = probeErr.Error()
-		if response.Hint != "" {
-			response.Hint += " "
+		if hint := mcpTestHint(probeErr, stored.Transport); hint != "" {
+			response.Hint = strings.TrimSpace(response.Hint + " " + hint)
 		}
-		response.Hint += mcpTestHint(probeErr, target)
 		writeJSON(w, http.StatusOK, response)
 		return
 	}
@@ -1355,10 +1552,9 @@ func (s *Server) testMCPDraft(w http.ResponseWriter, r *http.Request) {
 	}
 	if probeErr != nil {
 		response.Error = probeErr.Error()
-		if response.Hint != "" {
-			response.Hint += " "
+		if hint := mcpTestHint(probeErr, transport); hint != "" {
+			response.Hint = strings.TrimSpace(response.Hint + " " + hint)
 		}
-		response.Hint += mcpTestHint(probeErr, target)
 		writeJSON(w, http.StatusOK, response)
 		return
 	}
@@ -1468,8 +1664,46 @@ func mcpTransportHint(transport string, target agentTargetEnv) string {
 	return ""
 }
 
-// mcpTestHint 把常见失败翻译成可操作的建议，避免用户拿着「超时」无从下手。
-func mcpTestHint(err error, target agentTargetEnv) string {
+func mcpHTTPTestHint(err error) string {
+	var status *mcpProbeHTTPStatusError
+	var dns *net.DNSError
+	var certificate *tls.CertificateVerificationError
+	var networkError net.Error
+	var networkOp *net.OpError
+	switch {
+	case errors.As(err, &status):
+		switch status.code {
+		case http.StatusUnauthorized:
+			if status.oauthChallenge {
+				return "MCP 服务已响应并要求 OAuth 授权。请在 MCP 管理中完成授权后再测试。"
+			}
+			return "MCP 服务需要有效凭据，请检查授权状态或 Authorization 请求头。"
+		case http.StatusForbidden:
+			return "MCP 服务拒绝访问，请检查当前账号或令牌对该服务的权限。"
+		case http.StatusNotFound:
+			return "MCP 服务地址不存在，请核对配置中的 URL 和路径。"
+		case http.StatusProxyAuthRequired:
+			return "代理服务器要求认证，请检查控制服务所在机器的代理设置。"
+		}
+	case errors.Is(err, context.Canceled):
+		return ""
+	case errors.As(err, &dns):
+		return "域名解析异常，请检查控制服务所在机器的 DNS 和网络。"
+	case errors.As(err, &certificate):
+		return "TLS 证书验证异常，请检查服务地址、系统时间和受信任证书。"
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &networkError) && networkError.Timeout()):
+		return "HTTP 连接或响应超时，请检查控制服务所在机器的网络和代理。"
+	case errors.As(err, &networkOp):
+		return "HTTP 网络连接异常，请检查控制服务所在机器的网络和代理。"
+	}
+	return ""
+}
+
+// mcpTestHint 把常见失败翻译成适合当前传输方式的建议。
+func mcpTestHint(err error, transport string) string {
+	if transport == mcpTransportHTTP || transport == mcpTransportSSE {
+		return mcpHTTPTestHint(err)
+	}
 	message := err.Error()
 	switch {
 	case strings.Contains(message, "超时"):
@@ -1480,8 +1714,6 @@ func mcpTestHint(err error, target agentTargetEnv) string {
 		return "远端测试需要该 SSH 连接处于已连接状态。请先在「SSH连接」页面建立连接。"
 	case strings.Contains(message, "提前退出"):
 		return "MCP server 进程启动后立即退出。可查看其 stderr 提示（已附在错误信息中），通常是参数错误或缺少凭据。"
-	case target == agentTargetEnvWindows:
-		return ""
 	default:
 		return ""
 	}

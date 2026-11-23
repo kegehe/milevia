@@ -1818,7 +1818,10 @@ func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.connections[instanceID] = session
 	s.mu.Unlock()
+	connectionCtx, cancel := context.WithCancel(r.Context())
 	defer func() {
+		cancel()
+		_ = conn.Close()
 		wasCurrent := false
 		s.mu.Lock()
 		if s.connections[instanceID] == session {
@@ -1830,10 +1833,15 @@ func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
 			_, _ = s.db.Exec(context.Background(), `update cloud_instances set status='offline',updated_at=now() where instance_id=$1 and status='online'`, instanceID)
 			s.failRPCRequestsForInstance(instanceID)
 		}
-		_ = conn.Close()
 	}()
 	_, _ = s.db.Exec(r.Context(), `insert into cloud_instances(instance_id,status,last_seen_at) values($1,'online',now()) on conflict(instance_id) do update set status='online',last_seen_at=now(),updated_at=now()`, instanceID)
-	s.sendPendingCommands(r.Context(), instanceID, session)
+	// Keep receiving acknowledgements while the Agent is still reading the backlog.
+	go func() {
+		if err := s.sendPendingCommands(connectionCtx, instanceID, session); err != nil && connectionCtx.Err() == nil {
+			log.Printf("replay pending commands for %s: %v", instanceID, err)
+			_ = session.Close()
+		}
+	}()
 	for {
 		var raw json.RawMessage
 		if err := conn.ReadJSON(&raw); err != nil {
@@ -2105,29 +2113,56 @@ func (s *Server) storeEvent(ctx context.Context, instanceID string, event eventE
 	return err
 }
 
-func (s *Server) sendPendingCommands(ctx context.Context, instanceID string, session *agentConnection) {
-	// Re-deliver the never-delivered queue *and* the commands the Agent last
-	// reported as in-flight. The latter is what lets a command recover after an
-	// Agent restart: re-submitting is safe because the local side is
-	// idempotent by key and answers with the existing record, and the Agent
-	// then relays whatever terminal state that record has reached. Without
-	// this, a command that reached "received" before a crash would stay there
-	// forever (the old query only re-sent status='queued').
-	rows, err := s.db.Query(ctx, `select command_id,idempotency_key,type,project_id,task_id,payload,expires_at from cloud_commands where instance_id=$1 and ((status='queued' and expires_at>now()) or status in ('received','executing')) order by created_at limit 100`, instanceID)
-	if err != nil {
-		return
+type commandDelivery struct {
+	CommandID      string          `json:"commandId"`
+	IdempotencyKey string          `json:"idempotencyKey"`
+	Type           string          `json:"type"`
+	ProjectID      string          `json:"projectId"`
+	TaskID         string          `json:"taskId"`
+	Payload        json.RawMessage `json:"payload"`
+	ExpiresAt      time.Time       `json:"expiresAt"`
+	CreatedAt      time.Time       `json:"-"`
+}
+
+func (s *Server) sendPendingCommands(ctx context.Context, instanceID string, session *agentConnection) error {
+	const batchSize = 32
+	// New commands use pushCommand once this connection has been registered.
+	// Limit this pass to the backlog that existed when replay started.
+	var replayThrough time.Time
+	if err := s.db.QueryRow(ctx, `select now()`).Scan(&replayThrough); err != nil {
+		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, idempotency, typ, projectID, taskID string
-		var payload []byte
-		var expires time.Time
-		if rows.Scan(&id, &idempotency, &typ, &projectID, &taskID, &payload, &expires) != nil {
-			return
+	var afterTime *time.Time
+	var afterID string
+	for {
+		// The cursor stays valid as acknowledgements remove rows from the pending
+		// set. In-flight commands can recover even after their delivery deadline.
+		rows, err := s.db.Query(ctx, `select command_id,idempotency_key,type,project_id,task_id,payload,expires_at,created_at
+			from cloud_commands where instance_id=$1 and created_at<=$2
+			and ((status='queued' and expires_at>now()) or status in ('received','executing'))
+			and ($3::timestamptz is null or (created_at,command_id)>($3,$4))
+			order by created_at,command_id limit $5`, instanceID, replayThrough, afterTime, afterID, batchSize)
+		if err != nil {
+			return err
 		}
-		if err := s.agentWrite(instanceID, session, map[string]any{"commandId": id, "idempotencyKey": idempotency, "type": typ, "projectId": projectID, "taskId": taskID, "payload": json.RawMessage(payload), "expiresAt": expires}); err != nil {
-			return
+		// CollectRows releases the database connection before any socket write.
+		batch, err := pgx.CollectRows(rows, pgx.RowToStructByPos[commandDelivery])
+		if err != nil {
+			return err
 		}
+		for _, command := range batch {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := s.agentWrite(instanceID, session, command); err != nil {
+				return err
+			}
+		}
+		if len(batch) < batchSize {
+			return nil
+		}
+		last := batch[len(batch)-1]
+		afterTime, afterID = &last.CreatedAt, last.CommandID
 	}
 }
 
@@ -2142,13 +2177,11 @@ func (s *Server) pushCommand(instanceID, commandID string) {
 		// 轮询一次，所以那个判定一定会被执行到）。
 		return
 	}
-	var idempotency, typ, projectID, taskID string
-	var payload []byte
-	var expires time.Time
-	if err := s.db.QueryRow(context.Background(), `select idempotency_key,type,project_id,task_id,payload,expires_at from cloud_commands where command_id=$1`, commandID).Scan(&idempotency, &typ, &projectID, &taskID, &payload, &expires); err != nil {
+	command := commandDelivery{CommandID: commandID}
+	if err := s.db.QueryRow(context.Background(), `select idempotency_key,type,project_id,task_id,payload,expires_at from cloud_commands where command_id=$1`, commandID).Scan(&command.IdempotencyKey, &command.Type, &command.ProjectID, &command.TaskID, &command.Payload, &command.ExpiresAt); err != nil {
 		return
 	}
-	if err := s.agentWrite(instanceID, session, map[string]any{"commandId": commandID, "idempotencyKey": idempotency, "type": typ, "projectId": projectID, "taskId": taskID, "payload": json.RawMessage(payload), "expiresAt": expires}); err != nil {
+	if err := s.agentWrite(instanceID, session, command); err != nil {
 		return
 	}
 }

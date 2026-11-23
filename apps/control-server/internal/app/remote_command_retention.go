@@ -26,11 +26,9 @@ import (
 //  2. 终态行本身在保留期之后删除，并用条数上限兜住突发。
 //
 // 保留期必须覆盖手机端可能重试的幂等窗口。手机端每条命令的幂等键是每次操作新生成的
-// UUID，轮询不超过 30 秒；云端把滞留的 received/executing 在 6 小时后判为
-// indeterminate。取 7 天远大于这两者。即便云端在保留期之后还重投一条旧命令，它的
-// expiresAt 仍是原始值（最多创建后 15 分钟），enqueueRemoteCommand 会直接以
-// "expiresAt must be within the next 15 minutes" 拒绝 —— 不会出现删除台账后
-// 旧命令被重新执行的路径。
+// UUID；云端轮询会把 6 小时未更新的 received/executing 判为 indeterminate。
+// 条数上限也要留出这段时间供 Agent 补传回执。保留期之后收到旧命令时，本地用随命令
+// 重投的原始 expiresAt 拒绝入队，避免重复执行。
 const (
 	// remoteCommandPayloadGrace 是命令进入终态后仍保留完整请求正文的时长。
 	// 留一点窗口是为了线上排查时还能看到"当时到底发了什么"。
@@ -39,8 +37,10 @@ const (
 	// remoteCommandRetention 是终态行的保留期（按终态更新时刻计算）。
 	remoteCommandRetention = 7 * 24 * time.Hour
 
-	// remoteCommandMaxRows 是终态行的条数上限。按时间删挡不住一次突发，
-	// 条数上限保证两张闸门之间表的大小始终有界。非终态行永远不参与这条上限。
+	// remoteCommandReplayGrace 覆盖云端查询命令状态时使用的 6 小时失联判定。
+	remoteCommandReplayGrace = 6 * time.Hour
+
+	// remoteCommandMaxRows 限制终态台账的累计条数。仍在回执恢复窗口内的行可以暂时超过上限。
 	remoteCommandMaxRows = 10000
 
 	// remoteCommandRetentionStartDelay 是启动后到第一次清理的静默期：刚打开应用时
@@ -143,41 +143,42 @@ func (s *Server) pruneRemoteCommandsChunk(ctx context.Context, now time.Time, gr
 	defer tx.Rollback()
 
 	var scrubbed, removed int64
+	replayCutoff := now.UTC().Add(-remoteCommandReplayGrace)
 	// 1) 超过保留期的终态行：整行删除（正文在第 3 步之前就已经清空或一起离开）。
 	result, err := tx.ExecContext(ctx, `delete from processed_remote_commands where command_id in (
 		select command_id from processed_remote_commands
-		where status in (`+terminal+`) and updated_at<?
+		where status in (`+terminal+`) and updated_at<? and (last_replayed_at is null or last_replayed_at<?)
 		order by updated_at limit ?
-	)`, now.UTC().Add(-retention), int64(remoteCommandPruneChunk))
+	)`, now.UTC().Add(-retention), replayCutoff, int64(remoteCommandPruneChunk))
 	if err != nil {
 		return 0, 0, err
 	}
 	if count, err := result.RowsAffected(); err == nil {
 		removed += count
 	}
-	// 2) 条数上限：只留最新的 maxRows 条终态行，更老的直接删。用
-	//    `limit ? offset ?` 表达"第 maxRows 名之后的最多一块"，理由同
-	//    remote_outbox_retention.go：行数不足时子查询 min(...) 会误删最新一行。
+	// 2) 条数上限：跳过最新的 maxRows 条终态行，从余下的行里分批删。
 	//
-	//    ⚠️ 只删 expires_at 已过的行。云端在 Agent 重连时会重投 received/executing
-	//    的命令，本地靠幂等记录把终态回执再发一次；如果这行在 expiresAt 之前就被删掉，
-	//    重投会以"新命令"插入并**重新执行**。而 expiresAt 一过，enqueueRemoteCommand
-	//    就会先以过期拒绝，重投再也进不了执行路径。时间保留（7 天）天然满足这一点，
-	//    这条上限是唯一可能在 15 分钟内删行的路径，所以必须显式带上。
+	//    云端在 Agent 重连时会重投 received/executing，即使投递期限已过。
+	//    以投递截止、本地终态和最近一次过期补投中较晚的时间为起点，保留 6 小时供 Agent 查询原回执。
 	//
 	//    比较用 julianday() 而不是文本：expires_at 在旧版本里是按云端传来的时区偏移
 	//    原样入库的（驱动按值自带的 Location 格式化），而这里绑定的是 UTC。纯文本比较
 	//    在负偏移（如 -05:00）下会把还没到期的行判成已过期，正好打破上面那条约束。
 	//    julianday() 会解析偏移与小数秒，按真实时刻比较；无法解析的值返回 NULL，
 	//    比较结果为假 —— 宁可晚删，不会早删。
+	//    在筛过恢复窗口后才限制每批数量，避免窗口内的行挡住更老的可清理记录。
 	if maxRows > 0 {
 		remaining := int64(remoteCommandPruneChunk) - removed
 		if remaining > 0 {
-			result, err = tx.ExecContext(ctx, `delete from processed_remote_commands
-				where julianday(expires_at)<=julianday(?) and command_id in (
-					select command_id from processed_remote_commands
-					where status in (`+terminal+`) order by updated_at desc limit ? offset ?
-				)`, now.UTC(), remaining, maxRows)
+			result, err = tx.ExecContext(ctx, `delete from processed_remote_commands where rowid in (
+				select rowid from processed_remote_commands
+				where status in (`+terminal+`) and updated_at<? and julianday(expires_at)<julianday(?)
+				and (last_replayed_at is null or last_replayed_at<?)
+				and rowid not in (
+					select rowid from processed_remote_commands
+					where status in (`+terminal+`) order by updated_at desc limit ?
+				) limit ?
+			)`, replayCutoff, replayCutoff, replayCutoff, maxRows, remaining)
 			if err != nil {
 				return 0, 0, err
 			}

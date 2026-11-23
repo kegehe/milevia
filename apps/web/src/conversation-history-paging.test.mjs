@@ -22,10 +22,6 @@ test("history paging state is only rewritten by the page that actually advanced 
     conversationPage,
     /if \(!pagedBackRef\.current\) \{\s*setHasMoreHistory\(data\.hasMore\); setHasMoreMessageHistory\(data\.hasMoreMessages\); setHistoryCursor\(data\.nextCursor \|\| ""\);\s*\}/,
   );
-  assert.match(
-    conversationPage,
-    /if \(!pagedBackRef\.current\) \{\s*setHasMoreHistory\(full\.hasMore\); setHasMoreMessageHistory\(full\.hasMoreMessages\); setHistoryCursor\(full\.nextCursor \|\| ""\);\s*\}/,
-  );
 
   // 只有"加载更早记录"自己翻页时游标才允许往前走。两行之间留出余量：注释怎么写、
   // 中间插不插空行都不该让这条断言误报。
@@ -36,7 +32,6 @@ test("history paging state is only rewritten by the page that actually advanced 
 
   // 原来那两处无条件覆盖分页状态的写法不能再出现。
   assert.doesNotMatch(conversationPage, /\}\);\s*setHasMoreHistory\(data\.hasMore\); setHasMoreMessageHistory\(data\.hasMoreMessages\); setHistoryCursor\(data\.nextCursor \|\| ""\);/);
-  assert.doesNotMatch(conversationPage, /setRun\(full\.activeRunId \|\| ""\); setHasMoreHistory\(full\.hasMore\);/);
 });
 
 test("the load-earlier button still keys off the server's hasMore", () => {
@@ -46,10 +41,20 @@ test("the load-earlier button still keys off the server's hasMore", () => {
 
 test("running conversations reconcile persisted messages even when realtime events are missed", () => {
   // A mobile dispatch may keep the run active while the desktop WebSocket is
-  // reconnecting. The fallback poll must fetch the full page during that
-  // window, rather than waiting for activeRunId to become empty.
+  // reconnecting. A changed version must fetch the latest page even
+  // while the conversation is active.
   assert.match(conversationPage, /if \(!conversation\?\.id\) return undefined;/);
   assert.doesNotMatch(conversationPage, /conversation\?\.status !== "running"/);
   assert.doesNotMatch(conversationPage, /if \(!data\.activeRunId\) \{/);
-  assert.match(conversationPage, /const full = await projectApi<\{ messages: Message\[\]; events: Event\[\]; activeRunId: string \| null/);
+  assert.match(conversationPage, /pollHistoryRef\.current = \(\) => reload\(undefined, true\);/);
+  assert.match(conversationPage, /\?limit=400&historyVersion=\$\{version\}/);
+  assert.match(conversationPage, /if \(!data\.unchanged\) \{[\s\S]*?historyActiveRunID = data\.activeRunId;/);
+  assert.match(conversationPage, /historyVersion = data\.historyVersion \|\| "";/);
+  assert.match(conversationPage, /const activeRunID = historyActiveRunID;\s*setRun\(\(current\) => reconcileActiveRun\(current, runAtRequest, activeRunID,/);
+});
+
+test("rewind invalidates in-flight history pages and the local rewind response restores pagination", () => {
+  assert.match(conversationPage, /if \(visibilityChanged\) \{[\s\S]*?olderHistoryRequestRef\.current\?\.abort\(\);/);
+  assert.match(conversationPage, /if \(abort\.signal\.aborted \|\| conversationRef\.current\?\.id !== conversationID \|\| historyVisibilityRef\.current !== visibilityAtRequest\) return false;/);
+  assert.match(conversationPage, /resetConversationView\(detail\.conversation\);[\s\S]{0,580}setHistoryCursor\(detail\.nextCursor \|\| ""\);/);
 });

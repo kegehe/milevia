@@ -471,7 +471,7 @@ func (r *wslAgentRunner) runCodexOnce(ctx context.Context, request AgentRunReque
 	wg.Add(2)
 	// projectPath 传空：codex 的 file_change 富化（git diff/读文件）只在本地 OS 侧做，
 	// wsl-local 项目文件位于 WSL 内，Windows 进程读 Linux 路径会失败，故跳过（同 SSH）。
-	go func() { defer wg.Done(); readCodexJSONL(stdout, sink, "", completion) }()
+	go func() { defer wg.Done(); readCodexJSONL(ctx, stdout, sink, "", completion) }()
 	go func() { defer wg.Done(); readCodexStderr(stderr, sink) }()
 	wg.Wait()
 	err = waitOrdinaryCLICommand(cmd)

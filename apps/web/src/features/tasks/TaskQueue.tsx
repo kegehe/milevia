@@ -104,6 +104,9 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
   const [inlineDetailLoading, setInlineDetailLoading] = useState(false);
   const [inlineBusy, setInlineBusy] = useState("");
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm>(null);
+  const [deletingTask, setDeletingTask] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const queueToggleRef = useRef<HTMLButtonElement>(null);
   const confirmationRequest = useRef(0);
   const inlineRequest = useRef(0);
   const redispatchRequest = useRef(0);
@@ -159,6 +162,17 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
     if (mountedRef.current && requestVersion === tasksRequestVersion.current) setTasks(next);
     return next;
   }, [projectID, request]);
+
+  const refreshAfterDelete = (taskID: string) => {
+    setTasks((current) => current.filter((task) => task.id !== taskID));
+    const refresh = loadTasks();
+    const requestVersion = tasksRequestVersion.current;
+    void refresh.catch((cause) => {
+      if (mountedRef.current && requestVersion === tasksRequestVersion.current) {
+        fail(cause instanceof Error ? cause.message : "无法刷新任务队列");
+      }
+    });
+  };
 
   useEffect(() => { void loadTasks().catch((cause) => { if (mountedRef.current) fail(cause instanceof Error ? cause.message : "无法加载任务队列"); }); }, [fail, loadTasks]);
   // 兜底轮询：仅页面可见时每 10s 拉一次；不可见时停掉，只在「不可见 → 可见」那一跳补拉
@@ -244,8 +258,7 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
     const handleOutsidePointerDown = (event: PointerEvent) => {
       const target = event.target;
       if (!(target instanceof Element)) return;
-      const detailNode = target.closest(".task-inline-detail");
-      if (detailNode) return;
+      if (target.closest(".task-inline-detail, .confirm-dialog-backdrop")) return;
       closeInlineDetail();
     };
     document.addEventListener("pointerdown", handleOutsidePointerDown, true);
@@ -302,15 +315,21 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
         if (!mountedRef.current) return;
         const taskID = inlineDetail.id;
         const requestID = ++inlineRequest.current;
-        setPendingConfirm(null);
+        setDeletingTask(true);
         setInlineBusy("delete");
         try {
           await request(`/api/tasks/${taskID}`, { method: "DELETE" });
           if (!mountedRef.current || inlineRequest.current !== requestID) return;
           closeInlineDetail();
-          await loadTasks();
+          refreshAfterDelete(taskID);
         } catch (cause) { if (mountedRef.current && inlineRequest.current === requestID) fail(cause instanceof Error ? cause.message : "无法删除任务"); }
-        finally { if (mountedRef.current && inlineRequest.current === requestID) setInlineBusy(""); }
+        finally {
+          if (mountedRef.current) {
+            if (inlineRequest.current === requestID) setInlineBusy("");
+            setDeletingTask(false);
+            setPendingConfirm(null);
+          }
+        }
       })(),
       onCancel: () => { if (mountedRef.current) setPendingConfirm(null); },
     });
@@ -328,15 +347,21 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
       onConfirm: () => void (async () => {
         if (!mountedRef.current) return;
         const taskID = task.id;
-        setPendingConfirm(null);
+        setDeletingTask(true);
         try {
           await request(`/api/tasks/${taskID}`, { method: "DELETE" });
           if (!mountedRef.current) return;
           // 行删除可能发生在内联详情或内联验收打开时：一并关闭，避免残留指向已删任务的界面。
           if (inlineDetailID === taskID) closeInlineDetail();
           if (reviewingTaskID === taskID) { setReviewingTaskID(null); setReviewNote(""); }
-          await loadTasks();
+          refreshAfterDelete(taskID);
         } catch (cause) { if (mountedRef.current) fail(cause instanceof Error ? cause.message : "无法删除任务"); }
+        finally {
+          if (mountedRef.current) {
+            setDeletingTask(false);
+            setPendingConfirm(null);
+          }
+        }
       })(),
       onCancel: () => { if (mountedRef.current) setPendingConfirm(null); },
     });
@@ -600,12 +625,12 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
     {/* 方案 A2 折叠把手：宽屏栏折叠后渲染贴顶悬浮胶囊；非折叠分支保留移动端抽屉按钮。
         徽标只在有活动任务时渲染（修掉旧版空圆点），active>0 时加 running 类驱动呼吸灯。 */}
     {collapsed
-      ? <button type="button" className={`task-rail-handle${taskCounts.active > 0 ? " running" : ""}`} aria-expanded={false} title="展开任务队列" aria-label="展开任务队列" onClick={() => (onExpandCollapsed ?? onToggleCollapsed)?.()}>{taskCounts.active > 0 && <b className="task-rail-badge">{taskCounts.active}</b>}<span>任务</span></button>
-      : <button type="button" className="task-queue-mobile-toggle" aria-expanded={mobileOpen} onClick={() => setMobileOpen((open) => !open)}>任务 <b>{taskCounts.active}</b></button>}
+      ? <button ref={queueToggleRef} type="button" className={`task-rail-handle${taskCounts.active > 0 ? " running" : ""}`} aria-expanded={false} title="展开任务队列" aria-label="展开任务队列" onClick={() => (onExpandCollapsed ?? onToggleCollapsed)?.()}>{taskCounts.active > 0 && <b className="task-rail-badge">{taskCounts.active}</b>}<span>任务</span></button>
+      : <button ref={queueToggleRef} type="button" className="task-queue-mobile-toggle" aria-expanded={mobileOpen} onClick={() => setMobileOpen((open) => !open)}>任务 <b>{taskCounts.active}</b></button>}
     <div className="task-queue-panel">
       <header className="task-queue-head"><div><TaskQueueIcon /><span>任务队列</span><b>{taskCounts.active}</b></div><div className="task-queue-head-actions">{taskCounts.awaiting_review > 0 && <button type="button" className="task-queue-review-all" disabled={approvingAll} title="一键验收全部待验收任务" aria-label="一键验收全部待验收任务" onClick={confirmReviewAll}>{approvingAll ? "验收中" : "一键验收"}{!approvingAll && <b>{taskCounts.awaiting_review}</b>}</button>}<button type="button" className="task-queue-add" title="快速创建任务" aria-label="快速创建任务" onClick={() => setQuickCreateOpen(true)}>+</button><button type="button" className="task-queue-all" onClick={() => openBoard()}>查看全部</button><button type="button" className="task-queue-fold" title={collapsed ? "展开任务队列" : "收起任务队列"} aria-label={collapsed ? "展开任务队列" : "收起任务队列"} aria-expanded={!collapsed} onClick={() => onToggleCollapsed?.()}><TaskQueueFoldIcon /></button></div></header>
       {quickCreateOpen && <TaskDraftAssist projectID={projectID} text={quickDescription} request={request} disabled={quickCreating} onUseDescription={updateQuickDescription} onCreated={onDraftCreated} onState={onDraftState} fail={fail}>{(controls) => <form className="task-queue-quick-create" onSubmit={(event) => void quickCreate(event)}><textarea autoFocus required maxLength={12000} rows={2} value={quickDescription} disabled={quickCreating || draftPending} onChange={(event) => updateQuickDescription(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.ctrlKey && !event.shiftKey) { event.preventDefault(); if (draftHold || quickCreating) return; const form = event.currentTarget.form; if (form) form.requestSubmit(); } }} placeholder="输入任务说明，回车快速创建…" />{controls.panel}<div className="task-queue-quick-create-actions">{controls.button}<button type="button" className="secondary" disabled={quickCreating} onClick={closeQuickCreate}>取消</button><button type="submit" className="primary" disabled={!quickDescription.trim() || quickCreating || draftHold}>{quickCreating ? "创建中" : "创建"}</button></div></form>}</TaskDraftAssist>}
-      <div className="task-queue-search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Z" /><path d="m16 16 4 4" /></svg><input type="search" value={query} placeholder="搜索任务…" aria-label="搜索任务" onChange={(event) => setQuery(event.target.value)} /></div>
+      <div className="task-queue-search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Z" /><path d="m16 16 4 4" /></svg><input ref={searchRef} type="search" value={query} placeholder="搜索任务…" aria-label="搜索任务" onChange={(event) => setQuery(event.target.value)} /></div>
       <nav className="task-queue-filters" aria-label="任务筛选">{filters.map((item) => <button type="button" key={item.id} className={filter === item.id ? "active" : ""} aria-pressed={filter === item.id} onClick={() => setFilter(item.id)}>{item.label}<span>{taskCounts[item.id]}</span></button>)}</nav>
       <div className="task-queue-list">{queueTasks.length === 0 ? <p className="task-queue-empty">当前筛选没有任务。</p> : queueTasks.map((task, index) => <TaskQueueRow key={task.id} task={task} index={index} open={(edit = false) => void openInlineDetail(task.id, edit)} confirm={openConfirmation} redispatch={redispatchTask} redispatching={redispatchingTaskID === task.id} dispatchDisabled={dispatchDisabled} openReview={(taskID) => { setReviewingTaskID(taskID); setReviewNote(""); }} closeReview={() => { setReviewingTaskID(null); setReviewNote(""); }} reviewingTaskID={reviewingTaskID} reviewNote={reviewNote} setReviewNote={setReviewNote} reviewSubmitting={reviewSubmitting} submitReview={submitReview} onDrop={handleQueueDrop} setInlineEditingID={setInlineEditingID}
         inlineDetailID={inlineDetailID}
@@ -626,7 +651,7 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
       />)}</div>
     </div>
     {confirmingTask && createPortal(<DispatchConfirmation task={confirmingTask} detail={detail} loading={loadingDetail} dispatching={dispatching} dispatchDisabled={dispatchDisabled} permissionMode={permissionMode} close={closeConfirmation} openBoard={() => openBoard(confirmingTask.id)} dispatch={dispatch} />, document.body)}
-    {pendingConfirm && createPortal(<ConfirmDialog title={pendingConfirm.title} message={pendingConfirm.message} confirmLabel={pendingConfirm.confirmLabel} danger={pendingConfirm.danger} centered={pendingConfirm.centered} object={pendingConfirm.object} className={pendingConfirm.className} icon={pendingConfirm.icon} onConfirm={pendingConfirm.onConfirm} onCancel={pendingConfirm.onCancel} />, document.body)}
+    {pendingConfirm && createPortal(<ConfirmDialog title={pendingConfirm.title} message={pendingConfirm.message} confirmLabel={pendingConfirm.confirmLabel} danger={pendingConfirm.danger} busy={deletingTask} busyLabel="删除中" centered={pendingConfirm.centered} object={pendingConfirm.object} className={pendingConfirm.className} icon={pendingConfirm.icon} fallbackFocus={() => searchRef.current?.getClientRects().length ? searchRef.current : queueToggleRef.current} onConfirm={pendingConfirm.onConfirm} onCancel={pendingConfirm.onCancel} />, document.body)}
   </div>;
 }
 

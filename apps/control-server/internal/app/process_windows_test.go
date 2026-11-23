@@ -3,10 +3,24 @@
 package app
 
 import (
+	"errors"
+	"fmt"
+	"os"
 	"os/exec"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
+
+func TestLocalizedErrorTextExplainsWindowsCommitmentLimit(t *testing.T) {
+	nativeErr := os.NewSyscallError("CreateProcess", windows.ERROR_COMMITMENT_LIMIT)
+	err := fmt.Errorf("start Codex: %w", errors.Join(nativeErr, nil))
+	want := "Windows 虚拟内存不足（错误 1455）。请关闭占用内存的程序，或增大系统分页文件后重试。"
+	if got := errorText(err); got != want {
+		t.Fatalf("errorText() = %q, want %q", got, want)
+	}
+}
 
 // terminateProcessGroup 必须同时结束主进程和它派生的后代进程。
 //

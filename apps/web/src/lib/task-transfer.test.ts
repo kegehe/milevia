@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { TASK_TRANSFER_MAX_TASKS, parseTaskTransferFile, previewTaskImport, taskTransferFileName, taskTransferImportBody } from "./task-transfer";
+import { TASK_TRANSFER_DESCRIPTION_LIMIT, TASK_TRANSFER_MAX_TASKS, parseTaskTransferFile, previewTaskImport, taskTransferFileName, taskTransferImportBody } from "./task-transfer";
 
 const fileText = (tasks: unknown[], extra: Record<string, unknown> = {}) =>
   JSON.stringify({ format: "milevia.tasks", version: 1, tasks, ...extra });
@@ -77,6 +77,38 @@ test("does not count dependencies of duplicated tasks", () => {
   if (!parsed.ok) return;
   assert.deepEqual(previewTaskImport(parsed.file, [{ description: "已存在。" }]), { tasks: 2, dependencies: 0, duplicates: 1 });
 });
+
+test("previews mapped dependencies with and without dedupe", () => {
+  const parsed = parseTaskTransferFile(fileText([
+    { key: "t1", description: "相同说明", dependsOn: ["t2", "t3", "t4", "t5", "t6"] },
+    { key: "t2", description: "\u0085相同说明\u0085" },
+    { key: "t3", description: "共同前置" },
+    { key: "t4", description: "共同前置" },
+    { key: "t5", description: "\u0085" },
+    { key: "t6", description: "已完成", status: "\u0085Done " },
+  ]));
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  const existing = [{ description: "共同前置" }];
+  assert.deepEqual(previewTaskImport(parsed.file, existing), { tasks: 6, dependencies: 1, duplicates: 3 });
+  assert.deepEqual(previewTaskImport(parsed.file, existing, false), { tasks: 6, dependencies: 3, duplicates: 0 });
+});
+
+test("preserves internal whitespace and checks the description limit by code point", () => {
+  const limit = TASK_TRANSFER_DESCRIPTION_LIMIT;
+  const spaced = `甲${" ".repeat(limit - 2)}乙`;
+  const emoji = "😀".repeat(limit - 1);
+  const parsed = parseTaskTransferFile(fileText([
+    { key: "t1", description: `\u0085${spaced}\u0085` },
+    { key: "t2", description: emoji + "甲" },
+    { key: "t3", description: emoji + "甲乙" },
+    { key: "t4", description: "共同后继", dependsOn: ["t1", "t2", "t3"] },
+  ]));
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  assert.deepEqual(previewTaskImport(parsed.file, [{ description: spaced }]), { tasks: 4, dependencies: 2, duplicates: 1 });
+});
+
 test("builds a Windows-safe file name", () => {
   const day = new Date(2026, 9, 27);
   assert.equal(taskTransferFileName("my/project:1", day), "任务-my-project-1-20261027.json");

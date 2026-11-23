@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -552,6 +553,98 @@ func TestRemoteCommandIdempotencyConflict(t *testing.T) {
 	if second.Code != http.StatusConflict {
 		t.Fatalf("second status=%d body=%s", second.Code, second.Body.String())
 	}
+}
+
+func TestRemoteCommandReplaysCompletedTaskAfterDeliveryDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, projectID, _ := seedTaskConversation(t)
+		handler := s.routes()
+		const commandsPath = "/api/remote/commands"
+		submit := func(command remoteCommand) *httptest.ResponseRecorder {
+			t.Helper()
+			request := httptest.NewRequest(http.MethodPost, commandsPath, strings.NewReader(string(mustJSON(command))))
+			request.RemoteAddr = "127.0.0.1:12345"
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			return response
+		}
+		command := remoteCommand{
+			CommandID:      "task-create-replay",
+			Type:           "task.create",
+			ProjectID:      projectID,
+			IdempotencyKey: "task-create-replay",
+			Payload:        json.RawMessage(`{"title":"Replay test","description":"Create one task","priority":"normal"}`),
+			ExpiresAt:      time.Now().Add(2 * time.Second).UTC(),
+		}
+		getResult := func() (string, json.RawMessage) {
+			t.Helper()
+			request := httptest.NewRequest(http.MethodGet, commandsPath+"/"+command.CommandID, nil)
+			request.RemoteAddr = "127.0.0.1:12345"
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != http.StatusOK {
+				t.Fatalf("get command: status=%d body=%s", response.Code, response.Body.String())
+			}
+			var value struct {
+				Status string          `json:"status"`
+				Result json.RawMessage `json:"result"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &value); err != nil {
+				t.Fatal(err)
+			}
+			return value.Status, value.Result
+		}
+		if response := submit(command); response.Code != http.StatusAccepted {
+			t.Fatalf("first delivery: status=%d body=%s", response.Code, response.Body.String())
+		}
+		synctest.Wait()
+		status, originalResult := getResult()
+		if status != "completed" {
+			t.Fatalf("first delivery: status=%q result=%s", status, originalResult)
+		}
+		var task Task
+		if err := json.Unmarshal(originalResult, &task); err != nil || task.ID == "" {
+			t.Fatalf("first delivery did not return a task ID: result=%s err=%v", originalResult, err)
+		}
+
+		time.Sleep(time.Until(command.ExpiresAt) + time.Nanosecond)
+		response := submit(command)
+		if response.Code != http.StatusAccepted {
+			t.Fatalf("redelivery after deadline: status=%d body=%s", response.Code, response.Body.String())
+		}
+		var accepted struct {
+			CommandID  string `json:"commandId"`
+			Status     string `json:"status"`
+			Idempotent bool   `json:"idempotent"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &accepted); err != nil {
+			t.Fatal(err)
+		}
+		if accepted.CommandID != command.CommandID || accepted.Status != "completed" || !accepted.Idempotent {
+			t.Fatalf("redelivery did not reuse completed command: %+v", accepted)
+		}
+		if status, result := getResult(); status != "completed" || string(result) != string(originalResult) {
+			t.Fatalf("redelivered command: status=%q result=%s, want completed with %s", status, result, originalResult)
+		}
+
+		conflicting := command
+		conflicting.Payload = json.RawMessage(`{"title":"Different task"}`)
+		if response := submit(conflicting); response.Code != http.StatusConflict {
+			t.Fatalf("conflicting redelivery: status=%d body=%s", response.Code, response.Body.String())
+		}
+		undelivered := command
+		undelivered.CommandID, undelivered.IdempotencyKey = "never-delivered", "never-delivered"
+		if response := submit(undelivered); response.Code != http.StatusBadRequest {
+			t.Fatalf("expired first delivery: status=%d body=%s", response.Code, response.Body.String())
+		}
+		var tasks, commands int
+		if err := s.db.QueryRow(`select (select count(*) from tasks where project_id=?), (select count(*) from processed_remote_commands)`, projectID).Scan(&tasks, &commands); err != nil {
+			t.Fatal(err)
+		}
+		if tasks != 1 || commands != 1 {
+			t.Fatalf("after redelivery: tasks=%d commands=%d, want one of each", tasks, commands)
+		}
+	})
 }
 
 func TestRemoteCommandEnqueueWakesWorkerImmediately(t *testing.T) {

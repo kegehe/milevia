@@ -24,7 +24,7 @@ test("the initial root browse uses the selected runner instead of stale React st
 test("directory browsing errors remain visible in the import dialog", () => {
   assert.match(page, /const \[localError, setLocalError\] = useState<string \| null>\(null\);/);
   assert.match(page, /setLocalError\(cause instanceof Error \? cause\.message : "无法浏览目录"\)/);
-  assert.match(page, /\{localError && <p className="error" role="alert">\{localError\}<\/p>\}/);
+  assert.match(page, /\{localError && <p className="inline-error" role="alert">\{localError\}<\/p>\}/);
 });
 
 test("only the newest directory request can update the import view", () => {

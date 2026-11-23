@@ -3,8 +3,7 @@
 // 这里的校验清单必须与服务端 normalizeTaskTransferFile 一一对应：前端拦得住，
 // 服务端 400 就只是兜底；两边漂开时用户会拿到一条没有上下文的固定短句。
 //
-// 成环检测同样在内存里做 Kahn，并且只统计**真正会建立的边**——源状态为 done 的前置
-// 在导入时不会重建依赖（否则后继永远无法下发），把它算进环会误报。
+// 文件级成环检测同样在内存里做 Kahn，排除无效条目和源状态为 done 的前置。
 
 import type { TaskExportFile, TaskExportItem } from "../features/tasks/task-model";
 
@@ -15,6 +14,7 @@ export const TASK_TRANSFER_MAX_BYTES = 64 * 1024 * 1024;
 export const TASK_TRANSFER_DESCRIPTION_LIMIT = 12000;
 
 const KEY_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const TRANSFER_SPACE = /\p{White_Space}/u;
 
 export type TaskTransferParseResult =
   | { ok: true; file: TaskExportFile }
@@ -24,16 +24,33 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function descriptionLength(description: string): number {
-  // 与 Go 的 []rune 对齐：按 code point 计数，而不是 UTF-16 单元。
-  return Array.from(description).length;
+function trimTaskTransferSpace(value: string | null | undefined): string {
+  // 用 Go strings.TrimSpace 的 Unicode 空白集合。
+  if (!value) return "";
+  let start = 0;
+  let end = value.length;
+  while (start < end && TRANSFER_SPACE.test(value[start])) start++;
+  while (start < end && TRANSFER_SPACE.test(value[end - 1])) end--;
+  return value.slice(start, end);
+}
+
+function validTaskTransferDescription(description: string): boolean {
+  const limit = TASK_TRANSFER_DESCRIPTION_LIMIT;
+  if (description.length <= limit) return description.length > 0;
+  if (description.length > 2 * limit) return false;
+  // 长度介于两个界限之间时，按 Go 的 rune 口径逐个计数。
+  let length = 0;
+  for (const _ of description) {
+    if (++length > limit) return false;
+  }
+  return true;
 }
 
 function invalidKeySet(tasks: TaskExportItem[]): Set<string> {
   const invalid = new Set<string>();
   for (const task of tasks) {
-    const description = (task.description || "").trim();
-    if (!description || descriptionLength(description) > TASK_TRANSFER_DESCRIPTION_LIMIT) invalid.add(task.key);
+    const description = trimTaskTransferSpace(task.description);
+    if (!validTaskTransferDescription(description)) invalid.add(task.key);
   }
   return invalid;
 }
@@ -112,7 +129,7 @@ export function parseTaskTransferFile(text: string): TaskTransferParseResult {
   const keys = new Set<string>();
   for (const entry of parsed.tasks) {
     if (!isRecord(entry)) return { ok: false, reason: "任务条目格式不正确。" };
-    const key = typeof entry.key === "string" ? entry.key.trim() : "";
+    const key = typeof entry.key === "string" ? trimTaskTransferSpace(entry.key) : "";
     if (!KEY_PATTERN.test(key) || keys.has(key)) {
       return { ok: false, reason: "任务编号重复或格式不正确，请确认文件未被手工改动。" };
     }
@@ -126,7 +143,7 @@ export function parseTaskTransferFile(text: string): TaskTransferParseResult {
     const seenDependencies = new Set<string>();
     for (const rawDependency of (dependsOnRaw as unknown[] | undefined) || []) {
       if (typeof rawDependency !== "string") return { ok: false, reason: "任务依赖格式不正确。" };
-      const dependency = rawDependency.trim();
+      const dependency = trimTaskTransferSpace(rawDependency);
       if (dependency === key) return { ok: false, reason: "任务不能依赖自己。" };
       if (seenDependencies.has(dependency)) continue;
       seenDependencies.add(dependency);
@@ -138,7 +155,7 @@ export function parseTaskTransferFile(text: string): TaskTransferParseResult {
       description: typeof entry.description === "string" ? entry.description : "",
       priority: typeof entry.priority === "string" ? entry.priority : undefined,
       pinned: entry.pinned === true,
-      status: typeof entry.status === "string" ? entry.status.trim().toLowerCase() : undefined,
+      status: typeof entry.status === "string" ? trimTaskTransferSpace(entry.status).toLowerCase() : undefined,
       // 服务端用 *time.Time 解码，只认 RFC3339。Date.parse 却接受 "2026-10-20" 这种纯日期，
       // 原样透传会让整份文件 400（文案还是「请求内容不是有效的 JSON」）。这里统一规范成
       // toISOString()，解析不了的直接丢弃（服务端用 now）。
@@ -171,26 +188,40 @@ export function parseTaskTransferFile(text: string): TaskTransferParseResult {
 }
 
 /**
- * 预览：条数 / 依赖数 / 与现有任务重复的条数（按 trim 后的说明比对，与服务端一致）。
- * 重复判定还要把本次文件里排在前面、同样说明的条目算进去——服务端会跳过它们。
+ * 预览按当前去重选项估算将重建的依赖和跳过的任务。
  */
 export function previewTaskImport(
   file: TaskExportFile,
   existing: { description?: string | null }[],
+  dedupe = true,
 ): { tasks: number; dependencies: number; duplicates: number } {
-  const seen = new Set(existing.map((task) => (task.description || "").trim()));
+  const seen = new Set(dedupe ? existing.map((task) => trimTaskTransferSpace(task.description)) : []);
+  const targets = new Map<string, string>();
+  const done = new Set<string>();
+  const newTasks: TaskExportItem[] = [];
   let duplicates = 0;
-  let dependencies = 0;
   for (const task of file.tasks) {
-    const description = (task.description || "").trim();
-    if (!description || descriptionLength(description) > TASK_TRANSFER_DESCRIPTION_LIMIT) continue;
-    if (seen.has(description)) {
-      // 重复任务不落库，它自己的依赖也不会重建——统计口径与服务端保持一致。
+    const description = trimTaskTransferSpace(task.description);
+    if (!validTaskTransferDescription(description)) continue;
+    targets.set(task.key, dedupe ? description : task.key);
+    if (task.status === "done") done.add(task.key);
+    if (dedupe && seen.has(description)) {
       duplicates++;
       continue;
     }
-    dependencies += task.dependsOn?.length || 0;
-    seen.add(description);
+    newTasks.push(task);
+    if (dedupe) seen.add(description);
+  }
+
+  let dependencies = 0;
+  for (const task of newTasks) {
+    const taskTarget = targets.get(task.key);
+    const predecessors = new Set<string>();
+    for (const predecessorKey of task.dependsOn || []) {
+      const target = targets.get(predecessorKey);
+      if (target && target !== taskTarget && !done.has(predecessorKey)) predecessors.add(target);
+    }
+    dependencies += predecessors.size;
   }
   return { tasks: file.tasks.length, dependencies, duplicates };
 }

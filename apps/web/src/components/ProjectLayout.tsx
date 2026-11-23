@@ -185,7 +185,7 @@ export default function ProjectLayout() {
   };
 
   return <div className="chat">
-    {globalError && <div className="error" role="alert"><ErrorAlertIcon /><span>{globalError}</span><button type="button" title="关闭错误提示" aria-label="关闭错误提示" onClick={() => setGlobalError("")}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg></button></div>}
+    {globalError && <div className="error-notice" role="alert"><ErrorAlertIcon /><span>{globalError}</span><button type="button" title="关闭错误提示" aria-label="关闭错误提示" onClick={() => setGlobalError("")}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg></button></div>}
     <header className="project-head">
       <div className="project-heading">
         <button className="back-projects" type="button" title="返回项目列表" aria-label="返回项目列表" onClick={() => guardedNavigate("/")}><BackProjectsIcon /></button>

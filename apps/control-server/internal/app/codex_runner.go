@@ -322,7 +322,7 @@ func (r *codexCLIRunner) Run(ctx context.Context, request AgentRunRequest, sink 
 	go watchAgentProcess(ctx, cmd, completion.done, done, stdout, stderr)
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); readCodexJSONL(stdout, sink, request.ProjectPath, completion) }()
+	go func() { defer wg.Done(); readCodexJSONL(ctx, stdout, sink, request.ProjectPath, completion) }()
 	go func() { defer wg.Done(); readCodexStderr(stderr, sink) }()
 	wg.Wait()
 	err = waitOrdinaryCLICommand(cmd)
@@ -729,7 +729,7 @@ func codexSandbox(policy string) (string, error) {
 	}
 }
 
-func readCodexJSONL(reader io.Reader, sink AgentRunSink, projectPath string, completions ...*codexTurnCompletion) {
+func readCodexJSONL(ctx context.Context, reader io.Reader, sink AgentRunSink, projectPath string, completions ...*codexTurnCompletion) {
 	var completion *codexTurnCompletion
 	if len(completions) > 0 {
 		completion = completions[0]
@@ -763,7 +763,7 @@ func readCodexJSONL(reader io.Reader, sink AgentRunSink, projectPath string, com
 		// pass an empty projectPath and skip this — the files are remote.
 		emitted := line
 		if projectPath != "" && event.Type == "item.completed" && event.Item.Type == "file_change" && len(event.Item.Changes) > 0 {
-			if enriched := enrichCodexFileChange(line, projectPath); enriched != nil {
+			if enriched := enrichCodexFileChange(ctx, line, projectPath); enriched != nil {
 				emitted = enriched
 			}
 		}
@@ -898,15 +898,20 @@ func codexDiagnostic(value string) string {
 	return value[:maxCodexDiagnosticBytes] + "... [TRUNCATED]"
 }
 
-// maxCodexFileDiffBytes bounds the amount of file content/diff we attach to
-// file_change events so a single huge file cannot blow up the event payload.
-const maxCodexFileDiffBytes = 64 * 1024
+const (
+	maxCodexFileDiffBytes      = 64 * 1024
+	maxCodexChangePreviewBytes = 8 * maxCodexFileDiffBytes
+	codexPreviewTruncated      = "\n... [已截断]"
+)
 
 // enrichCodexFileChange attaches the actual file content or git diff to a
 // file_change item so the UI can show what Codex modified. It re-serializes
 // the payload with an added "diff" field on each change. Returns nil if the
 // payload cannot be processed.
-func enrichCodexFileChange(line json.RawMessage, projectPath string) json.RawMessage {
+func enrichCodexFileChange(ctx context.Context, line json.RawMessage, projectPath string) json.RawMessage {
+	if ctx.Err() != nil {
+		return nil
+	}
 	var payload map[string]any
 	if err := json.Unmarshal(line, &payload); err != nil {
 		return nil
@@ -928,7 +933,14 @@ func enrichCodexFileChange(line json.RawMessage, projectPath string) json.RawMes
 		return nil
 	}
 	gitDir := filepath.Join(absProject, ".git")
+	// Share a deadline and an output budget across files, keeping all change metadata.
+	previewCtx, cancel := context.WithTimeout(ctx, gitCommandTimeout)
+	defer cancel()
+	remaining := maxCodexChangePreviewBytes
 	for _, changeRaw := range changesRaw {
+		if remaining == 0 || previewCtx.Err() != nil {
+			break
+		}
 		change, ok := changeRaw.(map[string]any)
 		if !ok {
 			continue
@@ -938,14 +950,20 @@ func enrichCodexFileChange(line json.RawMessage, projectPath string) json.RawMes
 			continue
 		}
 		kind, _ := change["kind"].(string)
-		diff := codexFileChangeDiff(absProject, gitDir, path, kind)
-		if diff != "" {
-			// Redact sensitive values (API keys, tokens, auth paths) that may
-			// appear in file contents or git diff output. The original JSONL
-			// was sanitized by sanitizeCodexJSONL, but the diff we just read
-			// from disk has never been through redaction.
-			change["diff"] = redactCodexText(diff)
+		diff := codexFileChangeDiff(previewCtx, absProject, gitDir, path, kind)
+		if diff == "" {
+			continue
 		}
+		// The original JSONL was already sanitized, but this preview came from disk.
+		diff = redactCodexText(diff)
+		if len(diff) > remaining {
+			if remaining >= len(codexPreviewTruncated) {
+				change["diff"] = truncateUTF8(diff, remaining-len(codexPreviewTruncated)) + codexPreviewTruncated
+			}
+			break
+		}
+		change["diff"] = diff
+		remaining -= len(diff)
 	}
 	result, err := json.Marshal(payload)
 	if err != nil {
@@ -962,7 +980,7 @@ func enrichCodexFileChange(line json.RawMessage, projectPath string) json.RawMes
 // The path may be relative or absolute; the resolved path (with symlinks
 // evaluated) must stay inside the project root to prevent directory-traversal
 // and symlink-based information leaks.
-func codexFileChangeDiff(projectRoot, gitDir, changePath, kind string) string {
+func codexFileChangeDiff(ctx context.Context, projectRoot, gitDir, changePath, kind string) string {
 	cleanRoot := filepath.Clean(projectRoot)
 	// On Windows, EvalSymlinks can return a canonical path with a different
 	// casing or 8.3 component than filepath.Abs. Resolve the root too so the
@@ -990,7 +1008,17 @@ func codexFileChangeDiff(projectRoot, gitDir, changePath, kind string) string {
 	}
 	switch kind {
 	case "add":
-		content, err := os.ReadFile(absPath)
+		info, err := os.Stat(absPath)
+		if err != nil || !info.Mode().IsRegular() {
+			return ""
+		}
+		file, err := os.Open(absPath)
+		if err != nil {
+			return ""
+		}
+		defer file.Close()
+		// Read one extra byte to distinguish a complete preview from a truncated one.
+		content, err := io.ReadAll(io.LimitReader(file, maxCodexFileDiffBytes+1))
 		if err != nil {
 			return ""
 		}
@@ -998,15 +1026,15 @@ func codexFileChangeDiff(projectRoot, gitDir, changePath, kind string) string {
 			return "（二进制文件，无法预览）"
 		}
 		if len(content) > maxCodexFileDiffBytes {
-			return truncateUTF8(string(content), maxCodexFileDiffBytes) + "\n... [已截断]"
+			return truncateUTF8(string(content), maxCodexFileDiffBytes) + codexPreviewTruncated
 		}
 		return string(content)
 	case "modify":
-		return codexGitDiff(gitDir, projectRoot, relPath)
+		return codexGitDiff(ctx, gitDir, projectRoot, relPath)
 	case "delete":
 		return "（文件已删除）"
 	default:
-		return codexGitDiff(gitDir, projectRoot, relPath)
+		return codexGitDiff(ctx, gitDir, projectRoot, relPath)
 	}
 }
 
@@ -1030,26 +1058,27 @@ func isWithinPath(target, root string) bool {
 // codexGitDiff runs `git diff HEAD -- <path>` in the project root and returns
 // the patch output. Returns an empty string if git is unavailable, the
 // repository has no HEAD (freshly initialised), or the diff is empty.
-func codexGitDiff(gitDir, projectRoot, relPath string) string {
+func codexGitDiff(ctx context.Context, gitDir, projectRoot, relPath string) string {
 	if _, err := os.Stat(gitDir); err != nil {
 		return ""
 	}
-	cmd := exec.Command("git", "-C", projectRoot, "diff", "HEAD", "--", relPath)
-	// Isolate from user/system gitconfig: diff.external and other hooks could
-	// otherwise execute arbitrary commands or alter diff output.
-	cmd.Env = append(os.Environ(),
+	cmd := exec.CommandContext(ctx, "git", "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", relPath)
+	cmd.Dir = projectRoot
+	cmd.Env = append(gitCommandEnvironment(os.Environ()),
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
 	)
 	configureProcessGroup(cmd)
-	out, err := cmd.Output()
-	if err != nil {
+	var out bytes.Buffer
+	cmd.Stdout = &cappedWriter{buf: &out, limit: maxCodexFileDiffBytes + 1}
+	cmd.WaitDelay = probePipeCloseGrace
+	if err := cmd.Run(); err != nil {
 		return ""
 	}
-	if len(out) > maxCodexFileDiffBytes {
-		return truncateUTF8(string(out), maxCodexFileDiffBytes) + "\n... [已截断]"
+	if out.Len() > maxCodexFileDiffBytes {
+		return truncateUTF8(out.String(), maxCodexFileDiffBytes) + codexPreviewTruncated
 	}
-	return string(out)
+	return out.String()
 }
 
 // truncateUTF8 cuts the string to at most maxBytes, backing up to the last

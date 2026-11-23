@@ -177,11 +177,11 @@ test("branch status card opens upward and keeps a single source for its readings
 });
 
 test("persisted conversation history loads without waiting for the realtime socket", () => {
-  assert.match(conversationPage, /const reload = async \(runID\?: string\): Promise<boolean> => \{[\s\S]*?setMessages\(\(current\) => dropAfterCutoff\(mergeReloadMessages\(filteredMessages, current\), data\.messagesCutoff, data\.messagesVisibleAfter\)\);/);
+  assert.match(conversationPage, /const refreshHistory = coalesceRefresh\(async \(\) => \{[\s\S]*?setMessages\(\(current\) => dropAfterCutoff\(mergeReloadMessages\(filteredMessages, current\), data\.messagesCutoff, data\.messagesVisibleAfter\)\);/);
   assert.match(conversationPage, /const initialHistoryLoad = reload\(\);\s*connect\(\);/);
   assert.match(conversationPage, /void initialHistoryLoad\.then\(\(loaded\) => \{\s*if \(!loaded && isCurrentConversation\(\)\) void reload\(\);\s*}\);/s);
   assert.match(conversationPage, /let hasOpenedSocket = false;/);
-  assert.match(conversationPage, /const reconnecting = hasOpenedSocket;\s*hasOpenedSocket = true;\s*if \(reconnecting\) \{\s*void reload\(\);\s*return;\s*}/s);
+  assert.match(conversationPage, /const reconnecting = hasOpenedSocket;\s*hasOpenedSocket = true;\s*if \(reconnecting\) \{\s*void reload\(\);\s*void refreshUsage\(\)\.catch\(\(\) => undefined\);\s*void refreshConversationCheckpoints\(conversation\.id\);\s*return;\s*}/s);
   assert.match(conversationPage, /const abort = new AbortController\(\);/);
   assert.match(conversationPage, /`\/api\/conversations\/\$\{urlConversationId\}\?limit=1`, \{ signal: abort\.signal \}/);
   assert.match(conversationPage, /if \(!isCurrentRoute\(\)\) return;[\s\S]*?rememberConversationTab\(detail\.conversation\.id\)/);
@@ -237,7 +237,7 @@ test("the HTTP fallback poll also pauses while the window is hidden", () => {
   assert.match(conversationPage, /if \(!conversation\?\.id\) return undefined;/);
   assert.match(conversationPage, /if \(!documentVisible\) return undefined;/);
   assert.match(conversationPage, /if \(becameVisible\) void poll\(\);\s*const interval = window\.setInterval\(\(\) => \{ void poll\(\); \}, 15_000\);/);
-  assert.match(conversationPage, /\}, \[documentVisible, run, conversation\?\.id, conversation\?\.status, projectApi, recordAssistantOutput\]\);/);
+  assert.match(conversationPage, /const poll = \(\) => pollHistoryRef\.current\?\.\(\);[\s\S]*?\}, \[documentVisible, conversation\?\.id\]\);/);
 });
 
 test("task queue polling pauses while the window is hidden", () => {
@@ -434,9 +434,10 @@ test("switching conversations from the history dialog closes it before moving th
 });
 
 test("conversation entries keep card styles separate from their layout and align user messages to the reading column", () => {
-  assert.match(conversationPage, /className=\{`timeline-entry \$\{item\.kind === "message" \? "message-entry" : item\.kind\}`\}/);
+  assert.match(conversationPage, /const entryClass = item\.kind === "message" \? "message-entry" : item\.kind === "error" \? "error-entry" : item\.kind;/);
+  assert.match(conversationPage, /className=\{`timeline-entry \$\{entryClass\}`\}/);
   assert.doesNotMatch(conversationPage, /className=\{`timeline-entry \$\{item\.kind\}`\}/);
-  assert.match(stylesheet, /\.timeline-entry\.message-entry,\s*\.timeline-entry\.tool,\s*\.timeline-entry\.system,\s*\.timeline-entry\.error\s*\{\s*display:\s*flex;\s*width:\s*min\(832px,\s*100%\);\s*margin-right:\s*auto;\s*margin-left:\s*auto;\s*padding:\s*0;\s*\}/s);
+  assert.match(stylesheet, /\.timeline-entry\.message-entry,\s*\.timeline-entry\.tool,\s*\.timeline-entry\.system,\s*\.timeline-entry\.error-entry\s*\{\s*display:\s*flex;\s*width:\s*min\(832px,\s*100%\);\s*margin-right:\s*auto;\s*margin-left:\s*auto;\s*padding:\s*0;\s*\}/s);
   assert.match(stylesheet, /\.timeline-entry\.message-entry:has\(\.message\.user\)\s*\{\s*justify-content:\s*flex-end;\s*\}/);
   assert.match(stylesheet, /\.message\.user\s*\{\s*align-items:\s*flex-end;\s*margin-left:\s*auto;\s*margin-right:\s*0;\s*\}/);
   assert.match(stylesheet, /\.timeline::before\s*\{\s*display:\s*none;\s*\}/);
@@ -502,7 +503,7 @@ test("head actions portal into the project header so the canvas grid stays clean
 
 test("project workspaces expose global request failures", () => {
   assert.match(projectLayout, /const \{ error: globalError, setError: setGlobalError, refreshStatuses \} = useProjectContext\(\);/);
-  assert.match(projectLayout, /\{globalError && <div className="error" role="alert"><ErrorAlertIcon \/><span>\{globalError\}<\/span><button type="button" title="关闭错误提示" aria-label="关闭错误提示" onClick=\{\(\) => setGlobalError\(""\)\}><svg[\s\S]*?<\/svg><\/button><\/div>\}/);
+  assert.match(projectLayout, /\{globalError && <div className="error-notice" role="alert"><ErrorAlertIcon \/><span>\{globalError\}<\/span><button type="button" title="关闭错误提示" aria-label="关闭错误提示" onClick=\{\(\) => setGlobalError\(""\)\}><svg[\s\S]*?<\/svg><\/button><\/div>\}/);
   assert.match(projectLayout, /<button className="back-projects" type="button" title="返回项目列表" aria-label="返回项目列表"[\s\S]*?<BackProjectsIcon \/><\/button>\s*<h2[^>]*>\{project\.name\}<\/h2>/);
   assert.doesNotMatch(projectLayout, /<label>\{project\.runner\}<\/label>/);
   assert.doesNotMatch(projectLayout, /<code>\{project\.pathDisplay\}<\/code>/);

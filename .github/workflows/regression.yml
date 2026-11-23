@@ -1,0 +1,98 @@
+name: 合并前回归检查
+
+# 所有 PR 都运行完整检查，覆盖前端、SDK、控制服务及共享配置的变更。
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: regression-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: 前端与 SDK
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 准备 pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: 准备 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+
+      - name: 安装依赖
+        id: install
+        run: pnpm install --frozen-lockfile
+
+      - name: 前端回归测试
+        run: pnpm --filter @milevia/web test
+
+      - name: 前端类型检查
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm --filter @milevia/web exec tsc --noEmit
+
+      - name: SDK 类型检查
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm --filter @milevia/web exec tsc --noEmit -p ../../packages/sdk/tsconfig.json
+
+  control-server:
+    name: 本地控制服务 (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      CGO_ENABLED: '1'
+    defaults:
+      run:
+        working-directory: apps/control-server
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 准备 Node.js 测试夹具
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 准备 Go 工具链
+        id: go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: apps/control-server/go.mod
+          cache-dependency-path: apps/control-server/go.sum
+
+      - name: 控制服务回归测试（含 race 检查）
+        run: go test -race -count=1 -timeout 30m ./...
+
+      - name: 控制服务静态检查
+        if: ${{ !cancelled() && steps.go.outcome == 'success' }}
+        run: go vet ./...
+
+  regression-result:
+    name: 回归检查结果
+    needs: [frontend, control-server]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      FRONTEND_RESULT: ${{ needs.frontend.result }}
+      CONTROL_SERVER_RESULT: ${{ needs.control-server.result }}
+    steps:
+      - name: 汇总检查结果
+        run: |
+          printf '前端与 SDK: %s\n本地控制服务: %s\n' "$FRONTEND_RESULT" "$CONTROL_SERVER_RESULT"
+          if [[ "$FRONTEND_RESULT" != success || "$CONTROL_SERVER_RESULT" != success ]]; then
+            echo "::error::前端、SDK 和所有平台的控制服务检查必须通过"
+            exit 1
+          fi

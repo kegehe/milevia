@@ -237,7 +237,7 @@ test("mobile projects without a conversation open agent selection before creatin
 
 test("mobile conversation titles include the active agent", () => {
   assert.match(page, /function conversationAgentLabel\(agentId: string\)/);
-  assert.match(page, /title: `\$\{item\.title \|\| "未命名会话"\} · \$\{conversationAgentLabel\(item\.agentId\)\}`/);
+  assert.match(page, /title: `\$\{\(snapshotItem\?\.title \|\| item\.title \|\| "未命名会话"\)\} · \$\{conversationAgentLabel\(snapshotItem\?\.agentId \|\| item\.agentId\)\}`/);
   assert.match(styles, /\.mobile-new-conversation-backdrop\s*\{/);
 });
 
@@ -1418,7 +1418,7 @@ test("mobile unbind keeps the component in step with the device store", () => {
 test("mobile never loses its device entry points when the instance read fails", () => {
   // 来源：2026-09-20 的手机端可用性排查（探针实测复现过）。
   // 症状：有令牌、但冷启动时 `/v1/instances` 读不到（断网/云端故障，或刚 switchDevice / 解绑之后
-  // 那次重拉失败 —— 那几处都会 `setInstances([])`）⇒ `instance` 为 undefined ⇒ 设备卡整块不渲染。
+  // 那次重拉失败 —— 那几处都会 `clearInstances()`）⇒ `instance` 为 undefined ⇒ 设备卡整块不渲染。
   // 而「切换 / 管理 / 添加电脑或重新配对 / 解绑」**全挂在设备卡上**（`openDevicesSheet` 的唯一
   // 调用点就是卡上那颗按钮），配对页又只认"完全没有令牌" ⇒ 整页只剩一个「刷新」（实测
   // `clickable: ["刷新"]`）。读数读不到，不该把入口也一起收走。
@@ -1501,7 +1501,7 @@ test("mobile one-phone-many-desktops: device bar, switcher sheet and per-device 
   assert.doesNotMatch(page, /<h1>\{[^}]*activeDeviceRecord/);
   // ③ 切换必须复位上一台的现场：instanceID 置空是有意的（拉失败也不能挂旧数据）。
   assert.match(page, /function switchDevice\(nextToken: string\) \{/);
-  assert.match(page, /activateDevice\(nextToken\);\s*setInstances\(\[\]\);\s*setInstanceID\(""\);\s*setSnapshot\(null\);/);
+  assert.match(page, /activateDevice\(nextToken\);\s*clearInstances\(\);\s*setSnapshot\(null\);/);
   // 切换面板：当前那台带勾、失效那台不可点且标签写"需重新配对"。
   // 行是**容器**（里面要嵌「解绑」这第二颗按钮，嵌套按钮非法）：
   // 行主体＝切到这台，右侧＝解绑。
@@ -1625,7 +1625,7 @@ test("mobile device storage keeps the legacy key alive for older builds", () => 
   // 旧包只认 milevia.cloud.token：新包必须继续镜像它，否则用户回退版本就会发现"配对没了"。
   assert.match(page, /import \{ useRemoteDevices \} from "\.\.\/features\/remote\/use-remote-devices";/);
   assert.match(page, /activeToken: token,/);
-  assert.match(remoteDevicesHook, /setActiveToken\(token\);\s*const next = readDevices\(\);\s*setDevices\(next\);\s*setActiveTokenState\(token\);/);
+  assert.match(remoteDevicesHook, /setActiveToken\(token\);\s*const next = readDevices\(\);\s*setDevices\(next\);\s*setDeviceScope\(\(current\) => \(\{ activeToken: token, deviceEpoch: current\.deviceEpoch \+ 1 \}\)\);/);
   // 确认配对时，页面的 instanceID 仍可能是当前正在操作的 A；必须使用声明
   // 响应中的 B，否则设备表会把 B 当成 A 的重新配对并删除 A。
   assert.match(page, /addDevice\(\{ token: claim\.token, instanceId: claim\.instanceID, name: "" \}\);/);
@@ -2175,13 +2175,11 @@ test("mobile history paging continues only while message pages remain", () => {
   assert.match(mobileHistory, /const params: Record<string, string> = \{ limit: String\(pageSize\), messagesOnly: "true" \};\s*if \(next\) params\.cursor = next;/);
 });
 
-test("mobile history never requests the same cursor concurrently", () => {
-  // 同一会话的分页链只允许一条：缩页重试与自动续页都在链内顺序执行，后来者复用同一个 promise。
-  // 这比"按游标登记 Set"更强 —— 它把不同页之间的并发也一起挡住了。
-  assert.match(mobileHistory, /const loads = new Map<string, Promise<void>>\(\);/);
+test("ordinary mobile history requests join the current chain", () => {
+  // 回退可以替换分页链，只有最新一条链可写入状态。
   assert.match(mobileHistory, /const key = JSON\.stringify\(\[projectID, conversationID\]\);/);
-  assert.match(mobileHistory, /const pending = loads\.get\(key\);\s*if \(pending\) return pending;/);
-  assert.match(mobileHistory, /finally\(\(\) => \{ if \(loads\.get\(key\) === promise\) loads\.delete\(key\); \}\)/);
+  assert.match(mobileHistory, /const pending = loads\.get\(key\);\s*if \(pending && !restart\) return pending\.promise;/);
+  assert.match(mobileHistory, /const valid = \(\) => current\(epoch\) && loads\.get\(key\) === flight;/);
 });
 
 test("mobile history retries an oversized relay page with fewer messages", () => {
@@ -2220,7 +2218,7 @@ test("mobile conversation header collapses to one line with an overflow menu", (
   assert.match(page, /\{conversationHeaderActive && project && !subHeaderActive && <><button className="mobile-refresh"/);
   assert.match(page, /<div className="mobile-header-menu-sheet" id="mobile-files-menu-sheet" role="menu" aria-label="文件操作">/);
   // 历史列表继续用带后缀的 title —— 那里一行只有标题，多这一截反而有用，别一起改掉。
-  assert.match(page, /title: `\$\{item\.title \|\| "未命名会话"\} · \$\{conversationAgentLabel\(item\.agentId\)\}`/);
+  assert.match(page, /<strong>\{item\.title \|\| "未命名会话"\}<\/strong>/);
   // 会话里不画品牌方块：把横向空间让给更长的项目名（项目列表视图不受影响）。
   assert.match(styles, /\.mobile-conversation-mode \.mobile-brand-mark \{ display: none; \}/);
 
@@ -2608,12 +2606,12 @@ test("mobile refresh actually re-fetches and reports the outcome", () => {
   assert.match(page, /requestPath: snapshotRequestPath,/);
   assert.match(page, /cacheFailureMessage: "无法连接云端",/);
   assert.match(page, /resetSnapshotRevision\(\);/);
-  assert.match(page, /useEffect\(\(\) => \{ void loadSnapshot\(\); \}, \[instanceID, loadSnapshot\]\);/);
+  assert.match(page, /useEffect\(\(\) => \{ void loadSnapshot\(\{ cacheOnly: !instanceResolved \}\); \}, \[instanceID, instanceResolved, deviceEpoch, loadSnapshot\]\);/);
 
   // 实例列表请求的三态、令牌隔离与错误语义由 useRemoteInstances 的独立行为用例覆盖；
   // 页面只提供云端适配器和本地设备摘要回填。
   assert.match(page, /import \{ useRemoteInstances \} from "\.\.\/features\/remote\/use-remote-instances";/);
-  assert.match(page, /const \{ instances, setInstances, instanceID, setInstanceID, loadInstances \} = useRemoteInstances<Instance>\(\{/);
+  assert.match(page, /const \{ instances, instanceID, clearInstances, loadInstances \} = useRemoteInstances<Instance>\(\{/);
   assert.match(page, /request: \(\) => cloud<Instance\[\]>\("\/v1\/instances"\),/);
   assert.match(page, /patchDevice: \(deviceToken, value\) => \{\s*patchRemoteDevice\(deviceToken, value\);\s*\},/);
   assert.match(remoteDevicesHook, /const patch = useCallback\(\(token: string, value: Partial<Omit<MobileDevice, "token">>\) => \{/);
@@ -3442,8 +3440,8 @@ test("mobile conversation creation and message send never wait for the desktop",
   // 时把他没读过的字灌进去，比丢掉这段字更糟（他会以为那是当前会话的草稿）。
   assert.match(failBody, /const wasOnConversation = selectedConversationRef\.current === pendingID;/);
   assert.match(failBody, /if \(deferred\.length > 0 && wasOnConversation\) \{/);
-  assert.match(page, /\(\) => applyPendingConversations\(/);
-  assert.match(page, /\[snapshot, pendingTaskRevision, pendingConversationRevision\],/);
+  assert.match(page, /\(\) => instanceID \? applyPendingConversations\(/);
+  assert.match(page, /\[instanceID, snapshot, pendingTaskRevision, pendingConversationRevision\],/);
 });
 
 test("mobile event stream detects a dead connection instead of hanging forever", () => {
@@ -3490,7 +3488,7 @@ test("mobile file view is a sub-state of the conversation, wired to the relay ad
   // ④ 取数走中继适配器，不是本机 REST。适配器**持有缓存**，所以必须记忆化 ——
   //    每次渲染换一个 = 缓存清零，用户在目录里点两下就会不停重新拉取。
   assert.match(page, /const filesAdapter = useMemo\(\(\) => createMobileFsRequest\(\{ transport: rpcTransport, prefetch: true \}\), \[rpcTransport\]\);/);
-  assert.match(page, /return \(op: string, params: unknown, timeoutMs\?: number\) =>\n\s*cloud<MobileRpcReply>\(`\/v1\/instances\/\$\{encodeURIComponent\(instanceID\)\}\/rpc`, \{/);
+  assert.match(page, /return \(op: string, params: unknown, timeoutMs\?: number, signal\?: AbortSignal\) =>\n\s*cloud<MobileRpcReply>\(`\/v1\/instances\/\$\{encodeURIComponent\(instanceID\)\}\/rpc`, \{[\s\S]*?\n\s*signal,\n\s*\}, undefined, timeoutMs\)/);
   assert.match(page, /request=\{filesAdapter\.request\}/);
   // 图片字节的入口同样是记忆化对象：面板里的 useMobileMedia 把它写进依赖，
   // 每次渲染换一个新对象会让每张图重新解析（自造的死循环）。
@@ -3583,7 +3581,9 @@ test("mobile file view is a sub-state of the conversation, wired to the relay ad
 test("会话里的文件路径变成可点的入口，且只接管行内反引号", () => {
   // 手机上看文件九成是为了看 AI 刚改了什么；AI 引用文件最常说 `src/main.ts`。
   // 没有这个入口，用户得从会话退出去、进文件视图、再一层层点进去。
-  assert.match(page, /code: \(\{ className, children \}\) => <MobileInlineCode className=\{className\} onOpenFile=\{openFiles\}>\{children\}<\/MobileInlineCode>/);
+  assert.match(page, /code: \(\{ className, children \}\) => <MobileInlineCode className=\{className\} onOpenFile=\{onOpenFile\}>\{children\}<\/MobileInlineCode>/);
+  assert.match(page, /<MobileMessageMarkdown message=\{entry\.message\} onOpenFile=\{openMessageFile\} \/>/);
+  assert.match(page, /const openMessageFile = useCallback\(\(path: string\) => openFilesRef\.current\(path\), \[\]\);/);
   // 只接管**行内** code。块级代码走 pre（markdownCodeComponents 里那个带复制按钮的），
   // 它的内层 <code> 带 language-* 类名 —— 不排除掉，一整块代码会被当成一个路径按钮，
   // 点下去必然报"文件不存在"。

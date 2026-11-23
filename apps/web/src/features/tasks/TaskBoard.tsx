@@ -70,6 +70,8 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
   const [selectedIDs, setSelectedIDs] = useState<Set<string>>(new Set());
   const [batchDeleting, setBatchDeleting] = useState(false);
   const [transfer, setTransfer] = useState<"export" | "import" | null>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const exitBatchRef = useRef<HTMLButtonElement>(null);
   const mountedRef = useRef(true);
   const tasksRequestVersion = useRef(0);
   const detailRequestVersion = useRef(0);
@@ -89,6 +91,16 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
     if (mountedRef.current && requestVersion === tasksRequestVersion.current) setTasks(next);
     return next;
   }, [projectID, request]);
+  const refreshAfterDelete = (deletedIDs: ReadonlySet<string>) => {
+    setTasks((current) => current.filter((task) => !deletedIDs.has(task.id)));
+    const refresh = loadTasks();
+    const requestVersion = tasksRequestVersion.current;
+    void refresh.catch((cause) => {
+      if (mountedRef.current && requestVersion === tasksRequestVersion.current) {
+        fail(cause instanceof Error ? cause.message : "无法刷新任务列表");
+      }
+    });
+  };
   const loadOrchestration = useCallback(async () => {
     const requestVersion = ++orchestrationRequestVersion.current;
     const config = await request<OrchestrationConfig>(`/api/projects/${projectID}/orchestration/config`);
@@ -199,19 +211,22 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
       danger: true,
       onConfirm: () => void (async () => {
         if (!mountedRef.current) return;
-        setPendingConfirm(null);
         setBatchDeleting(true);
-        let failed = 0;
         try {
-          await Promise.all(validIDs.map((id) => request(`/api/tasks/${id}`, { method: "DELETE" }).catch(() => { failed++; })));
+          const results = await Promise.allSettled(validIDs.map((id) => request(`/api/tasks/${id}`, { method: "DELETE" })));
           if (!mountedRef.current) return;
+          const deletedIDs = new Set(validIDs.filter((_, index) => results[index].status === "fulfilled"));
           setSelectedIDs(new Set());
-          await loadTasks();
-          if (failed > 0 && mountedRef.current) fail(`${failed} 个任务删除失败`);
+          refreshAfterDelete(deletedIDs);
+          const failed = validIDs.length - deletedIDs.size;
+          if (failed > 0) fail(`${failed} 个任务删除失败`);
         } catch (cause) {
           if (mountedRef.current) fail(cause instanceof Error ? cause.message : "批量删除失败");
         } finally {
-          if (mountedRef.current) setBatchDeleting(false);
+          if (mountedRef.current) {
+            setBatchDeleting(false);
+            setPendingConfirm(null);
+          }
         }
       })(),
       onCancel: () => { if (mountedRef.current) setPendingConfirm(null); },
@@ -295,11 +310,20 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
       danger: true,
       onConfirm: () => void (async () => {
         if (!mountedRef.current) return;
-        setPendingConfirm(null);
         setBusy("delete");
-        try { await request(`/api/tasks/${detail.id}`, { method: "DELETE" }); if (mountedRef.current) { closeDetail(); await loadTasks(); } }
+        try {
+          await request(`/api/tasks/${detail.id}`, { method: "DELETE" });
+          if (!mountedRef.current) return;
+          closeDetail();
+          refreshAfterDelete(new Set([detail.id]));
+        }
         catch (cause) { if (mountedRef.current) fail(cause instanceof Error ? cause.message : "无法删除任务"); }
-        finally { if (mountedRef.current) setBusy(""); }
+        finally {
+          if (mountedRef.current) {
+            setBusy("");
+            setPendingConfirm(null);
+          }
+        }
       })(),
       onCancel: () => { if (mountedRef.current) setPendingConfirm(null); },
     });
@@ -467,7 +491,7 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
             <span className="task-batch-count">已选 {selectedIDs.size} 项</span>
             <button disabled={selectedIDs.size === 0 || batchDeleting} onClick={() => navigate(`/projects/${projectID}/supervision?${new URLSearchParams([...selectedIDs].map(id => ["task", id]))}`)}>托管所选任务</button>
             <button className="danger" disabled={selectedIDs.size === 0 || batchDeleting} onClick={batchDelete}>{batchDeleting ? "删除中" : `删除 (${selectedIDs.size})`}</button>
-            <button className="secondary" disabled={batchDeleting} onClick={exitBatchMode}>取消</button>
+            <button ref={exitBatchRef} className="secondary" disabled={batchDeleting} onClick={exitBatchMode}>取消</button>
           </div>
         </> : <>
           <div className="task-toolbar-group task-view-tools">
@@ -482,7 +506,7 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
             </label>
           </div>
           <div className="task-toolbar-group task-toolbar-commands">
-            <label className="task-toolbar-search"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Z" /><path d="m16 16 4 4" /></svg><input type="search" value={query} placeholder="搜索任务…" aria-label="搜索任务" onChange={(event) => setQuery(event.target.value)} /></label>
+            <label className="task-toolbar-search"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Z" /><path d="m16 16 4 4" /></svg><input ref={searchRef} type="search" value={query} placeholder="搜索任务…" aria-label="搜索任务" onChange={(event) => setQuery(event.target.value)} /></label>
             <button className="task-toolbar-action" onClick={() => navigate(`/projects/${projectID}/orchestration`)}><TaskToolbarIcon name="workflow" />自动编排</button>
             <button className="task-toolbar-action" onClick={() => navigate(`/projects/${projectID}/supervision`)}><TaskToolbarIcon name="workflow" />任务托管</button>
             <button className="task-toolbar-action" onClick={() => setTransfer("export")}><TaskToolbarIcon name="download" />导出</button>
@@ -497,7 +521,7 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
     {editor && <TaskEditor projectID={projectID} task={editor.task} request={request} close={() => setEditor(null)} saved={async (taskID) => { setEditor(null); await refresh(taskID); }} fail={fail} />}
     {detail && <TaskDetailDialog detail={detail} permissionMode={permissionMode} busy={busy} close={closeDetail} refresh={() => refresh(detail.id)} beginDispatch={beginDispatch} enqueue={enqueue} orchestrationEnabled={Boolean(orchestration?.enabled)} transition={transition} deleteTask={deleteTask} confirmTransition={confirmTransition} edit={() => { const task = tasks.find((item) => item.id === detail.id); if (task) { closeDetail(); setEditor({ task }); } }} move={moveTask} canMoveUp={moveIndex > 0} canMoveDown={moveIndex >= 0 && moveIndex < moveOrder.length - 1} request={request} fail={fail} />}
     {transfer && <TaskTransferDialog mode={transfer} projectID={projectID} projectName={projectName || ""} tasks={tasks} request={request} close={() => setTransfer(null)} onImported={async () => { setQuery(""); setSelectedIDs(new Set()); await refresh(); }} />}
-    {pendingConfirm && createPortal(<ConfirmDialog title={pendingConfirm.title} message={pendingConfirm.message} danger={pendingConfirm.danger} confirmLabel={pendingConfirm.confirmLabel} className={pendingConfirm.className} icon={pendingConfirm.icon} onConfirm={pendingConfirm.onConfirm} onCancel={pendingConfirm.onCancel} />, document.body)}
+    {pendingConfirm && createPortal(<ConfirmDialog title={pendingConfirm.title} message={pendingConfirm.message} danger={pendingConfirm.danger} confirmLabel={pendingConfirm.confirmLabel} busy={busy === "delete" || batchDeleting} busyLabel="删除中" className={pendingConfirm.className} icon={pendingConfirm.icon} fallbackFocus={() => exitBatchRef.current ?? searchRef.current} onConfirm={pendingConfirm.onConfirm} onCancel={pendingConfirm.onCancel} />, document.body)}
   </section>;
 }
 

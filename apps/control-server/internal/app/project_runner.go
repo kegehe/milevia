@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -9,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -586,17 +586,16 @@ func truncateRunLogText(text string) string {
 }
 
 func (pr *projectRunner) readPipe(r io.Reader, stream string) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	// Windows 目标下，cmd/原生程序常按系统代码页（GBK）把中文写进重定向管道，
 	// 而 Go 端统一按 UTF-8 读取，导致中文乱码。这里对每一行先判断其是否为合法
 	// UTF-8：是则原样保留（不误伤已按 UTF-8 输出的程序），否则按 GBK 解码。
-	transcode := pr.decodeWindowsOutput()
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		text := decodeRunOutputLine(line, transcode)
-		if stream == "stdout" && pr.recordWindowsPID(text) {
-			continue
+	encoding := projectRunOutputUTF8
+	if pr.decodeWindowsOutput() {
+		encoding = projectRunOutputWindows
+	}
+	err := readProjectRunOutput(r, encoding, func(text string, clipped bool) {
+		if stream == "stdout" && !clipped && pr.recordWindowsPID(text) {
+			return
 		}
 		if stream == "stderr" {
 			pr.recordWindowsStartError(text)
@@ -607,6 +606,9 @@ func (pr *projectRunner) readPipe(r io.Reader, stream string) {
 			Text:      text,
 		}
 		pr.emitLog(entry)
+	})
+	if err != nil {
+		log.Printf("project run %s: read %s: %v", pr.projectID, stream, err)
 	}
 }
 
@@ -666,7 +668,7 @@ func (pr *projectRunner) recordWindowsPID(text string) bool {
 }
 
 func (pr *projectRunner) wait(pipeReadersDone <-chan struct{}, releaseWorkspace func(), target RunExecutionTarget, runCtx context.Context, cmd *exec.Cmd) {
-	// Cmd.Wait closes the pipe handles. Wait for both scanners first so the
+	// Cmd.Wait closes the pipe handles. Wait for both readers first so the
 	// final output (including Windows launcher errors) is not discarded.
 	<-pipeReadersDone
 	err := cmd.Wait()
@@ -692,13 +694,14 @@ func (pr *projectRunner) wait(pipeReadersDone <-chan struct{}, releaseWorkspace 
 	pr.exitCode = exitCode
 	pr.hasExitCode = true
 	status := pr.status
+	exitChan := pr.exitChan // A new run can replace pr.exitChan after the terminal status is published.
 	pr.mu.Unlock()
 
 	pr.emitStatus(RunStatusEvent{ProjectID: pr.projectID, Status: status})
 
 	pr.emitLog(LogEntry{Timestamp: time.Now(), Stream: "system",
 		Text: fmt.Sprintf("进程已退出: code=%d", exitCode)})
-	close(pr.exitChan)
+	close(exitChan)
 }
 
 // Stop 停止进程。先发送 SIGTERM，5s 后仍未退出则 SIGKILL。

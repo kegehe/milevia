@@ -6,13 +6,18 @@
 // 「升级后白屏」。这些分支只在断网 / 升级瞬间才会走到，手测很难覆盖。
 
 import assert from "node:assert/strict";
+import { hash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import vm from "node:vm";
 
 const ORIGIN = "https://milevia.test";
 const SOURCE = await readFile(new URL("../public/sw.js", import.meta.url), "utf8");
-const CACHE_NAME = SOURCE.match(/const CACHE = "([^"]+)"/)[1];
+const STARTUP_ASSET = "/assets/index-abc.js";
+const STARTUP_SHELL = '<!doctype html><script type="module" src="/assets/index-abc.js"></script>';
+const BUILT_SOURCE = SOURCE.replace('const BUILD = { id: "dev", assets: [] };',
+  `const BUILD = ${JSON.stringify({ id: "test", shellHash: hash("sha256", STARTUP_SHELL), assets: [STARTUP_ASSET] })};`);
+const CACHE_NAME = vm.runInNewContext(`${BUILT_SOURCE}\nCACHE`, { self: { addEventListener() {} } });
 
 function fakeResponse({ body = "", contentType = "text/plain", ok = true, type = "basic" } = {}) {
   return {
@@ -20,23 +25,26 @@ function fakeResponse({ body = "", contentType = "text/plain", ok = true, type =
     type,
     body,
     headers: { get: (name) => (name.toLowerCase() === "content-type" ? contentType : null) },
+    arrayBuffer: async () => new TextEncoder().encode(body).buffer,
     clone: () => fakeResponse({ body, contentType, ok, type }),
   };
 }
 
 const html = (body) => fakeResponse({ body, contentType: "text/html" });
 
-function fakeRequest(url, { mode = "same-origin", method = "GET" } = {}) {
-  return { url: new URL(url, ORIGIN).href, method, mode };
+function fakeRequest(url, { mode = "same-origin", method = "GET", destination = "" } = {}) {
+  return { url: new URL(url, ORIGIN).href, method, mode, destination };
 }
 
 /** 建一个假 SW 作用域，返回派发事件与观测缓存的能力。 */
 function createScope({
   network = () => fakeResponse({}),
   cachedShell = null,
+  cachedAssets = [],
   existingCaches = [],
   failOpen = false,
   failKeys = false,
+  hasActiveWorker = false,
 } = {}) {
   const handlers = new Map();
   const stores = new Map();
@@ -49,13 +57,15 @@ function createScope({
   };
   const keyOf = (input) => (typeof input === "string" ? new URL(input, ORIGIN).href : input.url);
 
-  // 预置一份「上一版遗留下来的外壳」，模拟升级前那次成功导航缓存下来的 index.html。
-  if (cachedShell !== null) store(CACHE_NAME).set(`${ORIGIN}/`, cachedShell);
+  if (cachedShell) store(CACHE_NAME).set(`${ORIGIN}/index.html`, cachedShell);
+  for (const [url, response, cacheName = CACHE_NAME] of cachedAssets) {
+    store(cacheName).set(keyOf(url), response);
+  }
 
   const sandbox = {
     URL,
-    Promise,
-    console,
+    Response,
+    crypto,
     // 真实 fetch 不会同步抛错，失败一律是 rejected promise；桩也要照这个语义来。
     fetch: (input) => {
       try {
@@ -65,14 +75,7 @@ function createScope({
       }
     },
     caches: {
-      // match 允许传字符串（脚本里 caches.match("/") 就是这种用法）。
-      match: async (input) => {
-        for (const entries of stores.values()) {
-          const hit = entries.get(keyOf(input));
-          if (hit) return hit;
-        }
-        return undefined;
-      },
+      match: async (input, { cacheName }) => stores.get(cacheName)?.get(keyOf(input)),
       keys: async () => {
         if (failKeys) throw new Error("keys unavailable");
         return [...stores.keys()];
@@ -94,31 +97,33 @@ function createScope({
     },
     self: {
       location: { origin: ORIGIN },
+      registration: { active: hasActiveWorker ? {} : null },
       addEventListener: (type, handler) => handlers.set(type, handler),
       skipWaiting: () => { calls.skipWaiting += 1; return Promise.resolve(); },
       clients: { claim: () => { calls.claim += 1; return Promise.resolve(); } },
     },
   };
-  vm.runInNewContext(SOURCE, sandbox, { filename: "sw.js" });
+  vm.runInNewContext(BUILT_SOURCE, sandbox, { filename: "sw.js" });
 
-  const drainMicrotasks = async () => { for (let i = 0; i < 8; i += 1) await Promise.resolve(); };
   /** 派发一次 fetch；handler 没调 respondWith（例如 api 请求）时返回 undefined。 */
   const dispatchFetch = (request) => {
     let responded;
-    handlers.get("fetch")({ request, respondWith: (promise) => { responded = promise; } });
-    return responded;
+    const waits = [];
+    handlers.get("fetch")({ request, respondWith: (promise) => { responded = promise; }, waitUntil: (promise) => waits.push(promise) });
+    return responded?.then(async (response) => {
+      await Promise.all(waits);
+      return response;
+    });
   };
   const dispatchLifecycle = async (type) => {
     let waited;
     handlers.get(type)({ waitUntil: (promise) => { waited = promise; } });
     await waited;
-    await drainMicrotasks();
   };
 
   return {
     dispatchFetch,
     dispatchLifecycle,
-    drainMicrotasks,
     cachedUrls: () => [...stores.values()].flatMap((entries) => [...entries.keys()]).sort(),
     storeNames: () => [...stores.keys()],
     calls,
@@ -127,15 +132,25 @@ function createScope({
 
 // ── 兜底策略 ────────────────────────────────────────────────────────────────
 
-test("资源请求失败时绝不拿缓存里的 HTML 顶包（白屏的最后一环）", async () => {
+test("断网时只返回当前版本下 URL 完全相同的静态资源", async () => {
+  const script = fakeResponse({ contentType: "text/javascript", body: "console.log(1)" });
   const scope = createScope({
     network: () => { throw new Error("network down"); },
-    cachedShell: html("<!doctype html>上一版外壳"),
+    cachedAssets: [[STARTUP_ASSET, script], ["/assets/old.js", script, "milevia-shell-v2"]],
   });
-  await assert.rejects(
-    scope.dispatchFetch(fakeRequest("/assets/index-abc.js")),
-    "资源请求失败必须直接失败，不能回退成缓存的 HTML",
-  );
+  assert.equal(await scope.dispatchFetch(fakeRequest(STARTUP_ASSET)), script);
+  await assert.rejects(scope.dispatchFetch(fakeRequest(`${STARTUP_ASSET}?new`)), /network down/);
+  await assert.rejects(scope.dispatchFetch(fakeRequest("/assets/old.js")), /network down/);
+});
+
+test("脚本缺失或同 URL 的缓存条目是 HTML 时，请求仍失败", async () => {
+  const scope = createScope({
+    network: () => { throw new Error("network down"); },
+    cachedShell: html("<!doctype html>外壳"),
+    cachedAssets: [["/assets/invalid.js", html("<!doctype html>外壳")]],
+  });
+  await assert.rejects(scope.dispatchFetch(fakeRequest(STARTUP_ASSET)), /network down/);
+  await assert.rejects(scope.dispatchFetch(fakeRequest("/assets/invalid.js")), /network down/);
 });
 
 test("导航请求失败时回退到缓存外壳（网页的离线可用性保留）", async () => {
@@ -143,42 +158,60 @@ test("导航请求失败时回退到缓存外壳（网页的离线可用性保�
     network: () => { throw new Error("network down"); },
     cachedShell: html("<!doctype html>上一版外壳"),
   });
-  const fallback = await scope.dispatchFetch(fakeRequest("/", { mode: "navigate" }));
+  const fallback = await scope.dispatchFetch(fakeRequest("/mobile?pairingId=example", { mode: "navigate" }));
   assert.equal(fallback.body, "<!doctype html>上一版外壳");
 });
 
-test("服务端把 HTML 兜底给资源请求（Tauri 就是这样）时，不写进缓存", async () => {
+test("服务端把 HTML 兜底给脚本请求时，返回网络失败", async () => {
   const scope = createScope({ network: () => html("<!doctype html>index") });
-  const response = await scope.dispatchFetch(fakeRequest("/assets/index-abc.js"));
-  await scope.drainMicrotasks();
-  assert.equal(response.body, "<!doctype html>index", "响应原样返回（兜底是服务端行为，SW 改不了）");
-  assert.deepEqual(scope.cachedUrls(), [], "但绝不能把它按 .js 的 key 存下来");
+  const response = await scope.dispatchFetch(fakeRequest(STARTUP_ASSET));
+  assert.equal(response.type, "error");
+  assert.deepEqual(scope.cachedUrls(), []);
 });
 
 test("正常的 JS 响应会被缓存", async () => {
   const scope = createScope({
     network: () => fakeResponse({ body: "console.log(1)", contentType: "text/javascript" }),
   });
-  await scope.dispatchFetch(fakeRequest("/assets/index-abc.js"));
-  await scope.drainMicrotasks();
-  assert.deepEqual(scope.cachedUrls(), [`${ORIGIN}/assets/index-abc.js`]);
+  await scope.dispatchFetch(fakeRequest(STARTUP_ASSET));
+  assert.deepEqual(scope.cachedUrls(), [`${ORIGIN}${STARTUP_ASSET}`]);
 });
 
-test("非 200 / 跨域 / 失败的响应不写缓存", async () => {
+test("在线返回的异常 MIME 不会覆盖现有脚本缓存", async () => {
+  const script = fakeResponse({ body: "console.log(1)", contentType: "text/javascript" });
+  let offline = false;
   const scope = createScope({
-    network: () => fakeResponse({ body: "nope", contentType: "text/html", ok: false }),
+    cachedAssets: [[STARTUP_ASSET, script]],
+    network: () => {
+      if (offline) throw new Error("offline");
+      return fakeResponse({ body: "upstream error", contentType: "text/plain" });
+    },
   });
-  await scope.dispatchFetch(fakeRequest("/index.html", { mode: "navigate" }));
-  await scope.drainMicrotasks();
+  await scope.dispatchFetch(fakeRequest(STARTUP_ASSET));
+  offline = true;
+  assert.equal(await scope.dispatchFetch(fakeRequest(STARTUP_ASSET)), script);
+});
+
+test("服务器返回脚本 404 时透传原状态", async () => {
+  const missing = fakeResponse({ body: "not found", ok: false });
+  const scope = createScope({
+    network: () => missing,
+  });
+  assert.equal(await scope.dispatchFetch(fakeRequest(STARTUP_ASSET)), missing);
   assert.deepEqual(scope.cachedUrls(), []);
 });
 
-test("api / ws / 非 GET 请求不进 SW", async () => {
+test("业务请求、跨域请求和非 GET 请求直接交给网络", () => {
   const scope = createScope();
   assert.equal(scope.dispatchFetch(fakeRequest("/api/projects")), undefined);
+  assert.equal(scope.dispatchFetch(fakeRequest("/v1", { mode: "navigate" })), undefined);
   assert.equal(scope.dispatchFetch(fakeRequest("/v1/snapshot")), undefined);
   assert.equal(scope.dispatchFetch(fakeRequest("/ws/events")), undefined);
-  assert.equal(scope.dispatchFetch(fakeRequest("/assets/index-abc.js", { method: "POST" })), undefined);
+  assert.equal(scope.dispatchFetch(fakeRequest("/health", { mode: "navigate" })), undefined);
+  assert.equal(scope.dispatchFetch(fakeRequest("/updates/latest.json", { mode: "navigate" })), undefined);
+  assert.equal(scope.dispatchFetch(fakeRequest("/business/operation")), undefined);
+  assert.equal(scope.dispatchFetch(fakeRequest("https://other.test/script.js", { destination: "script" })), undefined);
+  assert.equal(scope.dispatchFetch(fakeRequest(STARTUP_ASSET, { method: "POST" })), undefined);
 });
 
 // ── 生命周期 ────────────────────────────────────────────────────────────────
@@ -195,19 +228,74 @@ test("缓存全 miss 的离线导航要明确失败，不能 resolve 成 undefin
   await assert.rejects(scope.dispatchFetch(fakeRequest("/", { mode: "navigate" })));
 });
 
-test("install 时个别预缓存失败也不能让整次安装失败", async () => {
+test("install 在接管前缓存页面外壳和入口资源，图标失败不影响接管", async () => {
   const scope = createScope({
     network: (url) => {
-      if (url.endsWith("/mobile")) throw new Error("boom");
-      return html("ok");
+      if (url.endsWith("/index.html")) return html(STARTUP_SHELL);
+      if (url.endsWith(STARTUP_ASSET)) return fakeResponse({ contentType: "application/javascript; charset=utf-8" });
+      if (url.endsWith("/milevia-mark.svg")) throw new Error("icon unavailable");
+      return fakeResponse();
     },
   });
   await scope.dispatchLifecycle("install");
-  // 装不上 SW 会退化成「旧 SW 永远留着」，比少一个预缓存条目糟得多。
+  assert.deepEqual(scope.cachedUrls(), [STARTUP_ASSET, "/index.html", "/manifest.webmanifest"].map((url) => ORIGIN + url));
   assert.equal(scope.calls.skipWaiting, 1);
 });
 
-test("CacheStorage 打不开时 SW 仍要装完并接管（否则旧 SW 一直留着）", async () => {
+test("入口脚本拿到 SPA 的 HTML 兜底时，安装失败并保留当前 Worker", async () => {
+  const scope = createScope({ network: () => html(STARTUP_SHELL) });
+  await assert.rejects(scope.dispatchLifecycle("install"), /invalid startup asset/);
+  assert.deepEqual(scope.cachedUrls(), []);
+  assert.equal(scope.calls.skipWaiting, 0);
+});
+
+test("过期的页面外壳会使新版 Worker 安装失败，旧缓存仍保留", async () => {
+  const oldCache = "milevia-shell-v3-old";
+  const scope = createScope({
+    network: () => html("<!doctype html><script src='/assets/old.js'></script>"),
+    cachedAssets: [["/index.html", html("old"), oldCache]],
+  });
+  await assert.rejects(scope.dispatchLifecycle("install"), /app shell version mismatch/);
+  assert.deepEqual(scope.cachedUrls(), [`${ORIGIN}/index.html`]);
+  assert.ok(scope.storeNames().includes(oldCache));
+  assert.equal(scope.calls.skipWaiting, 0);
+});
+
+test("联网导航补齐缺失的启动资源，断网时可再次使用外壳", async () => {
+  const requests = [];
+  let offline = false;
+  const scope = createScope({
+    cachedAssets: [[STARTUP_ASSET, fakeResponse({ contentType: "text/javascript" })]],
+    network: (url) => {
+      if (offline) throw new Error("offline");
+      requests.push(new URL(url).pathname);
+      return html(STARTUP_SHELL);
+    },
+  });
+  await scope.dispatchFetch(fakeRequest("/mobile", { mode: "navigate" }));
+  assert.deepEqual(requests, ["/mobile", "/index.html"]);
+  offline = true;
+  const shell = await scope.dispatchFetch(fakeRequest("/mobile", { mode: "navigate" }));
+  assert.equal(shell.body, STARTUP_SHELL);
+});
+
+test("联网导航会补回缺失的脚本并保留完整的缓存外壳", async () => {
+  const requests = [];
+  const scope = createScope({
+    cachedShell: html(STARTUP_SHELL),
+    network: (url) => {
+      const path = new URL(url).pathname;
+      requests.push(path);
+      if (path === STARTUP_ASSET) return fakeResponse({ contentType: "text/javascript" });
+      return html(STARTUP_SHELL);
+    },
+  });
+  await scope.dispatchFetch(fakeRequest("/mobile", { mode: "navigate" }));
+  assert.deepEqual(requests, ["/mobile", STARTUP_ASSET]);
+  assert.deepEqual(scope.cachedUrls(), [`${ORIGIN}${STARTUP_ASSET}`, `${ORIGIN}/index.html`]);
+});
+
+test("首次安装时 CacheStorage 打不开，Worker 仍能接管在线访问", async () => {
   const install = createScope({ failOpen: true });
   await install.dispatchLifecycle("install");
   assert.equal(install.calls.skipWaiting, 1);
@@ -217,6 +305,14 @@ test("CacheStorage 打不开时 SW 仍要装完并接管（否则旧 SW 一直�
   assert.equal(activate.calls.claim, 1);
 });
 
-test("缓存名已随本次修复推进（不推进的话旧缓存永远不会被清）", () => {
-  assert.notEqual(CACHE_NAME, "milevia-shell-v1");
+test("升级时未能建立新缓存，保留已经接管的 Worker 和旧缓存", async () => {
+  const oldCache = "milevia-shell-v5-old";
+  const scope = createScope({ failOpen: true, hasActiveWorker: true, existingCaches: [oldCache] });
+  await assert.rejects(scope.dispatchLifecycle("install"), /cache storage unavailable/);
+  assert.deepEqual(scope.storeNames(), [oldCache]);
+  assert.equal(scope.calls.skipWaiting, 0);
+});
+
+test("缓存名包含当前构建版本", () => {
+  assert.match(CACHE_NAME, /^milevia-shell-v\d+-test$/);
 });

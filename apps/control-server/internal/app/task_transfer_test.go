@@ -442,6 +442,85 @@ func TestTaskTransferImportCanDisableDedupe(t *testing.T) {
 	}
 }
 
+func TestTaskTransferImportSameDescriptionPredecessor(t *testing.T) {
+	server := newTestServer(t)
+	handler := server.routes()
+	sourceID := newTaskTransferProject(t, server, "same-description-source")
+	insertTransferTask(t, server, sourceID, "dependent", "后继任务", "相同说明", taskTodo, 1)
+	insertTransferTask(t, server, sourceID, "predecessor", "前置任务", "相同说明", taskTodo, 2)
+	insertTransferDependency(t, server, "dependent", "predecessor")
+	file := exportTasksForTest(t, handler, sourceID, taskExportScopeActive)
+	if len(file.Tasks) != 2 || len(file.Tasks[0].DependsOn) != 1 || file.Tasks[0].DependsOn[0] != file.Tasks[1].Key {
+		t.Fatalf("export did not preserve the forward dependency: %+v", file.Tasks)
+	}
+
+	t.Run("default dedupe", func(t *testing.T) {
+		projectID := newTaskTransferProject(t, server, "same-description-dedupe")
+		status, result, body := importTasksForTest(t, handler, projectID, file, true)
+		if status != http.StatusOK {
+			t.Fatalf("import: status=%d body=%s", status, body)
+		}
+		if result.Imported != 1 || result.Duplicates != 1 || len(result.Created) != 1 {
+			t.Fatalf("import result = %+v", result)
+		}
+		detail := taskDetailForTest(t, handler, result.Created[0].ID)
+		if len(detail.DependsOn) != 0 || len(detail.BlockedBy) != 0 || !detail.CanDispatch {
+			t.Fatalf("merged task must be dispatchable without dependencies: dependsOn=%+v blockedBy=%+v blockReason=%q", detail.DependsOn, detail.BlockedBy, detail.BlockReason)
+		}
+		if result.Dependencies != 0 || result.DroppedDependencies != 1 || result.SatisfiedDependencies != 0 {
+			t.Fatalf("dependency accounting = %+v", result)
+		}
+	})
+
+	t.Run("dedupe disabled", func(t *testing.T) {
+		projectID := newTaskTransferProject(t, server, "same-description-no-dedupe")
+		status, result, body := importTasksForTest(t, handler, projectID, file, false)
+		if status != http.StatusOK {
+			t.Fatalf("import: status=%d body=%s", status, body)
+		}
+		if result.Imported != 2 || result.Duplicates != 0 || len(result.Created) != 2 || result.Dependencies != 1 || result.DroppedDependencies != 0 {
+			t.Fatalf("import result = %+v", result)
+		}
+		dependent := taskDetailForTest(t, handler, result.Created[0].ID)
+		predecessor := taskDetailForTest(t, handler, result.Created[1].ID)
+		if len(dependent.DependsOn) != 1 || dependent.DependsOn[0].TaskID != predecessor.ID || dependent.CanDispatch || !predecessor.CanDispatch {
+			t.Fatalf("original dependency must block only the dependent: dependsOn=%+v dependent.canDispatch=%t predecessor.canDispatch=%t", dependent.DependsOn, dependent.CanDispatch, predecessor.CanDispatch)
+		}
+	})
+}
+
+func TestTaskTransferImportRejectsCycleAfterDedupe(t *testing.T) {
+	server := newTestServer(t)
+	handler := server.routes()
+	projectID := newTaskTransferProject(t, server, "import-dedupe-cycle")
+	file := transferFileForTest(
+		taskTransferItem{Key: "t1", Description: "相同说明", Status: taskTodo, DependsOn: []string{"t2"}},
+		taskTransferItem{Key: "t2", Description: "中间任务", Status: taskTodo, DependsOn: []string{"t3"}},
+		taskTransferItem{Key: "t3", Description: "相同说明", Status: taskTodo},
+	)
+	status, _, body := importTasksForTest(t, handler, projectID, file, true)
+	if status != http.StatusBadRequest || !strings.Contains(body, "关闭去重") {
+		t.Fatalf("expected dedupe cycle error: status=%d body=%s", status, body)
+	}
+	if got := countTasksForTest(t, server, projectID); got != 0 {
+		t.Fatalf("failed import created %d tasks", got)
+	}
+
+	status, result, body := importTasksForTest(t, handler, projectID, file, false)
+	if status != http.StatusOK || result.Imported != 3 || len(result.Created) != 3 || result.Dependencies != 2 {
+		t.Fatalf("import without dedupe: status=%d result=%+v body=%s", status, result, body)
+	}
+	for index := range result.Created[:2] {
+		detail := taskDetailForTest(t, handler, result.Created[index].ID)
+		if detail.CanDispatch || len(detail.DependsOn) != 1 || detail.DependsOn[0].TaskID != result.Created[index+1].ID {
+			t.Fatalf("task %s should be blocked by the next task: dependsOn=%+v canDispatch=%t", detail.ID, detail.DependsOn, detail.CanDispatch)
+		}
+	}
+	if detail := taskDetailForTest(t, handler, result.Created[2].ID); !detail.CanDispatch {
+		t.Fatalf("first prerequisite must be dispatchable: %q", detail.BlockReason)
+	}
+}
+
 func TestTaskTransferImportIsIdempotent(t *testing.T) {
 	server := newTestServer(t)
 	handler := server.routes()

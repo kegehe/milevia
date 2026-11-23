@@ -120,6 +120,8 @@ export default function ScheduledTasksPage() {
   const [editor, setEditor] = useState<ScheduledTask | "new" | null>(null);
   const [busyID, setBusyID] = useState("");
   const [pendingDelete, setPendingDelete] = useState<PendingDelete>(null);
+  const createTaskRef = useRef<HTMLButtonElement>(null);
+  const mountedRef = useRef(true);
   const loadGenerationRef = useRef(0);
   const tasksRef = useRef<ScheduledTask[]>([]);
 
@@ -129,17 +131,18 @@ export default function ScheduledTasksPage() {
     const next = await projectApi<ScheduledTask[]>(`/api/projects/${projectId}/scheduled-tasks`);
     if (generation !== loadGenerationRef.current) return;
     // 去重：定时任务几乎不变化，WS 事件与兜底轮询命中同一份数据时保持引用，
-    // 避免无意义的重渲染。load 是本页唯一写 tasks 的地方，tasksRef 因此始终同步。
+    // 避免无意义的重渲染。tasksRef 与页面展示的数据同步更新。
     if (JSON.stringify(tasksRef.current) === JSON.stringify(next)) return;
     tasksRef.current = next;
     setTasks(next);
   }, [projectApi, projectId]);
 
   useEffect(() => {
+    mountedRef.current = true;
     let cancelled = false;
     setLoading(true);
     void load().catch((cause) => { if (!cancelled) setError(cause instanceof Error ? cause.message : "无法加载定时任务"); }).finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; loadGenerationRef.current += 1; };
+    return () => { mountedRef.current = false; cancelled = true; loadGenerationRef.current += 1; };
   }, [load, setError]);
 
   // 仅页面可见时每 30s 兜底轮询一次；最小化/切到后台时暂停，只在「不可见 → 可见」的
@@ -214,14 +217,25 @@ export default function ScheduledTasksPage() {
     const task = pendingDelete;
     if (!task) return;
     setBusyID(task.id);
-    setPendingDelete(null);
     try {
       await projectApi(`/api/scheduled-tasks/${task.id}`, { method: "DELETE" });
-      await load();
+      if (!mountedRef.current) return;
+      tasksRef.current = tasksRef.current.filter((item) => item.id !== task.id);
+      setTasks(tasksRef.current);
+      const refresh = load();
+      const generation = loadGenerationRef.current;
+      void refresh.catch((cause) => {
+        if (generation === loadGenerationRef.current) {
+          setError(cause instanceof Error ? cause.message : "无法刷新定时任务列表");
+        }
+      });
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "无法删除定时任务");
+      if (mountedRef.current) setError(cause instanceof Error ? cause.message : "无法删除定时任务");
     } finally {
-      setBusyID("");
+      if (mountedRef.current) {
+        setBusyID("");
+        setPendingDelete(null);
+      }
     }
   };
 
@@ -234,7 +248,7 @@ export default function ScheduledTasksPage() {
           <span className="scheduled-eyebrow">AUTOMATION</span>
           <h2>定时任务</h2>
         </div>
-        <button className="task-toolbar-action task-toolbar-create" type="button" onClick={() => setEditor("new")}><span className="scheduled-new-icon">+</span>新建定时任务</button>
+        <button ref={createTaskRef} className="task-toolbar-action task-toolbar-create" type="button" onClick={() => setEditor("new")}><span className="scheduled-new-icon">+</span>新建定时任务</button>
       </header>
       {loading ? <div className="scheduled-loading">正在加载定时任务...</div> : tasks.length === 0 ? <div className="scheduled-empty"><ScheduleIcon /><h3>还没有定时任务</h3><p>为定期检查、日报或维护工作设置提示词和执行时间。</p><button className="primary" type="button" onClick={() => setEditor("new")}>新建定时任务</button></div> : <div className="scheduled-task-list">
         {tasks.map((task) => <article className={`scheduled-task-row${task.enabled ? "" : " is-paused"}`} key={task.id}>
@@ -254,7 +268,7 @@ export default function ScheduledTasksPage() {
       </div>}
     </section>
     {editor && createPortal(<ScheduledTaskEditor key={editor === "new" ? "new" : editor.id} projectId={projectId} task={editor === "new" ? undefined : editor} request={projectApi} onClose={closeEditor} onSaved={async () => { closeEditor(); await load(); }} onFail={setError} />, document.body)}
-    {pendingDelete && createPortal(<ConfirmDialog title="删除定时任务" danger confirmLabel="删除" message={<>确认删除 <b>{pendingDelete.title}</b>？历史运行记录也会一并删除。</>} onConfirm={remove} onCancel={() => setPendingDelete(null)} />, document.body)}
+    {pendingDelete && createPortal(<ConfirmDialog title="删除定时任务" danger confirmLabel="删除" busy={busyID === pendingDelete.id} busyLabel="删除中" message={<>确认删除 <b>{pendingDelete.title}</b>？历史运行记录也会一并删除。</>} fallbackFocus={() => createTaskRef.current} onConfirm={remove} onCancel={() => setPendingDelete(null)} />, document.body)}
   </div>;
 }
 

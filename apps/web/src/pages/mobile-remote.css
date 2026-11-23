@@ -655,11 +655,9 @@ html.barcode-scanner-active .mobile-remote > *:not(.mobile-scan) { visibility: h
 .mobile-notice-text strong { display: block; color: #35505f; font-size: 13px; font-weight: 700; overflow-wrap: anywhere; }
 .mobile-notice-text small { display: block; margin-top: 2px; color: #5d6d7c; font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; word-break: break-word; }
 .mobile-notice-time { flex: none; color: #5f707c; font-size: 11px; white-space: nowrap; }
-/* 变体类名必须带 mobile-notice- 前缀。裸类名（尤其 `.error`）会命中 style.css 里的
-   全局组件样式——那里 .error 是右上角固定的提示条（position: fixed / top: 16px /
-   max-width: min(480px, 100vw - 32px)），实测（320px）错误卡被钉成固定定位、宽度只剩
-   288px，整张卡脱离消息列表浮在屏幕右上角。变体配色本身照抄桌面 .system-card：
-   重试琥珀、失败/错误红、压缩蓝灰，同一个状态在电脑和手机必须是同一种颜色。 */
+/* mobile-notice- 前缀将变体样式限定在消息列表。配色沿用桌面 .system-card：
+   重试用琥珀色，失败和错误用红色，压缩用蓝灰色。
+   固定在窗口右上角的全局错误横幅使用 .error-notice。 */
 .mobile-notice-compact { border-left-color: #6b7fa3; background: #f0f3f9; }
 .mobile-notice-compact_boundary { border-left-color: #5a6b8a; background: #f4f6fa; }
 .mobile-notice-compact_result { border-left-color: #2c7567; background: #eef6f4; }

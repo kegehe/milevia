@@ -3,11 +3,14 @@ package cloud
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 // 一台电脑的 WS 断了、但 cloud_instances.status 还停在 online 的时候，命令必须在
@@ -124,5 +127,125 @@ func TestFailUndeliverableCommandLeavesDeliveredCommandsAlone(t *testing.T) {
 	}
 	if status != "executing" {
 		t.Fatalf("in-flight command status = %q, want \"executing\" (it must not be overwritten)", status)
+	}
+}
+
+func TestAgentReconnectReplaysMultipleBatchesWhileReadingResults(t *testing.T) {
+	server, handler := openTestServer(t)
+	instanceID, agentToken := registerTestInstance(t, handler)
+	defer func() {
+		_, _ = server.db.Exec(context.Background(), `delete from cloud_instances where instance_id=$1`, instanceID)
+	}()
+
+	const total = 105
+	var createdAt time.Time
+	if err := server.db.QueryRow(t.Context(), `select now()`).Scan(&createdAt); err != nil {
+		t.Fatal(err)
+	}
+	expired := createdAt.Add(-time.Minute)
+	valid := createdAt.Add(5 * time.Minute)
+	prefix := instanceID + "-pending-"
+	if _, err := server.db.Exec(t.Context(), `insert into cloud_commands(command_id,instance_id,idempotency_key,type,payload,status,expires_at,created_at)
+		select $1 || lpad(i::text,3,'0'), $2, i::text, 'task.create',
+			case when i=1 then '{}'::jsonb else jsonb_build_object('description', repeat('x', 240*1024)) end,
+			case i%3 when 0 then 'queued' when 1 then 'received' else 'executing' end,
+			case i%3 when 0 then $3::timestamptz else $4::timestamptz end, $5
+		from generate_series(1,$6::int) as i`, prefix, instanceID, valid, expired, createdAt, total); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.db.Exec(t.Context(), `insert into cloud_commands(command_id,instance_id,idempotency_key,type,status,expires_at,created_at) values
+		($1,$3,'expired-queued','task.create','queued',$4,$5), ($2,$3,'completed','task.create','completed',$6,$5)`,
+		instanceID+"-a-expired", instanceID+"-b-completed", instanceID, expired, createdAt, valid); err != nil {
+		t.Fatal(err)
+	}
+
+	relay := httptest.NewServer(handler)
+	defer relay.Close()
+	conn, response, err := websocket.DefaultDialer.DialContext(t.Context(), "ws"+strings.TrimPrefix(relay.URL, "http")+"/v1/agent/connect?instanceId="+instanceID,
+		http.Header{"X-Milevia-Agent-Token": []string{agentToken}})
+	if err != nil {
+		if response != nil {
+			response.Body.Close()
+		}
+		t.Fatalf("connect agent: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.SetReadDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	expected := make(map[string]time.Time, total)
+	for index := 1; index <= total; index++ {
+		expiresAt := expired
+		if index%3 == 0 {
+			expiresAt = valid
+		}
+		expected[fmt.Sprintf("%s%03d", prefix, index)] = expiresAt
+	}
+	readCommand := func(index int) string {
+		t.Helper()
+		var command commandDelivery
+		if err := conn.ReadJSON(&command); err != nil {
+			t.Fatalf("read pending command %d: %v", index, err)
+		}
+		expectedExpiry, ok := expected[command.CommandID]
+		if !ok {
+			t.Fatalf("unexpected or repeated pending command %d: %s", index, command.CommandID)
+		}
+		if !command.ExpiresAt.Equal(expectedExpiry) {
+			t.Fatalf("pending command %s: expiresAt=%s, want %s", command.CommandID, command.ExpiresAt, expectedExpiry)
+		}
+		if command.Type != "task.create" || command.IdempotencyKey == "" || len(command.Payload) == 0 {
+			t.Fatalf("pending command %s is missing its original type, idempotency key or payload", command.CommandID)
+		}
+		delete(expected, command.CommandID)
+		return command.CommandID
+	}
+	firstID := readCommand(1)
+	if err := conn.WriteJSON(map[string]any{"kind": "command.status", "commandId": firstID, "status": "completed", "result": map[string]string{"id": "original-task"}}); err != nil {
+		t.Fatal(err)
+	}
+	// Pause reads to keep the backlog on the socket while the cloud handles the result.
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		poll := httptest.NewRequest(http.MethodGet, "/v1/commands/"+firstID, nil)
+		poll.Header.Set("Authorization", "Bearer user-token")
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, poll)
+		var value struct {
+			Status string            `json:"status"`
+			Result map[string]string `json:"result"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &value); err != nil || recorder.Code != http.StatusOK {
+			t.Fatalf("poll result: status=%d body=%.512s err=%v", recorder.Code, recorder.Body.Bytes(), err)
+		}
+		if value.Status == "completed" && value.Result["id"] == "original-task" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("receipt still pending with command backlog on socket: status=%s result=%v", value.Status, value.Result)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for index := 2; index <= total; index++ {
+		readCommand(index)
+	}
+
+	create := httptest.NewRequest(http.MethodPost, "/v1/instances/"+instanceID+"/commands", strings.NewReader(`{"type":"task.create","projectId":"project-1","payload":{"description":"New command"}}`))
+	create.Header.Set("Authorization", "Bearer user-token")
+	create.Header.Set("Idempotency-Key", "new-command")
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, create)
+	var accepted struct {
+		CommandID string `json:"commandId"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &accepted); err != nil || recorder.Code != http.StatusAccepted || accepted.CommandID == "" {
+		t.Fatalf("create command: status=%d body=%s err=%v", recorder.Code, recorder.Body.String(), err)
+	}
+	var direct commandDelivery
+	if err := conn.ReadJSON(&direct); err != nil {
+		t.Fatalf("read new command: %v", err)
+	}
+	if direct.CommandID != accepted.CommandID || direct.IdempotencyKey != "new-command" || direct.Type != "task.create" || direct.ProjectID != "project-1" || string(direct.Payload) != `{"description":"New command"}` {
+		t.Fatalf("new command envelope: %+v payload=%.256s", direct, direct.Payload)
 	}
 }

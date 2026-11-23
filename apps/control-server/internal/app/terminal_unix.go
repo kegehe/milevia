@@ -9,9 +9,9 @@ import (
 	"os/exec"
 	"sync"
 	"syscall"
-	"unsafe"
 
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 )
 
 type unixTerminalSession struct {
@@ -22,12 +22,6 @@ type unixTerminalSession struct {
 	closeOnce     sync.Once
 	writeMu       sync.Mutex
 }
-
-type terminalWinsize struct{ Rows, Cols, XPixel, YPixel uint16 }
-
-const terminalTIOCSPTLCK = 0x40045431
-const terminalTIOCGPTN = 0x80045430
-const terminalTIOCSWINSZ = 0x5414
 
 func openPlatformTerminal(ctx context.Context, spec TerminalSpec) (TerminalSession, error) {
 	if err := ctx.Err(); err != nil {
@@ -40,11 +34,11 @@ func openPlatformTerminal(ctx context.Context, spec TerminalSpec) (TerminalSessi
 	if err != nil {
 		return nil, err
 	}
-	if err = terminalIoctlInt(int(master.Fd()), terminalTIOCSPTLCK, 0); err != nil {
+	if err = unix.IoctlSetPointerInt(int(master.Fd()), unix.TIOCSPTLCK, 0); err != nil {
 		_ = master.Close()
 		return nil, err
 	}
-	number, err := terminalIoctlGetInt(int(master.Fd()), terminalTIOCGPTN)
+	number, err := unix.IoctlGetInt(int(master.Fd()), unix.TIOCGPTN)
 	if err != nil {
 		_ = master.Close()
 		return nil, err
@@ -63,7 +57,8 @@ func openPlatformTerminal(ctx context.Context, spec TerminalSpec) (TerminalSessi
 	cmd.Stdin = slave
 	cmd.Stdout = slave
 	cmd.Stderr = slave
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: int(slave.Fd())}
+	// Setctty uses the descriptor in the child. os/exec maps slave to stdin (fd 0).
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	if err = terminalSetSize(master, spec.Cols, spec.Rows); err != nil {
 		_ = slave.Close()
 		_ = master.Close()
@@ -105,26 +100,6 @@ func (t *unixTerminalSession) Close() error {
 }
 func (t *unixTerminalSession) Wait() error { return t.cmd.Wait() }
 
-func terminalIoctlInt(fd, request, value int) error {
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(request), uintptr(value))
-	if errno != 0 {
-		return errno
-	}
-	return nil
-}
-func terminalIoctlGetInt(fd, request int) (int, error) {
-	var value uint32
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(request), uintptr(unsafe.Pointer(&value)))
-	if errno != 0 {
-		return 0, errno
-	}
-	return int(value), nil
-}
 func terminalSetSize(file *os.File, cols, rows uint16) error {
-	size := terminalWinsize{Rows: rows, Cols: cols}
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, file.Fd(), terminalTIOCSWINSZ, uintptr(unsafe.Pointer(&size)))
-	if errno != 0 {
-		return errno
-	}
-	return nil
+	return unix.IoctlSetWinsize(int(file.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: rows, Col: cols})
 }

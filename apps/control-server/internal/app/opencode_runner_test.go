@@ -472,7 +472,7 @@ func TestPrepareMCPInjectionForOpenCode(t *testing.T) {
 		map[string]string{"GITHUB_PERSONAL_ACCESS_TOKEN": secretRef, "LOG_LEVEL": "info"},
 		[]string{"windows"}, []string{"opencode"})
 
-	injection := s.prepareMCPInjection(ctx, projectID, projectPath, "opencode", s.localRunnerID(), "run-opencode")
+	injection := s.prepareMCPInjection(ctx, projectID, projectPath, "opencode", "windows-local", "run-opencode")
 	if injection.OpenCodeConfig == "" {
 		t.Fatal("expected OpenCode config to be generated")
 	}

@@ -363,6 +363,15 @@ export function eventDiagnostic(event: Event): EventDiagnostic | null {
     asRecord(payload.error).reason,
     asRecord(payload.error).code,
   );
+  // Older runs saved the English or Chinese Windows message before the server handled error 1455.
+  if (event.type === "run.failed"
+    && /^(?:任务执行失败，请查看任务日志后重试。：)?start Codex: (?:The paging file is too small for this operation to complete\.?|页面文件太小，无法完成操作。?)$/i.test(rawDetail)) {
+    return {
+      title: "执行失败",
+      detail: "Windows 虚拟内存不足（错误 1455）。请关闭占用内存的程序，或增大系统分页文件后重试。",
+      deferFallback: false,
+    };
+  }
   const detail = localizedErrorDetail(rawDetail, "任务执行失败，请查看任务日志后重试。");
   if (event.type === "run.failed" || event.type === "run.interrupted") {
     return { title: event.type === "run.interrupted" ? "执行中断" : "执行失败", detail, deferFallback: isGenericCodexExit(rawDetail) };
@@ -376,15 +385,51 @@ export function eventDiagnostic(event: Event): EventDiagnostic | null {
   return null;
 }
 
+function codexToolNotice(message: string): string {
+  if (/^(?:\S+ )?ERROR rmcp::transport::worker: /.test(message)) {
+    if (message.includes("AuthRequired(AuthRequiredError")
+      && message.includes("https://mcp.notion.com/.well-known/oauth-protected-resource/")) {
+      return "Notion MCP 需要 OAuth 授权，请检查当前运行使用的 Notion 连接。";
+    }
+    if (message.includes("when Client(HttpRequest(")
+      && message.includes("error sending request for url (https://mcp.notion.com/mcp)")) {
+      return "Notion MCP 请求发送异常。请检查网络或代理，并在 MCP 管理中测试连接。";
+    }
+  }
+  const session = /^(?:\S+ )?ERROR codex_core::tools::router: error=write_stdin failed: Unknown process id (\d+)$/.exec(message);
+  return session ? `Codex 命令会话 ${session[1]} 已失效。需要该命令的结果时，请重新运行该命令。` : "";
+}
+
 // cliOutputDiagnostic 把一次运行的多行 stderr 合成一条诊断。
 //
 // CLI 是每条 stderr 一个事件（进度行、编译器提示、真实报错混在一起），逐条展示会刷屏，
 // 所以桌面按 run 聚合成一条"CLI 输出"；手机端也共用这条聚合规则（它把后续行并进同一条卡），
 // 两个界面对同一次失败给出的原因才会是同一段文字。
-export function cliOutputDiagnostic(messages: string[]): { title: string; detail: string } | null {
+export function cliOutputDiagnostic(messages: string[]): { title: string; detail: string; hasErrorDetail: boolean } | null {
   const kept = messages.map((message) => message.trim()).filter((message) => message && !isIgnoredCLIStderr(message));
   if (kept.length === 0) return null;
-  return { title: "CLI 输出", detail: localizedErrorDetail(kept.join("\n"), "工具输出异常，请查看任务日志后重试。", rawOutputTerms) };
+  const notices = new Set<string>();
+  const details: string[] = [];
+  let noticeOnly = true;
+  for (const message of kept) {
+    const notice = codexToolNotice(message);
+    if (notice) {
+      if (!notices.has(notice)) details.push(notice);
+      notices.add(notice);
+    } else {
+      noticeOnly = false;
+      details.push(message);
+    }
+  }
+  const detail = details.join("\n");
+  const fallback = "工具输出异常，请查看任务日志后重试。";
+  const localized = noticeOnly ? detail : localizedErrorDetail(detail, fallback, rawOutputTerms);
+  // 内部错误触发整组日志兜底时，仍保留已经转成安全文案的工具提示。
+  return {
+    title: "CLI 输出",
+    detail: localized === fallback ? [...notices, fallback].join("\n") : localized,
+    hasErrorDetail: !noticeOnly && localized !== fallback,
+  };
 }
 
 export function buildTimeline(messages: Message[], events: Event[]): TimelineItem[] {
@@ -431,7 +476,15 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
       });
     }
   }
-  const approvals = [...approvalStates.values()].sort((left, right) => new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime());
+  const approvalsByRun = new Map<string, ApprovalEvent[]>();
+  for (const approval of approvalStates.values()) {
+    const approvals = approvalsByRun.get(approval.runId);
+    if (approvals) approvals.push(approval);
+    else approvalsByRun.set(approval.runId, [approval]);
+  }
+  for (const approvals of approvalsByRun.values()) {
+    approvals.sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt));
+  }
   const usedApprovals = new Set<string>();
 
   const tools: ToolAction[] = [];
@@ -447,8 +500,8 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
       const toolUseId = String(part.id);
       // 锚定优先用 tool_use_id（对 Bash 与 MCP 工具都成立）；旧事件没有该字段时
       // 回退到 Bash 命令文本匹配，兼容历史数据。
-      const matched = approvals.find((item) => {
-        if (usedApprovals.has(item.approval.approvalId) || item.runId !== event.runId) return false;
+      const matched = approvalsByRun.get(event.runId)?.find((item) => {
+        if (usedApprovals.has(item.approval.approvalId)) return false;
         if (new Date(item.createdAt).getTime() < new Date(event.createdAt).getTime()) return false;
         if (item.approval.toolUseId) return item.approval.toolUseId === toolUseId;
         const approvalCommand = item.approval.toolInput.command;
@@ -535,6 +588,7 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
   const detailedRuns = new Set<string>();
   const seenDiagnostics = new Set<string>();
   const fallbackTerminalFailures: Array<{ event: Event; detail: string }> = [];
+  const codexFastFailEvents = new Map<string, { event: Event; detail: string }>();
   const stderrDiagnostics = new Map<string, { event: Event; messages: string[] }>();
   const addDiagnostic = (event: Event, title: string, detail: string, detailed = true) => {
     const normalized = detail.trim();
@@ -551,9 +605,13 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
     const payload = asRecord(event.payload);
     const diagnostic = eventDiagnostic(event);
     if (diagnostic) {
-      // 只有退出码、没有可读原因的失败先记下：同一次运行里若已有更详细的诊断，这条不必重复展示。
-      if (diagnostic.deferFallback) fallbackTerminalFailures.push({ event, detail: diagnostic.detail });
-      else addDiagnostic(event, diagnostic.title, diagnostic.detail);
+      if (event.type === "run.failed" && event.runId && /^Codex 运行失败：托管进程退出码 3221226505\.?$/.test(diagnostic.detail)) {
+        codexFastFailEvents.set(event.runId, { event, detail: diagnostic.detail });
+      } else if (diagnostic.deferFallback) {
+        fallbackTerminalFailures.push({ event, detail: diagnostic.detail });
+      } else {
+        addDiagnostic(event, diagnostic.title, diagnostic.detail);
+      }
     }
     if (event.type === "stderr" && typeof payload.message === "string" && payload.message.trim() && !isIgnoredCLIStderr(payload.message)) {
       const existing = stderrDiagnostics.get(event.runId);
@@ -561,12 +619,23 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
       else stderrDiagnostics.set(event.runId, { event, messages: [payload.message.trim()] });
     }
   }
+  // Windows 的快速失败退出码有多种原因。用同一轮的分配错误确认后，将原文移到终态卡。
+  for (const [runId, { event, detail }] of codexFastFailEvents) {
+    const stderr = stderrDiagnostics.get(runId);
+    const allocationError = stderr?.messages.find((message) => /^memory allocation of \d+ bytes failed$/.test(message));
+    if (stderr && allocationError) {
+      stderr.messages = stderr.messages.filter((message) => message !== allocationError);
+      addDiagnostic(event, "执行失败", `Codex 内存分配失败（${allocationError}）`);
+    } else {
+      addDiagnostic(event, "执行失败", detail);
+    }
+  }
   // CLI often emits one stderr event per line. Present one diagnostic per run
   // while retaining the complete output, instead of showing a card for every
   // progress line and compiler message.
   for (const { event, messages } of stderrDiagnostics.values()) {
     const diagnostic = cliOutputDiagnostic(messages);
-    if (diagnostic) addDiagnostic(event, diagnostic.title, diagnostic.detail);
+    if (diagnostic) addDiagnostic(event, diagnostic.title, diagnostic.detail, diagnostic.hasErrorDetail);
   }
   // The process exit code is useful only when the CLI provided no actionable
   // diagnostic in JSONL or stderr for the same run.

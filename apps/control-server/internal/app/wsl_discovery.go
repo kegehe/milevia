@@ -5,7 +5,7 @@ import (
 	"context"
 	"errors"
 	"os/exec"
-	"path/filepath"
+	"path"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -251,20 +251,27 @@ func wslUncNormalize(p string) string {
 	return prefix + rest
 }
 
-// wslPathWithin 判断 candidate 是否位于 root 之下（含相等），用字符串关系而非 EvalSymlinks。
-// root 与 candidate 均须为 WSL UNC；先归一再 filepath.Clean（抑制 .. / . 段）后比较前缀，
-// 防止 ".." 目录穿越逃逸出 root。任一非 WSL UNC 返回 false。
+// cleanWSLUnc 保留 UNC 主机和发行版，按斜杠语义清理共享内的路径。
+func cleanWSLUnc(value string) string {
+	normalized := wslUncNormalize(value)
+	host, rest, ok := strings.Cut(strings.TrimPrefix(normalized, `\\`), `\`)
+	distro, relative, _ := strings.Cut(rest, `\`)
+	if !ok || distro == "" || distro == "." || distro == ".." {
+		return ""
+	}
+	clean := path.Clean("/" + strings.ReplaceAll(relative, `\`, "/"))
+	return `\\` + host + `\` + distro + strings.ReplaceAll(strings.TrimRight(clean, "/"), "/", `\`)
+}
+
+// wslPathWithin 比较已清理的 UNC 路径，含相等。
 func wslPathWithin(root, candidate string) bool {
-	nr := wslUncNormalize(root)
-	nc := wslUncNormalize(candidate)
+	nr := cleanWSLUnc(root)
+	nc := cleanWSLUnc(candidate)
 	if nr == "" || nc == "" {
 		return false
 	}
-	// 用 Clean 归一 .. / . 段（含 root 自身），杜绝 .. 穿越。
-	nrC := filepath.Clean(nr)
-	ncC := filepath.Clean(nc)
 	// 大小写不敏感（发行段与路径段）。
-	nrL, ncL := strings.ToLower(nrC), strings.ToLower(ncC)
+	nrL, ncL := strings.ToLower(nr), strings.ToLower(nc)
 	if ncL == nrL {
 		return true
 	}
@@ -274,17 +281,17 @@ func wslPathWithin(root, candidate string) bool {
 // wslJoin joinUnc 把相对子路径安全地追加到 UNC root，返回规范 UNC 形式。
 // 拒绝绝对/上层越界片段（".."/绝对路径），防路径逃逸。
 func wslJoinUnc(root, child string) (string, bool) {
-	nr := wslUncNormalize(root)
+	nr := cleanWSLUnc(root)
 	if nr == "" || child == "" {
 		return "", false
 	}
-	clean := filepath.Clean(strings.ReplaceAll(child, `/`, `\`))
-	if clean == "" || clean == "." || clean == `\` || filepath.IsAbs(clean) || strings.HasPrefix(clean, `\`) {
+	relative := strings.ReplaceAll(child, `\`, "/")
+	if strings.HasPrefix(relative, "/") || strings.Contains(relative, ":") {
 		return "", false
 	}
-	// 防止 ".." 片段逃逸。
-	if clean == ".." || strings.HasPrefix(clean, `..\`) {
+	clean := path.Clean(relative)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", false
 	}
-	return wslUncNormalize(nr + `\` + clean), true
+	return nr + `\` + strings.ReplaceAll(clean, "/", `\`), true
 }

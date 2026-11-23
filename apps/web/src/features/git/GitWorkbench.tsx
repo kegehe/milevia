@@ -14,6 +14,14 @@ type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
 type Tab = "changes" | "stashes" | "branches";
 type ResolveAction = "ours" | "theirs" | "delete" | "working";
 
+const GIT_REFRESH_IN_PROGRESS = "正在刷新仓库状态";
+
+function stageProgressText(mutating: string): string | null {
+  if (mutating === "stage-all" || mutating.startsWith("stage:")) return "正在暂存文件";
+  if (mutating === "unstage-all" || mutating.startsWith("unstage:")) return "正在取消暂存文件";
+  return null;
+}
+
 /**
  * 为什么要重读仓库状态 —— **它决定界面做什么、以及取哪几样**，不只是个标签。
  *
@@ -854,8 +862,13 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
   // 统计卡的强调色也走 gitSync 的判据（ahead/behind/diverged 才值得强调），不再内联重写一遍。
   const headSync = snapshot ? gitSync(snapshot.head) : null;
   const syncAccent = headSync !== null && (headSync.kind === "ahead" || headSync.kind === "behind" || headSync.kind === "diverged");
+  const stageProgress = stageProgressText(mutating);
   return <section id="workspace-panel-git" className="git-workbench workspace-panel" role="tabpanel" aria-labelledby="workspace-tab-git" hidden={!active} data-mobile={mobile ? "true" : undefined} data-detail={mobileDetailOpen ? "open" : undefined}>
     <GitBar snapshot={snapshot} loading={loading} mutating={mutating} refreshing={refreshing} operations={operations} projectID={projectID} conversationId={conversationId} request={request} fail={fail} mobile={mobile} tabs={mobile ? undefined : tabsNav} requestRefresh={() => void reload("manual")} requestFetch={() => setConfirmation({ type: "fetch", remote: gitPushTarget(snapshot).remote })} requestPull={() => setConfirmation({ type: "pull", remote: pullTarget.remote, branch: pullTarget.branch })} requestPush={() => setConfirmation({ type: "push", ...gitPushTarget(snapshot) })} />
+    <div className="git-workbench-progress" role="status">
+      {refreshing && <span>{GIT_REFRESH_IN_PROGRESS}</span>}
+      {stageProgress && <span>{stageProgress}</span>}
+    </div>
     {/* 远端操作的结果读数：进行中 / 成功 / 失败都落在这里（就在工具栏下面）。
         它是**工作台内部**的落点 —— 桌面端此前只有一条窗口右上角的页面级红条，
         6 秒后消失、离按钮远、还不带"下一步该做什么"。 */}
@@ -982,7 +995,7 @@ export function GitBar({ snapshot, loading, mutating, refreshing, operations, pr
       <button type="button" className="secondary" disabled={loading || Boolean(mutating) || head?.detached || !head?.branch || !head?.upstream} onClick={() => { setOpsOpen(false); requestPull(); }} title={loading ? "正在读取仓库状态" : head?.detached || !head?.branch ? "游离指针状态无法拉取" : !head?.upstream ? "未设置上游分支" : undefined}>拉取</button>
       <button type="button" className="secondary" disabled={loading || Boolean(mutating)} onClick={() => { setOpsOpen(false); requestFetch(); }}>获取</button>
       <button type="button" className="secondary git-push" disabled={Boolean(mutating) || Boolean(pushUnavailableReason)} onClick={() => { setOpsOpen(false); requestPush(); }} title={pushUnavailableReason}>推送</button>
-      <button type="button" className={`git-refresh${refreshing ? " spinning" : ""}`} title={refreshing ? "正在刷新仓库状态" : "刷新仓库状态"} aria-label={refreshing ? "正在刷新仓库状态" : "刷新仓库状态"} disabled={refreshing || Boolean(mutating)} onClick={requestRefresh}><RefreshIcon /></button>
+      <button type="button" className={`git-refresh${refreshing ? " spinning" : ""}`} title={refreshing ? GIT_REFRESH_IN_PROGRESS : "刷新仓库状态"} aria-label={refreshing ? GIT_REFRESH_IN_PROGRESS : "刷新仓库状态"} disabled={refreshing || Boolean(mutating)} onClick={requestRefresh}><RefreshIcon /></button>
       <button type="button" ref={opsTriggerRef} className={`git-ops-trigger${opsOpen ? " active" : ""}${needsAttention ? " attention" : ""}`} title="操作记录" aria-label="操作记录" aria-expanded={opsOpen} aria-controls="git-ops-popover" disabled={operations.length === 0} onClick={() => setOpsOpen(!opsOpen)}><HistoryIcon />{needsAttention ? <i className="git-ops-dot" aria-hidden="true" /> : null}</button>
     </div>
     {opsOpen && <div id="git-ops-popover" ref={opsPopoverRef} className="git-ops-popover" role="dialog" aria-label="操作记录"><header><div><span>审计记录</span><h3>操作记录</h3></div><button type="button" className="git-confirmation-close" title="关闭" aria-label="关闭" onClick={() => setOpsOpen(false)}><CloseIcon /></button></header><div className="git-ops-popover-body"><div className="git-ops-filters">{mobile ? <><FilterChips label="按操作类型筛选" value={opsType} options={[{ value: "", label: "全部类型" }, ...OPERATION_TYPE_VALUES.map((value) => ({ value, label: operationTypeLabel(value) }))]} onChange={setOpsType} /><FilterChips label="按操作状态筛选" value={opsStatus} options={[{ value: "", label: "全部状态" }, ...OPERATION_STATUS_VALUES.map((value) => ({ value, label: operationStatusLabel(value) }))]} onChange={setOpsStatus} /></> : <><select value={opsType} aria-label="按操作类型筛选" onChange={(event) => setOpsType(event.target.value)}><option value="">全部类型</option>{OPERATION_TYPE_VALUES.map((value) => <option key={value} value={value}>{operationTypeLabel(value)}</option>)}</select><select value={opsStatus} aria-label="按操作状态筛选" onChange={(event) => setOpsStatus(event.target.value)}><option value="">全部状态</option>{OPERATION_STATUS_VALUES.map((value) => <option key={value} value={value}>{operationStatusLabel(value)}</option>)}</select></>}<div className="git-ops-search"><input type="text" value={opsQuery} placeholder="搜索操作…" aria-label="搜索操作记录" onChange={(event) => setOpsQuery(event.target.value)} />{opsQuery ? <button type="button" className="git-history-search-clear" title="清除搜索" aria-label="清除搜索" onClick={() => setOpsQuery("")}>×</button> : null}</div></div><Operations operations={opsItems} loading={opsLoading} />{opsHasMore && !opsLoading ? <button type="button" className="git-ops-load-more" onClick={loadMoreOps}>加载更多操作</button> : null}</div></div>}

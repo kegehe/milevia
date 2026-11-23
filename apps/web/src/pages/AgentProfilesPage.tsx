@@ -218,7 +218,7 @@ export default function AgentProfilesPage() {
       setPendingConfirm(null);
       await refreshProfiles();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : kind === "disable" ? "无法停用配置档案" : "无法撤销配置档案版本");
+      throw cause instanceof Error ? cause : new Error(kind === "disable" ? "无法停用配置档案" : "无法撤销配置档案版本");
     } finally {
       setConfirming(false);
     }

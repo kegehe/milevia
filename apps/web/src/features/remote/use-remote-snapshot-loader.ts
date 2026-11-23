@@ -4,7 +4,7 @@ import { isCurrentRemoteRequest } from "./remote-request-guard";
 export type SnapshotWithRevision = { snapshotRevision: number };
 export type SnapshotFetchOutcome = "updated" | "unchanged" | "failed" | "skipped";
 export type SnapshotFetchResult<S> = { outcome: SnapshotFetchOutcome; snapshot: S | null; reason?: string };
-export type SnapshotLoadOptions = { force?: boolean; instanceId?: string; silent?: boolean };
+export type SnapshotLoadOptions = { force?: boolean; instanceId?: string; silent?: boolean; cacheOnly?: boolean };
 
 type MutableNumber = { current: number };
 
@@ -41,6 +41,25 @@ export function createRemoteSnapshotLoader<S extends SnapshotWithRevision>(
     const requestToken = current.readToken();
     const requestScope = current.scopeKey;
     const baseline = loadOptions?.instanceId && loadOptions.instanceId !== selectedInstanceID ? -1 : revisionRef.current;
+    const restoreCachedSnapshot = (reason?: string): SnapshotFetchResult<S> => {
+      try {
+        const cached = current.readCache(target);
+        if (cached) {
+          const cachedSnapshot = current.normalize(JSON.parse(cached) as S);
+          if (cachedSnapshot.snapshotRevision >= baseline) {
+            const merged = current.mergeSnapshot(cachedSnapshot, Number.NEGATIVE_INFINITY);
+            current.setSnapshot(merged);
+            if (!loadOptions?.silent) current.reportError("当前显示的是最近一次同步快照");
+            return { outcome: "failed", snapshot: merged, reason: current.cacheFailureMessage || current.unavailableMessage };
+          }
+        }
+      } catch { /* 缓存不可用时保留网络错误。 */ }
+      if (reason && !loadOptions?.silent) current.reportError(reason);
+      return { outcome: "failed", snapshot: null, reason: reason || current.unavailableMessage };
+    };
+
+    // 实例列表已有网络错误，先显示缓存，等待列表恢复后再同步快照。
+    if (loadOptions?.cacheOnly) return restoreCachedSnapshot();
     if (!loadOptions?.silent) current.reportError("");
     try {
       const response = await current.request(current.requestPath(target, baseline, loadOptions?.force === true));
@@ -53,7 +72,9 @@ export function createRemoteSnapshotLoader<S extends SnapshotWithRevision>(
         revisionRef.current = snapshot.snapshotRevision;
         const merged = current.mergeSnapshot(snapshot, baseline);
         current.setSnapshot(merged);
-        current.writeCache(target, merged);
+        try {
+          current.writeCache(target, merged);
+        } catch { /* 本地存储配额不足时，继续显示已取得的新快照。 */ }
         return { outcome: merged.snapshotRevision > baseline ? "updated" : "unchanged", snapshot: merged };
       }
       return { outcome: "unchanged", snapshot };
@@ -62,18 +83,7 @@ export function createRemoteSnapshotLoader<S extends SnapshotWithRevision>(
         return { outcome: "skipped", snapshot: null };
       }
       const reason = cause instanceof Error ? cause.message : current.unavailableMessage;
-      const cached = current.readCache(target);
-      if (cached) {
-        try {
-          const cachedSnapshot = current.normalize(JSON.parse(cached) as S);
-          const merged = current.mergeSnapshot(cachedSnapshot, Number.NEGATIVE_INFINITY);
-          current.setSnapshot(merged);
-          if (!loadOptions?.silent) current.reportError("当前显示的是最近一次同步快照");
-          return { outcome: "failed", snapshot: merged, reason: current.cacheFailureMessage || current.unavailableMessage };
-        } catch { /* Invalid cache falls through to the request error. */ }
-      }
-      if (!loadOptions?.silent) current.reportError(reason);
-      return { outcome: "failed", snapshot: null, reason };
+      return restoreCachedSnapshot(reason);
     }
   };
 }

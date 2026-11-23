@@ -11,7 +11,7 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function setup(request: (path: string) => Promise<Snapshot>, cache: string | null = null) {
+function setup(request: (path: string) => Promise<Snapshot>, cache: string | null = null, writeCache = () => undefined) {
   const revision = { current: -1 };
   const generation = { current: 0 };
   const paths: string[] = [];
@@ -29,7 +29,7 @@ function setup(request: (path: string) => Promise<Snapshot>, cache: string | nul
     setSnapshot: (value) => applied.push(value),
     reportError: () => undefined,
     readCache: () => cache,
-    writeCache: () => undefined,
+    writeCache,
     unavailableMessage: "unavailable",
   }), revision, generation);
   return { loader, revision, generation, paths, applied };
@@ -87,6 +87,31 @@ test("remote snapshot loader merges realtime state into cached fallback", async 
   const result = await state.loader();
   assert.equal(result.outcome, "failed");
   assert.deepEqual(result.snapshot, { snapshotRevision: 3, projects: ["cached", "merged"] });
+});
+
+test("remote snapshot loader can restore cached data immediately after instance lookup fails", async () => {
+  const state = setup(async () => { throw new Error("unexpected network request"); }, JSON.stringify({ snapshotRevision: 3, projects: ["cached"] }));
+  const result = await state.loader({ cacheOnly: true });
+  assert.deepEqual(state.paths, []);
+  assert.deepEqual(result, { outcome: "failed", snapshot: { snapshotRevision: 3, projects: ["cached", "merged"] }, reason: "unavailable" });
+  assert.equal(state.revision.current, -1);
+});
+
+test("remote snapshot loader keeps the successful response if local storage is full", async () => {
+  let requests = 0;
+  const state = setup(
+    async () => {
+      if (++requests > 1) throw new Error("offline again");
+      return { snapshotRevision: 4, projects: ["latest"] };
+    },
+    JSON.stringify({ snapshotRevision: 3, projects: ["cached"] }),
+    () => { throw new DOMException("Storage is full", "QuotaExceededError"); },
+  );
+  const result = await state.loader();
+  assert.deepEqual(result, { outcome: "updated", snapshot: { snapshotRevision: 4, projects: ["latest", "merged"] } });
+  assert.deepEqual(await state.loader(), { outcome: "failed", snapshot: null, reason: "offline again" });
+  assert.deepEqual(state.applied, [{ snapshotRevision: 4, projects: ["latest", "merged"] }]);
+  assert.equal(state.revision.current, 4);
 });
 
 test("remote snapshot loader skips when no instance is selected", async () => {

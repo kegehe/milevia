@@ -104,11 +104,10 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
   const [agentRunnerLoading, setAgentRunnerLoading] = useState(true);
   const [agentRunnerError, setAgentRunnerError] = useState("");
   const [scan, setScan] = useState<InsightScan | null>(null);
-  const [findings, setFindings] = useState<InsightFinding[]>([]);
+  const [{ findings, openCount }, setOpenFindings] = useState<{ findings: InsightFinding[]; openCount: number }>({ findings: [], openCount: 0 });
   const [events, setEvents] = useState<InsightEvent[]>([]);
   const [hasScan, setHasScan] = useState(false);
   const [suppressed, setSuppressed] = useState(0);
-  const [openCount, setOpenCount] = useState(0);
   const [truncated, setTruncated] = useState(false);
   const [findingsLimit, setFindingsLimit] = useState(0);
   const [foldedTruncated, setFoldedTruncated] = useState(false);
@@ -152,6 +151,7 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
   const mountedRef = useRef(true);
   const agentSelectionInitializedRef = useRef(false);
   const requestVersion = useRef(0);
+  const insightsHeadingRef = useRef<HTMLHeadingElement>(null);
   const scanIdRef = useRef<string | null>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
   // 已拉取到的最大事件 seq：轮询时只取增量，避免每次把整份日志重传。
@@ -217,7 +217,7 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
         setAgent(initialAgent as InsightAgent);
       }
     }
-    setFindings(res.findings);
+    setOpenFindings({ findings: res.findings, openCount: res.openCount ?? res.findings.length });
     setInvalidated(res.invalidated ?? []);
     setDismissed(res.dismissed ?? []);
     // 选择集跟着刷新收敛：被删掉 / 已转任务 / 刚被判失效的建议不该继续挂在选择集里，
@@ -259,8 +259,33 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
     }
     setHasScan(res.hasScan);
     setSuppressed(res.suppressedCount);
-    setOpenCount(res.openCount ?? res.findings.length);
   }, [defaultAgentID, projectID, request]);
+
+  const refreshAfterFindingChange = (removedID?: string) => {
+    if (!mountedRef.current) return;
+    if (removedID) {
+      const keep = (finding: InsightFinding) => finding.id !== removedID;
+      setOpenFindings((current) => {
+        const remaining = current.findings.filter(keep);
+        const removed = current.findings.length - remaining.length;
+        return removed ? { findings: remaining, openCount: Math.max(0, current.openCount - removed) } : current;
+      });
+      setInvalidated((current) => current.filter(keep));
+      setDismissed((current) => current.filter(keep));
+      setSelected((current) => current.has(removedID) ? toggleInsightSelection(current, removedID) : current);
+      setVerifyInFlight((current) => current.has(removedID) ? toggleInsightSelection(current, removedID) : current);
+    }
+    const refresh = loadInsights();
+    const version = requestVersion.current;
+    void refresh.catch((cause) => {
+      if (!mountedRef.current || version !== requestVersion.current) return;
+      const detail = cause instanceof Error && cause.message ? `：${cause.message}` : "";
+      const message = removedID ? "建议已删除，刷新列表失败" : "刷新建议列表失败";
+      fail(`${message}${detail}`);
+    });
+  };
+
+  const getInsightsHeading = () => insightsHeadingRef.current;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -461,7 +486,7 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
       setConfirmAddAll(false); // 后端已返回（含 created=0）：关闭确认框，toast 已说明结果
       await loadInsights().catch(() => undefined);
     } catch (cause) {
-      if (mountedRef.current) fail(cause instanceof Error ? cause.message : "批量添加任务失败，请重试");
+      if (mountedRef.current) throw cause instanceof Error ? cause : new Error("批量添加任务失败，请重试");
     } finally {
       if (mountedRef.current) setAddAllBusy(false);
     }
@@ -514,7 +539,7 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
     } catch (cause) {
       // 失败时**保留选择集**并把确认框留在屏上：后端把整批包在一个事务里，失败即一条都没删，
       // 所以"还能再点一次"是真的。若后端改成部分成功（分批不包事务），这里就必须改成重新拉列表。
-      if (mountedRef.current) fail(cause instanceof Error ? cause.message : "批量删除失败，请重试");
+      if (mountedRef.current) throw cause instanceof Error ? cause : new Error("批量删除失败，请重试");
     } finally {
       if (mountedRef.current) setBulkDeleting(false);
     }
@@ -537,7 +562,7 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
       setSelected(new Set());
       await loadInsights().catch(() => undefined);
     } catch (cause) {
-      if (mountedRef.current) fail(cause instanceof Error ? cause.message : "批量删除失败，请重试");
+      if (mountedRef.current) throw cause instanceof Error ? cause : new Error("批量删除失败，请重试");
     } finally {
       if (mountedRef.current) setBulkDeleting(false);
     }
@@ -639,7 +664,7 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
       <header className="insights-banner">
         <div className="insights-banner-in">
           <div className="insights-banner-copy">
-            <h2>优化建议</h2>
+            <h2 ref={insightsHeadingRef} tabIndex={-1}>优化建议</h2>
             <p>使用 AI 分析项目并给出改进建议。</p>
             {hasScan && (
               <div className="insights-banner-stats">
@@ -955,7 +980,8 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
                 finding={finding}
                 projectID={projectID}
                 request={request}
-                onDeleted={() => void loadInsights()}
+                onChanged={refreshAfterFindingChange}
+                fallbackFocus={getInsightsHeading}
                 onDismissed={(next) => void setDismissedState(finding.id, next)}
                 fail={fail}
                 selectable={selectMode}
@@ -983,7 +1009,8 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
                     finding={finding}
                     projectID={projectID}
                     request={request}
-                    onDeleted={() => void loadInsights()}
+                    onChanged={refreshAfterFindingChange}
+                    fallbackFocus={getInsightsHeading}
                     onDismissed={(next) => void setDismissedState(finding.id, next)}
                     fail={fail}
                     invalidated
@@ -1013,7 +1040,8 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
                     finding={finding}
                     projectID={projectID}
                     request={request}
-                    onDeleted={() => void loadInsights()}
+                    onChanged={refreshAfterFindingChange}
+                    fallbackFocus={getInsightsHeading}
                     onDismissed={(next) => void setDismissedState(finding.id, next)}
                     fail={fail}
                     dismissed
@@ -1043,7 +1071,7 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
           confirmLabel={`删除 ${selected.size} 条`}
           danger
           busy={bulkDeleting}
-          onConfirm={() => void deleteSelected()}
+          onConfirm={deleteSelected}
           onCancel={() => setConfirmBulkDelete(null)}
         />,
         document.body,
@@ -1060,7 +1088,7 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
           confirmLabel="全部删除"
           danger
           busy={bulkDeleting}
-          onConfirm={() => void deleteAllOpen()}
+          onConfirm={deleteAllOpen}
           onCancel={() => setConfirmBulkDelete(null)}
         />,
         document.body,
@@ -1072,7 +1100,7 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
           message={<>确定把当前全部 <b>{openCount}</b> 条有效建议一次性添加为任务？添加后这些建议会从列表消失（可在任务板查看），复核中的会自动跳过。</>}
           confirmLabel="全部添加"
           busy={addAllBusy}
-          onConfirm={() => void addAllToTasks()}
+          onConfirm={addAllToTasks}
           onCancel={() => setConfirmAddAll(false)}
         />,
         document.body,
@@ -1265,11 +1293,13 @@ function InsightVerifyBadge({ result, note, verifiedAt }: {
   return null;
 }
 
-export function InsightsFindingCard({ finding, projectID, request, onDeleted, onDismissed, fail, invalidated = false, dismissed = false, selectable = false, selected = false, onToggleSelect, verifying = false, canVerify = true, onVerify, onOpenFile }: {
+export function InsightsFindingCard({ finding, projectID, request, onChanged, fallbackFocus, onDismissed, fail, invalidated = false, dismissed = false, selectable = false, selected = false, onToggleSelect, verifying = false, canVerify = true, onVerify, onOpenFile }: {
   finding: InsightFinding;
   projectID: string;
   request: Request;
-  onDeleted: () => void;
+  /** 传入已确认删除的建议 ID 时，先移除该条，再刷新列表。 */
+  onChanged: (removedID?: string) => void;
+  fallbackFocus?: () => HTMLElement | null;
   // 切换「不再提示」状态（true=设为不再提示，false=恢复）。
   onDismissed: (nextDismissed: boolean) => void;
   fail: (message: string) => void;
@@ -1320,7 +1350,7 @@ export function InsightsFindingCard({ finding, projectID, request, onDeleted, on
         body: JSON.stringify({ title, summary: draft.summary.trim(), evidence: draft.evidence.trim(), acceptanceCriteria: draft.acceptanceCriteria.trim(), severity: draft.severity, type: draft.type }),
       });
       setEditing(false);
-      onDeleted(); // 触发父级 loadInsights 刷新
+      onChanged();
     } catch (cause) {
       fail(cause instanceof Error ? cause.message : "保存失败，请重试");
     } finally {
@@ -1332,12 +1362,12 @@ export function InsightsFindingCard({ finding, projectID, request, onDeleted, on
     setSaving(true);
     try {
       await request(`/api/projects/${projectID}/insights/${finding.id}`, { method: "DELETE" });
-      setConfirming(false);
-      onDeleted();
+      if (mountedRef.current) setConfirming(false);
+      onChanged(finding.id);
     } catch (cause) {
-      fail(cause instanceof Error ? cause.message : "删除失败，请重试");
+      if (mountedRef.current) throw cause instanceof Error ? cause : new Error("删除失败，请重试");
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   };
 
@@ -1355,7 +1385,7 @@ export function InsightsFindingCard({ finding, projectID, request, onDeleted, on
         body: "{}",
       });
       toast.success("已添加到任务");
-      onDeleted(); // 触发父级 loadInsights 刷新：建议已被删除，不再展示
+      onChanged();
     } catch (cause) {
       if (mountedRef.current) fail(cause instanceof Error ? cause.message : "添加到任务失败，请重试");
     } finally {
@@ -1492,7 +1522,8 @@ export function InsightsFindingCard({ finding, projectID, request, onDeleted, on
           confirmLabel="删除"
           danger
           busy={saving}
-          onConfirm={() => void remove()}
+          fallbackFocus={fallbackFocus}
+          onConfirm={remove}
           onCancel={() => setConfirming(false)}
         />,
         document.body,

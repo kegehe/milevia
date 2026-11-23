@@ -434,7 +434,7 @@ func (fs *LocalFilesystem) resolveMutationPath(path string) (string, error) {
 func (fs *LocalFilesystem) isProjectRoot(path string) bool {
 	// WSL UNC：直接与规范项目根比较字符串。
 	if isWSLUncPath(fs.projectPath) {
-		return wslUncNormalize(path) == wslUncNormalize(fs.projectPath)
+		return cleanWSLUnc(path) == cleanWSLUnc(fs.projectPath)
 	}
 	projectRoot, err := filepath.EvalSymlinks(fs.projectPath)
 	return err == nil && path == projectRoot
@@ -447,13 +447,13 @@ func pathWithin(root, candidate string) bool {
 
 // resolvePath 将相对路径解析为绝对路径并校验安全性。
 func (fs *LocalFilesystem) resolvePath(path string) (string, error) {
-	if path == "" || path == "/" {
-		return fs.projectPath, nil
-	}
 	// WSL UNC 项目路径（\\wsl$...）：filepath.EvalSymlinks 对 9P UNC 不可靠（Windows API
 	// 报 "system cannot find"），改用字符串前缀校验，否则 WSL 项目任何子路径都读写不了。
 	if isWSLUncPath(fs.projectPath) {
 		return fs.resolvePathUNC(path)
+	}
+	if path == "" || path == "/" {
+		return fs.projectPath, nil
 	}
 	// 如果已经是绝对路径，校验是否在 projectPath 下
 	if filepath.IsAbs(path) {
@@ -505,35 +505,24 @@ func (fs *LocalFilesystem) resolvePath(path string) (string, error) {
 	return absolute, nil
 }
 
-// resolvePathUNC 用字符串前缀校验解析 WSL UNC 项目内的路径（不触发 EvalSymlinks）。
-// 相对路径安全拼接；绝对 UNC 路径提取相对部分后同样经 wslJoinUnc 的 filepath.Clean
-// 净化（合并 . / ..），避免 .. 目录穿越逃逸出项目范围。
+// resolvePathUNC 清理路径段后核对项目范围，不触发 EvalSymlinks。
 func (fs *LocalFilesystem) resolvePathUNC(path string) (string, error) {
+	root := cleanWSLUnc(fs.projectPath)
+	if root == "" {
+		return "", errors.New("项目路径不是有效的 WSL UNC 路径")
+	}
 	if path == "" || path == "/" {
-		return wslUncNormalize(fs.projectPath), nil
+		return root, nil
 	}
 	if filepath.IsAbs(path) || isWSLUncPath(path) {
-		norm := wslUncNormalize(path)
-		if norm == "" {
+		norm := cleanWSLUnc(path)
+		if !wslPathWithin(root, norm) || strings.Contains(norm, ":") {
 			return "", errors.New("路径超出项目范围")
 		}
-		if !wslPathWithin(fs.projectPath, norm) {
-			return "", errors.New("路径超出项目范围")
-		}
-		// 提取相对部分（含 .. 段），交 wslJoinUnc 净化，防止 UNC 9P 层解析 .. 造成穿越。
-		projNorm := wslUncNormalize(fs.projectPath)
-		relPart := strings.TrimPrefix(norm[len(projNorm):], `\`)
-		if relPart == "" {
-			return projNorm, nil
-		}
-		joined, ok := wslJoinUnc(projNorm, relPart)
-		if !ok || !wslPathWithin(projNorm, joined) {
-			return "", errors.New("路径超出项目范围")
-		}
-		return joined, nil
+		return norm, nil
 	}
 	// 相对路径
-	joined, ok := wslJoinUnc(fs.projectPath, path)
+	joined, ok := wslJoinUnc(root, path)
 	if !ok {
 		return "", errors.New("路径超出项目范围")
 	}

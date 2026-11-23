@@ -1,7 +1,8 @@
 import { asRecord } from "../../lib/api";
+import { latestCheckpointVisibility, type CheckpointVisibility } from "../../lib/conversation-cutoff";
 import { isPendingConversationID } from "../../lib/conversation-mutations";
 
-export type ConversationHistoryPage<M> = { messages: M[]; nextCursor: string; hasMore: boolean; loading: boolean; error: string };
+export type ConversationHistoryPage<M> = CheckpointVisibility & { messages: M[]; nextCursor: string; hasMore: boolean; loading: boolean; error: string };
 export type HistoryState<M, I> = {
   pages: Record<string, ConversationHistoryPage<M>>;
   directory: I[] | null;
@@ -31,7 +32,7 @@ export function createMobileConversationHistory<M, I>(options: HistoryAdapters<M
   let generation = 0;
   let directoryGeneration = 0;
   const listeners = new Set<() => void>();
-  const loads = new Map<string, Promise<void>>();
+  const loads = new Map<string, { promise: Promise<void>; cancelContinuation?: () => void }>();
   const scheduled = new Set<() => void>();
   const current = (epoch: number) => active && generation === epoch && options.isCurrent();
   const publish = (patch: Partial<HistoryState<M, I>>) => {
@@ -42,39 +43,45 @@ export function createMobileConversationHistory<M, I>(options: HistoryAdapters<M
     const previous = state.pages[id] || { messages: [], nextCursor: "", hasMore: false, loading: false, error: "" };
     publish({ pages: { ...state.pages, [id]: { ...previous, ...patch } } });
   };
-  const load = (projectID: string, conversationID: string, cursor = "", initialPageSize = 50): Promise<void> => {
+  const load = (projectID: string, conversationID: string, cursor = "", initialPageSize = 50, restart = false): Promise<void> => {
     const epoch = generation;
     if (!current(epoch) || !projectID || !conversationID || isPendingConversationID(conversationID)) return Promise.resolve();
     // 整条会话链只有一个所有者，缩页重试与自动续页都在这条链内完成。
     const key = JSON.stringify([projectID, conversationID]);
     const pending = loads.get(key);
-    if (pending) return pending;
+    if (pending && !restart) return pending.promise;
+    pending?.cancelContinuation?.();
+    const flight: { promise: Promise<void>; cancelContinuation?: () => void } = { promise: Promise.resolve() };
+    const valid = () => current(epoch) && loads.get(key) === flight;
     const run = async () => {
       let next = cursor;
       let pageSize = initialPageSize;
       const visited = new Set<string>();
-      updatePage(conversationID, { loading: true, error: "" });
       try {
-        while (current(epoch)) {
+        while (valid()) {
           const params: Record<string, string> = { limit: String(pageSize), messagesOnly: "true" };
           if (next) params.cursor = next;
           const reply = await options.request(projectID, conversationID, "conversation.history", params, 30_000);
-          if (!current(epoch)) return;
+          if (!valid()) return;
           if (!reply.ok && reply.status === 413 && pageSize > 1) {
             pageSize = Math.max(1, Math.floor(pageSize / 2));
             continue;
           }
           if (!reply.ok) throw new Error(reply.error || "无法读取会话历史");
           const page = asRecord(reply.data);
-          const rawMessages = options.messages(page?.messages);
-          const messages = options.filterRewound
-            ? options.filterRewound(rawMessages, typeof page?.messagesCutoff === "string" ? page.messagesCutoff : undefined, typeof page?.messagesVisibleAfter === "string" ? page.messagesVisibleAfter : undefined)
-            : rawMessages;
+          const boundary = latestCheckpointVisibility({
+            messagesCutoff: typeof page?.messagesCutoff === "string" ? page.messagesCutoff : undefined,
+            messagesVisibleAfter: typeof page?.messagesVisibleAfter === "string" ? page.messagesVisibleAfter : undefined,
+          }, state.pages[conversationID]);
+          const merged = options.merge(next ? state.pages[conversationID]?.messages || [] : [], options.messages(page?.messages));
+          const messages = options.filterRewound ? options.filterRewound(merged, boundary?.messagesCutoff, boundary?.messagesVisibleAfter) : merged;
           const nextCursor = typeof page?.nextCursor === "string" ? page.nextCursor : "";
           const hasMore = page?.hasMoreMessages === true && Boolean(nextCursor);
           visited.add(next);
           updatePage(conversationID, {
-            messages: options.merge(next ? state.pages[conversationID]?.messages || [] : [], messages),
+            messages,
+            messagesCutoff: boundary?.messagesCutoff,
+            messagesVisibleAfter: boundary?.messagesVisibleAfter,
             nextCursor, hasMore, loading: hasMore, error: "",
           });
           if (!hasMore) return;
@@ -82,19 +89,21 @@ export function createMobileConversationHistory<M, I>(options: HistoryAdapters<M
           next = nextCursor;
           // 首屏先落地，再给浏览器一次绘制机会。取消后唤醒等待者以释放整条链。
           await new Promise<void>((resolve) => {
-            const finish = () => { scheduled.delete(cancel); resolve(); };
+            const finish = () => { scheduled.delete(cancel); flight.cancelContinuation = undefined; resolve(); };
             const stop = options.schedule(finish);
             const cancel = () => { stop(); finish(); };
             scheduled.add(cancel);
+            flight.cancelContinuation = cancel;
           });
         }
       } catch (cause) {
-        if (current(epoch)) updatePage(conversationID, { loading: false, error: cause instanceof Error ? cause.message : "无法读取会话历史" });
+        if (valid()) updatePage(conversationID, { loading: false, error: cause instanceof Error ? cause.message : "无法读取会话历史" });
       }
     };
-    const promise = run().finally(() => { if (loads.get(key) === promise) loads.delete(key); });
-    loads.set(key, promise);
-    return promise;
+    flight.promise = Promise.resolve().then(run).finally(() => { if (loads.get(key) === flight) loads.delete(key); });
+    loads.set(key, flight);
+    updatePage(conversationID, { loading: true, error: "" });
+    return flight.promise;
   };
   const loadDirectory = async (projectID: string) => {
     const epoch = generation;
@@ -129,7 +138,7 @@ export function createMobileConversationHistory<M, I>(options: HistoryAdapters<M
   return {
     getSnapshot: () => state,
     subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    load, loadDirectory,
+    load, reload: (projectID: string, conversationID: string) => load(projectID, conversationID, "", 50, true), loadDirectory,
     activate: () => { active = true; },
     dispose: () => {
       active = false;

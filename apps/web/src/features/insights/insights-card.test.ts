@@ -23,7 +23,7 @@ const render = (overrides: Partial<InsightFinding> = {}) => renderToStaticMarkup
   },
   projectID: "project",
   request: async <T,>(): Promise<T> => { throw new Error("render must not send requests"); },
-  onDeleted: () => {}, onDismissed: () => {}, fail: () => {},
+  onChanged: () => {}, onDismissed: () => {}, fail: () => {},
 }));
 
 test("suggestion evidence and acceptance render as escaped, collapsible text", () => {

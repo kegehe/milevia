@@ -154,7 +154,7 @@ html.tray-window body { padding: 0; }
 
 /* ── 托盘面板 · 最近会话块 ──────────────
    默认前 3 条 + “更多会话…”折叠触发器（鼠标悬停 / 键盘 Enter / 触屏点按都能展开）。
-   每行两行结构：主行会话标题 + 次行所属项目名（弱化灰）。 */
+   主行显示会话标题，可选次行显示所属项目名（弱化灰）。 */
 .tray-panel-section-label {
   padding: 6px 12px 0;
   font-size: 11px;
@@ -221,6 +221,8 @@ html.tray-window body { padding: 0; }
 /* 托盘根容器 + 左侧预留（一级 margin 钉住鼠标点，窗口左侧让出子菜单区） */
 .tray-root {
   position: relative;
+  max-height: 100vh;
+  overflow: auto;
 }
 .tray-root--left .tray-panel {
   margin-left: 264px;

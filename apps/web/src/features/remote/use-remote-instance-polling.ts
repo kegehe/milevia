@@ -11,9 +11,19 @@ export function useRemoteInstancePolling(options: {
 
   useEffect(() => {
     if (!options.activeToken.trim()) return;
-    void loadRef.current();
+    let loading = false;
+    async function poll() {
+      if (loading) return;
+      loading = true;
+      try {
+        await loadRef.current();
+      } finally {
+        loading = false;
+      }
+    }
+    void poll();
     if (!options.visible) return;
-    const timer = window.setInterval(() => { void loadRef.current(); }, 5000);
+    const timer = window.setInterval(() => { void poll(); }, 5000);
     return () => window.clearInterval(timer);
   }, [options.activeToken, options.deviceEpoch, options.visible]);
 }

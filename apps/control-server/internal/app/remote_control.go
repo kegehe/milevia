@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -301,6 +302,7 @@ create index if not exists remote_outbox_pending on remote_outbox(next_attempt_a
 		received_at datetime not null,
 		updated_at datetime not null,
 		expires_at datetime not null,
+		last_replayed_at datetime,
 		request_payload text not null default '{}',
 		request_hash text not null default ''
 	);
@@ -316,6 +318,9 @@ create index if not exists processed_remote_commands_retention
 		return err
 	}
 	if err := ensureColumn(ctx, s.db, "processed_remote_commands", "request_payload", "text not null default '{}' "); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, s.db, "processed_remote_commands", "last_replayed_at", "datetime"); err != nil {
 		return err
 	}
 	if err := ensureColumn(ctx, s.db, "remote_instance", "snapshot_revision", "integer not null default 0"); err != nil {
@@ -734,28 +739,32 @@ func (s *Server) enqueueRemoteCommand(w http.ResponseWriter, r *http.Request) {
 	if command.CommandID == "" {
 		command.CommandID = uuid.NewString()
 	}
-	if command.ExpiresAt.IsZero() {
-		command.ExpiresAt = time.Now().UTC().Add(5 * time.Minute)
-	}
-	if command.ExpiresAt.Before(time.Now().UTC()) || command.ExpiresAt.After(time.Now().UTC().Add(15*time.Minute)) {
-		writeError(w, http.StatusBadRequest, errors.New("expiresAt must be within the next 15 minutes"))
-		return
-	}
 	hash := remoteCommandHash(command)
-	now := time.Now().UTC()
-	result := json.RawMessage(`{}`)
 	tx, err := s.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	var existingID, existingHash, existingStatus string
-	err = tx.QueryRowContext(r.Context(), `select command_id,request_hash,status from processed_remote_commands where idempotency_key=? and type=?`, command.IdempotencyKey, command.Type).Scan(&existingID, &existingHash, &existingStatus)
+	var existingExpiry time.Time
+	err = tx.QueryRowContext(r.Context(), `select command_id,request_hash,status,expires_at from processed_remote_commands where idempotency_key=? and type=?`, command.IdempotencyKey, command.Type).Scan(&existingID, &existingHash, &existingStatus, &existingExpiry)
 	if err == nil {
-		_ = tx.Rollback()
 		if existingHash != "" && existingHash != hash {
+			_ = tx.Rollback()
 			writeError(w, http.StatusConflict, errors.New("idempotency key conflicts with a different command"))
 			return
+		}
+		// The cloud renews its wait when the Agent reports receipt again. Keep
+		// the terminal result available if this attempt also loses its reply.
+		now := time.Now().UTC()
+		if command.CommandID == existingID && !existingExpiry.After(now) && slices.Contains(remoteCommandTerminalStatuses, existingStatus) {
+			if _, err = tx.ExecContext(r.Context(), `update processed_remote_commands set last_replayed_at=? where command_id=? and (last_replayed_at is null or last_replayed_at<?)`, now, existingID, now); err == nil {
+				err = tx.Commit()
+			}
+		}
+		_ = tx.Rollback()
+		if err != nil {
+			log.Printf("record remote command replay %s: %v", existingID, err)
 		}
 		writeJSON(w, http.StatusAccepted, map[string]any{"commandId": existingID, "status": existingStatus, "idempotent": true})
 		return
@@ -765,6 +774,18 @@ func (s *Server) enqueueRemoteCommand(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	// The relay replays commands with their original deadline to recover lost
+	// results. The delivery window applies only when adding a new command.
+	now := time.Now().UTC()
+	if command.ExpiresAt.IsZero() {
+		command.ExpiresAt = now.Add(5 * time.Minute)
+	}
+	if !command.ExpiresAt.After(now) || command.ExpiresAt.After(now.Add(15*time.Minute)) {
+		_ = tx.Rollback()
+		writeError(w, http.StatusBadRequest, errors.New("expiresAt must be within the next 15 minutes"))
+		return
+	}
+	result := json.RawMessage(`{}`)
 	requestBody := mustJSON(command)
 	_, err = tx.ExecContext(r.Context(), `insert into processed_remote_commands(command_id,idempotency_key,type,status,result,received_at,updated_at,expires_at,request_payload,request_hash) values(?,?,?,?,?,?,?,?,?,?)`, command.CommandID, command.IdempotencyKey, command.Type, "queued", string(result), now, now, command.ExpiresAt.UTC(), requestBody, hash)
 	if err != nil {

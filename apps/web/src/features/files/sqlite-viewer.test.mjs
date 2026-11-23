@@ -10,7 +10,8 @@ test("invalid SQLite files return to the binary download view", () => {
 });
 
 test("table changes invalidate an older page request", () => {
-  assert.match(source, /const rowsRequestVersion = useRef\(0\)/);
-  assert.match(source, /const requestVersion = \+\+rowsRequestVersion\.current/);
-  assert.match(source, /requestVersion === rowsRequestVersion\.current/);
+  assert.match(source, /<SqliteObjectPreview key=\{selected\}/);
+  const objectPreview = source.slice(source.indexOf("function SqliteObjectPreview"));
+  assert.match(objectPreview, /if \(signal\.aborted\) return;\s+if \(schema\) setColumns/);
+  assert.match(objectPreview, /return \(\) => controller\.abort\(\);/);
 });

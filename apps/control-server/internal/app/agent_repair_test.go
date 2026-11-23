@@ -103,8 +103,7 @@ func repairStepByID(steps []repairStep, id string) (repairStep, bool) {
 func requireConclusiveDiagnosis(t *testing.T, report agentDiagnosis, what string) {
 	t.Helper()
 	if report.Status == diagnosisUnknown {
-		t.Fatalf("%s 拿到的是一份没有结论的报告（多半是维护位没放开，于是它什么都没查）：%+v",
-			what, report.Issues)
+		t.Fatalf("%s 未得出诊断结论，限制=%v，问题=%+v", what, report.Limitations, report.Issues)
 	}
 	if _, ok := diagnoseIssueByCode(report, issueMaintenanceActive); ok {
 		t.Fatalf("%s 带着 maintenance-active：重跑时维护位还没释放", what)
@@ -550,7 +549,7 @@ func TestRepairRestoreBackupMakesTheToolUsable(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv(toolchainRootEnv, root)
 	plantManagedToolchain(t, root)
-	fakeNodeDir(t, "0.146.1")
+	fakeNodeDir(t, "22.0.0")
 
 	entry := mustAgent(t, "codex")
 	prefix := managedNpmGlobalPrefix(root)
@@ -564,8 +563,11 @@ func TestRepairRestoreBackupMakesTheToolUsable(t *testing.T) {
 	}
 	// 一份完整的旧包（可回滚）。
 	backup := filepath.Join(packageRoot, "."+install.packageName+"-0.146.1")
-	writePackageJSON(t, backup, "0.146.1")
 	if err := os.MkdirAll(filepath.Join(backup, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	metadata := fmt.Sprintf(`{"name":%q,"version":"0.146.1","engines":{"node":">=22"}}`, entry.NpmPackage)
+	if err := os.WriteFile(filepath.Join(backup, "package.json"), []byte(metadata), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	writeExecutable(t, filepath.Join(backup, filepath.FromSlash(install.binPath)), "0.146.1")

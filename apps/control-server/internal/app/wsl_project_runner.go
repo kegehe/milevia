@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -396,28 +395,29 @@ func (pr *wslProjectRunner) abortStart(err error) error {
 }
 
 func (pr *wslProjectRunner) readPipe(r io.Reader, stream string) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	encoding := projectRunOutputUTF8
 	if stream == "stderr" {
 		// wsl.exe 主机侧警告是 UTF-16LE，与 WSL 内命令的 UTF-8 混在同一管道。
-		scanner.Split(wslStderrSplit)
+		encoding = projectRunOutputWSLStderr
 	}
-	for scanner.Scan() {
-		text := scanner.Text()
+	err := readProjectRunOutput(r, encoding, func(text string, _ bool) {
 		// 每次启动 wsl.exe 都会重复的 NAT/代理提示，与项目输出无关。
 		if stream == "stderr" && isWslHostWarning(text) {
-			continue
+			return
 		}
 		pr.emitLog(LogEntry{
 			Timestamp: time.Now(),
 			Stream:    stream,
 			Text:      text,
 		})
+	})
+	if err != nil {
+		log.Printf("project run %s: read %s: %v", pr.projectID, stream, err)
 	}
 }
 
 func (pr *wslProjectRunner) wait(pipeReadersDone <-chan struct{}, gen uint64, releaseWorkspace func(), cmd *exec.Cmd) {
-	// Cmd.Wait 会关闭管道；先等两个扫描器读完，避免丢掉最后几行。
+	// Cmd.Wait 会关闭管道；先等两个读取器读完，避免丢掉最后几行。
 	<-pipeReadersDone
 	err := cmd.Wait()
 	// WSL 用的是"包装进程退出即收尾"的判据（见 projectRunWorkspaceExitObserved）：

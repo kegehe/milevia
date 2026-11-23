@@ -12,12 +12,45 @@
 
 /** 带 createdAt 的最小形状：消息、事件、通知都满足。 */
 type CutoffFilterable = { createdAt: string };
+export type CheckpointVisibility = { messagesCutoff?: string; messagesVisibleAfter?: string };
 
-/** 把时间戳解析成毫秒；解析不出来时返回 null（这种条目一律保留，不拿坏数据去猜）。 */
-function timestamp(value: string | undefined | null): number | null {
-  if (!value) return null;
-  const parsed = Date.parse(value);
-  return Number.isNaN(parsed) ? null : parsed;
+function nanosecondsWithinMillisecond(value: string): number {
+  // Date.parse normalizes time zones but truncates RFC3339Nano to milliseconds.
+  const fraction = /[T ]\d{2}:\d{2}:\d{2}\.\d{3}(\d{1,6})(?:Z|[+-]\d{2}:?\d{2})?$/i.exec(value)?.[1];
+  return fraction ? Number(fraction.padEnd(6, "0")) : 0;
+}
+
+export function latestCheckpointVisibility<T extends CheckpointVisibility, U extends CheckpointVisibility>(primary?: T, secondary?: U): T | U | undefined {
+  if (!primary?.messagesCutoff) return secondary?.messagesCutoff ? secondary : primary;
+  if (!secondary?.messagesCutoff) return primary;
+  const first = primary.messagesVisibleAfter || "";
+  const second = secondary.messagesVisibleAfter || "";
+  if (first === second) return primary;
+  const firstTime = Date.parse(first);
+  const secondTime = Date.parse(second);
+  if (Number.isNaN(secondTime)) return primary;
+  if (Number.isNaN(firstTime) || secondTime > firstTime ||
+    (secondTime === firstTime && nanosecondsWithinMillisecond(second) > nanosecondsWithinMillisecond(first))) return secondary;
+  return primary;
+}
+
+export function checkpointVisibilityFilter(cutoff: string | undefined | null, visibleAfter?: string | null): ((createdAt: string) => boolean) | undefined {
+  if (!cutoff) return undefined;
+  const at = Date.parse(cutoff);
+  if (Number.isNaN(at)) return undefined;
+  const after = visibleAfter ? Date.parse(visibleAfter) : NaN;
+  const cutoffFraction = nanosecondsWithinMillisecond(cutoff);
+  const afterFraction = visibleAfter ? nanosecondsWithinMillisecond(visibleAfter) : 0;
+  const hasLaterBoundary = after > at || (after === at && afterFraction > cutoffFraction);
+  return (createdAt) => {
+    const itemAt = Date.parse(createdAt);
+    if (Number.isNaN(itemAt) || itemAt < at || (hasLaterBoundary && itemAt > after)) return true;
+    // Only timestamps in the same millisecond as a boundary need their fractional part.
+    if (itemAt !== at && !(hasLaterBoundary && itemAt === after)) return false;
+    const fraction = nanosecondsWithinMillisecond(createdAt);
+    return (itemAt === at && fraction <= cutoffFraction) ||
+      (hasLaterBoundary && itemAt === after && fraction > afterFraction);
+  };
 }
 
 /**
@@ -32,19 +65,13 @@ function timestamp(value: string | undefined | null): number | null {
 export function dropAfterCutoff<T extends CutoffFilterable>(items: T[], cutoff: string | undefined | null, visibleAfter?: string | undefined | null): T[];
 export function dropAfterCutoff<T extends CutoffFilterable>(items: readonly T[], cutoff: string | undefined | null, visibleAfter?: string | undefined | null): readonly T[];
 export function dropAfterCutoff<T extends CutoffFilterable>(items: readonly T[], cutoff: string | undefined | null, visibleAfter?: string | undefined | null): readonly T[] {
-  const at = timestamp(cutoff);
-  if (at === null) return items;
-  const after = timestamp(visibleAfter);
-  const visible = items.filter((item) => {
-    const itemAt = timestamp(item.createdAt);
-    if (itemAt === null) return true;
-    if (itemAt <= at) return true;
-    return after !== null && itemAt > after;
-  });
+  const isVisible = checkpointVisibilityFilter(cutoff, visibleAfter);
+  if (!isVisible) return items;
+  const visible = items.filter((item) => isVisible(item.createdAt));
   return visible.length === items.length ? items : visible;
 }
 
 /** 节点时间是否有效（服务端可能因为老版本不返回这个字段）。 */
 export function hasCutoff(cutoff: string | undefined | null): boolean {
-  return timestamp(cutoff) !== null;
+  return Boolean(cutoff && !Number.isNaN(Date.parse(cutoff)));
 }

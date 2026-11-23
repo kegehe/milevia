@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/base64"
 	"strings"
 	"testing"
@@ -141,10 +142,13 @@ func TestWslJoinUnc(t *testing.T) {
 	}{
 		{"proj", root + `\proj`, true},
 		{"a/b", root + `\a\b`, true},
-		{"a/../b", root + `\b`, true}, // filepath.Clean 归一
+		{"a/../b", root + `\b`, true},
+		{`a\..\b`, root + `\b`, true},
 		{"..", "", false},
 		{"../x", "", false},
 		{`\abs`, "", false},
+		{`C:\abs`, "", false},
+		{`C:relative`, "", false},
 		{"", "", false},
 	}
 	for _, c := range cases {
@@ -156,6 +160,56 @@ func TestWslJoinUnc(t *testing.T) {
 		if ok && got != c.want {
 			t.Errorf("wslJoinUnc(%q)=%q; want %q", c.child, got, c.want)
 		}
+	}
+}
+
+func TestResolvePathUNCNormalizedPaths(t *testing.T) {
+	root := `\\wsl$\Ubuntu\home\tangmaoke`
+	for _, tc := range []struct {
+		name, root, input, want string
+		wantError               bool
+	}{
+		{"parent segments within root", root, root + `\..\tangmaoke\file.txt`, root + `\file.txt`, false},
+		{"normalized project root", root + `\unused\..`, root, root, false},
+		{"empty path uses normalized root", root + `\unused\..`, "", root, false},
+		{"slash path uses normalized root", root + `\unused\..`, "/", root, false},
+		{"different distro", root, `\\wsl$\Debian\home\tangmaoke`, "", true},
+		{"parent escapes project", root, root + `\..\other\file.txt`, "", true},
+		{"absolute path with colon", root, root + `\file.txt:stream`, "", true},
+		{"relative path with colon", root, `file.txt:stream`, "", true},
+		{"invalid project root", `C:\project`, "", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := &LocalFilesystem{projectPath: tc.root}
+			got, err := fs.resolvePathUNC(tc.input)
+			if (err != nil) != tc.wantError || got != tc.want {
+				t.Fatalf("resolvePathUNC(%q) = %q, %v; want %q, error=%v", tc.input, got, err, tc.want, tc.wantError)
+			}
+			if isWSLUncPath(tc.root) {
+				got, err = fs.resolvePath(tc.input)
+				if (err != nil) != tc.wantError || got != tc.want {
+					t.Fatalf("resolvePath(%q) = %q, %v; want %q, error=%v", tc.input, got, err, tc.want, tc.wantError)
+				}
+			}
+		})
+	}
+}
+
+func TestWSLPathConsumersUseNormalizedRoots(t *testing.T) {
+	root := `\\wsl$\Ubuntu\home\tangmaoke`
+	fs := &LocalFilesystem{projectPath: root + `\unused\..`}
+	resolved, err := fs.resolveMutationPath("")
+	if err != nil || !fs.isProjectRoot(resolved) {
+		t.Fatalf("normalized project root was not protected: path=%q err=%v", resolved, err)
+	}
+
+	server := &Server{runnerRegistry: newRunnerRegistry()}
+	server.runnerRegistry.register("fixture", runnerFunc(func(context.Context, AgentRunRequest, AgentRunSink) error { return nil }), RunnerMeta{
+		ID: "fixture", Roots: []RootEntry{{Path: root}},
+	})
+	got, err := server.allowedPathForRunner(root+`\a\..\b`, "fixture")
+	if err != nil || got != root+`\b` {
+		t.Fatalf("runner path was not normalized: got=%q err=%v", got, err)
 	}
 }
 

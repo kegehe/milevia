@@ -2,9 +2,17 @@ package app
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -24,6 +32,244 @@ func TestTomlEncoding(t *testing.T) {
 	}
 	if got := tomlStringMap(map[string]string{"B": "2", "A": "1"}); got != `{"A"="1","B"="2"}` {
 		t.Fatalf("map encoding = %s", got)
+	}
+}
+
+func TestMCPHTTPTestRoutesExplainOAuthChallenge(t *testing.T) {
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="OAuth", resource_metadata="https://example.test/.well-known/oauth-protected-resource/mcp"`)
+		http.Error(w, "private response body", http.StatusUnauthorized)
+	}))
+	t.Cleanup(endpoint.Close)
+	server := newTestServer(t)
+	serverID := insertTestMCPServerURL(t, server, "oauth-probe", "global", "", "http", endpoint.URL, []string{"codex"})
+	for _, tc := range []struct {
+		path string
+		body map[string]string
+	}{
+		{"/api/mcp/servers/" + serverID + "/test", map[string]string{"environment": "windows"}},
+		{"/api/mcp/test-draft", map[string]string{"transport": "http", "url": endpoint.URL, "environment": "windows"}},
+	} {
+		response := httptest.NewRecorder()
+		server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, tc.path, jsonBody(t, tc.body)))
+		var result mcpTestResponse
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &result) != nil {
+			t.Fatalf("%s probe response: HTTP %d %s", tc.path, response.Code, response.Body)
+		}
+		if result.OK || !strings.Contains(result.Error, "HTTP 401") || !strings.Contains(result.Hint, "OAuth") || strings.Contains(result.Error, "private response body") {
+			t.Fatalf("%s probe did not explain the authorization challenge: %+v", tc.path, result)
+		}
+	}
+}
+
+func TestMCPHTTPTestHintDistinguishesConnectionFailures(t *testing.T) {
+	for _, tc := range []struct {
+		cause error
+		want  string
+	}{
+		{&net.DNSError{Err: "not found", Name: "example.test"}, "DNS"},
+		{&tls.CertificateVerificationError{Err: errors.New("invalid certificate")}, "TLS 证书"},
+		{context.DeadlineExceeded, "超时"},
+		{&net.OpError{Op: "dial", Err: errors.New("connection refused")}, "网络和代理"},
+		{&mcpProbeHTTPStatusError{code: http.StatusNotFound, body: "not found"}, "URL 和路径"},
+		{&mcpProbeHTTPStatusError{code: http.StatusUnauthorized}, "Authorization 请求头"},
+	} {
+		wrapped := &url.Error{Op: "Post", URL: "https://example.test/mcp", Err: tc.cause}
+		if hint := mcpTestHint(wrapped, mcpTransportHTTP); !strings.Contains(hint, tc.want) || strings.Contains(hint, "启动命令") {
+			t.Errorf("HTTP hint for %v = %q, want %q", tc.cause, hint, tc.want)
+		}
+	}
+	if hint := mcpTestHint(errors.New("command not found"), mcpTransportStdio); !strings.Contains(hint, "缺少该命令") {
+		t.Fatalf("stdio hint for missing command = %q", hint)
+	}
+}
+
+func TestMCPHTTPProbeRedactsURLCredentialsFromConnectionError(t *testing.T) {
+	client := &http.Client{Transport: &http.Transport{
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, &net.DNSError{Err: "not found", Name: "example.test"}
+		},
+	}}
+	const endpoint = "https://fixture-user:fixture-password@example.test/mcp?token=fixture-key#fixture-fragment"
+	_, err := probeMCPHTTP(t.Context(), mcpProbeRequest{URL: endpoint}, client)
+	if err == nil || !strings.Contains(err.Error(), "https://example.test/mcp") {
+		t.Fatalf("expected an error with a sanitized endpoint, got %v", err)
+	}
+	if strings.Contains(err.Error(), "fixture-") {
+		t.Fatal("URL credentials or fragment appeared in the connection error")
+	}
+	if hint := mcpTestHint(err, mcpTransportHTTP); !strings.Contains(hint, "DNS") {
+		t.Fatalf("sanitized connection error lost its DNS diagnosis: %q", hint)
+	}
+}
+
+func TestMCPHTTPProbeRedactsCredentialsEchoedInServerErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		oversized bool
+	}{
+		{"HTTP status", http.StatusForbidden, false},
+		{"JSON-RPC", http.StatusOK, false},
+		{"oversized HTTP body", http.StatusForbidden, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				message := "permission denied for " + strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ") + " / " + r.URL.Query().Get("access_token")
+				if tc.oversized {
+					message += strings.Repeat("x", mcpMaxProbeErrorBodyBytes)
+				}
+				if tc.status != http.StatusOK {
+					http.Error(w, message, tc.status)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(jsonrpcMessage{JSONRPC: "2.0", ID: json.RawMessage("1"), Error: &jsonrpcError{Code: -32600, Message: message}})
+			}))
+			t.Cleanup(endpoint.Close)
+			_, err := probeMCPHTTP(t.Context(), mcpProbeRequest{
+				URL:     endpoint.URL + "/mcp?access_token=fixture-query-secret",
+				Headers: map[string]string{"Authorization": "Bearer fixture-header-secret"},
+			}, endpoint.Client())
+			expected := "permission denied"
+			if tc.oversized {
+				expected = "HTTP 403"
+			}
+			if err == nil || !strings.Contains(err.Error(), expected) {
+				t.Fatalf("expected the server's readable diagnostic, got %v", err)
+			}
+			if strings.Contains(err.Error(), "fixture-") {
+				t.Fatal("the server's error echoed request credentials in the probe output")
+			}
+		})
+	}
+}
+
+func TestMCPHTTPProbeCompletesJSONHandshake(t *testing.T) {
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request jsonrpcMessage
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer test-credential" || (request.Method != "initialize" && r.Header.Get("MCP-Protocol-Version") != mcpProtocolVersion) {
+			http.Error(w, "missing request headers", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch request.Method {
+		case "initialize":
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"`+mcpProtocolVersion+`"}}`)
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"read_page"}]}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(endpoint.Close)
+	outcome, err := probeMCPHTTP(t.Context(), mcpProbeRequest{
+		URL:     endpoint.URL,
+		Headers: map[string]string{"Authorization": "Bearer test-credential"},
+	}, endpoint.Client())
+	if err != nil || outcome.ProtocolVersion != mcpProtocolVersion || len(outcome.Tools) != 1 || outcome.Tools[0].Name != "read_page" {
+		t.Fatalf("JSON handshake: %+v, err=%v", outcome, err)
+	}
+}
+
+func TestMCPHTTPProbeRejectsMissingOrMismatchedResults(t *testing.T) {
+	for _, tc := range []struct{ name, method, body string }{
+		{"wrong initialize ID", "initialize", `{"jsonrpc":"2.0","id":9,"result":{}}`},
+		{"empty tools response", "tools/list", ""},
+		{"wrong tools ID", "tools/list", `{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`},
+		{"null tools result", "tools/list", `{"jsonrpc":"2.0","id":2,"result":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request jsonrpcMessage
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					http.Error(w, "invalid request", http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if request.Method == tc.method {
+					_, _ = io.WriteString(w, tc.body)
+					return
+				}
+				switch request.Method {
+				case "initialize":
+					_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"`+mcpProtocolVersion+`"}}`)
+				case "tools/list":
+					_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}`)
+				default:
+					w.WriteHeader(http.StatusAccepted)
+				}
+			}))
+			t.Cleanup(endpoint.Close)
+			_, err := probeMCPHTTP(t.Context(), mcpProbeRequest{URL: endpoint.URL}, endpoint.Client())
+			if err == nil || !strings.Contains(err.Error(), "JSON-RPC") {
+				t.Fatalf("invalid %s result did not fail the probe: %v", tc.method, err)
+			}
+		})
+	}
+}
+
+func TestMCPHTTPProbeReturnsMatchingResponseFromOpenEventStream(t *testing.T) {
+	const negotiatedVersion = "2025-03-26"
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request jsonrpcMessage
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if request.Method != "initialize" && r.Header.Get("MCP-Protocol-Version") != negotiatedVersion {
+			http.Error(w, "incorrect negotiated protocol version", http.StatusBadRequest)
+			return
+		}
+		var events string
+		switch request.Method {
+		case "initialize":
+			w.Header().Set("Mcp-Session-Id", "probe-session")
+			events = "data: {\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":1,\"result\":{\"protocolVersion\":\"" + negotiatedVersion + "\"}}\r\n\r\n"
+		case "notifications/initialized":
+			events = ": keep-alive\n\n"
+		case "tools/list":
+			if r.Header.Get("Mcp-Session-Id") != "probe-session" {
+				http.Error(w, "missing session", http.StatusBadRequest)
+				return
+			}
+			events = "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"search\"}]}}\r\r"
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		_, _ = io.WriteString(w, events)
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}))
+	t.Cleanup(endpoint.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	outcome, err := probeMCPHTTP(ctx, mcpProbeRequest{
+		URL:     endpoint.URL,
+		Headers: map[string]string{"MCP-Protocol-Version": mcpProtocolVersion},
+	}, endpoint.Client())
+	if err != nil || outcome.ProtocolVersion != negotiatedVersion || len(outcome.Tools) != 1 || outcome.Tools[0].Name != "search" {
+		t.Fatalf("probe did not finish with the matching response: %+v, err=%v", outcome, err)
+	}
+}
+
+func TestMCPHTTPEventStreamAcceptsStandardLineEndings(t *testing.T) {
+	for _, ending := range []string{"\n", "\r\n", "\r"} {
+		events := strings.Join([]string{"\uFEFF" + `data: {"jsonrpc":"2.0",`, ": comment", `data: "id":2,"result":{"tools":[]}}`, "", ""}, ending)
+		msg, err := readMCPHTTPEventStream(iotest.OneByteReader(strings.NewReader(events)), "2")
+		if err != nil || string(msg.Result) != `{"tools":[]}` {
+			t.Errorf("line ending %q: response = %s, err = %v", ending, msg.Result, err)
+		}
 	}
 }
 
@@ -302,7 +548,7 @@ func TestPrepareMCPInjectionForCodex(t *testing.T) {
 		map[string]string{"GITHUB_PERSONAL_ACCESS_TOKEN": secretRef, "LOG_LEVEL": "info"},
 		[]string{"windows"}, []string{"codex"})
 
-	injection := s.prepareMCPInjection(ctx, projectID, projectPath, "codex", s.localRunnerID(), "run-codex")
+	injection := s.prepareMCPInjection(ctx, projectID, projectPath, "codex", "windows-local", "run-codex")
 	if len(injection.CodexArgs) == 0 {
 		t.Fatal("expected Codex -c args to be generated")
 	}
@@ -361,7 +607,7 @@ func TestPrepareMCPInjectionForCodexHTTPHeaders(t *testing.T) {
 		t.Fatalf("insert http server: %v", err)
 	}
 
-	injection := s.prepareMCPInjection(ctx, projectID, projectPath, "codex", s.localRunnerID(), "run-http")
+	injection := s.prepareMCPInjection(ctx, projectID, projectPath, "codex", "windows-local", "run-http")
 	joined := strings.Join(injection.CodexArgs, "\n")
 	if !strings.Contains(joined, `mcp_servers.figma.url="https://mcp.example.com/mcp"`) {
 		t.Fatalf("expected url injection, got:\n%s", joined)
@@ -394,7 +640,7 @@ func TestPrepareMCPInjectionForCodexResolvesProjectDir(t *testing.T) {
 	insertTestMCPServer(t, s, "rootfs", mcpScopeGlobal, "", mcpTransportStdio, "npx",
 		map[string]string{"ROOT": "${PROJECT_DIR}/docs"}, []string{"windows"}, []string{"codex"})
 
-	injection := s.prepareMCPInjection(ctx, projectID, projectPath, "codex", s.localRunnerID(), "run-dir")
+	injection := s.prepareMCPInjection(ctx, projectID, projectPath, "codex", "windows-local", "run-dir")
 	found := false
 	for _, item := range injection.Env {
 		if item == "ROOT="+projectPath+"/docs" {
@@ -425,7 +671,7 @@ func TestCodexInjectionStatusReflectsActuallyInjectedServers(t *testing.T) {
 	insertTestMCPServer(t, s, "broken", mcpScopeGlobal, "", mcpTransportStdio, "npx",
 		map[string]string{"TOKEN": "sec_missing"}, []string{"windows"}, []string{"codex"})
 
-	injection := s.prepareMCPInjection(ctx, projectID, projectPath, "codex", s.localRunnerID(), "run-status")
+	injection := s.prepareMCPInjection(ctx, projectID, projectPath, "codex", "windows-local", "run-status")
 	if len(injection.CodexArgs) == 0 {
 		t.Fatal("expected the healthy server to be injected")
 	}

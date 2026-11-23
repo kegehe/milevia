@@ -1628,7 +1628,7 @@ func (r *sshRunner) runCodex(ctx context.Context, request AgentRunRequest, sink 
 
 	completion := newCodexTurnCompletion()
 	done := make(chan struct{})
-	go func() { readCodexJSONL(stdout, sink, "", completion); close(done) }()
+	go func() { readCodexJSONL(ctx, stdout, sink, "", completion); close(done) }()
 	go func() { readCodexStderr(stderr, sink) }()
 
 	select {

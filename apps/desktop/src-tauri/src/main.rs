@@ -20,7 +20,7 @@ use tauri::{
     image::Image,
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     webview::NewWindowResponse,
-    Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, RunEvent, WebviewUrl,
+    Emitter, LogicalSize, Manager, Monitor, PhysicalPosition, PhysicalSize, RunEvent, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -1812,60 +1812,93 @@ fn restore_or_create_panel(
     Ok(window)
 }
 
-/// 将品牌面板定位到鼠标右键点：面板**左下角**贴住点击点（向左上展开），
-/// 仅在超出显示器边界时平移收进屏幕。
-/// - `size_logical: Some((w,h))` 使用调用方提供的逻辑尺寸（如 `set_panel_size`
-///   传入刚请求的尺寸，避免 `inner_size()` 读到 set_size 前的旧值）。
-/// - `None` 时读面板当前实际 inner 尺寸。
-fn position_panel_at_cursor(
+fn tray_panel_monitor(
     panel: &WebviewWindow,
-    click_physical: &PhysicalPosition<f64>,
-    size_logical: Option<(f64, f64)>,
+    anchor: Option<PhysicalPosition<f64>>,
+) -> Option<Monitor> {
+    anchor
+        .and_then(|point| panel.monitor_from_point(point.x, point.y).ok().flatten())
+        .or_else(|| panel.current_monitor().ok().flatten())
+}
+
+fn tray_panel_bounds(
+    mut position: PhysicalPosition<f64>,
+    mut size: PhysicalSize<u32>,
+    bounds: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
+) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
+    if let Some((origin, screen)) = bounds {
+        size.width = size.width.min(screen.width);
+        size.height = size.height.min(screen.height);
+        let left = f64::from(origin.x);
+        let top = f64::from(origin.y);
+        let max_x = left + f64::from(screen.width - size.width);
+        let max_y = top + f64::from(screen.height - size.height);
+        position.x = position.x.clamp(left, max_x);
+        position.y = position.y.clamp(top, max_y);
+    }
+    (position.cast(), size)
+}
+
+fn apply_tray_panel_bounds(
+    panel: &WebviewWindow,
+    desired: PhysicalPosition<f64>,
+    size: PhysicalSize<u32>,
+    monitor: Option<&Monitor>,
 ) {
-    let Ok(scale) = panel.scale_factor() else {
-        return;
-    };
-    let (pw, ph) = match size_logical {
-        Some((w, h)) => (w, h),
-        None => {
-            let Ok(inner) = panel.inner_size() else {
-                return;
-            };
-            (inner.width as f64 / scale, inner.height as f64 / scale)
-        }
-    };
-    // 点击点 → 逻辑像素
-    let mx = click_physical.x / scale;
-    let my = click_physical.y / scale;
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
 
-    // 面板期望：左下角贴住点击点 → 顶缘 = 鼠标y - 高度，左缘 = 鼠标x
-    let mut x = mx;
-    let mut y = my - ph;
-
-    // 收进当前显示器完整范围（含任务栏），避免超出上/右界被裁
-    if let Ok(Some(monitor)) = panel.current_monitor() {
-        let pos = monitor.position();
-        let size = monitor.size();
-        let wl = pos.x as f64 / scale;
-        let wt = pos.y as f64 / scale;
-        let wr = (pos.x + size.width as i32) as f64 / scale;
-        let wb = (pos.y + size.height as i32) as f64 / scale;
-        if x + pw > wr {
-            x = wr - pw;
+    let bounds = monitor.map(|m| (*m.position(), *m.size()));
+    let (position, size) = tray_panel_bounds(desired, size, bounds);
+    let native_size = size.cast::<i32>();
+    if let Ok(hwnd) = panel.hwnd() {
+        // 面板在建窗时禁用了边框和阴影，窗口尺寸等于客户区尺寸。
+        // 一次应用位置和尺寸，避免只放大窗口时暂时跨屏并触发额外的 DPI 切换。
+        if unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                position.x,
+                position.y,
+                native_size.width,
+                native_size.height,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
         }
-        if y + ph > wb {
-            y = wb - ph;
-        }
-        if x < wl {
-            x = wl;
-        }
-        if y < wt {
-            y = wt;
+        .is_ok()
+        {
+            return;
         }
     }
-    let _ = panel.set_position(LogicalPosition::new(x, y));
-    // 记录锚点，供内容自适应 resize 后重新贴齐
-    *panel.app_handle().state::<TrayAnchor>().0.lock().unwrap() = Some(*click_physical);
+    let _ = panel.set_position(position);
+    let _ = panel.set_size(size);
+}
+
+/// 优先让面板左下角贴住点击点，并按整块显示器的边界收进屏幕。
+fn position_panel_at_cursor(panel: &WebviewWindow, click: PhysicalPosition<f64>) {
+    let Ok(inner) = panel.inner_size() else {
+        return;
+    };
+    let monitor = tray_panel_monitor(panel, Some(click));
+    let mut size = inner;
+    if let (Some(monitor), Ok(current_scale)) = (&monitor, panel.scale_factor()) {
+        let target_scale = monitor.scale_factor();
+        if current_scale != target_scale {
+            size = inner
+                .to_logical::<f64>(current_scale)
+                .to_physical(target_scale);
+            // 先把旧尺寸的窗口移入目标屏幕。DPI 切换可能调整窗口位置和尺寸，
+            // 因此在切换之后应用目标尺寸，最后再按点击点贴齐。
+            let origin = monitor.position();
+            let screen = monitor.size();
+            let center = PhysicalPosition::new(
+                f64::from(origin.x) + f64::from(screen.width.saturating_sub(inner.width)) / 2.0,
+                f64::from(origin.y) + f64::from(screen.height.saturating_sub(inner.height)) / 2.0,
+            );
+            let _ = panel.set_position(center.cast::<i32>());
+        }
+    }
+    let desired = PhysicalPosition::new(click.x, click.y - f64::from(size.height));
+    apply_tray_panel_bounds(panel, desired, size, monitor.as_ref());
 }
 
 /// 右键点击托盘图标时弹出品牌面板。
@@ -1880,7 +1913,8 @@ fn open_tray_panel(app: &tauri::AppHandle, click_position: &PhysicalPosition<f64
             return;
         }
     };
-    position_panel_at_cursor(&panel, click_position, None);
+    *app.state::<TrayAnchor>().0.lock().unwrap() = Some(*click_position);
+    position_panel_at_cursor(&panel, *click_position);
     let _ = panel.set_always_on_top(true);
     let _ = panel.show();
     let _ = panel.set_focus();
@@ -2193,11 +2227,8 @@ fn restart_app(app: tauri::AppHandle) {
 /// 让面板窗口按内容自适应尺寸（前端测量后调用，消除右侧留白）。
 /// - `relocate`（默认 true）为 true 时，尺寸变化后重新按最近一次点击点把面板左下角
 ///   贴回鼠标位置（内容自适应时保持贴齐）。
-/// - `relocate` 为 false 且 `shift_left` 为 Some>0 时：只改尺寸并整体向左平移窗口
-///   `shift_left`（逻辑像素），用于"二级子菜单自动判定：右侧放不下就放左侧"——
-///   向左让出一段空间给子菜单。一级随整体一次到位、不抖动。
-/// - `relocate` 为 false 且 `shift_left` 为 None/0 时：只改尺寸、不重新定位
-///   （右侧子菜单弹出场景，一级保持原位）。
+/// - `relocate` 为 false 时以当前窗口位置为起点，按 `shift_left`、
+///   `shift_up`（逻辑像素）为子菜单让位，并在必要时将面板收进屏幕。
 #[tauri::command]
 fn set_panel_size(
     app: tauri::AppHandle,
@@ -2209,36 +2240,31 @@ fn set_panel_size(
 ) {
     if let Some(panel) = app.get_webview_window(TRAY_PANEL_LABEL) {
         // 逻辑像素尺寸；加一点安全余量避免贴边裁切
-        let new_w = width + 2.0;
-        let new_h = height + 2.0;
-        let _ = panel.set_size(LogicalSize::new(new_w, new_h));
-        if relocate.unwrap_or(true) {
-            // 内容自适应后高度变化会破坏“左下角贴鼠标”，这里用刚请求的尺寸重贴一次
-            // （避免读 inner_size() 时 set_size 尚未生效拿到旧值）
-            let anchor = app.state::<TrayAnchor>().0.lock().unwrap().clone();
-            if let Some(anchor) = anchor {
-                position_panel_at_cursor(&panel, &anchor, Some((new_w, new_h)));
-            }
+        let logical_size = LogicalSize::new(width + 2.0, height + 2.0);
+        let anchor = *app.state::<TrayAnchor>().0.lock().unwrap();
+        let monitor = tray_panel_monitor(&panel, anchor);
+        let scale = monitor
+            .as_ref()
+            .map(Monitor::scale_factor)
+            .or_else(|| panel.scale_factor().ok());
+        let Some(scale) = scale else {
+            let _ = panel.set_size(logical_size);
+            return;
+        };
+        let size = logical_size.to_physical::<u32>(scale);
+        let desired = if let Some(click) = anchor.filter(|_| relocate.unwrap_or(true)) {
+            PhysicalPosition::new(click.x, click.y - f64::from(size.height))
         } else {
-            let Ok(pos) = panel.outer_position() else { return };
-            let Ok(scale) = panel.scale_factor() else { return };
-            let mut lx = pos.x as f64 / scale;
-            let mut ly = pos.y as f64 / scale;
-            if let Some(shift) = shift_left {
-                if shift > 0.0 {
-                    // 向左平移整窗：右侧放不下、改为左侧时，把窗口整体左移让出空间
-                    lx -= shift;
-                }
-            }
-            if let Some(up) = shift_up {
-                if up > 0.0 {
-                    // 向上平移整窗（底部保持锚点）：hover 子菜单需要更高时，让额外高度
-                    // 向上生长，避免多出的高度向下越出屏幕而被裁断。
-                    ly -= up;
-                }
-            }
-            let _ = panel.set_position(LogicalPosition::new(lx, ly));
-        }
+            let Ok(position) = panel.outer_position() else {
+                let _ = panel.set_size(size);
+                return;
+            };
+            PhysicalPosition::new(
+                f64::from(position.x) - shift_left.unwrap_or(0.0).max(0.0) * scale,
+                f64::from(position.y) - shift_up.unwrap_or(0.0).max(0.0) * scale,
+            )
+        };
+        apply_tray_panel_bounds(&panel, desired, size, monitor.as_ref());
     }
 }
 
@@ -2492,6 +2518,115 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_panel_fits_click_screen_when_scaled_content_grows() {
+        // 位于主屏左上方、缩放为 150% 的屏幕。
+        let bounds = Some((
+            PhysicalPosition::new(-1600, -900),
+            PhysicalSize::new(1600, 900),
+        ));
+        let click = PhysicalPosition::new(-10.0, -500.0);
+        let size = LogicalSize::new(220.0, 200.0).to_physical(1.5);
+        let desired = PhysicalPosition::new(click.x, click.y - f64::from(size.height));
+        assert_eq!(
+            tray_panel_bounds(desired, size, bounds),
+            (PhysicalPosition::new(-330, -800), size),
+        );
+
+        let size = LogicalSize::new(220.0, 350.0).to_physical(1.5);
+        let desired = PhysicalPosition::new(click.x, click.y - f64::from(size.height));
+        assert_eq!(
+            tray_panel_bounds(desired, size, bounds),
+            (PhysicalPosition::new(-330, -900), size),
+        );
+    }
+
+    #[test]
+    fn tray_submenu_shift_stops_at_secondary_screen_edge() {
+        let bounds = Some((
+            PhysicalPosition::new(1920, 0),
+            PhysicalSize::new(1920, 1080),
+        ));
+        let size = LogicalSize::new(436.0, 440.0).to_physical(1.25);
+        assert_eq!(
+            tray_panel_bounds(PhysicalPosition::new(1880.0, 570.0), size, bounds),
+            (PhysicalPosition::new(1920, 530), size),
+        );
+    }
+
+    #[test]
+    fn tray_panel_caps_oversized_content_on_high_dpi_screen() {
+        let origin = PhysicalPosition::new(1920, -720);
+        let screen = PhysicalSize::new(800, 720);
+        let size = LogicalSize::new(436.0, 440.0).to_physical(2.0);
+        assert_eq!(
+            tray_panel_bounds(
+                PhysicalPosition::new(2700.0, -900.0),
+                size,
+                Some((origin, screen)),
+            ),
+            (origin, screen),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows session with two displays and WebView2"]
+    fn tray_panel_reuses_native_window_across_displays() {
+        let profile = tempfile::tempdir().unwrap();
+        let app = tauri::Builder::default()
+            .any_thread()
+            .manage(TrayAnchor(Mutex::new(None)))
+            .build(tauri::generate_context!())
+            .unwrap();
+        let panel = WebviewWindowBuilder::new(
+            &app,
+            TRAY_PANEL_LABEL,
+            WebviewUrl::External(Url::parse("about:blank").unwrap()),
+        )
+        .data_directory(profile.path().to_owned())
+        .inner_size(TRAY_PANEL_WIDTH, TRAY_PANEL_HEIGHT)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .shadow(false)
+        .visible(false)
+        .build()
+        .unwrap();
+        let mut monitors = panel.available_monitors().unwrap();
+        assert!(monitors.len() >= 2, "需要两块显示器");
+        monitors.sort_by(|a, b| a.scale_factor().total_cmp(&b.scale_factor()));
+
+        let first = monitors.first().unwrap();
+        let last = monitors.last().unwrap();
+        for monitor in [first, last, first] {
+            let origin = monitor.position();
+            let screen = monitor.size();
+            let click = PhysicalPosition::new(
+                f64::from(origin.x) + f64::from(screen.width) - 10.0,
+                f64::from(origin.y) + f64::from(screen.height) - 10.0,
+            );
+            *app.state::<TrayAnchor>().0.lock().unwrap() = Some(click);
+            position_panel_at_cursor(&panel, click);
+            let current = panel.current_monitor().unwrap().unwrap();
+            assert_eq!(current.position(), origin);
+
+            // 模拟内容变高和子菜单增宽，验证系统实际应用的窗口边界。
+            set_panel_size(app.handle().clone(), 436.0, 500.0, Some(false), None, None);
+            let position = panel.outer_position().unwrap();
+            let size = panel.outer_size().unwrap();
+            let requested =
+                LogicalSize::new(438.0, 502.0).to_physical::<u32>(monitor.scale_factor());
+            assert_eq!(size.width, requested.width.min(screen.width));
+            assert_eq!(size.height, requested.height.min(screen.height));
+            assert!(position.x >= origin.x && position.y >= origin.y);
+            assert!(position.x + size.width as i32 <= origin.x + screen.width as i32);
+            assert!(position.y + size.height as i32 <= origin.y + screen.height as i32);
+            assert_eq!(size, panel.inner_size().unwrap());
+        }
+    }
 
     /// 造一个「老版本残留」的假数据目录：三块缓存目录各放一个文件，
     /// 外加一块必须被保住的应用数据（Local Storage 里是用户的界面偏好）。

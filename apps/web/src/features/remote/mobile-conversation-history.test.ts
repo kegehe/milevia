@@ -74,6 +74,7 @@ test("设备或项目已切换时晚到的历史成功和失败均不能发布�
     const pending = deferred<Reply>();
     const state = setup(() => pending.promise);
     const loading = state.controller.load("p", "c");
+    await tick();
     const before = state.controller.getSnapshot();
     state.invalidate();
     if (success) pending.resolve({ ok: true, data: { messages: ["old"], hasMoreMessages: true, nextCursor: "next" } });
@@ -176,4 +177,59 @@ test("历史页按会话回退节点的可见性过滤本地缓存", async () =>
   await controller.load("p", "c");
   assert.deepEqual(seen, [{ cutoff: "cut", visibleAfter: "after" }]);
   assert.deepEqual(controller.getSnapshot().pages.c.messages, ["kept"]);
+});
+
+test("续页收到新回退边界时同时清理已缓存的首屏", async () => {
+  const replies = [
+    { messages: ["discarded"], hasMoreMessages: true, nextCursor: "older" },
+    { messages: ["kept"], messagesCutoff: "cutoff", messagesVisibleAfter: "rewound" },
+  ];
+  const second = deferred<Reply>();
+  const controller = createMobileConversationHistory<string, string>({
+    request: async (_p, _c, _op, params) => params.cursor ? second.promise : { ok: true, data: replies[0] },
+    messages: (value) => value as string[],
+    index: () => null,
+    merge: (previous, next) => [...previous, ...next],
+    filterRewound: (messages, cutoff) => cutoff ? messages.filter((message) => message !== "discarded") : messages,
+    isCurrent: () => true,
+    schedule: (callback) => { const task = setImmediate(callback); return () => clearImmediate(task); },
+  });
+  const loading = controller.load("p", "c");
+  await tick();
+  assert.deepEqual(controller.getSnapshot().pages.c.messages, ["discarded"]);
+  second.resolve({ ok: true, data: replies[1] });
+  await loading;
+  assert.deepEqual(controller.getSnapshot().pages.c.messages, ["kept"]);
+});
+
+test("回退后的重新读取立即取首屏，迟到的旧分页不能覆盖结果", async () => {
+  for (const success of [true, false]) {
+    const pending = deferred<Reply>();
+    const arrived = deferred<void>();
+    const calls: string[] = [];
+    const state = setup(async (_p, _c, _op, params) => {
+      calls.push(params.cursor || "");
+      if (params.cursor) {
+        arrived.resolve();
+        return pending.promise;
+      }
+      return calls.length === 1
+        ? { ok: true, data: { messages: ["before"], hasMoreMessages: true, nextCursor: "older" } }
+        : { ok: true, data: { messages: ["after"], messagesCutoff: "cut", messagesVisibleAfter: "rewound" } };
+    });
+    const old = state.controller.load("p", "c");
+    await tick();
+    state.next();
+    await arrived.promise;
+    await state.controller.reload("p", "c");
+    const updated = state.controller.getSnapshot();
+    assert.deepEqual(updated.pages.c.messages, ["after"]);
+    assert.equal(updated.pages.c.messagesCutoff, "cut");
+    assert.deepEqual(calls, ["", "older", ""]);
+    if (success) pending.resolve({ ok: true, data: { messages: ["stale"], hasMoreMessages: true, nextCursor: "another" } });
+    else pending.reject(new Error("stale error"));
+    await old;
+    assert.equal(state.controller.getSnapshot(), updated);
+    assert.equal(state.scheduled.size, 0);
+  }
 });

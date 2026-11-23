@@ -20,9 +20,11 @@ import { resolveAndroidRelease, type AndroidRelease } from "./android-release";
 export const MOBILE_UPDATE_MANIFEST_URLS = [
   // 主源：自建服务器。与桌面端 tauri.conf.json 的 endpoints 第一条相同。
   "https://keyanjia.info:8443/updates/latest.json",
-  // 备源：GitHub Pages。只有主源整个不可达时才会走到这里。
+  // 备源：GitHub Pages。主源读取失败或超时时才会走到这里。
   "https://kegehe.github.io/milevia/latest.json",
 ] as const;
+
+const manifestTimeoutMs = 8_000;
 
 export type MobileUpdateState = {
   /** 当前安装的 versionName。 */
@@ -71,9 +73,24 @@ export async function checkMobileUpdate(signal?: AbortSignal): Promise<MobileUpd
     currentVersionCode,
     manifestUrls: MOBILE_UPDATE_MANIFEST_URLS,
     fetchManifest: async (url) => {
-      const response = await fetch(url, { cache: "no-store", signal });
-      if (!response.ok) throw new Error(`${url} 返回 HTTP ${response.status}`);
-      return response.json();
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      const timeout = globalThis.setTimeout(abort, manifestTimeoutMs);
+      signal?.addEventListener("abort", abort, { once: true });
+      try {
+        const response = await fetch(url, { cache: "no-store", signal: controller.signal });
+        if (!response.ok) {
+          controller.abort();
+          throw new Error(`${url} 返回 HTTP ${response.status}`);
+        }
+        // 等清单正文读完再清理定时器，覆盖已收到响应头但正文停滞的情况。
+        return await response.json();
+      } finally {
+        globalThis.clearTimeout(timeout);
+        signal?.removeEventListener("abort", abort);
+      }
     },
     isAborted: () => signal?.aborted === true,
   });

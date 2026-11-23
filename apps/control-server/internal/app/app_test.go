@@ -1364,25 +1364,31 @@ func TestCodexRunSnapshotsAgentRuntimeAndPolicy(t *testing.T) {
 func TestRunSnapshotUsesEffectiveExecutionPolicy(t *testing.T) {
 	server := newTestServer(t)
 	now := time.Now().UTC()
-	if _, err := server.db.Exec(`insert into projects (id,name,path,runner,git_branch,claude_ready,created_at) values ('project','project',?,'wsl-local','main',1,?)`, t.TempDir(), now); err != nil {
+	runnerID := server.localRunnerID()
+	if _, err := server.db.Exec(`insert into projects (id,name,path,runner,git_branch,claude_ready,created_at) values ('project','project',?,?,'main',1,?)`, t.TempDir(), runnerID, now); err != nil {
 		t.Fatalf("insert project: %v", err)
 	}
-	if _, err := server.db.Exec(`insert into conversations (id,project_id,claude_session_id,agent_id,agent_session_id,agent_runtime_id,execution_policy,status,permission_mode,title,last_activity_at,claude_initialized,agent_initialized,is_current,created_at) values ('conversation','project','00000000-0000-4000-8000-000000000000','claude-code','','wsl-local','approval_required','idle','full_control','Claude',?,0,0,1,?)`, now, now); err != nil {
+	if _, err := server.db.Exec(`insert into conversations (id,project_id,claude_session_id,agent_id,agent_session_id,agent_runtime_id,execution_policy,status,permission_mode,title,last_activity_at,claude_initialized,agent_initialized,is_current,created_at) values ('conversation','project','00000000-0000-4000-8000-000000000000','claude-code','',?,'approval_required','idle','full_control','Claude',?,0,0,1,?)`, runnerID, now, now); err != nil {
 		t.Fatalf("insert conversation: %v", err)
 	}
+	policies := make(chan string, 1)
 	server.runner = runnerFunc(func(_ context.Context, request AgentRunRequest, _ AgentRunSink) error {
-		if request.PermissionMode != "full_control" {
-			t.Fatalf("execution policy = %q", request.PermissionMode)
-		}
+		policies <- request.PermissionMode
 		return nil
 	})
-	server.wslRunner = server.runner
 	response := httptest.NewRecorder()
 	server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/conversations/conversation/messages", strings.NewReader(`{"content":"继续旧会话"}`)))
 	if response.Code != http.StatusAccepted {
 		t.Fatalf("send status=%d body=%s", response.Code, response.Body.String())
 	}
-	waitForConversationIdle(t, server, "conversation")
+	select {
+	case policy := <-policies:
+		if policy != "full_control" {
+			t.Fatalf("execution policy = %q", policy)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not reach the fixture runner")
+	}
 	var policy string
 	if err := server.db.QueryRow(`select execution_policy from runs where conversation_id='conversation'`).Scan(&policy); err != nil {
 		t.Fatalf("read run snapshot: %v", err)
@@ -8276,6 +8282,10 @@ func TestDeleteOrchestrationBatchOnlyTouchesItsOwnPlan(t *testing.T) {
 // 计划级闸门：新建的计划默认「未开始」，子任务停在队列里，调度器取不到它；点过开始才取到。
 func TestOrchestrationBatchStartGatesTheScheduler(t *testing.T) {
 	server, projectID, _ := seedTaskConversation(t)
+	// 由测试直接取队列，避免后台 worker 抢先执行。
+	server.orchestrationMu.Lock()
+	server.orchestrationActive[projectID] = true
+	server.orchestrationMu.Unlock()
 	taskID := createTaskForTest(t, server.routes(), projectID, "gated task")
 	batch := createBatchForTest(t, server, projectID, "gated plan", taskID)
 	// 加入队列不等于可以跑：这正是用户要的那个闸门。

@@ -27,7 +27,9 @@ export default function TerminalPage() {
   const { projectId } = useParams<{ projectId: string }>();
   const { project } = useOutletContext<ProjectLayoutOutletContext>();
   const hostRef = useRef<HTMLDivElement>(null);
+  const tabListRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
+  const skipAutoFocusForSessionRef = useRef<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const statusRef = useRef("idle");
   const sequencesRef = useRef(new Map<string, bigint>());
@@ -235,6 +237,7 @@ export default function TerminalPage() {
       ws.send(JSON.stringify({ type: "attach", afterSeq: (sequencesRef.current.get(activeID) || 0n).toString(), cols: term.cols || 120, rows: term.rows || 36 }));
     };
     ws.onmessage = (event) => {
+      if (disposed) return;
       if (typeof event.data === "string") {
         const message = JSON.parse(event.data) as { type?: string; code?: string | number; message?: string; status?: string; truncated?: boolean };
         if (message.type === "ready") {
@@ -243,7 +246,9 @@ export default function TerminalPage() {
           setStatus(terminalStatus);
           patchSessionStatus(activeID, terminalStatus);
           setExitCode(terminalStatus === "exited" && typeof message.code === "number" ? message.code : null);
-          if (terminalStatus === "running") term.focus();
+          if (skipAutoFocusForSessionRef.current === activeID) {
+            skipAutoFocusForSessionRef.current = null;
+          } else if (terminalStatus === "running") term.focus();
         } else if (message.type === "replay-complete") {
           setReplayTruncated(message.truncated === true);
         } else if (message.type === "exit") {
@@ -314,6 +319,7 @@ export default function TerminalPage() {
     document.addEventListener("mouseup", onSelectionMouseUp, true);
     return () => {
       disposed = true;
+      if (skipAutoFocusForSessionRef.current === activeID) skipAutoFocusForSessionRef.current = null;
       document.removeEventListener("mousedown", onSelectionMouseDown, true);
       document.removeEventListener("mouseup", onSelectionMouseUp, true);
       input.dispose();
@@ -345,14 +351,13 @@ export default function TerminalPage() {
     }
     sequencesRef.current.delete(targetID);
     setSessions((current) => current.filter((item) => item.id !== targetID));
-    setActiveID((current) => {
-      if (current !== targetID) return current;
-      const remaining = sessions.filter((item) => item.id !== targetID);
-      return remaining[0]?.id || null;
-    });
+    const nextID = sessions.find((item) => item.id !== targetID)?.id ?? null;
+    setActiveID((current) => current === targetID ? nextID : current);
     // 用解析时刻的 activeID 判定，避免 DELETE 在途时用户已切到别的会话，
     // 却仍把那个会话的 status/exitCode 误重置。
     if (activeIDRef.current === targetID) {
+      // 确认框关闭后焦点会回到终端标签，连接就绪时保留该焦点。
+      if (pendingCloseID === targetID) skipAutoFocusForSessionRef.current = nextID;
       statusRef.current = "idle";
       setStatus("idle");
       setExitCode(null);
@@ -370,6 +375,8 @@ export default function TerminalPage() {
       void closeSession(targetID);
       return;
     }
+    // 正在连接时打开确认框，稍后收到的 ready 也应保留对话框恢复的焦点。
+    if (statusRef.current === "connecting") skipAutoFocusForSessionRef.current = activeIDRef.current;
     setPendingCloseID(targetID);
   };
   const confirmCloseSession = async (targetID: string) => {
@@ -483,7 +490,7 @@ export default function TerminalPage() {
   return <section className="terminal-page">
     <div className="terminal-card">
       <header className="terminal-card-head">
-        <div className="terminal-tabs" role="tablist" aria-label="终端会话">
+        <div ref={tabListRef} className="terminal-tabs" role="tablist" aria-label="终端会话">
           {sessions.map((item, index) => {
             const isActive = item.id === activeID;
             return (
@@ -556,6 +563,8 @@ export default function TerminalPage() {
       busy={closing}
       icon={<CloseIcon />}
       message={`终端 ${pendingCloseIndex + 1} 中的命令可能仍在运行。关闭会立即结束该会话及其中的进程，未完成的构建或部署会被中断。`}
+      fallbackFocus={() => tabListRef.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')
+        ?? tabListRef.current?.querySelector<HTMLButtonElement>(".terminal-tab-add") ?? null}
       onConfirm={() => confirmCloseSession(pendingCloseID)}
       onCancel={() => { if (!closing) setPendingCloseID(null); }}
     />}

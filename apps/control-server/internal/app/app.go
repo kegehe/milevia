@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -21,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -342,13 +344,15 @@ type Server struct {
 	// wslMu 保护 wslRunner/wslDistro/wslHome 三个字段。启动期在 New() 写一次，但
 	// ensureWSLRunner 可能于请求期补注册并再次写入，须与并发读者（wslAgentRunner()、
 	// discoverLocalSkillRoots、terminal.go 的 wslDistro 读取）错开。
-	wslMu                 sync.RWMutex
-	wslProbeMu            sync.Mutex // 串行化 wsl-local 的补注册探测：同一时刻仅一个 wsl.exe 探测在执行
-	wslProbeAt            time.Time  // 最近一次补注册探测的完成时刻（失败后据此冷却节流，避免高频轮询反复拉起 wsl.exe）
-	runnerRegistry        *runnerRegistry
-	runnerMaintenanceMu   sync.Mutex
-	runnerUpdating        map[runnerAgentKey]bool
-	runnerUpdateExecuting map[string]bool
+	wslMu                         sync.RWMutex
+	wslProbeMu                    sync.Mutex // 串行化 wsl-local 的补注册探测：同一时刻仅一个 wsl.exe 探测在执行
+	wslProbeAt                    time.Time  // 最近一次补注册探测的完成时刻（失败后据此冷却节流，避免高频轮询反复拉起 wsl.exe）
+	runnerRegistry                *runnerRegistry
+	runnerMaintenanceMu           sync.Mutex
+	runnerUpdating                map[runnerAgentKey]bool
+	runnerMessageAdmissions       map[runnerAgentKey]int
+	conversationMessageAdmissions map[string]*conversationMessageAdmission
+	runnerUpdateExecuting         map[string]bool
 	// modelCatalogMu 保护 Codex 模型目录的单条缓存。探测要拉起 CLI（WSL/SSH 还要跨端），
 	// 而目录只随 CLI 版本变化，故按 runner+项目路径缓存一小段时间（见 conversation_models.go）。
 	modelCatalogMu      sync.Mutex
@@ -403,6 +407,7 @@ type Server struct {
 	// A separate mutex avoids taking mu while a finalization transaction is open.
 	runFinalizationMu      sync.Mutex
 	runFinalizations       map[string]string
+	historyPruneRevision   atomic.Uint64
 	sshMu                  sync.Mutex
 	sshPrepare             func(context.Context, SSHConnection) (*sshRunner, RunnerMeta, error)
 	runtimeCtx             context.Context
@@ -980,6 +985,7 @@ func NewWithRunner(ctx context.Context, config Config, runner AgentRunner) (*Ser
 	cursorRunner := newCursorCLIRunner(config, paths)
 	runtimeCtx, runtimeStop := context.WithCancel(context.Background())
 	s := &Server{db: pool, config: config, paths: paths, runtimes: newNodeRuntimeManager(), dataLock: dataLock, runner: runner, codexRunner: codexRunner, codebuddyRunner: codebuddyRunner, qoderRunner: qoderRunner, opencodeRunner: opencodeRunner, cursorRunner: cursorRunner, runnerRegistry: newRunnerRegistry(), runnerUpdating: map[runnerAgentKey]bool{}, runnerUpdateExecuting: map[string]bool{}, runtimeCtx: runtimeCtx, runtimeStop: runtimeStop, subscribers: map[string]map[*websocket.Conn]*subscriber{}, cancels: map[string]context.CancelFunc{}, runTokens: map[string]string{}, runContexts: map[string]string{}, profileAdmissions: newProfileRevisionAdmissionGate(), profileRunCancels: map[string]map[string]context.CancelFunc{}, quotaLeaseStops: map[string]context.CancelFunc{}, streamingSetups: map[string]*streamingSetup{}, projectWorkspaceLeases: map[string]*projectWorkspaceLease{}, gitIndexLocks: map[string]*sync.Mutex{}, runWorkspaceReleases: map[string]func(){}, nonStreamingLaunches: map[string]*nonStreamingRunLaunch{}, gitStateTokens: map[string]gitStateToken{}, sessions: map[string]*activeAgentSession{}, approvals: map[string]*approvalWaiter{}, asks: map[string]*askWaiter{}, askBudgets: map[string]*askBudget{}, mcpAutoApprove: map[string][]string{}, mcpOAuthFlows: map[string]*mcpOAuthFlow{}, mcpLastInject: map[string]projectMCPStatus{}, runUsage: map[string]*runUsageAccumulator{}, runManagers: map[string]projectRunnerInterface{}, runLogSubscribers: map[string]map[*websocket.Conn]*runLogSubscriber{}, notificationSubs: map[*websocket.Conn]*notificationSubscriber{}, processStatusSubs: map[*websocket.Conn]*processStatusSubscriber{}, processStatusSequences: map[string]uint64{}, processStatusEpoch: uint64(time.Now().UnixMicro()), stateEventSubs: map[*websocket.Conn]*stateEventSubscriber{}, orchestrationActive: map[string]bool{}, orchestrationCancels: map[string]context.CancelFunc{}, orchestrationDone: map[string]chan struct{}{}, orchestrationOwner: uuid.NewString(), insightActive: map[string]bool{}, insightCancels: map[string]context.CancelFunc{}, codexProbeCache: map[string]codexProbeCacheEntry{}, conflictSuggestions: map[string]*gitConflictSuggestion{}, conflictSuggestActive: map[string]bool{}}
+	s.historyPruneRevision.Store(uint64(time.Now().UnixNano()))
 	s.checkpointSweepDelay = checkpointSweepStartDelay
 	s.checkpointCleanupWait = checkpointCleanupIdleWait
 	s.sessionManager = newConversationSessionManager(s)
@@ -2009,6 +2015,9 @@ func (s *Server) migrateRunWorkspaceColumns(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `create index if not exists runs_conversation_completed on runs(conversation_id,completed_at desc)`); err != nil {
 		return fmt.Errorf("index runs by conversation: %w", err)
 	}
+	if _, err := s.db.ExecContext(ctx, `create index if not exists runs_conversation_running on runs(conversation_id,created_at desc) where status='running'`); err != nil {
+		return fmt.Errorf("index running conversations: %w", err)
+	}
 	// 活跃 run 的计数（启动维护、checkpoint 转换期间每 2 秒一次）必须走索引：
 	// runs 只随会话级联删除，大库里历史行很多，`status in (...)` 全表扫会独占那条
 	// 唯一的 SQLite 连接。部分索引只收活跃行，代价接近零。
@@ -2042,6 +2051,7 @@ create table if not exists app_metadata (key text primary key, value text not nu
 	create unique index if not exists conversations_one_current_per_project on conversations(project_id) where is_current=1;
 	create index if not exists conversation_workspaces_conversation on conversation_workspaces(conversation_id,generation desc);
 	create index if not exists messages_conversation_created on messages(conversation_id,created_at desc);
+	create index if not exists messages_conversation_insert_order on messages(conversation_id);
 	create index if not exists events_conversation_created on events(conversation_id,created_at desc);
 	create index if not exists events_conversation_created_id on events(conversation_id,created_at,id);
 	create index if not exists run_usage_conversation_completed on run_usage(conversation_id,completed_at desc);
@@ -2054,6 +2064,12 @@ create index if not exists conversation_handoffs_source_status on conversation_h
 	create unique index if not exists project_insights_project_fingerprint on project_insights(project_id,fingerprint);`)
 	if err != nil {
 		return fmt.Errorf("migrate database: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `create index if not exists events_conversation_replay_insert_order on events(conversation_id) where `+replayableEventsPredicate("events")); err != nil {
+		return fmt.Errorf("index replayable events by insertion order: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `drop index if exists events_conversation_insert_order`); err != nil {
+		return fmt.Errorf("remove redundant event insertion index: %w", err)
 	}
 	if err := s.migrateConversationHandoffs(ctx); err != nil {
 		return fmt.Errorf("migrate conversation handoffs: %w", err)
@@ -2312,6 +2328,9 @@ create index if not exists conversation_handoffs_source_status on conversation_h
 		if _, err := s.db.ExecContext(ctx, `alter table messages add column run_id text not null default ''`); err != nil {
 			return fmt.Errorf("add message run id: %w", err)
 		}
+	}
+	if _, err := s.db.ExecContext(ctx, `create index if not exists messages_run_user_created on messages(run_id,created_at,id) where role='user'`); err != nil {
+		return fmt.Errorf("index user messages by run: %w", err)
 	}
 	if err := ensureColumn(ctx, s.db, "messages", "attachments", "text not null default '[]'"); err != nil {
 		return err
@@ -4459,6 +4478,32 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, err)
 		return
 	}
+	var activeRunID *string
+	if runID := s.finalizingRunIDForConversation(id); runID != "" {
+		activeRunID = &runID
+	} else if c.Status == "running" {
+		runID, found, err := s.activeRunIDForConversation(r.Context(), id)
+		if err != nil {
+			writeError(w, 500, err)
+			return
+		}
+		if found {
+			activeRunID = &runID
+		}
+	}
+	var historyVersion string
+	if r.URL.Query().Has("historyVersion") && r.URL.Query().Get("cursor") == "" && !messagesOnly {
+		w.Header().Set("Cache-Control", "no-store")
+		historyVersion, err = s.conversationHistoryVersion(r.Context(), c, activeRunID, cutoff, rewoundAt, limit)
+		if err != nil {
+			writeError(w, 500, err)
+			return
+		}
+		if historyVersion == r.URL.Query().Get("historyVersion") {
+			writeJSON(w, http.StatusOK, map[string]any{"historyVersion": historyVersion, "unchanged": true})
+			return
+		}
+	}
 	messageQuery := `select id,conversation_id,run_id,role,content,parent_tool_use_id,created_at,attachments,client_request_id from messages where conversation_id=?`
 	messageArgs := []any{id}
 	if clause, clauseArgs := checkpointVisibilityClause("created_at", cutoff, rewoundAt); clause != "" {
@@ -4504,20 +4549,6 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 	// through the bounded relay frame; the regular desktop endpoint keeps its
 	// existing messages-and-events response.
 	if messagesOnly {
-		var activeRunID *string
-		if c.Status == "running" {
-			runID, found, err := s.activeRunIDForConversation(r.Context(), id)
-			if err != nil {
-				writeError(w, 500, err)
-				return
-			}
-			if found {
-				activeRunID = &runID
-			}
-		}
-		if runID := s.finalizingRunIDForConversation(id); runID != "" {
-			activeRunID = &runID
-		}
 		nextCursor := conversationPageCursor{}
 		if hasMoreMessages && len(messages) > 0 {
 			oldest := messages[0]
@@ -4578,29 +4609,36 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 		oldest := events[0]
 		nextCursor.Event = &conversationPagePosition{CreatedAt: oldest.CreatedAt, ID: oldest.ID}
 	}
-	var activeRunID *string
-	if c.Status == "running" {
-		runID, found, err := s.activeRunIDForConversation(r.Context(), id)
-		if err != nil {
-			writeError(w, 500, err)
-			return
-		}
-		if found {
-			activeRunID = &runID
-		}
-	}
 	// hasMore 的语义是"还有更早的**内容**可以翻"，两端都按这个口径算：messages 取不到更多、
 	// 可回放事件也取不到更多时它才是 false。客户端据此显示"加载更早记录"按钮。
-	if runID := s.finalizingRunIDForConversation(id); runID != "" {
-		activeRunID = &runID
-	}
 	hasMore := hasMoreMessages || hasMoreEvents
 	if !hasMore {
 		nextCursor = conversationPageCursor{}
 	}
 	// messagesCutoff：见 checkpointCutoffValue —— 客户端要拿它把**本地**那一份里比节点更新的
 	// 消息也丢掉（它的列表是"本地内容 ∪ 这份回包"，只过滤服务端这份挡不住已被缓存的回合）。
-	writeJSON(w, 200, map[string]any{"conversation": c, "activeRunId": activeRunID, "messages": messages, "events": events, "hasMore": hasMore, "hasMoreMessages": hasMoreMessages, "nextCursor": encodeConversationPageCursor(nextCursor), "messagesCutoff": checkpointCutoffValue(cutoff), "messagesVisibleAfter": checkpointCutoffValue(rewoundAt)})
+	response := map[string]any{"conversation": c, "activeRunId": activeRunID, "messages": messages, "events": events, "hasMore": hasMore, "hasMoreMessages": hasMoreMessages, "nextCursor": encodeConversationPageCursor(nextCursor), "messagesCutoff": checkpointCutoffValue(cutoff), "messagesVisibleAfter": checkpointCutoffValue(rewoundAt)}
+	if historyVersion != "" {
+		response["historyVersion"] = historyVersion
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+// Capture the version before reading the page. A write between the two reads
+// can cause another refresh, but the page never claims to have seen that write.
+// SQLite's conversation-only indexes include rowid as the implicit tie breaker,
+// so out-of-order event timestamps still advance the version in insertion order.
+func (s *Server) conversationHistoryVersion(ctx context.Context, c Conversation, activeRunID *string, cutoff, rewoundAt *time.Time, limit int) (string, error) {
+	pruneRevision := s.historyPruneRevision.Load()
+	var messageID, eventID sql.NullString
+	err := s.db.QueryRowContext(ctx, `select
+		(select id from messages where conversation_id=? order by rowid desc limit 1),
+		(select id from events where conversation_id=? and `+replayableEventsPredicate("events")+` order by rowid desc limit 1)`, c.ID, c.ID).Scan(&messageID, &eventID)
+	if err != nil {
+		return "", err
+	}
+	version := sha256.Sum256(mustJSON([]any{c, activeRunID, cutoff, rewoundAt, limit, messageID.String, eventID.String, pruneRevision}))
+	return base64.RawURLEncoding.EncodeToString(version[:]), nil
 }
 
 func (s *Server) listConversationActivity(w http.ResponseWriter, r *http.Request) {
@@ -5846,6 +5884,12 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 		return Message{}, "", nil, http.StatusConflict, errors.New("scheduled task conversations are read-only")
 	}
 
+	releaseConversationAdmission, err := s.lockConversationMessageAdmission(ctx, conversationID)
+	if err != nil {
+		return Message{}, "", nil, http.StatusRequestTimeout, err
+	}
+	defer releaseConversationAdmission()
+
 	// Fast-path admission checks before hitting the database.
 	s.mu.Lock()
 	closing := s.closing
@@ -5860,14 +5904,8 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	if err != nil {
 		return Message{}, "", nil, http.StatusInternalServerError, err
 	}
-	// Admission gates survive the readiness phase, where the lifecycle lock is
-	// released and reacquired. Always take them first: otherwise another sender
-	// can hold the lifecycle lock while waiting for this sender's gate.
-	needsMaintenanceGate := admission.agentID == "claude-code" || admission.agentID == "codex" || admission.agentID == "opencode" || admission.agentID == "cursor"
-	if needsMaintenanceGate {
-		s.runnerMaintenanceMu.Lock()
-		defer s.runnerMaintenanceMu.Unlock()
-	}
+	// Profile admission survives the readiness phase. Acquire it before the
+	// lifecycle lock because that lock is released and reacquired around probing.
 	var profileGate *sync.RWMutex
 	if admission.profileRevisionID != "" {
 		profileGate = s.profileAdmissions.gate(admission.profileRevisionID)
@@ -5936,11 +5974,11 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	if waitingForForcedStop {
 		return Message{}, "", nil, http.StatusConflict, errors.New("上一轮运行还没有完全退出，请稍后重试")
 	}
-	if needsMaintenanceGate {
-		if s.runnerUpdating[runnerAgentKey{runnerID: admission.runnerID, agentID: admission.agentID}] {
-			return Message{}, "", nil, http.StatusConflict, errors.New("this AI CLI is being updated on this runner")
-		}
+	releaseRunnerAdmission, admitted := s.reserveRunnerMessageAdmission(runnerAgentKey{runnerID: admission.runnerID, agentID: admission.agentID})
+	if !admitted {
+		return Message{}, "", nil, http.StatusConflict, errors.New("this AI CLI is being updated on this runner")
 	}
+	defer releaseRunnerAdmission()
 	runID := uuid.NewString()
 	m := Message{ID: uuid.NewString(), ConversationID: conversationID, RunID: runID, Role: "user", Content: content, Attachments: attachments, ClientRequestID: clientRequestID, CreatedAt: time.Now().UTC()}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -5962,8 +6000,8 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	}
 	var conversation Conversation
 	var projectPath string
-	var projectRunner string
-	err = tx.QueryRowContext(ctx, `select c.id,c.project_id,c.claude_session_id,c.agent_id,c.agent_session_id,c.agent_runtime_id,c.agent_profile_revision_id,c.project_agent_route_revision_id,c.execution_policy,c.status,c.permission_mode,c.model_override,c.title,c.last_activity_at,c.claude_initialized,c.agent_initialized,c.is_current,c.created_at,c.pending_context_rebuild,p.path,coalesce(nullif(p.runner_id,''),p.runner) from conversations c join projects p on p.id=c.project_id where c.id=$1`, conversationID).Scan(&conversation.ID, &conversation.ProjectID, &conversation.ClaudeSessionID, &conversation.AgentID, &conversation.AgentSessionID, &conversation.AgentRuntimeID, &conversation.AgentProfileRevisionID, &conversation.ProjectAgentRouteRevisionID, &conversation.ExecutionPolicy, &conversation.Status, &conversation.PermissionMode, &conversation.ModelOverride, &conversation.Title, &conversation.LastActivityAt, &conversation.ClaudeInitialized, &conversation.AgentInitialized, &conversation.IsCurrent, &conversation.CreatedAt, &conversation.PendingContextRebuild, &projectPath, &projectRunner)
+	var projectRunner, activeWorkspaceID, rewindBoundary string
+	err = tx.QueryRowContext(ctx, `select c.id,c.project_id,c.claude_session_id,c.agent_id,c.agent_session_id,c.agent_runtime_id,c.agent_profile_revision_id,c.project_agent_route_revision_id,c.execution_policy,c.status,c.permission_mode,c.model_override,c.title,c.last_activity_at,c.claude_initialized,c.agent_initialized,c.is_current,c.created_at,c.pending_context_rebuild,p.path,coalesce(nullif(p.runner_id,''),p.runner),c.active_workspace_id,coalesce(cast(c.checkpoint_rewound_at as text),'') from conversations c join projects p on p.id=c.project_id where c.id=$1`, conversationID).Scan(&conversation.ID, &conversation.ProjectID, &conversation.ClaudeSessionID, &conversation.AgentID, &conversation.AgentSessionID, &conversation.AgentRuntimeID, &conversation.AgentProfileRevisionID, &conversation.ProjectAgentRouteRevisionID, &conversation.ExecutionPolicy, &conversation.Status, &conversation.PermissionMode, &conversation.ModelOverride, &conversation.Title, &conversation.LastActivityAt, &conversation.ClaudeInitialized, &conversation.AgentInitialized, &conversation.IsCurrent, &conversation.CreatedAt, &conversation.PendingContextRebuild, &projectPath, &projectRunner, &activeWorkspaceID, &rewindBoundary)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Message{}, "", nil, http.StatusNotFound, errors.New("conversation not found")
 	}
@@ -5991,6 +6029,7 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	// Context handoffs deliberately run under a read-only sandbox. They still
 	// use the durable conversation run pipeline, but never inherit a user's
 	// workspace-write or full-control policy merely to summarize prior work.
+	configuredPolicy := conversation.ExecutionPolicy
 	if record != nil && record.Handoff != nil {
 		if conversation.AgentID != "codex" {
 			return Message{}, "", nil, http.StatusConflict, errors.New("context handoff is only supported for Codex conversations")
@@ -6205,8 +6244,20 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 		streamingRunner = nil
 	}
 	queuedNonStreaming := false
-	if streaming {
+	// Lifecycle handlers take lifecycle -> stream. If a send or stop already
+	// owns stream, wait for it without holding lifecycle or a DB transaction.
+	s.projectLifecycleMu.Lock()
+	for streaming && !s.streamMu.TryLock() {
+		s.projectLifecycleMu.Unlock()
 		s.streamMu.Lock()
+		s.streamMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return Message{}, "", nil, http.StatusRequestTimeout, err
+		}
+		s.projectLifecycleMu.Lock()
+	}
+	lifecycleLocked = true
+	if streaming {
 		defer s.streamMu.Unlock()
 		sessionConfig := newConversationSessionConfig(projectRunner, conversation, profile, projectPath)
 		if err := s.sessionManager.ensureConfiguration(conversationID, sessionConfig); err != nil {
@@ -6216,23 +6267,39 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 			return Message{}, "", nil, http.StatusConflict, err
 		}
 	}
-	// Reacquire the lifecycle lock and a short transaction for the durable run
-	// admission. The external readiness checks above must stay outside both.
-	s.projectLifecycleMu.Lock()
-	lifecycleLocked = true
-	tx, err = s.db.BeginTx(ctx, nil)
+	admissionTx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Message{}, "", nil, http.StatusInternalServerError, err
 	}
+	tx = admissionTx
 	defer tx.Rollback()
+	// The conversation was unlocked during readiness and attachment checks.
+	// Refuse to publish a turn prepared for an archived or reconfigured view.
+	var currentStatus string
+	var sameSettings, handingOff bool
+	err = tx.QueryRowContext(ctx, `select c.status,
+		c.execution_policy=? and c.permission_mode=? and c.model_override=? and c.active_workspace_id=?
+		and coalesce(cast(c.checkpoint_rewound_at as text),'')=? and p.path=? and coalesce(nullif(p.runner_id,''),p.runner)=?,
+		exists(select 1 from conversation_handoffs h where h.source_conversation_id=c.id and h.status in ('summarizing','initializing'))
+		from conversations c join projects p on p.id=c.project_id where c.id=?`,
+		configuredPolicy, conversation.PermissionMode, conversation.ModelOverride, activeWorkspaceID, rewindBoundary, projectRoot, projectRunner, conversationID).
+		Scan(&currentStatus, &sameSettings, &handingOff)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Message{}, "", nil, http.StatusNotFound, errors.New("conversation not found")
+	}
+	if err != nil {
+		return Message{}, "", nil, http.StatusInternalServerError, err
+	}
+	if currentStatus == "archived" {
+		return Message{}, "", nil, http.StatusConflict, errors.New("conversation was cleared; start a new conversation from its history")
+	}
+	if !sameSettings {
+		return Message{}, "", nil, http.StatusConflict, errors.New("会话设置已变化，请刷新后重试")
+	}
+	if handingOff && (record == nil || record.Handoff == nil) {
+		return Message{}, "", nil, http.StatusConflict, errors.New("context handoff is in progress")
+	}
 	if !streaming {
-		// Readiness and the database connection can both take time. Decide from
-		// the state protected by this admission transaction, not the earlier
-		// conversation snapshot or a finalization check made before waiting.
-		var currentStatus string
-		if err := tx.QueryRowContext(ctx, `select status from conversations where id=?`, conversationID).Scan(&currentStatus); err != nil {
-			return Message{}, "", nil, http.StatusInternalServerError, err
-		}
 		queuedNonStreaming = currentStatus != "idle" || s.finalizingRunIDForConversation(conversationID) != ""
 	}
 	if record != nil && record.Task != nil {
@@ -6381,6 +6448,11 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 		s.registerProfileRunCancelLocked(conversation.AgentProfileRevisionID, runID, cancel)
 		s.streamingSetups[runID] = &streamingSetup{}
 		s.mu.Unlock()
+		// The durable run, workspace lease and cancellation are registered.
+		// Native setup may block on another host, so release project lifecycle
+		// operations before starting it. streamMu still orders streaming sends and stops.
+		s.projectLifecycleMu.Unlock()
+		lifecycleLocked = false
 
 		// 先让界面知道"这一轮正在拉起 CLI"，但**只在真的要新起进程时**：常驻会话
 		// 还在的话这一轮是直接写 stdin，几毫秒就开始，闪一条"正在恢复会话上下文"
@@ -8651,7 +8723,7 @@ func (s *Server) allowedPathForRunner(path string, runnerID string) (string, err
 		}
 		for _, root := range meta.Roots {
 			if wslPathWithin(root.Path, path) {
-				norm := filepath.Clean(wslUncNormalize(path))
+				norm := cleanWSLUnc(path)
 				return norm, nil
 			}
 		}
@@ -8978,6 +9050,7 @@ func localizedErrorText(err error, fallback string) string {
 		"duplicate task key in export file":                                     "任务导出文件里的任务编号重复或格式不正确。",
 		"task export references an unknown dependency":                          "任务导出文件里的依赖指向了不存在的任务。",
 		"task export dependencies form a cycle":                                 "任务导出文件里的依赖关系存在循环，无法导入。",
+		"task import dedupe creates a dependency cycle":                         "去重后任务依赖形成循环，请关闭去重后重试。",
 		"conversation was cleared; start a new conversation from its history":   "该会话已清空，请先从历史记录恢复后再发送消息。",
 		"activate this conversation before sending a message":                   "请先激活该会话，再发送消息。",
 		"Codex is currently available only on the local WSL runner":             "Codex 目前仅支持本地 WSL 运行器。",
@@ -9020,6 +9093,10 @@ func localizedErrorText(err error, fallback string) string {
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "操作超时，请稍后重试。"
+	}
+	const windowsCommitmentLimit = syscall.Errno(1455) // ERROR_COMMITMENT_LIMIT
+	if runtime.GOOS == "windows" && errors.Is(err, windowsCommitmentLimit) {
+		return "Windows 虚拟内存不足（错误 1455）。请关闭占用内存的程序，或增大系统分页文件后重试。"
 	}
 	// Internal Go errors (stack traces, panics) — keep the fallback only
 	// to avoid leaking implementation details. Checked first so a wrapped
@@ -9356,8 +9433,7 @@ func (a codexRunnerAdapter) AutoUpdateSupported() bool {
 //
 // 三件事必须一起做，而且必须在同一处做（原先只有 updateAgent 里有，安装若各写
 // 一份就一定会有一条路忘记检查活跃会话）：
-//  1. 与 run admission 串行（startMessage 会持有同一把锁直到 run 记录落库，
-//     从而关掉"检查通过之后、任务又起来了"这个窗口）；
+//  1. 检查相应工具的消息准入占用（包括尚未落库的 run），再登记维护状态；
 //  2. 拒绝有活跃会话/排队运行的环境，并**给出具体数量**而不是笼统的"忙"；
 //  3. 登记维护状态，让界面能显示"更新中…"。
 //
@@ -9375,6 +9451,29 @@ func (s *Server) beginAgentMaintenance(w http.ResponseWriter, r *http.Request, r
 	// 所以这一档的活跃检查要比"这个工具自己"宽一档。否则对话正在跑时照样放行，
 	// 而到位动作（mv node）会在会话底下把运行时换掉。
 	anyAgent := agentID == runtimeAgentID
+	pending := s.runnerMessageAdmissions[maintenanceKey]
+	if anyAgent {
+		pending = 0
+		for key, count := range s.runnerMessageAdmissions {
+			if key.runnerID == runnerID {
+				pending += count
+			}
+		}
+	}
+	if pending > 0 {
+		s.runnerMaintenanceMu.Unlock()
+		writeError(w, http.StatusConflict, fmt.Errorf("cannot update %s while this runner has %d pending message admission(s)", agentName, pending))
+		return nil, false
+	}
+	s.runnerUpdateExecuting[runnerID] = true
+	s.runnerUpdating[maintenanceKey] = true
+	s.runnerMaintenanceMu.Unlock()
+	release := func() {
+		s.runnerMaintenanceMu.Lock()
+		defer s.runnerMaintenanceMu.Unlock()
+		delete(s.runnerUpdateExecuting, runnerID)
+		delete(s.runnerUpdating, maintenanceKey)
+	}
 	var active int
 	var activeErr error
 	if anyAgent {
@@ -9385,12 +9484,12 @@ func (s *Server) beginAgentMaintenance(w http.ResponseWriter, r *http.Request, r
 			`select count(*) from runs where agent_runtime_id=? and agent_id=? and status in ('queued','running')`, runnerID, agentID).Scan(&active)
 	}
 	if err := activeErr; err != nil {
-		s.runnerMaintenanceMu.Unlock()
+		release()
 		writeError(w, http.StatusInternalServerError, err)
 		return nil, false
 	}
 	if active > 0 {
-		s.runnerMaintenanceMu.Unlock()
+		release()
 		writeError(w, http.StatusConflict, fmt.Errorf("cannot update %s while this runner has %d active or queued run(s)", agentName, active))
 		return nil, false
 	}
@@ -9398,21 +9497,81 @@ func (s *Server) beginAgentMaintenance(w http.ResponseWriter, r *http.Request, r
 	for _, session := range s.sessions {
 		if session.runnerID == runnerID && (anyAgent || session.agentID == agentID || (session.agentID == "" && agentID == "claude-code")) {
 			s.mu.Unlock()
-			s.runnerMaintenanceMu.Unlock()
+			release()
 			writeError(w, http.StatusConflict, fmt.Errorf("cannot update %s while this runner has an active session", agentName))
 			return nil, false
 		}
 	}
 	s.mu.Unlock()
-	s.runnerUpdateExecuting[runnerID] = true
-	s.runnerUpdating[maintenanceKey] = true
-	s.runnerMaintenanceMu.Unlock()
+	return release, true
+}
+
+// Register an admission until the request has published its run and session.
+// Only the reservation map is locked while the request probes the CLI.
+func (s *Server) reserveRunnerMessageAdmission(key runnerAgentKey) (func(), bool) {
+	s.runnerMaintenanceMu.Lock()
+	defer s.runnerMaintenanceMu.Unlock()
+	if s.runnerUpdating[key] || s.runnerUpdating[runnerAgentKey{runnerID: key.runnerID, agentID: runtimeAgentID}] {
+		return nil, false
+	}
+	if s.runnerMessageAdmissions == nil {
+		s.runnerMessageAdmissions = make(map[runnerAgentKey]int)
+	}
+	s.runnerMessageAdmissions[key]++
 	return func() {
 		s.runnerMaintenanceMu.Lock()
-		delete(s.runnerUpdateExecuting, runnerID)
-		delete(s.runnerUpdating, maintenanceKey)
-		s.runnerMaintenanceMu.Unlock()
+		defer s.runnerMaintenanceMu.Unlock()
+		if s.runnerMessageAdmissions[key] == 1 {
+			delete(s.runnerMessageAdmissions, key)
+		} else {
+			s.runnerMessageAdmissions[key]--
+		}
 	}, true
+}
+
+type conversationMessageAdmission struct {
+	occupied chan struct{}
+	users    int
+}
+
+// Preserve admission order within a conversation while other conversations
+// continue probing their own CLIs. Wait before acquiring lifecycle locks.
+func (s *Server) lockConversationMessageAdmission(ctx context.Context, conversationID string) (func(), error) {
+	s.runnerMaintenanceMu.Lock()
+	gate := s.conversationMessageAdmissions[conversationID]
+	if gate == nil {
+		if s.conversationMessageAdmissions == nil {
+			s.conversationMessageAdmissions = make(map[string]*conversationMessageAdmission)
+		}
+		gate = &conversationMessageAdmission{occupied: make(chan struct{}, 1)}
+		s.conversationMessageAdmissions[conversationID] = gate
+	}
+	gate.users++
+	s.runnerMaintenanceMu.Unlock()
+
+	unregister := func() {
+		s.runnerMaintenanceMu.Lock()
+		defer s.runnerMaintenanceMu.Unlock()
+		gate.users--
+		if gate.users == 0 {
+			delete(s.conversationMessageAdmissions, conversationID)
+		}
+	}
+	select {
+	case gate.occupied <- struct{}{}:
+		release := func() {
+			<-gate.occupied
+			unregister()
+		}
+		if err := ctx.Err(); err != nil {
+			release()
+			return nil, err
+		}
+		return release, nil
+	case <-ctx.Done():
+		unregister()
+		return nil, ctx.Err()
+	}
 }
 
 // crossUpdateUsesNpmInstall 回答"这次跨端升级会不会走 npm 重装"。
