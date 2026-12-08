@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -94,7 +95,7 @@ type remoteSnapshotProject struct {
 	Conversations []remoteSnapshotConversation `json:"conversations"`
 	// Skills 是该项目在当前会话所用 CLI 下可用的技能（扫描本机 / 远端文件系统得到）。
 	// 挂在项目上而不是顶层：技能是"项目 + CLI"两个维度的产物（项目级 SKILL.md 目录会覆盖
-	// 用户级同名技能），脱离项目就没有意义。详见 skills.go 的 discoverSkillsForProject。
+	// 用户级同名技能），脱离项目就没有意义。详见 skills.go 的 discoverProjectSkills。
 	Skills []Skill `json:"skills"`
 	// 手机端无法直接访问 Runner 状态接口，因此把统一探测结果随项目快照下发。
 	// 状态缺失时客户端应按不可用处理，避免把未知状态误报成可用。
@@ -223,9 +224,21 @@ const (
 	// 把每个快照都撑到几百 KB（快照每次有事件推进就要重传一次，3 秒节流）。
 	remoteSnapshotShortcuts             = 200
 	remoteSnapshotShortcutTemplateLimit = 2000
-	// 技能扫描（本地目录 / 远端 SSH find+cat）比一次 SQL 贵得多，而技能只在安装/卸载时才变。
-	// 快照路径单独走一层 60 秒缓存，桌面端的 listSkills 仍然是实时扫描、不受影响。
+	// 技能扫描（本地目录 / 远端 SSH find+cat / WSL wsl.exe）比一次 SQL 贵得多，而技能只在
+	// 安装/卸载时才变。快照路径只读这层 60 秒缓存，扫描在后台补；桌面端的 listSkills 仍是
+	// 实时扫描、不受影响。
 	remoteSnapshotSkillsTTL = 60 * time.Second
+	// remoteSnapshotSkillsScanTimeout 是后台补扫的目标上限（本地扫描 / WSL 4 秒 /
+	// SSH 15 秒都受这个 ctx 约束）。快照不等待它，槽位并发限制在 3。注意插件状态查询
+	// 内部还有自己的 WSL 发现超时，极端情况下单次补扫可能略超这个值。
+	remoteSnapshotSkillsScanTimeout = 30 * time.Second
+	// remoteSnapshotSkillsRetryDelay 是扫描失败后的首次重试间隔，后续按指数退避
+	// （30s → 60s → … → 10m）。没有退避，一个持续失败的项目（SSH 不可达、WSL 未启动）
+	// 会被每个快照请求反复触发后台扫描，数量一多就把扫描槽位长期占满。
+	remoteSnapshotSkillsRetryDelay = 30 * time.Second
+	remoteSnapshotSkillsRetryMax   = 10 * time.Minute
+	// remoteSnapshotSkillsScanConcurrency 与旧的同步实现保持一致：最多 3 个项目同时扫描。
+	remoteSnapshotSkillsScanConcurrency = 3
 )
 
 // remoteNoticeTypesSQL 是快照回放要带的"运行状态/诊断"事件类型（SQL 片段，值全部是
@@ -566,6 +579,10 @@ func (s *Server) confirmRemotePairing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusConflict {
+		writeError(w, http.StatusConflict, errors.New("配对无法确认，请检查扫码状态或重新生成二维码"))
+		return
+	}
 	if response.StatusCode >= 300 {
 		writeError(w, http.StatusBadGateway, fmt.Errorf("cloud pairing confirmation failed (%d)", response.StatusCode))
 		return
@@ -1145,8 +1162,8 @@ func truncateNoticeFields(fields map[string]json.RawMessage, limit int) map[stri
 // 顺序会不同。曾经这里多写了一个 `s.pinned desc`，理由是"与桌面端 sortQueueTasks 的置顶语义对齐"
 // —— 那是任务队列的函数，与快捷方式无关；桌面端并不提升 pinned。实际影响很小（编辑器新建时恒写
 // pinned=1、种子也全是 1，所以 pinned desc 目前是个空操作），但它是一处任人误信的假注释，删掉。
-func (s *Server) remoteSnapshotShortcuts(ctx context.Context) ([]remoteSnapshotShortcut, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func readRemoteSnapshotShortcuts(ctx context.Context, queryer remoteSnapshotQueryer) ([]remoteSnapshotShortcut, error) {
+	rows, err := queryer.QueryContext(ctx, `
 		select s.id,s.name,s.description,s.kind,s.template,s.scope,s.default_action,s.group_name,s.pinned,s.enabled,s.sort_order,s.created_at,s.updated_at
 		from shortcuts s
 		order by s.sort_order, s.name
@@ -1188,7 +1205,7 @@ func (s *Server) remoteSnapshotShortcuts(ctx context.Context) ([]remoteSnapshotS
 	}
 	// 绑定关系一次查完再回填：逐条调 shortcutProjectIDs 会变成 N+1 次查询，而这个函数
 	// 每 3 秒就可能被跑一次。
-	bindings, err := s.db.QueryContext(ctx, `select shortcut_id, project_id from shortcut_projects`)
+	bindings, err := queryer.QueryContext(ctx, `select shortcut_id, project_id from shortcut_projects`)
 	if err != nil {
 		return nil, err
 	}
@@ -1218,36 +1235,220 @@ func (s *Server) remoteSnapshotShortcuts(ctx context.Context) ([]remoteSnapshotS
 type snapshotSkillsEntry struct {
 	skills []Skill
 	at     time.Time
+	// complete 标记这次扫描是否完整成功。只有完整结果才值得在后续扫描
+	// 只拿到部分结果时保留；部分结果本身也必须能被更新的部分结果替换，
+	// 否则一次部分扫描会把手机端技能列表永久冻结在首次结果上。
+	complete bool
 }
 
-// remoteSnapshotSkills 取某个项目的技能列表（按该项目当前会话的 CLI 过滤），带 60 秒缓存。
-// 扫描本身复用 discoverSkillsForProject —— 绝不在快照里另写一套扫描逻辑：项目级 SKILL.md
-// 覆盖用户级同名技能这类规则只应有一处实现，否则手机端和桌面端会列出不同的技能。
-func (s *Server) remoteSnapshotSkills(ctx context.Context, project Project, agentID string) []Skill {
-	key := project.ID + "\x00" + project.Runner + "\x00" + agentID
+// remoteSnapshotSkills 取某个项目的技能列表（按该项目当前会话的 CLI 过滤）。
+//
+// **绝不在请求路径上扫描**：本地插件树、WSL 的 wsl.exe、远端 SSH 的 find+cat 都可能耗时
+// 几十秒。这段耗时曾让 /api/remote/snapshot 稳定跑到 35~67 秒，Agent 的 60 秒 HTTP 超时
+// 随即丢掉整份快照 —— 手机端拿不到新快照，项目磁贴的 running 就长期停在旧值。
+//
+// 现在的分工：
+//   - 有缓存（哪怕已过期）立即返回上一次完整结果；
+//   - 过期/未命中时启动一次后台补扫（同一 key 同时只跑一个，失败后 30 秒内不重试）；
+//   - 补扫成功后推进一次快照版本号，Agent 下一次心跳就会把带技能的快照重新上传。
+//
+// 扫描本身复用 discoverProjectSkills：项目级 SKILL.md 覆盖用户级同名技能这类规则只应
+// 有一处实现，否则手机端和桌面端会列出不同的技能。
+func (s *Server) remoteSnapshotSkills(_ context.Context, project Project, agentID string) []Skill {
+	key := project.ID + "\x00" + project.Runner + "\x00" + project.Path + "\x00" + agentID
+	now := time.Now()
 	s.snapshotSkillsMu.Lock()
-	if entry, ok := s.snapshotSkillsCache[key]; ok && time.Since(entry.at) < remoteSnapshotSkillsTTL {
-		s.snapshotSkillsMu.Unlock()
-		return entry.skills
+	entry, cached := s.snapshotSkillsCache[key]
+	stale := !cached || now.Sub(entry.at) >= remoteSnapshotSkillsTTL
+	if stale {
+		// 失败退避：持续失败的项目（SSH 不可达 / WSL 未启动）不能被每个快照请求
+		// 反复触发扫描。缓存本身仍然照常返回。
+		if retryAt, ok := s.snapshotSkillsRetry[key]; ok && now.Before(retryAt) {
+			stale = false
+		}
+	}
+	loading := false
+	if stale {
+		if s.snapshotSkillsLoading == nil {
+			s.snapshotSkillsLoading = make(map[string]struct{})
+		}
+		if _, ok := s.snapshotSkillsLoading[key]; !ok {
+			s.snapshotSkillsLoading[key] = struct{}{}
+			loading = true
+		}
 	}
 	s.snapshotSkillsMu.Unlock()
-	// 扫描放在锁外：SSH 远端的 find+cat 可能耗时几百毫秒，持锁会让整个快照组装串行化。
-	// 并发重复扫描同一 key 是可接受的（结果一致、只是多花一次 IO），换来的是互不阻塞。
-	skills := s.discoverSkillsForProject(ctx, project, agentID)
+	if loading {
+		// 刻意不纳入 runWG：这里在 HTTP handler 内，Close() 可能已进入 runWG.Wait()，
+		// 此时 Add 属于 WaitGroup misuse（既有请求路径同样避免这种时序）。补扫本身
+		// 继承 runtimeCtx，关闭时会被取消；最坏只是 Close 后留下一条推进版本号的
+		// 错误日志，不影响正确性。
+		go s.refreshRemoteSnapshotSkills(key, Project{ID: project.ID, Runner: project.Runner, Path: project.Path}, agentID)
+	}
+	if cached {
+		return entry.skills
+	}
+	return []Skill{}
+}
+
+// refreshRemoteSnapshotSkills 在后台补扫技能并更新缓存。
+//
+// 缓存策略（与桌面端 GET /skills 的 partial 语义保持一致）：
+//   - 完整成功：写入结果，TTL 从此刻算起；
+//   - **有部分结果但扫描报错**：照常写入并由快照带给手机（WSL 原生扫描失败但 UNC
+//     回退扫到了技能、插件状态查询失败等都属于这一类），TTL 提前到退避窗口结束，
+//     后续补扫按失败次数指数退避；已有旧完整结果时保留旧值。丢弃部分结果的实际表现
+//     就是手机端“这个项目没有技能”，而桌面端却能看到技能 —— 这正是要避免的两端不一致；
+//   - 完全没有结果且报错：不写缓存（不能把失败冒充成“没有技能”），按指数退避重试。
+func (s *Server) refreshRemoteSnapshotSkills(key string, project Project, agentID string) {
+	defer func() {
+		// 补扫跑在裸 goroutine 里（net/http 的 panic 兜底覆盖不到），一次 panic 会
+		// 带走整个控制服务。记录堆栈并按一次失败退避，绝不让进程退出；也不让确定性
+		// 的 panic 随着每 750ms 的 Agent 心跳反复触发扫描。
+		recovered := recover()
+		s.snapshotSkillsMu.Lock()
+		if recovered != nil {
+			log.Printf("[remote snapshot] skill scan panic: %v\n%s", recovered, debug.Stack())
+			if s.snapshotSkillsFailures == nil {
+				s.snapshotSkillsFailures = make(map[string]int)
+			}
+			failures := s.snapshotSkillsFailures[key] + 1
+			s.snapshotSkillsFailures[key] = failures
+			if s.snapshotSkillsRetry == nil {
+				s.snapshotSkillsRetry = make(map[string]time.Time)
+			}
+			s.snapshotSkillsRetry[key] = time.Now().Add(snapshotSkillsRetryDelay(failures))
+		}
+		delete(s.snapshotSkillsLoading, key)
+		s.snapshotSkillsMu.Unlock()
+	}()
+	base := s.runtimeCtx
+	if base == nil {
+		// 手工构造的测试 Server 没有 runtimeCtx（New 一定会设）。
+		base = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(base, remoteSnapshotSkillsScanTimeout)
+	defer cancel()
+	// 全局并发上限：缓存集中过期时，一次快照可能触发多个项目的补扫。等待槽位
+	// 也必须受同一个超时约束，否则项目一多就会堆起一串 goroutine。
+	slots := s.snapshotSkillsSlots()
+	select {
+	case slots <- struct{}{}:
+		defer func() { <-slots }()
+	case <-ctx.Done():
+		return
+	}
+	scan := s.snapshotSkillsScan
+	if scan == nil {
+		scan = s.discoverProjectSkills
+	}
+	skills, err := scan(ctx, project, agentID, "")
 	if skills == nil {
 		skills = []Skill{}
 	}
+
 	s.snapshotSkillsMu.Lock()
-	if s.snapshotSkillsCache == nil {
-		s.snapshotSkillsCache = make(map[string]snapshotSkillsEntry)
+	previous, cached := s.snapshotSkillsCache[key]
+	entry, write, changed := nextSnapshotSkillsEntry(previous, cached, skills, err, time.Now())
+	if write {
+		if s.snapshotSkillsCache == nil {
+			s.snapshotSkillsCache = make(map[string]snapshotSkillsEntry)
+		}
+		s.snapshotSkillsCache[key] = entry
+		if entry.complete {
+			delete(s.snapshotSkillsRetry, key)
+			delete(s.snapshotSkillsFailures, key)
+		} else {
+			// 部分结果照常写入并立刻可供快照读取，但失败计数不能清零：环境持续
+			// 部分失败时必须逐次拉长补扫间隔，否则每个退避窗口都会重扫一轮，
+			// 长期占满扫描槽位、拖住其它项目的技能缓存。
+			if s.snapshotSkillsFailures == nil {
+				s.snapshotSkillsFailures = make(map[string]int)
+			}
+			failures := s.snapshotSkillsFailures[key] + 1
+			s.snapshotSkillsFailures[key] = failures
+			if s.snapshotSkillsRetry == nil {
+				s.snapshotSkillsRetry = make(map[string]time.Time)
+			}
+			s.snapshotSkillsRetry[key] = time.Now().Add(snapshotSkillsRetryDelay(failures))
+		}
+	} else {
+		if s.snapshotSkillsFailures == nil {
+			s.snapshotSkillsFailures = make(map[string]int)
+		}
+		failures := s.snapshotSkillsFailures[key] + 1
+		s.snapshotSkillsFailures[key] = failures
+		if s.snapshotSkillsRetry == nil {
+			s.snapshotSkillsRetry = make(map[string]time.Time)
+		}
+		s.snapshotSkillsRetry[key] = time.Now().Add(snapshotSkillsRetryDelay(failures))
 	}
-	s.snapshotSkillsCache[key] = snapshotSkillsEntry{skills: skills, at: time.Now()}
 	s.snapshotSkillsMu.Unlock()
-	return skills
+	if write && changed {
+		// 技能变化不会产生事件流。推进一次快照版本号，Agent 下一次心跳（≤750ms）
+		// 就会发现并重新上传快照，手机端不需要等到下一条业务事件。
+		// 后台 goroutine 不能用一个无上限的上下文：数据库连接被长写事务占住时
+		// 它会一直挂着，虽然不影响请求，但会积压 goroutine。
+		updateCtx, cancelUpdate := context.WithTimeout(context.Background(), 5*time.Second)
+		updateErr := s.advanceRemoteSnapshotRevision(updateCtx)
+		cancelUpdate()
+		if updateErr != nil {
+			log.Printf("remote snapshot: advance revision after skill scan: %v", updateErr)
+		}
+	}
+}
+
+// nextSnapshotSkillsEntry 决定一次扫描结果如何写入缓存。
+// 返回 (缓存项, 是否写入, 内容是否变化)。
+func nextSnapshotSkillsEntry(previous snapshotSkillsEntry, cached bool, skills []Skill, scanErr error, now time.Time) (snapshotSkillsEntry, bool, bool) {
+	if scanErr != nil {
+		if cached && previous.complete {
+			// 上一次的完整结果比这次的部分结果更完整：保留旧值，等退避窗口
+			// 结束后再重试，避免手机端技能列表无谓缩水。
+			return previous, false, false
+		}
+		if len(skills) == 0 {
+			// 没有任何可用结果：不能把失败冒充成“这个项目没有技能”。
+			return previous, false, false
+		}
+		// 首次扫描只有部分结果（例如 WSL 原生扫描失败但 UNC 回退扫到了技能）：
+		// 写入并由快照带给手机，同时缩短缓存窗口，退避后重试完整扫描。
+		// 已有旧部分结果时同样覆盖：扫描环境持续部分失败并不代表技能不会变化，
+		// 保留旧值会让手机端与桌面端长期不一致。
+		offset := remoteSnapshotSkillsTTL - remoteSnapshotSkillsRetryDelay
+		if offset < 0 {
+			offset = 0
+		}
+		changed := !cached || !slices.Equal(previous.skills, skills)
+		return snapshotSkillsEntry{skills: skills, at: now.Add(-offset)}, true, changed
+	}
+	changed := !cached || !previous.complete || !slices.Equal(previous.skills, skills)
+	return snapshotSkillsEntry{skills: skills, at: now, complete: true}, true, changed
+}
+
+// snapshotSkillsRetryDelay 是指数退避：30s、60s、2m……封顶 10 分钟。
+// 持续失败的项目不能按固定节奏反复占用扫描槽位。
+func snapshotSkillsRetryDelay(failures int) time.Duration {
+	delay := remoteSnapshotSkillsRetryDelay
+	for attempt := 1; attempt < failures && delay < remoteSnapshotSkillsRetryMax; attempt++ {
+		delay *= 2
+	}
+	if delay > remoteSnapshotSkillsRetryMax {
+		delay = remoteSnapshotSkillsRetryMax
+	}
+	return delay
+}
+
+func (s *Server) snapshotSkillsSlots() chan struct{} {
+	s.snapshotSkillsMu.Lock()
+	defer s.snapshotSkillsMu.Unlock()
+	if s.snapshotSkillsScanSlots == nil {
+		s.snapshotSkillsScanSlots = make(chan struct{}, remoteSnapshotSkillsScanConcurrency)
+	}
+	return s.snapshotSkillsScanSlots
 }
 
 func (s *Server) remoteSnapshot(w http.ResponseWriter, r *http.Request) {
-	shortcuts, shortcutsErr := s.remoteSnapshotShortcuts(r.Context())
 	tx, err := s.db.BeginTx(r.Context(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -1262,6 +1463,7 @@ func (s *Server) remoteSnapshot(w http.ResponseWriter, r *http.Request) {
 	snapshot := remoteSnapshot{SnapshotRevision: revision, ObservedAt: time.Now().UTC(), Projects: make([]remoteSnapshotProject, 0), Shortcuts: make([]remoteSnapshotShortcut, 0)}
 	// 快捷方式库与项目/任务无关，先取一次填到顶层。取失败不让整个快照失败：
 	// 手机端拿到一份"没有快捷方式"的快照，仍能看会话、发消息，比整页空白好得多。
+	shortcuts, shortcutsErr := readRemoteSnapshotShortcuts(r.Context(), tx)
 	if shortcutsErr == nil {
 		snapshot.Shortcuts = shortcuts
 	} else {
@@ -1283,34 +1485,18 @@ func (s *Server) remoteSnapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	projects := make([]remoteSnapshotProject, 0)
+	paths := make([]string, 0)
 	for rows.Next() {
 		var project remoteSnapshotProject
 		var path string
 		if err := rows.Scan(&project.ID, &project.Name, &project.Runner, &path, &project.GitBranch, &project.CreatedAt, &project.Running); err != nil {
+			rows.Close()
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
 		project.Environment = string(s.resolveAgentTargetEnv(project.Runner, path))
-		// 复用 probeAgentsFor 的缓存和目录驱动探测逻辑，避免移动端另造一套
-		// command -v / 登录状态判断。探测通道失败时保留原因，但不伪造状态。
-		if meta, probeOK, probeError, probeErr := s.resolveProbeTarget(project.Runner); probeErr != nil {
-			project.AgentProbeError = probeErr.Error()
-		} else if !probeOK {
-			project.AgentProbeError = probeError
-		} else {
-			project.AgentProbeOK = true
-			if statuses, hasCache, fresh := s.cachedAgentStatusesForRemote(meta.ID); hasCache {
-				project.AgentStatuses = statuses
-				if !fresh {
-					s.triggerAgentProbeForRemote(meta)
-				}
-			} else {
-				// 冷启动探测放到后台，不能让手机项目列表同步等待 WSL/SSH 超时。
-				s.triggerAgentProbeForRemote(meta)
-				project.AgentProbePending = s.remoteAgentProbePending(meta.ID)
-			}
-		}
 		projects = append(projects, project)
+		paths = append(paths, path)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -1464,31 +1650,62 @@ func (s *Server) remoteSnapshot(w http.ResponseWriter, r *http.Request) {
 			}
 			conversation.Notices = notices
 		}
-		// 技能按"项目 + CLI"两个维度扫描，CLI 取该项目当前会话的 agentId（每个项目在快照里
-		// 只带 1 个会话，所以这里就是手机端打开该项目时会看到的那一个）。
-		//
-		// 没有会话的项目直接跳过扫描：手机端打不开这种项目（点进去是"选 Agent 建会话"），
-		// 而扫描本地技能目录会顺带触发 WSL 探测、远端 runner 更是要走一次 SSH find+cat ——
-		// 每个项目每 60 秒白跑一次不值得。
-		snapshot.Projects = append(snapshot.Projects, *project)
 	}
 	if err := tx.Commit(); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	for index := range snapshot.Projects {
-		project := &snapshot.Projects[index]
+	snapshot.Projects = projects
+	s.populateRemoteSnapshotAgents(projects)
+	// 技能只读缓存、过期即触发后台补扫：这里不再有任何文件系统 / WSL / SSH 扫描，
+	// 快照响应时间只取决于上面的 SQL（毫秒级）。原因见 remoteSnapshotSkills 的注释。
+	for index := range projects {
+		project := &projects[index]
 		project.Skills = []Skill{}
 		if len(project.Conversations) == 0 {
 			continue
 		}
-		if stored, err := s.getProjectByID(r.Context(), project.ID); err == nil {
-			project.Skills = s.remoteSnapshotSkills(r.Context(), stored, project.Conversations[0].AgentID)
-		} else {
-			log.Printf("remote snapshot: load project %s for skills: %v", project.ID, err)
-		}
+		stored := Project{ID: project.ID, Runner: project.Runner, Path: paths[index]}
+		project.Skills = s.remoteSnapshotSkills(r.Context(), stored, project.Conversations[0].AgentID)
 	}
 	writeJSON(w, http.StatusOK, snapshot)
+}
+
+func (s *Server) populateRemoteSnapshotAgents(projects []remoteSnapshotProject) {
+	firstByRunner := make(map[string]int)
+	for index := range projects {
+		project := &projects[index]
+		if first, ok := firstByRunner[project.Runner]; ok {
+			probed := &projects[first]
+			project.AgentProbeOK = probed.AgentProbeOK
+			project.AgentProbeError = probed.AgentProbeError
+			project.AgentProbePending = probed.AgentProbePending
+			project.AgentStatuses = probed.AgentStatuses
+			continue
+		}
+		firstByRunner[project.Runner] = index
+		// 未注册的 WSL runner 由后台保活流程恢复。
+		meta, probeOK, probeError, err := s.registeredProbeTarget(project.Runner)
+		if err != nil {
+			project.AgentProbeError = err.Error()
+		} else {
+			project.AgentProbeError = probeError
+		}
+		project.AgentProbeOK = probeOK
+		if !probeOK {
+			continue
+		}
+		statuses, hasCache, fresh := s.cachedAgentStatusesForRemote(meta.ID)
+		if hasCache {
+			project.AgentStatuses = statuses
+		}
+		if !fresh {
+			s.triggerAgentProbeForRemote(meta)
+		}
+		if !hasCache {
+			project.AgentProbePending = s.remoteAgentProbePending(meta.ID)
+		}
+	}
 }
 
 const (

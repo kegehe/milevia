@@ -12,7 +12,8 @@
  * 其中 `status` 是该次操作的结果码（409 版本冲突 / 409 lease 占用 / 400 参数错）。
  * **HTTP 码只表示这条通道是否走通**，业务失败仍是 ok:false —— 见 docs/40 §7.1。
  */
-import type { FileContent, FileEntry, FileInfo, TreeResponse } from "./file-model";
+import type { FileContent, FileEntry, FileInfo, FileOmittedReason, TreeResponse } from "./file-model";
+import { unsupportedTextPreviewMessage } from "./file-model";
 import { rpcFailureMessage } from "../remote/mobile-rpc";
 import type { MobileRpcReply, MobileRpcTransport } from "../remote/mobile-rpc";
 
@@ -28,10 +29,10 @@ export interface MobileOpenPayload {
   encoding?: "base64";
   version: string;
   bytes: number;
-  omittedReason?: "too_large" | "binary";
+  omittedReason?: FileOmittedReason;
   /** 文件**本身**能否编辑的唯一判据。AI 运行中被锁是另一回事（写入时才判定）。 */
   editable: boolean;
-  readOnlyReason?: "file_too_large" | "binary_file";
+  readOnlyReason?: FileContent["readOnlyReason"];
 }
 
 export interface MobileFsRequestOptions {
@@ -143,16 +144,17 @@ export class MobileFsError extends Error {
 }
 
 /**
- * 认出"服务端省掉了内容"这件事（文件太大 / 不是文本）。
+ * 认出服务端省略预览内容的情况。
  *
  * 收成一个函数而不是让调用方自己 `instanceof` + 读 `code` + 读 `payload.omittedReason`：
  * 那是一串内部约定，抄在调用点上早晚会有一处抄错，而抄错的症状是**渲染出空文件**。
  */
-export function contentOmittedFrom(error: unknown): { message: string; reason: "too_large" | "binary" } | null {
+export function contentOmittedFrom(error: unknown): { message: string; reason: FileOmittedReason } | null {
   if (!(error instanceof MobileFsError) || error.code !== "content_omitted") return null;
+  const reason = error.payload?.omittedReason;
   return {
     message: error.message,
-    reason: error.payload?.omittedReason === "binary" ? "binary" : "too_large",
+    reason: reason === "binary" || reason === "unsupported_text_encoding" ? reason : "too_large",
   };
 }
 
@@ -435,8 +437,6 @@ export function createMobileFsRequest(options: MobileFsRequestOptions): MobileFs
         }
 
         case "/search":
-          return (await call("/search", queryObject(parsed.query))) as T;
-
         case "/sqlite/tables":
         case "/sqlite/schema":
         case "/sqlite/rows":
@@ -478,6 +478,7 @@ function withoutChildren(entry: FileEntry): FileEntry {
 }
 
 function omittedMessage(payload: MobileOpenPayload): string {
+  if (payload.omittedReason === "unsupported_text_encoding") return unsupportedTextPreviewMessage;
   const name = payload.stat?.name || "这个文件";
   if (payload.omittedReason === "binary") {
     return `${name} 不是文本文件，手机端只能显示它的基本信息`;

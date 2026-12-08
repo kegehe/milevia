@@ -1,8 +1,14 @@
-import { type KeyboardEvent, type ReactNode, useId, useLayoutEffect, useRef, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 export interface ConfirmDialogObject {
   title: string;
   meta?: string;
+}
+
+/** 影响清单的一项：del 红叉（会被删掉/不可恢复），keep 绿勾（会保留/不受影响）。 */
+export interface ConfirmImpactItem {
+  tone: "del" | "keep";
+  text: ReactNode;
 }
 
 export interface ConfirmDialogProps {
@@ -17,6 +23,16 @@ export interface ConfirmDialogProps {
   /** 居中轻量版式（删除任务确认，方案D）：无标题栏与关闭按钮，居中警示图标 + 标题，
    *  底部按钮等宽铺满，支持 Esc 和点击遮罩关闭。 */
   centered?: boolean;
+  /** 按住确认版式（清除全部历史对话，方案C）：标题行 + 影响清单 + 按住进度的确认按钮 +
+   *  取消链接。按住 holdMs 毫秒才触发 onConfirm，松手即取消；键盘按住 Enter/Space 同样
+   *  支持（keydown 开始、keyup 取消，快速一按永远不会确认）。用于不可恢复的批量删除。 */
+  holdMs?: number;
+  /** holdMs 模式下确认按钮的静态文案（按住过程中显示"松手即取消…"）。 */
+  holdLabel?: string;
+  /** 标题下的小字元信息（如会话数）。只在能算准时给出，取不到就退化为纯文案。 */
+  meta?: string;
+  /** 影响清单：把要删什么、留什么摆出来看。 */
+  impact?: ConfirmImpactItem[];
   /** 操作对象卡片：把要删的东西摆出来看。标题必填；元信息读不到就不传、不渲染。 */
   object?: ConfirmDialogObject;
   /** 触发控件已移除或不可用时的焦点落点。 */
@@ -81,8 +97,14 @@ function tabbableElements(scope: HTMLElement) {
     .sort((a, b) => (a.tabIndex > 0 ? a.tabIndex : Infinity) - (b.tabIndex > 0 ? b.tabIndex : Infinity));
 }
 
-export function ConfirmDialog({ title, message, confirmLabel = "确认", busyLabel = "处理中", danger, busy, className, icon, centered, object, fallbackFocus, onConfirm, onCancel }: ConfirmDialogProps) {
+export function ConfirmDialog({ title, message, confirmLabel = "确认", busyLabel = "处理中", danger, busy, className, icon, centered, holdMs, holdLabel = "按住确认", meta, impact, object, fallbackFocus, onConfirm, onCancel }: ConfirmDialogProps) {
   const [confirmError, setConfirmError] = useState("");
+  // holdMs 模式：按住期间 fill 从 0 过渡到 100%，transitionend 才真正提交确认；
+  // 提前松手（鼠标抬起 / 指针丢失 / 按键抬起）走 cancelHold，宽度退回 0。
+  const [holding, setHolding] = useState(false);
+  const holdDoneRef = useRef(false);
+  const holdBtnRef = useRef<HTMLButtonElement>(null);
+  const hold = holdMs !== undefined && holdMs > 0;
   const titleId = useId();
   const backdropRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
@@ -108,7 +130,7 @@ export function ConfirmDialog({ title, message, confirmLabel = "确认", busyLab
     updateInertBackground();
     const keepFocusInside = () => {
       if (openBackdrops.at(-1) !== backdrop || !document.hasFocus() || backdrop.contains(document.activeElement)) return;
-      if (!focusElement(cancelRef.current)) focusElement(panelRef.current);
+      if (!focusElement(cancelRef.current ?? holdBtnRef.current)) focusElement(panelRef.current);
     };
     let blurTimer: number | undefined;
     const restoreAfterBlur = (event: FocusEvent) => {
@@ -161,13 +183,15 @@ export function ConfirmDialog({ title, message, confirmLabel = "确认", busyLab
     const active = document.activeElement;
     if (!backdrop || openBackdrops.at(-1) !== backdrop) return;
     if (backdrop.contains(active) && active !== panelRef.current && !active?.matches(":disabled")) return;
-    if (!focusElement(cancelRef.current)) focusElement(panelRef.current);
+    // hold 模式没有 footer 取消键，初始焦点落到按住按钮：按住才确认、松手即取消，
+    // 键盘用户误按一下 Enter 也不会触发删除。
+    if (!focusElement(cancelRef.current ?? holdBtnRef.current)) focusElement(panelRef.current);
   }, [busy]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     // Portal 里的 React 事件也会冒泡到页面，避免触发背后的快捷键。
     event.stopPropagation();
-    if (centered && event.key === "Escape") {
+    if ((centered || hold) && event.key === "Escape") {
       event.preventDefault();
       if (!busy) onCancel();
     }
@@ -183,6 +207,26 @@ export function ConfirmDialog({ title, message, confirmLabel = "确认", busyLab
   };
 
   const shownIcon = icon ?? (danger ? <ConfirmWarnIcon /> : null);
+  const startHold = () => {
+    if (busy || confirmingRef.current) return;
+    holdDoneRef.current = false;
+    setHolding(true);
+  };
+  const cancelHold = () => {
+    // 已走到 transitionend（holdDoneRef 置位）就不再回退，交给 onConfirm 的忙碌态接管。
+    if (holdDoneRef.current) return;
+    setHolding(false);
+  };
+  // 窗口失去焦点（Alt+Tab、系统通知抢焦点）时，keyup 不会送回按钮，填充会一路走到
+  // transitionend 并执行删除。按住期间丢焦点一律视为松手：破坏性操作宁可多按一次。
+  useEffect(() => {
+    if (!holding) return;
+    const cancelOnBlur = () => {
+      if (!holdDoneRef.current) setHolding(false);
+    };
+    window.addEventListener("blur", cancelOnBlur);
+    return () => window.removeEventListener("blur", cancelOnBlur);
+  }, [holding]);
   const handleConfirm = async () => {
     if (busy || confirmingRef.current || openBackdrops.at(-1) !== backdropRef.current) return;
     confirmingRef.current = true;
@@ -209,18 +253,28 @@ export function ConfirmDialog({ title, message, confirmLabel = "确认", busyLab
       onClick={(event) => {
         // Portal 的 React 点击事件仍会冒泡到触发弹窗的卡片。
         event.stopPropagation();
-        if (centered && backdropDown.current && event.target === event.currentTarget && !busy) onCancel();
+        if ((centered || hold) && backdropDown.current && event.target === event.currentTarget && !busy) onCancel();
       }}
     >
       <section
         ref={panelRef}
-        className={`modal confirm-dialog${centered ? " confirm-dialog-centered" : ""}${className ? ` ${className}` : ""}`}
+        className={`modal confirm-dialog${centered ? " confirm-dialog-centered" : ""}${hold ? " confirm-dialog-hold" : ""}${className ? ` ${className}` : ""}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
       >
-        {centered ? <>
+        {hold ? <>
+          <div className="confirm-dialog-hold-head">
+            {shownIcon && <span className="confirm-dialog-hold-icon">{shownIcon}</span>}
+            <div className="confirm-dialog-hold-titles">
+              <h2 id={titleId}>{title}</h2>
+              {meta && <small>{meta}</small>}
+            </div>
+          </div>
+          {impact && impact.length > 0 && <ul className="confirm-dialog-impact">{impact.map((item, index) => <li key={index}><span className={`confirm-dialog-impact-ic ${item.tone}`} aria-hidden="true">{item.tone === "del" ? "✕" : "✓"}</span><span>{item.text}</span></li>)}</ul>}
+          {message && <p className="permission-confirmation confirm-dialog-hold-note">{message}</p>}
+        </> : centered ? <>
           {shownIcon && <span className="confirm-dialog-centered-icon">{shownIcon}</span>}
           <h2 id={titleId}>{title}</h2>
           {object && <div className="confirm-dialog-object"><b>{object.title}</b>{object.meta && <small>{object.meta}</small>}</div>}
@@ -233,12 +287,57 @@ export function ConfirmDialog({ title, message, confirmLabel = "确认", busyLab
           <p className="permission-confirmation">{message}</p>
         </>}
         <p className="inline-error confirm-dialog-error" role="alert" tabIndex={confirmError ? 0 : undefined}>{confirmError}</p>
-        <footer>
-          <button ref={cancelRef} type="button" className="secondary" disabled={busy} onClick={onCancel}>取消</button>
-          <button type="button" className={danger ? "primary danger" : "primary"} disabled={busy} onClick={() => void handleConfirm()}>
-            {busy ? busyLabel : confirmLabel}
-          </button>
-        </footer>
+        {hold ? (
+          <div className="confirm-dialog-hold-actions">
+            <button
+              ref={holdBtnRef}
+              type="button"
+              className="confirm-dialog-hold-btn"
+              disabled={busy}
+              onPointerDown={(event) => {
+                // 只响应主键（左键/触摸/笔）：右键按下也会发 pointerdown，不能启动填充。
+                if (busy || (event.pointerType === "mouse" && event.button !== 0)) return;
+                // 捕获指针：按住后拖出按钮再松手，pointerup 仍落在按钮上，不会漏掉取消。
+                event.currentTarget.setPointerCapture?.(event.pointerId);
+                startHold();
+              }}
+              onPointerUp={cancelHold}
+              onPointerCancel={cancelHold}
+              onLostPointerCapture={cancelHold}
+              onBlur={cancelHold}
+              onKeyDown={(event) => {
+                // 键盘等价物：按住 Enter/Space 开始填充，抬起取消；repeat 时不重启。
+                if ((event.key === "Enter" || event.key === " ") && !event.repeat) {
+                  event.preventDefault();
+                  startHold();
+                }
+              }}
+              onKeyUp={(event) => { if (event.key === "Enter" || event.key === " ") cancelHold(); }}
+              onContextMenu={(event) => event.preventDefault()}
+            >
+              <span
+                className="confirm-dialog-hold-fill"
+                aria-hidden="true"
+                style={{ width: holding ? "100%" : "0%", transitionDuration: holding ? `${holdMs ?? 1200}ms` : "120ms" }}
+                onTransitionEnd={(event) => {
+                  if (event.target !== event.currentTarget || !holding) return;
+                  holdDoneRef.current = true;
+                  setHolding(false);
+                  void handleConfirm();
+                }}
+              />
+              <span className="confirm-dialog-hold-text">{busy ? busyLabel : holding ? "松手即取消…" : holdLabel}</span>
+            </button>
+            <button type="button" className="confirm-dialog-hold-cancel" disabled={busy} onClick={onCancel}>取消，什么都不删</button>
+          </div>
+        ) : (
+          <footer>
+            <button ref={cancelRef} type="button" className="secondary" disabled={busy} onClick={onCancel}>取消</button>
+            <button type="button" className={danger ? "primary danger" : "primary"} disabled={busy} onClick={() => void handleConfirm()}>
+              {busy ? busyLabel : confirmLabel}
+            </button>
+          </footer>
+        )}
       </section>
     </div>
   );

@@ -1,0 +1,148 @@
+/* 桌面项目工作区的页头、标签栏与面板滚动。 */
+.chat {
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
+}
+.project-head { display: flex; align-items: center; gap: 12px; flex: none; }
+.project-heading { flex: 1; min-width: 0; }
+.head-actions-slot { display: flex; align-items: center; gap: 12px; flex: none; }
+.workspace-tabs {
+  display: flex;
+  flex: none;
+  gap: 5px;
+  overflow-x: auto;
+  border-bottom: 1px solid #cfe0d6;
+  padding: 7px 18px;
+  background: #f8fcf9;
+  scrollbar-width: none;
+}
+.workspace-tabs::-webkit-scrollbar { display: none; }
+.workspace-tabs button {
+  display: inline-flex;
+  min-height: 34px;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 0 11px;
+  color: #58756a;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  transition: border-color .16s ease, color .16s ease, background .16s ease, box-shadow .16s ease, transform .16s ease;
+}
+.workspace-tab-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.8;
+}
+.workspace-tabs button:hover:not(:disabled) { border-color: #c8dfd1; color: #225f50; background: #edf7f1; }
+.workspace-tabs button.active { border-color: #a7cdbb; color: #1f5b4c; background: #e4f3ea; box-shadow: inset 0 -2px 0 #2c7567; }
+.workspace-tabs button.active .workspace-tab-icon { color: #267b67; }
+.workspace-tabs button:focus-visible {  outline: 2px solid #2b7b68; outline-offset: 2px;  }
+.workspace-tabs button:disabled { cursor: not-allowed; opacity: .42; }
+.workspace-content {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.workspace-content > .workspace-tab-panel {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+}
+/* 工作区面板错误边界：子面板渲染抛错时只替换该面板（尺寸与滚动行为对齐上面的
+   .workspace-tab-panel），而不是白掉整页。 */
+.workspace-content > .workspace-panel-error {
+  display: grid;
+  min-height: 0;
+  flex: 1;
+  place-content: center;
+  justify-items: center;
+  gap: 10px;
+  overflow: auto;
+  padding: 40px 24px;
+  color: #4c5a6b;
+  text-align: center;
+}
+.workspace-panel-error-icon { width: 28px; height: 28px; fill: none; stroke: #d4523e; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.workspace-panel-error b { color: #202a36; font-size: 14px; }
+.workspace-panel-error p { margin: 0; font-size: 13px; line-height: 1.55; }
+.workspace-panel-error pre { box-sizing: border-box; max-width: min(680px, 100%); margin: 0; border: 1px solid #ecd6d0; border-radius: 7px; padding: 10px 12px; color: #8a4a38; background: #fdf6f3; font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; text-align: left; white-space: pre-wrap; word-break: break-word; }
+.workspace-panel-error .secondary { margin-top: 2px; }
+
+/* 项目页头仅保留项目名称，避免 runner 与路径重复占用对话空间。 */
+.project-head {
+  min-height: 62px;
+  border-bottom-color: #c9ddd2;
+  padding: 12px 24px;
+  background: #f8fcf9f2;
+}
+.project-heading { gap: 10px; }
+.back-projects {
+  width: 34px;
+  height: 34px;
+  border-color: #c5dcd0;
+  border-radius: 7px;
+  padding: 0;
+  color: #315e50;
+  background: #fbfefb;
+  box-shadow: inset 0 1px #fff;
+  transition: border-color .16s ease, color .16s ease, background .16s ease, transform .16s ease;
+}
+.back-projects:hover:not(:disabled) { border-color: #86b4a2; color: #1e5e4f; background: #eaf6ee; transform: translateX(-1px); }
+.back-projects-icon { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.9; }
+.project-heading h2 {
+  position: relative;
+  display: inline-flex;
+  min-height: 34px;
+  align-items: center;
+  margin: 0;
+  padding: 1px 0 5px;
+  overflow: hidden;
+  color: #173d32;
+  font-family: "Avenir Next", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-heading h2::after {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 24px;
+  height: 2px;
+  border-radius: 2px;
+  background: #c8e85a;
+  content: "";
+}
+
+@media (max-width: 820px) {
+  .chat {
+    height: auto;
+    min-height: 100dvh;
+    overflow: visible;
+  }
+  .workspace-tabs { gap: 4px; padding: 6px 16px; }
+  .workspace-tabs button { min-height: 34px; padding: 0 10px; }
+  .workspace-content { display: flex; flex-direction: column; overflow: visible; flex: 1; min-height: 0; }
+  .workspace-content > .workspace-tab-panel { display: flex; flex-direction: column; overflow: visible; flex: 1; min-height: 0; }
+  .project-head { min-height: 56px; align-items: center; flex-direction: row; gap: 10px; padding: 10px 16px; }
+  .project-heading { flex: 1; }
+  .project-heading code { display: none; }
+  .project-head label { display: none; }
+  .back-projects { width: 32px; height: 32px; }
+  .project-heading h2 { min-height: 32px; font-size: 19px; }
+}

@@ -110,3 +110,21 @@ func TestEventBrokerPublishAfterUnsubscribeKeepsServingRemainingSubscribers(t *t
 	}
 	broker.unsubscribe(staying)
 }
+
+func TestEventBrokerCancelsOnlyRevokedPairedStreams(t *testing.T) {
+	broker := newEventBroker()
+	first, untrackFirst := broker.trackPairedStream(t.Context(), "revoked")
+	defer untrackFirst()
+	second, untrackSecond := broker.trackPairedStream(t.Context(), "revoked")
+	defer untrackSecond()
+	other, untrackOther := broker.trackPairedStream(t.Context(), "other")
+	defer untrackOther()
+
+	broker.cancelPairedStreams([]string{"revoked"})
+	if first.Err() == nil || second.Err() == nil {
+		t.Fatal("not every stream for the revoked token was cancelled")
+	}
+	if err := other.Err(); err != nil {
+		t.Fatalf("unrelated stream was cancelled: %v", err)
+	}
+}

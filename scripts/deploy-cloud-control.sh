@@ -79,11 +79,23 @@ restore_previous() {
   fi
   log "回滚到上一个版本"
   # docker cp 会保留宿主源文件的权限；容器以非 root 运行，必须先补可执行位。
-  chmod 0755 "${PREV_BIN}"
-  docker cp "${PREV_BIN}" "${CONTAINER}:${TARGET}"
-  docker restart "${CONTAINER}" >/dev/null
+  chmod 0755 "${PREV_BIN}" || { log "无法设置旧二进制的可执行位，需人工介入"; return 1; }
+  if ! docker cp "${PREV_BIN}" "${CONTAINER}:${TARGET}"; then
+    log "回滚时复制旧二进制失败，需人工介入"
+    return 1
+  fi
+  # 重启失败也要继续查健康：容器可能仍在跑旧进程，确认后再下结论。
+  local restart_failed=0
+  if ! docker restart "${CONTAINER}" >/dev/null; then
+    log "回滚时重启命令失败"
+    restart_failed=1
+  fi
   if health_ok; then
-    log "回滚成功"
+    if [ "${restart_failed}" = "1" ]; then
+      log "回滚后的服务响应健康，但重启命令报错，容器状态需人工确认"
+    else
+      log "回滚成功"
+    fi
     return 0
   fi
   log "回滚后仍不健康，需人工介入"
@@ -159,21 +171,32 @@ docker cp "${CONTAINER}:${TARGET}" "${PREV_BIN}"
 chmod 0755 "${PREV_BIN}"
 
 log "替换容器内二进制"
-docker cp "${NEW_BIN}" "${CONTAINER}:${TARGET}"
+if ! docker cp "${NEW_BIN}" "${CONTAINER}:${TARGET}"; then
+  log "复制新二进制到容器失败，回滚"
+  restore_previous || true
+  exit 1
+fi
 
 # 把容器里的文件取回宿主校验，而不是在容器内执行 sha256sum：
 # 生产镜像可能是 scratch（没有 coreutils/busybox），docker exec 会因
 # "executable file not found" 直接失败。宿主对同一份文件算哈希同样能证明
 # docker cp 没有写坏内容，且不依赖容器内有哪些命令。
-VERIFY_BIN="$(mktemp)"
+# 服务器磁盘紧张，mktemp 也可能失败；此时无法完成校验，按部署失败处理并回滚。
+if ! VERIFY_BIN="$(mktemp)"; then
+  log "无法创建临时文件做校验，回滚"
+  restore_previous || true
+  exit 1
+fi
 if ! docker cp "${CONTAINER}:${TARGET}" "${VERIFY_BIN}" || \
    ! ACTUAL_SHA="$(sha256sum "${VERIFY_BIN}" | cut -d' ' -f1)"; then
-  rm -f "${VERIFY_BIN}"
+  # 清理失败也不能挡住回滚。
+  rm -f "${VERIFY_BIN}" || true
   log "无法读取容器内二进制做校验，回滚"
   restore_previous || true
   exit 1
 fi
-rm -f "${VERIFY_BIN}"
+# 同上：清理临时文件失败不应阻断后续的重启步骤。
+rm -f "${VERIFY_BIN}" || true
 if [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
   log "容器内二进制校验不一致（期望 ${EXPECTED_SHA}，实际 ${ACTUAL_SHA}），回滚"
   restore_previous || true
@@ -182,7 +205,14 @@ fi
 log "容器内二进制校验一致"
 
 log "重启容器"
-docker restart "${CONTAINER}" >/dev/null
+# 不能让重启失败直接触发 errexit：那样健康检查与回滚都不会执行，
+# 容器里留着未通过检查的新二进制，服务可能持续中断。
+if ! docker restart "${CONTAINER}" >/dev/null; then
+  log "重启命令失败"
+  docker logs --tail 40 "${CONTAINER}" 2>&1 || true
+  restore_previous || true
+  exit 1
+fi
 
 if ! health_ok; then
   log "健康检查未通过"

@@ -171,9 +171,11 @@ const longRunningEndpoints: Array<{ methods: string[]; pattern: RegExp; timeoutM
 	// 于是用户看到的是"控制服务持续未响应，请重启 Milevia"（2026-10-30 用真实
 	// 前端模块打真实服务复现：旧预算 45.8 秒就落了这条错误）。
 	{ methods: ["GET"], pattern: /^\/api\/runners$/, timeoutMs: runnerListTimeoutMs },
-	// 同一份探测的单机形态（新会话弹窗、建议面板用它）。同样只探工具，没有聚合，
-	// 但单台也能走到 45 秒。
-	{ methods: ["GET"], pattern: /^\/api\/runners\/[^/]+\/status$/, timeoutMs: probeTimeoutMs },
+	// 同一份探测的单机形态（新会话弹窗、对话页状态条用它）。listRunners 会先做通道
+	// 健康检查再探工具，这条路却没有；且 wsl-local 在服务端会先同步补一次 WSL 注册
+	// （最多 2×30 秒），之后才探工具（45 秒）。60 秒装不下冷启动，请求会被前端取消，
+	// 对话页随后把健康但慢的运行器显示成「不可用」且没有重试。故与列表接口同一档预算。
+	{ methods: ["GET"], pattern: /^\/api\/runners\/[^/]+\/status$/, timeoutMs: runnerListTimeoutMs },
 	{ methods: ["GET"], pattern: /^\/api\/runners\/[^/]+\/agents\/[^/]+\/diagnose$/, timeoutMs: probeTimeoutMs },
 	// registry 往返：实测 2~3 秒/次，最坏一次 14.6 秒才失败（docs/42 §25）—— 正好贴着 15 秒
 	{ methods: ["POST"], pattern: /^\/api\/runners\/[^/]+\/agents\/[^/]+\/check-update$/, timeoutMs: probeTimeoutMs },

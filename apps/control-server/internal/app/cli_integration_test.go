@@ -582,7 +582,14 @@ func TestCLIAllNativeSkillRootsAndPluginDiscovery(t *testing.T) {
 		makeSkillTree(t, project, dir, "native-skill", "project skill", false)
 	}
 	roots := skillRootsForPaths(home, project, "windows", "", "")
-	skills := resolveSkillScans(scanLocalSkills(context.Background(), roots))
+	scans, err := scanLocalSkills(context.Background(), roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skills, err := resolveSkillScans(scans)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, agent := range []string{"claude-code", "codex", "codebuddy", "qoder", "opencode", "cursor"} {
 		found := false
 		for _, skill := range skills {

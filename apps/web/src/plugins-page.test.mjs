@@ -8,7 +8,7 @@ import test from "node:test";
 //   3. marketplace 待执行命令必须由用户确认命令与 sha256 后才重试安装。
 // 这些都属于"合并了也不会报错，但用户会做错事"的类型，所以用源码断言钉住。
 const page = await readFile(new URL("./pages/PluginsPage.tsx", import.meta.url), "utf8");
-const app = await readFile(new URL("./App.tsx", import.meta.url), "utf8");
+const app = await readFile(new URL("./DesktopApp.tsx", import.meta.url), "utf8");
 const dashboard = await readFile(new URL("./pages/DashboardPage.tsx", import.meta.url), "utf8");
 const conversation = await readFile(new URL("./pages/ConversationPage.tsx", import.meta.url), "utf8");
 const api = await readFile(new URL("./lib/api.ts", import.meta.url), "utf8");

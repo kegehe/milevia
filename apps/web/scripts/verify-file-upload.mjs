@@ -8,7 +8,6 @@ const entry = `
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { FilesPanel } from "/src/features/files/FilesPanel.tsx";
-import "/src/files.css";
 const request = async (path, init) => {
   const response = await fetch(path, init);
   const data = await response.json();
@@ -130,6 +129,9 @@ async function verify(mobile) {
   try {
     await page.goto(`${base}/__file-upload-test?${mobile ? "mobile=1" : "desktop=1"}`);
     await page.getByRole("button", { name: "上传文件", exact: true }).waitFor();
+    const panel = page.locator(".files-panel");
+    assert.equal(await panel.evaluate(element => getComputedStyle(element).display), "flex");
+    assert.equal(await panel.evaluate(element => getComputedStyle(element).getPropertyValue("--file-bg").trim()), "#fbfefb");
     const image = Buffer.from([137, 80, 78, 71, 0, 255, 254]);
     const pdf = Buffer.from("%PDF-1.7\n\x00\xff", "binary");
     const chooserPromise = page.waitForEvent("filechooser");

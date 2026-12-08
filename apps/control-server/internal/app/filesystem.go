@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -28,7 +29,7 @@ type Filesystem interface {
 	Search(ctx context.Context, rootPath, query string) ([]FileEntry, error)
 
 	// 写入操作（需 workspace lease，由 handler 层检查）
-	WriteFile(ctx context.Context, path string, content []byte, expectedVersion string, createOnly bool) error
+	WriteFile(ctx context.Context, path string, content []byte, options fileWriteOptions) error
 	Mkdir(ctx context.Context, path string) error
 	Remove(ctx context.Context, path string) error
 	Rename(ctx context.Context, oldPath, newPath string) error
@@ -78,16 +79,27 @@ type FileInfo struct {
 
 // FileContent 文件内容响应。
 type FileContent struct {
-	Content  string   `json:"content"`            // 文本内容（文本文件）
-	Encoding string   `json:"encoding,omitempty"` // 编码方式，"base64" 表示二进制
-	Version  string   `json:"version"`
-	Stat     FileInfo `json:"stat"`
+	Content        string   `json:"content"`
+	Encoding       string   `json:"encoding,omitempty"` // "base64" 表示二进制
+	Version        string   `json:"version"`
+	Stat           FileInfo `json:"stat"`
+	Editable       *bool    `json:"editable,omitempty"`
+	ReadOnlyReason string   `json:"readOnlyReason,omitempty"`
 }
 
 const maxFileSize = 10 * 1024 * 1024 // 10MB
+const fsReadOnlyUnsupportedText = "unsupported_text_encoding"
 
 var errFileVersionConflict = errors.New("文件已被修改，请重新加载后再保存")
 var errFileAlreadyExists = errors.New("文件已存在")
+var errFileNotRegular = errors.New("路径不是普通文件")
+var errFileUnsupportedText = errors.New("无法按 UTF-8 文本安全保存该文件")
+
+type fileWriteOptions struct {
+	expectedVersion string
+	createOnly      bool
+	textEdit        bool
+}
 
 // ─── LocalFilesystem ────────────────────────────────────────────────────────
 
@@ -142,6 +154,9 @@ func (fs *LocalFilesystem) ReadFile(ctx context.Context, path string) (*FileCont
 	if info.IsDir() {
 		return nil, errors.New("路径是目录，不是文件")
 	}
+	if !info.Mode().IsRegular() {
+		return nil, errFileNotRegular
+	}
 	if info.Size() > maxFileSize {
 		return nil, fmt.Errorf("文件过大（%d 字节），最大支持 10MB", info.Size())
 	}
@@ -157,11 +172,7 @@ func (fs *LocalFilesystem) ReadFile(ctx context.Context, path string) (*FileCont
 	if len(data) > maxFileSize {
 		return nil, fmt.Errorf("文件过大，最大支持 10MB")
 	}
-	fi := fs.makeFileInfo(absPath, info, data[:min(len(data), 512)])
-	if fi.IsText {
-		return &FileContent{Content: string(data), Version: contentVersion(data), Stat: fi}, nil
-	}
-	return &FileContent{Content: base64.StdEncoding.EncodeToString(data), Encoding: "base64", Version: contentVersion(data), Stat: fi}, nil
+	return makeFileContent(fs.makeFileInfo(absPath, info, data[:min(len(data), 512)]), data), nil
 }
 
 // OpenRead returns a validated file stream for image previews and downloads.
@@ -172,7 +183,7 @@ func (fs *LocalFilesystem) OpenRead(ctx context.Context, path string) (io.ReadCl
 		return nil, FileInfo{}, err
 	}
 	if !info.Regular {
-		return nil, FileInfo{}, errors.New("路径不是普通文件")
+		return nil, FileInfo{}, errFileNotRegular
 	}
 	absPath, err := fs.resolvePath(path)
 	if err != nil {
@@ -265,25 +276,27 @@ func (fs *LocalFilesystem) Search(ctx context.Context, rootPath, query string) (
 	return result, nil
 }
 
-func (fs *LocalFilesystem) WriteFile(ctx context.Context, path string, content []byte, expectedVersion string, createOnly bool) error {
+func (fs *LocalFilesystem) WriteFile(ctx context.Context, path string, content []byte, options fileWriteOptions) error {
 	absPath, err := fs.resolveMutationPath(path)
 	if err != nil {
 		return err
 	}
-	if err := fs.verifyVersion(ctx, path, expectedVersion); err != nil {
-		return err
-	}
 	mode := os.FileMode(0o644)
-	if info, err := os.Lstat(absPath); err == nil {
+	info, err := os.Lstat(absPath)
+	if err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return errors.New("不能通过符号链接写入文件")
-		}
-		if createOnly {
-			return errFileAlreadyExists
 		}
 		mode = info.Mode().Perm()
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	readCurrent := func() (*FileContent, error) { return fs.ReadFile(ctx, absPath) }
+	if err := verifyFileWrite(options, readCurrent); err != nil {
+		return err
+	}
+	if options.createOnly && info != nil {
+		return errFileAlreadyExists
 	}
 	// 原子写入：先写临时文件再 rename
 	dir := filepath.Dir(absPath)
@@ -309,8 +322,8 @@ func (fs *LocalFilesystem) WriteFile(ctx context.Context, path string, content [
 		os.Remove(tmpPath)
 		return err
 	}
-	// 在最终替换前再次确认版本，缩小外部进程修改文件的竞争窗口。
-	if err := fs.verifyVersion(ctx, path, expectedVersion); err != nil {
+	// 在最终替换前再次确认版本和编码，缩小外部进程修改文件的竞争窗口。
+	if err := verifyFileWrite(options, readCurrent); err != nil {
 		os.Remove(tmpPath)
 		return err
 	}
@@ -321,7 +334,7 @@ func (fs *LocalFilesystem) WriteFile(ctx context.Context, path string, content [
 		os.Remove(tmpPath)
 		return err
 	}
-	if createOnly {
+	if options.createOnly {
 		if err := os.Link(tmpPath, absPath); err != nil {
 			os.Remove(tmpPath)
 			if errors.Is(err, os.ErrExist) {
@@ -334,17 +347,6 @@ func (fs *LocalFilesystem) WriteFile(ctx context.Context, path string, content [
 	if err := os.Rename(tmpPath, absPath); err != nil {
 		os.Remove(tmpPath)
 		return err
-	}
-	return nil
-}
-
-func (fs *LocalFilesystem) verifyVersion(ctx context.Context, path, expectedVersion string) error {
-	if expectedVersion == "" {
-		return nil
-	}
-	current, err := fs.ReadFile(ctx, path)
-	if err != nil || current.Version != expectedVersion {
-		return errFileVersionConflict
 	}
 	return nil
 }
@@ -617,16 +619,23 @@ func (fs *SFTPFilesystem) ReadFile(ctx context.Context, path string) (*FileConte
 	if err != nil {
 		return nil, err
 	}
+	return fs.readResolvedFile(ctx, absPath)
+}
+
+func (fs *SFTPFilesystem) readResolvedFile(ctx context.Context, absPath string) (*FileContent, error) {
 	sftpClient, err := fs.client.getSFTPClient(ctx)
 	if err != nil {
 		return nil, err
 	}
-	info, err := sftpClient.Stat(absPath)
+	info, err := sftpClient.Lstat(absPath)
 	if err != nil {
 		return nil, err
 	}
 	if info.IsDir() {
 		return nil, errors.New("路径是目录，不是文件")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errFileNotRegular
 	}
 	if info.Size() > maxFileSize {
 		return nil, fmt.Errorf("文件过大（%d 字节），最大支持 10MB", info.Size())
@@ -643,11 +652,7 @@ func (fs *SFTPFilesystem) ReadFile(ctx context.Context, path string) (*FileConte
 	if len(data) > maxFileSize {
 		return nil, fmt.Errorf("文件过大，最大支持 10MB")
 	}
-	fi := fs.makeFileInfo(absPath, info, data[:min(len(data), 512)])
-	if fi.IsText {
-		return &FileContent{Content: string(data), Version: contentVersion(data), Stat: fi}, nil
-	}
-	return &FileContent{Content: base64.StdEncoding.EncodeToString(data), Encoding: "base64", Version: contentVersion(data), Stat: fi}, nil
+	return makeFileContent(fs.makeFileInfo(absPath, info, data[:min(len(data), 512)]), data), nil
 }
 
 // OpenRead returns a validated remote stream for image previews and downloads.
@@ -658,7 +663,7 @@ func (fs *SFTPFilesystem) OpenRead(ctx context.Context, path string) (io.ReadClo
 		return nil, FileInfo{}, err
 	}
 	if !info.Regular {
-		return nil, FileInfo{}, errors.New("路径不是普通文件")
+		return nil, FileInfo{}, errFileNotRegular
 	}
 	absPath, err := fs.resolvePath(ctx, path)
 	if err != nil {
@@ -781,12 +786,19 @@ func (fs *SFTPFilesystem) searchEntries(ctx context.Context, output []byte) []Fi
 	return result
 }
 
-func (fs *SFTPFilesystem) WriteFile(ctx context.Context, path string, content []byte, expectedVersion string, createOnly bool) error {
+func (fs *SFTPFilesystem) WriteFile(ctx context.Context, path string, content []byte, options fileWriteOptions) error {
 	absPath, err := fs.resolvePath(ctx, path)
 	if err != nil {
 		return err
 	}
-	if err := fs.verifyVersion(ctx, path, expectedVersion); err != nil {
+	readCurrent := func() (*FileContent, error) {
+		resolved, err := fs.resolvePath(ctx, path)
+		if err != nil || resolved != absPath {
+			return nil, errFileVersionConflict
+		}
+		return fs.readResolvedFile(ctx, absPath)
+	}
+	if err := verifyFileWrite(options, readCurrent); err != nil {
 		return err
 	}
 	sftpClient, err := fs.client.getSFTPClient(ctx)
@@ -802,7 +814,7 @@ func (fs *SFTPFilesystem) WriteFile(ctx context.Context, path string, content []
 	}
 	mode := os.FileMode(0o644)
 	if info, err := sftpClient.Stat(absPath); err == nil {
-		if createOnly {
+		if options.createOnly {
 			return errFileAlreadyExists
 		}
 		if info.IsDir() {
@@ -812,7 +824,7 @@ func (fs *SFTPFilesystem) WriteFile(ctx context.Context, path string, content []
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if createOnly {
+	if options.createOnly {
 		f, err := sftpClient.OpenFile(absPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 		err = fs.client.workspaceSFTPError(err, fs.rootPath)
 		if err != nil {
@@ -859,7 +871,7 @@ func (fs *SFTPFilesystem) WriteFile(ctx context.Context, path string, content []
 		return err
 	}
 	// 写入临时文件期间若内容被外部进程更新，不能替换当前文件。
-	if err := fs.verifyVersion(ctx, path, expectedVersion); err != nil {
+	if err := verifyFileWrite(options, readCurrent); err != nil {
 		cleanup()
 		return err
 	}
@@ -883,13 +895,22 @@ func (fs *SFTPFilesystem) WriteFile(ctx context.Context, path string, content []
 	return nil
 }
 
-func (fs *SFTPFilesystem) verifyVersion(ctx context.Context, path, expectedVersion string) error {
-	if expectedVersion == "" {
+func verifyFileWrite(options fileWriteOptions, readCurrent func() (*FileContent, error)) error {
+	if options.expectedVersion == "" && !options.textEdit {
 		return nil
 	}
-	current, err := fs.ReadFile(ctx, path)
-	if err != nil || current.Version != expectedVersion {
+	current, err := readCurrent()
+	if options.expectedVersion != "" && (err != nil || current.Version != options.expectedVersion) {
 		return errFileVersionConflict
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if options.textEdit && (!current.Stat.IsText || current.ReadOnlyReason != "") {
+		return errFileUnsupportedText
 	}
 	return nil
 }
@@ -1019,6 +1040,26 @@ func (fs *SFTPFilesystem) canonicalRoot(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("解析远程根路径失败：%w", err)
 	}
 	return root, nil
+}
+
+func makeFileContent(info FileInfo, data []byte) *FileContent {
+	result := &FileContent{Version: contentVersion(data), Stat: info}
+	switch {
+	case !info.IsText:
+		result.Content = base64.StdEncoding.EncodeToString(data)
+		result.Encoding = "base64"
+	case !isSupportedTextContent(data):
+		// 无 BOM 的 UTF-16 文件也可能通过 UTF-8 校验，例如含 NUL 的 ASCII 文本。
+		result.Editable = new(false)
+		result.ReadOnlyReason = fsReadOnlyUnsupportedText
+	default:
+		result.Content = string(data)
+	}
+	return result
+}
+
+func isSupportedTextContent(data []byte) bool {
+	return utf8.Valid(data) && bytes.IndexByte(data, 0) < 0
 }
 
 func contentVersion(data []byte) string {

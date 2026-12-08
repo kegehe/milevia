@@ -75,6 +75,13 @@ func (s *Server) ensureWSLRunner() {
 	s.wslProbeAt = time.Now()
 	if err != nil {
 		log.Printf("[wsl] lazy wsl-local registration failed, will retry in %s: %v", wslEnsureRetryInterval, err)
+		return
+	}
+	// 注册成功后发布一次恢复，让中继能重建此前把 WSL 记为不可用的快照。
+	revisionCtx, cancelRevision := context.WithTimeout(s.runtimeCtx, 5*time.Second)
+	defer cancelRevision()
+	if err := s.advanceRemoteSnapshotRevision(revisionCtx); err != nil {
+		log.Printf("[wsl] advance remote snapshot revision after registration: %v", err)
 	}
 }
 

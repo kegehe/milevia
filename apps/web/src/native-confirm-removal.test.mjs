@@ -18,7 +18,8 @@ test("切换分支、移除工作区、回退对话都走 ConfirmDialog（不再
   assert.match(conversationPage, /title: "移除工作区",/);
   assert.match(conversationPage, /title: rewindConfirmTitle\(request\),/);
   // 点入口只打开确认层，真正执行留到 onConfirm。
-  assert.match(conversationPage, /setPendingSwitch\(branch\);/);
+  assert.match(conversationPage, /setPendingSwitch\(\{ branch, stateToken: state\.stateToken, workspaceID \}\);/);
+  assert.match(conversationPage, /onConfirm=\{switchBranchConfirmed\}/);
   assert.match(conversationPage, /void archiveWorkspaceConfirmed\(targetConversationID, workspace\)\.finally/);
   assert.match(conversationPage, /void rewindToCheckpointConfirmed\(targetConversationID, checkpoint, request\)\.finally/);
 });

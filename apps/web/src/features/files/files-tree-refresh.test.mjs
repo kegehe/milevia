@@ -7,9 +7,10 @@ import test from "node:test";
 // 重置，整棵树折叠起来——用户就得重新一层层点回原来的位置才能继续删。
 // 这里的回归点互相牵制：定点刷新 → 不重建环境 → 环境里会残留指向已删除条目的
 // focusedItem/selectedItems → 必须收敛它们，否则回车/F2 会去操作已经不存在的文件。
-const [fileTree, filesPanel] = await Promise.all([
+const [fileTree, filesPanel, fileStyles] = await Promise.all([
   readFile(new URL("./ProjectFileTree.tsx", import.meta.url), "utf8"),
   readFile(new URL("./FilesPanel.tsx", import.meta.url), "utf8"),
+  readFile(new URL("../../files.css", import.meta.url), "utf8"),
 ]);
 
 test("刷新入口接受可选目录：传目录走定点刷新，不传才全量重建", () => {
@@ -79,4 +80,20 @@ test("删除 / 重命名 / 新建都只刷新受影响目录", () => {
   assert.match(filesPanel, /setShowNewFileDialog\(\(current\) => current === showNewFileDialog \? null : current\);\s*treeRefreshRef\.current\?\.\(showNewFileDialog\.dirPath\);/);
   // 不留「不带参数 = 整树重建」的旧调用
   assert.doesNotMatch(filesPanel, /treeRefreshRef\.current\?\.\(\s*\);/);
+});
+
+test("刷新图标的旋转动画尊重减少动态效果，停转后状态仍可辨认", () => {
+  // 动画必须配降级块，且降级块里要显式列出同一个选择器（本项目栽过三次）。
+  const fallback = fileStyles.match(/@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.file-tree-refresh:disabled \.file-tree-action-icon \{ animation: none; \}[\s\S]*?\n\}/)?.[0] ?? "";
+  assert.ok(fallback, "缺少 prefers-reduced-motion 降级块");
+  // 停转后不能只剩一个更浅的图标：要有静态「忙」底色（与手机端刷新按钮同一条思路）。
+  assert.match(fallback, /\.file-tree-head-actions \.file-tree-refresh:disabled \{[^}]*background: #dcefe4;/);
+  assert.match(fallback, /\.file-tree-refresh:disabled \{ cursor: progress; \}/);
+  // 降级块必须排在扁平化规则之后：同特异性下只看源码顺序，放前面会被透明底色盖掉。
+  const flattenRuleAt = fileStyles.indexOf(".file-tree-head-actions .file-tree-refresh:disabled { background: transparent; }");
+  assert.ok(flattenRuleAt >= 0, "找不到扁平化禁用规则");
+  assert.ok(fileStyles.indexOf(fallback) > flattenRuleAt, "降级块必须排在扁平化规则之后");
+  // 停转后状态还要有文字/读屏兜底。用「加载」而不是「刷新」：loading 也覆盖目录展开。
+  assert.match(fileTree, /title=\{loading \? "正在加载…" : "刷新"\}/);
+  assert.match(fileTree, /aria-busy=\{loading\}/);
 });

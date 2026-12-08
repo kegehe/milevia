@@ -4,8 +4,8 @@ import remarkGfm from "remark-gfm";
 import { apiURL, isDesktop, sessionHeaders } from "../../lib/runtime";
 import { markdownCodeComponents } from "../../components/MarkdownCodeBlock";
 import { ExternalLink } from "../../components/ExternalLink";
-import type { FileInfo } from "./file-model";
-import { formatModTime, formatSize, getDirPath, isEditableFile } from "./file-model";
+import type { FileContent, FileInfo } from "./file-model";
+import { formatModTime, formatSize, getDirPath, isEditableFile, unsupportedTextPreviewMessage } from "./file-model";
 import type { FilePreviewKind } from "./source-language";
 import { CodeFileView } from "./CodeFileView";
 import { JsonViewer } from "./JsonViewer";
@@ -57,15 +57,8 @@ interface FileViewerProps extends FileViewerScope {
    * 按它渲染就是一个空白编辑器，用户会以为文件是空的。
    */
   omittedMessage?: string;
-  /**
-   * 服务端判定的"这个文件能不能改"（只有手机端会给，桌面端为 undefined）。
-   *
-   * 必须在**服务端**判：能不能编辑取决于内容发不发得回去（要减掉 JSON 转义与中继信封的
-   * 余量），客户端按扩展名自己判会多出一条 256–320 KiB 的"可编辑"带，用户改完按保存才失败。
-   */
   editable?: boolean;
-  /** `editable` 为 false 时的原因，用来在工具条上说清"为什么不能改"。 */
-  readOnlyReason?: "file_too_large" | "binary_file";
+  readOnlyReason?: FileContent["readOnlyReason"];
 }
 
 /** 手机端的图片字节来源。 */
@@ -86,12 +79,13 @@ export function FileViewer({ content, stat, previewKind, projectId, conversation
   const handleImageError = useCallback(() => setImageErrorPath(stat.path), [stat.path]);
   const handleNotDatabase = useCallback(() => setSqliteInvalidPath(stat.path), [stat.path]);
   const activePreviewKind = previewKind === "sqlite" && sqliteInvalid ? "binary" : previewKind;
+  const previewMessage = omittedMessage ?? (readOnlyReason === "unsupported_text_encoding" ? unsupportedTextPreviewMessage : undefined);
   // `editable === false` 是服务端的判定，优先级高于下面的本地判据：它知道内容能不能
   // 原样发回去，而 `isEditableFile` 只看扩展名与 isText。
   const serverReadOnly = editable === false;
   // 没有内容可渲染时，编辑按钮也不能亮：那会把用户带进一个空编辑器，
   // 而它一保存就把整个文件覆盖成空的。
-  const canEdit = !omittedMessage && !serverReadOnly && isEditableFile(stat) && activePreviewKind !== "large" && activePreviewKind !== "sqlite";
+  const canEdit = previewMessage === undefined && !serverReadOnly && isEditableFile(stat) && activePreviewKind !== "large" && activePreviewKind !== "sqlite";
   const readOnlyHint = readOnlyReason === "binary_file" ? "只读 · 非文本文件" : "只读 · 文件较大";
   // 信息条（方案B）：大小 + 修改时间。时间解析不了就只给大小，不摆一个空占位。
   const modTimeLabel = formatModTime(stat.modTime);
@@ -118,11 +112,11 @@ export function FileViewer({ content, stat, previewKind, projectId, conversation
           {/* 服务端说不能改时，按钮根本不渲染 —— 所以那句解释必须**另起一支**，
               否则用户只看到一个没有「编辑」的工具条，看不出是文件太大还是别的什么。
               内容被省略时不再重复：正文那张元信息卡已经说清了。 */}
-          {!canEdit && !omittedMessage && serverReadOnly && <span className="file-viewer-readonly-hint">{readOnlyHint}</span>}
+          {previewMessage === undefined && serverReadOnly && <span className="file-viewer-readonly-hint">{readOnlyHint}</span>}
         </div>
       </div>
-      {omittedMessage !== undefined
-        ? <FileMessage {...scope} stat={stat} message={omittedMessage} disableDownload={disableDownload} onDownload={onDownload} />
+      {previewMessage !== undefined
+        ? <FileMessage {...scope} stat={stat} message={previewMessage} disableDownload={disableDownload} onDownload={onDownload} />
         : <>
           {activePreviewKind === "image" && <ImagePreview {...scope} media={media} disableDownload={disableDownload} onDownload={onDownload} stat={stat} failed={imageError} onError={handleImageError} />}
           {activePreviewKind === "sqlite" && <SqliteViewer projectId={projectId} conversationId={conversationId} path={stat.path} request={request} onNotDatabase={handleNotDatabase} />}

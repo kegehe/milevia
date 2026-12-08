@@ -102,7 +102,8 @@ export function LiveEventsProvider({ children }: { children: ReactNode }) {
         try {
           const event: StateEvent = JSON.parse(raw.data);
           dispatch(event);
-          channelRef.current?.postMessage({ type: "state", payload: event });
+          // "all" 用于连接建立后补齐本 WebSocket 遗漏的变化。
+          if (event.type !== "all") channelRef.current?.postMessage({ type: "state", payload: event });
         } catch {
           /* 忽略无法解析的帧 */
         }
@@ -136,7 +137,7 @@ export function LiveEventsProvider({ children }: { children: ReactNode }) {
       if (e.data?.type === "state") {
         const event = e.data.payload as StateEvent;
         // 新服务端按 ID 去重；旧服务端没有 ID 时仍接收转发，OPEN 不代表已经收到该事件。
-        if (event && typeof event.type === "string") dispatch(event);
+        if (event && typeof event.type === "string" && event.type !== "all") dispatch(event);
       }
     };
     return () => {

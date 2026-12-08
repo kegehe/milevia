@@ -88,7 +88,8 @@ function formatElapsed(ms: number): string {
   return h > 0 ? `${h}:${pad(Math.floor((total % 3600) / 60))}:${pad(total % 60)}` : `${pad(Math.floor(total / 60))}:${pad(total % 60)}`;
 }
 
-export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, defaultAgentID, onAgentChange }: {
+export function InsightsPanel({ variant, projectID, runnerID, request, fail, onOpenFile, defaultAgentID, onAgentChange }: {
+  variant: "desktop" | "mobile";
   projectID: string;
   runnerID: string;
   request: Request;
@@ -98,6 +99,7 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
   // 点击卡片的"查看文件"时跳转到文件页并打开该文件（未提供则只展示路径）。
   onOpenFile?: (path: string) => void;
 }) {
+  const isMobile = variant === "mobile";
   // 工具目录给出平台支持项；当前项目 Runner 的状态决定哪些项实际可用于分析。
   const [agentOptions, setAgentOptions] = useState<AgentCatalogEntry[]>([]);
   const [agentRunner, setAgentRunner] = useState<RunnerInfo | null>(null);
@@ -125,16 +127,16 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
   const [showInvalidated, setShowInvalidated] = useState(false);
   const [showDismissed, setShowDismissed] = useState(false);
   const [showRejected, setShowRejected] = useState(false);
-  // S3：开始分析改为底部抽屉——横幅按钮只负责开抽屉，配置（主题 / 引擎 / 类型）与
-  // 启动按钮集中在抽屉里，所见即所配。引擎与查找类型默认收成一行摘要，点「更改」展开。
+  const [showSettings, setShowSettings] = useState(true);
+  // 手机端在抽屉内配置并启动，引擎与查找类型默认显示摘要。
   const [startDrawerOpen, setStartDrawerOpen] = useState(false);
   const [drawerEngineOpen, setDrawerEngineOpen] = useState(false);
   const [drawerTypesOpen, setDrawerTypesOpen] = useState(false);
-  // P1：分析日志默认折叠（排障详情），点「查看日志」才展开；展开时自动滚到底。
+  // 手机端日志默认折叠，桌面端直接显示实时日志。
   const [showScanLog, setShowScanLog] = useState(false);
   // 已耗时走秒读数：仅运行中每秒刷新；startedAt 读不到时不渲染耗时。
   const [elapsedNow, setElapsedNow] = useState(() => Date.now());
-  const [verifyAllBusy, setVerifyAllBusy] = useState(false);
+  const [isSubmittingVerification, setIsSubmittingVerification] = useState(false);
   const [addAllBusy, setAddAllBusy] = useState(false);
   // 「全部添加为任务」的确认框：批量转换会一次硬删全部建议，误触成本高，需确认。
   const [confirmAddAll, setConfirmAddAll] = useState(false);
@@ -148,9 +150,11 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
   // 验证中的建议 id 集合：驱动轮询。即使 POST 后的立即刷新失败，轮询仍会继续
   // 直到结果落库（loadInsights 会把它同步为"当前确实 pending 的 id"）。
   const [verifyInFlight, setVerifyInFlight] = useState<Set<string>>(new Set());
+  const verifySubmitting = useRef<Set<string> | null>(null);
   const mountedRef = useRef(true);
   const agentSelectionInitializedRef = useRef(false);
   const requestVersion = useRef(0);
+  const listRequestPending = useRef(false);
   const insightsHeadingRef = useRef<HTMLHeadingElement>(null);
   const scanIdRef = useRef<string | null>(null);
   const logRef = useRef<HTMLDivElement | null>(null);
@@ -196,6 +200,7 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
 
   const loadInsights = useCallback(async () => {
     const version = ++requestVersion.current;
+    listRequestPending.current = true;
     // 增量拉取进度事件：把「上一次拿到事件的扫描 id + 该扫描的最大 seq」一起交给服务端，
     // 由它判断游标是否属于当前这次扫描。只按 seq 过滤是不行的——客户端手上的游标可能
     // 属于上一次扫描，而新扫描的 seq 从 1 重开，会把它开头的事件永久漏掉。
@@ -206,7 +211,9 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
       : "";
     const res = await request<{ defaultAgent?: string; scan: InsightScan | null; findings: InsightFinding[]; events: InsightEvent[]; hasScan: boolean; suppressedCount: number; openCount: number; invalidated?: InsightFinding[]; dismissed?: InsightFinding[]; truncated?: boolean; findingsLimit?: number; foldedTruncated?: boolean; verification?: InsightVerificationRun | null }>(
       `/api/projects/${projectID}/insights${cursorQuery}`,
-    );
+    ).finally(() => {
+      if (version === requestVersion.current) listRequestPending.current = false;
+    });
     if (!mountedRef.current || version !== requestVersion.current) return;
     setScan(res.scan);
     if (!agentSelectionInitializedRef.current) {
@@ -233,9 +240,8 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
     setFindingsLimit(res.findingsLimit ?? 0);
     setFoldedTruncated(res.foldedTruncated === true);
     setVerification(res.verification ?? null);
-    // 同步 in-flight 集合：只保留当前确实 pending 的建议。结果到达（valid/invalid/
-    // failed）后自动清除，轮询随之停止；POST 后立即刷新也能借此拿到 pending。
-    const pending = new Set<string>();
+    // 提交中的复核可能还没有写入服务端。旧列表只能更新已提交的复核状态。
+    const pending = new Set(verifySubmitting.current ?? []);
     for (const f of res.findings) if (f.verificationResult === "pending") pending.add(f.id);
     for (const f of res.invalidated ?? []) if (f.verificationResult === "pending") pending.add(f.id);
     for (const f of res.dismissed ?? []) if (f.verificationResult === "pending") pending.add(f.id);
@@ -259,6 +265,7 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
     }
     setHasScan(res.hasScan);
     setSuppressed(res.suppressedCount);
+    return res.scan;
   }, [defaultAgentID, projectID, request]);
 
   const refreshAfterFindingChange = (removedID?: string) => {
@@ -312,11 +319,13 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
   // 扫描/复核及关联任务进行中时保持读数更新。否则任务完成后，旧的关联状态
   // 会让「添加到任务」一直禁用，直到用户重新打开面板。
   const anyVerifying =
-    verification?.status === "running" ||
+    isSubmittingVerification || verification?.status === "running" ||
     verifyInFlight.size > 0 ||
     findings.some((f) => f.verificationResult === "pending") ||
     invalidated.some((f) => f.verificationResult === "pending") ||
     dismissed.some((f) => f.verificationResult === "pending");
+  const canStartScan = !busy && !agentRunnerLoading && !agentRunnerError && availableAgentOptions.length > 0;
+  const canStartVerification = canStartScan && !anyVerifying;
   const hasActiveLinkedTask = findings.some((finding) =>
     !!finding.linkedTaskStatus && finding.linkedTaskStatus !== "done" && finding.linkedTaskStatus !== "cancelled",
   );
@@ -331,26 +340,27 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
     if (becameVisible) void loadInsights().catch(() => undefined);
     if (scan?.status !== "running" && !anyVerifying && !hasActiveLinkedTask) return;
     const interval = window.setInterval(() => {
+      // 请求比轮询间隔慢时，连续发新请求会让每份响应都因版本过期被丢弃。
+      if (listRequestPending.current) return;
       void loadInsights().catch(() => undefined);
     }, 2_000);
     return () => window.clearInterval(interval);
   }, [documentVisible, scan?.status, anyVerifying, hasActiveLinkedTask, loadInsights]);
 
   // 新进度事件到达时把日志滚到底部，始终展示最新一条分析信息。
-  // 日志默认折叠（showScanLog=false 时节点不存在），只在展开状态下滚动。
   useEffect(() => {
-    if (scan?.status !== "running" || !showScanLog) return;
+    if (scan?.status !== "running" || (isMobile && !showScanLog)) return;
     const el = logRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [events.length, scan?.status, showScanLog]);
+  }, [events.length, isMobile, scan?.status, showScanLog]);
 
   // 已耗时走秒：仅运行中每秒刷新一次；停止/完成后定时器随之拆除。
   useEffect(() => {
-    if (scan?.status !== "running") return;
+    if (!isMobile || scan?.status !== "running") return;
     setElapsedNow(Date.now());
     const timer = window.setInterval(() => setElapsedNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [scan?.status]);
+  }, [isMobile, scan?.status]);
 
   // 抽屉打开时 Esc 可关（busy 中不关，避免把"正在启动"的请求关成无反馈）。
   useEffect(() => {
@@ -366,21 +376,37 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
     if (busy || agentRunnerLoading || agentRunnerError || availableAgentOptions.length === 0) return;
     setBusy(true);
     try {
-      await request(`/api/projects/${projectID}/insights/scan`, {
+      const startedScan = await request<InsightScan>(`/api/projects/${projectID}/insights/scan`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ agent, theme, types: focusTypes }),
       });
       if (!mountedRef.current) return;
-      // 触发后直接拉一次以立即进入 running。不在此处比较 requestVersion：翻页请求
-      // 自身有版本保护，而"跳过这次刷新"会让 UI 停在没有 scan 的旧状态上——此时轮询
-      // 还没启动（它由 scan.status==='running' 驱动），界面会一直不动。
-      await loadInsights();
-      if (!mountedRef.current) return;
-      // 启动成功再收抽屉：失败时抽屉留在屏上（错误经 fail 提示），配置不丢。
+      // 启动响应已包含新扫描。立即显示进度并启用轮询，列表暂时读不到时也能继续同步。
+      setScan(startedScan);
+      setHasScan(true);
+      setSuppressed(startedScan.suppressedCount);
+      scanIdRef.current = startedScan.id;
+      eventSeqRef.current = 0;
+      setEvents([]);
       setStartDrawerOpen(false);
+      void loadInsights().catch(() => undefined);
     } catch (cause) {
-      if (mountedRef.current) fail(cause instanceof Error ? cause.message : "启动分析失败，请重试");
+      if (!mountedRef.current) return;
+      // 启动响应可能在服务端接受扫描后丢失。先同步实际状态，已开始时由进度面板接管。
+      let currentScan: InsightScan | null | undefined;
+      let loadFailed = false;
+      try {
+        currentScan = await loadInsights();
+      } catch {
+        loadFailed = true;
+      }
+      if (!mountedRef.current) return;
+      // undefined 表示这次读取被更新的请求取代；结论交给那次请求，不能据此报失败。
+      if (!loadFailed && currentScan === undefined) return;
+      if (loadFailed || currentScan?.status !== "running") {
+        fail(cause instanceof Error ? cause.message : "启动分析失败，请重试");
+      }
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -418,40 +444,35 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
     onAgentChange?.(nextAgent);
   };
 
-  // 验证全部有效建议：调 AI 复核每条在当前代码里是否仍然成立（项目可能已被
-  // 其它任务迭代修改，或原分析因上下文限制判断不准）。异步执行，结果由轮询带回。
+  // 复核指定建议。空数组由服务端解析为当前全部有效建议，结果通过轮询更新。
   // 复核与扫描互不阻塞（后端按"项目 × 种类"分别占用）：一次漫长的初扫进行中也能发起，
   // 两者共用凭据时后端会先排队等待额度，面板上仍显示"正在复核"而不是直接报错。
-  const verifyAll = async () => {
-    if (verifyAllBusy || busy || agentRunnerLoading || agentRunnerError || availableAgentOptions.length === 0) return;
-    setVerifyAllBusy(true);
-    const targets = findings.map((f) => f.id);
-    // 先把全部有效建议标记为 in-flight，保证轮询启动（即使随后刷新失败）。
-    if (targets.length > 0) {
-      setVerifyInFlight((prev) => {
-        const next = new Set(prev);
-        for (const id of targets) next.add(id);
-        return next;
-      });
-    }
+  const verifyFindings = async (findingIds: string[]) => {
+    // 服务端同一项目只允许一次复核。ref 也拦住 React 更新按钮前的重复提交。
+    if (!canStartVerification || verifySubmitting.current) return;
+    const targets = findingIds.length > 0 ? findingIds : findings.map((finding) => finding.id);
+    const submitting = new Set(targets);
+    verifySubmitting.current = submitting;
+    setIsSubmittingVerification(true);
+    setVerifyInFlight(submitting);
     try {
       await request(`/api/projects/${projectID}/insights/verify`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ agent, findingIds: [] }),
+        body: JSON.stringify({ agent, findingIds }),
       });
     } catch (cause) {
-      // POST 失败：清除本次加入的 in-flight，避免卡片停在"验证中"。
-      if (targets.length > 0) {
+      if (mountedRef.current) {
         setVerifyInFlight((prev) => {
           const next = new Set(prev);
           for (const id of targets) next.delete(id);
           return next;
         });
+        fail(cause instanceof Error ? cause.message : "验证启动失败，请重试");
       }
-      if (mountedRef.current) fail(cause instanceof Error ? cause.message : "验证启动失败，请重试");
     } finally {
-      if (mountedRef.current) setVerifyAllBusy(false);
+      verifySubmitting.current = null;
+      if (mountedRef.current) setIsSubmittingVerification(false);
     }
     if (!mountedRef.current) return;
     // 刷新失败也保留 in-flight：轮询会持续，直到 loadInsights 同步为"实际 pending"。
@@ -568,30 +589,6 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
     }
   };
 
-  // 单个建议验证：加入 in-flight 集合保证轮询启动，POST 成功后立即刷新拿到 pending。
-  const verifyFinding = async (id: string) => {
-    if (verifyInFlight.has(id) || agentRunnerLoading || agentRunnerError || availableAgentOptions.length === 0) return;
-    setVerifyInFlight((prev) => new Set(prev).add(id));
-    try {
-      await request(`/api/projects/${projectID}/insights/verify`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ agent, findingIds: [id] }),
-      });
-    } catch (cause) {
-      // POST 失败：立即清除 in-flight，避免卡片停在"验证中"。
-      setVerifyInFlight((prev) => {
-        const next = new Set(prev);
-        next.delete(id);
-        return next;
-      });
-      if (mountedRef.current) fail(cause instanceof Error ? cause.message : "验证启动失败，请重试");
-      return;
-    }
-    if (!mountedRef.current) return;
-    await loadInsights().catch(() => undefined);
-  };
-
   // 「不再提示」/「恢复」：用户对某条建议的显式处置。标记后该建议移入折叠区，且后续
   // 扫描不再上报它（与"删除"不同：删除是硬删，下次扫描会重新报告）。
   const setDismissedState = async (id: string, nextDismissed: boolean) => {
@@ -633,11 +630,10 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
   const focusLabel = lastTheme !== "" || lastFocus.length > 0
     ? `本次聚焦：${lastTheme !== "" ? insightThemeLabels[lastTheme] : "全面"}${lastFocus.length > 0 ? ` · ${lastFocus.map((t) => insightTypeLabels[t]).join("、")}` : ""}`
     : null;
-  const canStartScan = !busy && !agentRunnerLoading && !agentRunnerError && availableAgentOptions.length > 0;
 
   // ── P1 进度视图的派生读数 ──
   // 阶段：按事件字面量推断（过渡方案，见 insights-model.ts 注释）；环填充 = (阶段+1)/4。
-  const scanStage = running ? insightScanStage(events) : 0;
+  const scanStage = isMobile && running ? insightScanStage(events) : 0;
   const insightStageCount = insightScanStageLabels.length;
   const ringFill = Math.round(((scanStage + 1) / insightStageCount) * 100);
   const latestEvent = events.length > 0 ? events[events.length - 1] : null;
@@ -657,6 +653,88 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
     if (running) setStartDrawerOpen(false);
   }, [running]);
 
+  const engineMessage = agentRunnerLoading ? (
+    <span className="insights-agent-state">正在检测当前环境的分析引擎…</span>
+  ) : agentRunnerError ? (
+    <span className="insights-agent-state insights-agent-state-error" role="alert">{agentRunnerError}</span>
+  ) : availableAgentOptions.length === 0 ? (
+    <span className="insights-agent-state">当前环境没有可用的分析引擎</span>
+  ) : null;
+  const enginePicker = (
+    <div className="insights-agent-options" role="radiogroup" aria-label="选择分析引擎">
+      {availableAgentOptions.map((entry) => {
+        const id = catalogAgentID(entry);
+        const logo = agentLogoKey(id);
+        return <label key={id} className={`insights-agent-option${agent === id ? " active" : ""}${anyVerifying ? " locked" : ""}`}>
+          <input type="radio" className="insights-agent-radio" name="insight-agent" value={id} checked={agent === id} disabled={anyVerifying} onChange={() => selectAgent(id)} />
+          <span className={`insights-agent-tile${logo ? ` logo-${logo}` : ""}`} aria-hidden="true">
+            {logo ? <AgentLogo logo={logo} size={17} /> : (
+              <svg className="insights-agent-glyph" viewBox="0 0 24 24"><path d="M12 3.5 20 8v8l-8 4.5L4 16V8l8-4.5Z" /><path d="M12 3.5V12m0 0 8-4m-8 4-8-4" /></svg>
+            )}
+          </span>
+          <span className="insights-agent-text">
+            <span className="insights-agent-name">{entry.name}</span>
+            <span className="insights-agent-ready"><i />就绪</span>
+          </span>
+        </label>;
+      })}
+    </div>
+  );
+  const themePicker = (
+    <div className="insights-theme-chips" role="radiogroup" aria-label="聚焦主题">
+      <button
+        type="button"
+        className={theme === "" ? "active" : ""}
+        onClick={() => setTheme("")}
+      >
+        全面分析
+      </button>
+      {insightThemes.map((th) => (
+        <button
+          key={th}
+          type="button"
+          className={theme === th ? "active" : ""}
+          onClick={() => setTheme(theme === th ? "" : th)}
+        >
+          {insightThemeLabels[th]}
+        </button>
+      ))}
+    </div>
+  );
+  const typePicker = (
+    <div className="insights-type-options">
+      <button
+        type="button"
+        className={`insights-select-all${allTypesSelected ? " active" : ""}`}
+        onClick={selectAllTypes}
+        disabled={allTypesSelected}
+      >
+        全部分类
+      </button>
+      {insightTypeOrder.map((type) => (
+        <label key={type} className="insights-type-option">
+          <input type="checkbox" checked={focusTypes.includes(type)} onChange={() => toggleType(type)} />
+          {insightTypeLabels[type]}
+        </label>
+      ))}
+    </div>
+  );
+  const progressLog = running && (!isMobile || showScanLog) ? (
+    <div className="insights-progress-log" ref={logRef} aria-label="分析进度">
+      {events.length === 0 ? (
+        <span className="insights-progress-idle">正在准备分析器…</span>
+      ) : (
+        events.map((event) => (
+          <span key={event.id} className={`insights-log-line insight-log-${event.level}`}>
+            <i aria-hidden="true" />
+            <small>{formatLogTime(event.ts)}</small>
+            <span>{event.message}</span>
+          </span>
+        ))
+      )}
+    </div>
+  ) : null;
+
   return (
     <div className="insights">
       {/* 方案F：深绿头版横幅——标题/统计 chip/主操作都在横幅上，深底只承载「判断 + 主行动」，
@@ -674,7 +752,7 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
                 {focusLabel && <span className="insights-stat-chip">{focusLabel}</span>}
               </div>
             )}
-            {running && (
+            {isMobile && running && (
               <div className="insights-banner-stats">
                 <span className="insights-stat-chip">阶段 <b>{insightScanStageLabels[scanStage]}</b></span>
                 {scanElapsedMs !== null && <span className="insights-stat-chip"><b>{formatElapsed(scanElapsedMs)}</b> 已耗时</span>}
@@ -693,20 +771,23 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
                 {busy ? "正在停止…" : "停止分析"}
               </button>
             ) : (
-              /* S3：按钮只开抽屉；引擎不可用时抽屉里会如实说明原因（这里不禁用，
-                 否则用户点不动就再也看不到"为什么不行"）。真正的启动按钮在抽屉里。 */
-              <button type="button" className="insight-banner-primary" onClick={() => setStartDrawerOpen(true)}>
+              <button
+                type="button"
+                className="insight-banner-primary"
+                disabled={!isMobile && !canStartScan}
+                onClick={isMobile ? () => setStartDrawerOpen(true) : () => void startScan()}
+              >
                 开始分析
               </button>
             )}
             <button
               type="button"
               className="insight-banner-ghost"
-              onClick={() => void verifyAll()}
-              disabled={!canStartScan || verifyAllBusy || anyVerifying || openCount === 0}
+              onClick={() => void verifyFindings([])}
+              disabled={!canStartVerification || openCount === 0}
               title="调用 AI 复核当前全部有效建议是否仍然成立（项目可能已被其它任务迭代修改；分析进行中也可以发起，两者共用凭据时后端会先排队等额度）"
             >
-              {verifyAllBusy || anyVerifying ? "正在验证…" : "验证全部建议"}
+              {anyVerifying ? "正在验证…" : "验证全部建议"}
             </button>
           </div>
         </div>
@@ -715,13 +796,58 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
       {/* 浮层白面板：上缘压住横幅（负 margin），所有内容都住在这张卡里 */}
       <div className="insights-panel">
 
+      {!isMobile && !running && (
+        <section className="insights-pickers" aria-label="选择分析方向">
+          <div className="insights-pickers-head">
+            <span className="insights-pickers-title">分析设置</span>
+            <button
+              type="button"
+              className="insights-pickers-toggle"
+              onClick={() => setShowSettings((value) => !value)}
+              aria-expanded={showSettings}
+            >
+              {showSettings ? "收起 ▴" : "展开 ▾"}
+            </button>
+          </div>
+          {showSettings && (
+            <div className="insights-pickers-body">
+              <div className="insights-picker">
+                <span className="insights-picker-label">分析引擎</span>
+                {engineMessage ?? enginePicker}
+              </div>
+              <div className="insights-picker">
+                <span className="insights-picker-label">聚焦主题</span>
+                {themePicker}
+              </div>
+              <div className="insights-picker">
+                <span className="insights-picker-label">查找类型</span>
+                {typePicker}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
       {!hasScan && !running && (
         <section className="insights-empty">
           <p>还没有分析记录。点击「开始分析」，AI 会主动审视项目并列出值得改进的地方（只读、不改动你的代码）。</p>
         </section>
       )}
 
-      {running && (
+      {!isMobile && running && (
+        <section className="insights-progress" role="status">
+          <div className="insights-progress-head">
+            <span className="insights-spinner" aria-hidden="true" />
+            <div className="insights-progress-copy">
+              <b>正在分析项目（含逐项核实），项目较大时可能需要十几分钟或更久…</b>
+              <small>已开始：{scan?.startedAt ? new Date(scan.startedAt).toLocaleString() : ""}</small>
+            </div>
+          </div>
+          {progressLog}
+        </section>
+      )}
+
+      {isMobile && running && (
         <section className="insights-scan-prog" role="status">
           <div className="insights-scan-prog-top">
             {/* 环形计时（摆位 A）：填充比例 = 阶段进度，中心走秒 = now − startedAt。
@@ -761,21 +887,7 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
               {showScanLog ? "隐藏日志 ▴" : "查看日志 ▾"}
             </button>
           </div>
-          {showScanLog && (
-            <div className="insights-progress-log" ref={logRef} aria-label="分析进度">
-              {events.length === 0 ? (
-                <span className="insights-progress-idle">正在准备分析器…</span>
-              ) : (
-                events.map((event) => (
-                  <span key={event.id} className={`insights-log-line insight-log-${event.level}`}>
-                    <i aria-hidden="true" />
-                    <small>{formatLogTime(event.ts)}</small>
-                    <span>{event.message}</span>
-                  </span>
-                ))
-              )}
-            </div>
-          )}
+          {progressLog}
         </section>
       )}
 
@@ -988,8 +1100,8 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
                 selected={selected.has(finding.id)}
                 onToggleSelect={() => toggleSelect(finding.id)}
                 verifying={verifyInFlight.has(finding.id)}
-                canVerify={canStartScan}
-                onVerify={() => void verifyFinding(finding.id)}
+                canVerify={canStartVerification}
+                onVerify={() => void verifyFindings([finding.id])}
                 onOpenFile={onOpenFile}
               />
             ))}
@@ -1018,8 +1130,8 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
                     selected={selected.has(finding.id)}
                     onToggleSelect={() => toggleSelect(finding.id)}
                     verifying={verifyInFlight.has(finding.id)}
-                    canVerify={canStartScan}
-                    onVerify={() => void verifyFinding(finding.id)}
+                    canVerify={canStartVerification}
+                    onVerify={() => void verifyFindings([finding.id])}
                     onOpenFile={onOpenFile}
                   />
                 ))}
@@ -1049,8 +1161,8 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
                     selected={selected.has(finding.id)}
                     onToggleSelect={() => toggleSelect(finding.id)}
                     verifying={verifyInFlight.has(finding.id)}
-                    canVerify={canStartScan}
-                    onVerify={() => void verifyFinding(finding.id)}
+                    canVerify={canStartVerification}
+                    onVerify={() => void verifyFindings([finding.id])}
                     onOpenFile={onOpenFile}
                   />
                 ))}
@@ -1110,7 +1222,7 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
           收成一行摘要（点「更改」展开），启动按钮文案随主题实时变化。
           引擎不可用（加载中 / 出错 / 无可用）时抽屉照常打开并如实说明原因，
           启动按钮禁用——比在横幅上禁用按钮更能回答"为什么点不了"。 */}
-      {startDrawerOpen && createPortal(
+      {isMobile && startDrawerOpen && createPortal(
         <div
           className="insights-drawer-backdrop"
           role="dialog"
@@ -1127,55 +1239,11 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
             </header>
             <div className="insights-drawer-block">
               <span className="insights-drawer-label">聚焦主题</span>
-              <div className="insights-theme-chips" role="radiogroup" aria-label="聚焦主题">
-                <button
-                  type="button"
-                  className={theme === "" ? "active" : ""}
-                  onClick={() => setTheme("")}
-                >
-                  全面分析
-                </button>
-                {insightThemes.map((th) => (
-                  <button
-                    key={th}
-                    type="button"
-                    className={theme === th ? "active" : ""}
-                    onClick={() => setTheme(theme === th ? "" : th)}
-                  >
-                    {insightThemeLabels[th]}
-                  </button>
-                ))}
-              </div>
+              {themePicker}
             </div>
             <div className="insights-drawer-block">
               <span className="insights-drawer-label">分析引擎</span>
-              {agentRunnerLoading ? (
-                <span className="insights-agent-state">正在检测当前环境的分析引擎…</span>
-              ) : agentRunnerError ? (
-                <span className="insights-agent-state insights-agent-state-error" role="alert">{agentRunnerError}</span>
-              ) : availableAgentOptions.length === 0 ? (
-                <span className="insights-agent-state">当前环境没有可用的分析引擎</span>
-              ) : drawerEngineOpen || !selectedEngineEntry ? (
-                /* radio 标记与原设置区同款：原生 input 视觉隐藏留在 DOM，键盘/读屏不变 */
-                <div className="insights-agent-options" role="radiogroup" aria-label="选择分析引擎">
-                  {availableAgentOptions.map((entry) => {
-                    const id = catalogAgentID(entry);
-                    const logo = agentLogoKey(id);
-                    return <label key={id} className={`insights-agent-option${agent === id ? " active" : ""}${anyVerifying ? " locked" : ""}`}>
-                      <input type="radio" className="insights-agent-radio" name="insight-agent" value={id} checked={agent === id} disabled={anyVerifying} onChange={() => selectAgent(id)} />
-                      <span className={`insights-agent-tile${logo ? ` logo-${logo}` : ""}`} aria-hidden="true">
-                        {logo ? <AgentLogo logo={logo} size={17} /> : (
-                          <svg className="insights-agent-glyph" viewBox="0 0 24 24"><path d="M12 3.5 20 8v8l-8 4.5L4 16V8l8-4.5Z" /><path d="M12 3.5V12m0 0 8-4m-8 4-8-4" /></svg>
-                        )}
-                      </span>
-                      <span className="insights-agent-text">
-                        <span className="insights-agent-name">{entry.name}</span>
-                        <span className="insights-agent-ready"><i />就绪</span>
-                      </span>
-                    </label>;
-                  })}
-                </div>
-              ) : (
+              {engineMessage ?? (drawerEngineOpen || !selectedEngineEntry ? enginePicker : (
                 <div className="insights-drawer-summary">
                   <span className={`insights-agent-tile${drawerEngineLogo ? ` logo-${drawerEngineLogo}` : ""}`} aria-hidden="true">
                     {drawerEngineLogo ? <AgentLogo logo={drawerEngineLogo} size={17} /> : (
@@ -1188,28 +1256,11 @@ export function InsightsPanel({ projectID, runnerID, request, fail, onOpenFile, 
                   </span>
                   <button type="button" className="insights-drawer-edit" onClick={() => setDrawerEngineOpen(true)}>更改</button>
                 </div>
-              )}
+              ))}
             </div>
             <div className="insights-drawer-block">
               <span className="insights-drawer-label">查找类型</span>
-              {drawerTypesOpen ? (
-                <div className="insights-type-options">
-                  <button
-                    type="button"
-                    className={`insights-select-all${allTypesSelected ? " active" : ""}`}
-                    onClick={selectAllTypes}
-                    disabled={allTypesSelected}
-                  >
-                    全部分类
-                  </button>
-                  {insightTypeOrder.map((type) => (
-                    <label key={type} className="insights-type-option">
-                      <input type="checkbox" checked={focusTypes.includes(type)} onChange={() => toggleType(type)} />
-                      {insightTypeLabels[type]}
-                    </label>
-                  ))}
-                </div>
-              ) : (
+              {drawerTypesOpen ? typePicker : (
                 <div className="insights-drawer-summary">
                   <span className="insights-drawer-summary-text">
                     <b>{allTypesSelected ? "全部分类" : focusTypes.map((t) => insightTypeLabels[t]).join("、")}</b>

@@ -75,8 +75,9 @@ type gitStateToken struct {
 
 type gitSummaryResponse struct {
 	GitSnapshot
-	ObservedAt time.Time `json:"observedAt"`
-	StateToken string    `json:"stateToken"`
+	WorkspaceID string    `json:"workspaceId"`
+	ObservedAt  time.Time `json:"observedAt"`
+	StateToken  string    `json:"stateToken"`
 	// Changes 与 summary 随同一个响应返回，避免前端并发请求时把两个时刻拼在一起。
 	Changes []GitChange `json:"changes"`
 	// ChangesRevision 是"变更清单 + 暂存区对象与模式 + 每个文件指纹"的摘要，给手机端那个**只取 summary**
@@ -238,8 +239,22 @@ func recoveredGitCommit(ctx context.Context, runner GitRunner, repo, afterState 
 }
 
 func (s *Server) gitSummary(w http.ResponseWriter, r *http.Request) {
-	runner, repo, ok := s.getGitRunner(w, r)
+	workspace, err := s.resolveGitWorkspace(r)
+	if err != nil {
+		writeProjectResolveError(w, err)
+		return
+	}
+	runner, repo, ok := s.gitRunnerForResolvedWorkspace(r.Context(), w, workspace)
 	if !ok {
+		return
+	}
+	if r.URL.Query().Get("view") == "overview" {
+		snapshot, changes, err := readGitSnapshotAndChanges(r.Context(), runner, repo)
+		if err != nil {
+			s.writeGitReadError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, gitSummaryResponse{GitSnapshot: snapshot, WorkspaceID: workspace.Workspace.ID, ObservedAt: time.Now().UTC(), Changes: changes})
 		return
 	}
 	snapshot, changes, fingerprints, err := readGitState(r.Context(), runner, repo)
@@ -248,13 +263,8 @@ func (s *Server) gitSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	observedAt := time.Now().UTC()
-	workspace, resolveErr := s.resolveRequestWorkspaceFromRequest(r)
-	if resolveErr != nil {
-		writeProjectResolveError(w, resolveErr)
-		return
-	}
 	token := s.issueGitStateToken(chi.URLParam(r, "projectID"), workspace.Workspace.ID, workspace.Workspace.Path, snapshot, changes, fingerprints, observedAt)
-	writeJSON(w, http.StatusOK, gitSummaryResponse{GitSnapshot: snapshot, ObservedAt: observedAt, StateToken: token, ChangesRevision: gitChangesRevision(changes, fingerprints), Changes: changes})
+	writeJSON(w, http.StatusOK, gitSummaryResponse{GitSnapshot: snapshot, WorkspaceID: workspace.Workspace.ID, ObservedAt: observedAt, StateToken: token, ChangesRevision: gitChangesRevision(changes, fingerprints), Changes: changes})
 }
 
 // gitInit 在项目目录初始化一个 Git 仓库（git init -b main）。
@@ -399,7 +409,7 @@ func (s *Server) gitStageAllFast(w http.ResponseWriter, r *http.Request) {
 			paths = append(paths, change.Path)
 		}
 	}
-	result, err := s.executeGitOperationForWorkspace(r.Context(), runner, projectID, state.workspaceID, state.workspacePath, repo, "stage_all", "鍏ㄩ儴鏆傚瓨", state.snapshot, func(runner GitRunner) error {
+	result, err := s.executeGitOperationForWorkspace(r.Context(), runner, projectID, state.workspaceID, state.workspacePath, repo, "stage_all", "全部暂存", state.snapshot, func(runner GitRunner) error {
 		return runner.Stage(r.Context(), repo, paths)
 	})
 	if err != nil {
@@ -431,6 +441,46 @@ func (s *Server) gitUnstageAll(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// expandUnstagePaths 把"取消暂存"的路径扩展到改名的两端。
+//
+// 索引里的一次改名是两条记录：新路径添加 + 旧路径删除。只对新路径执行 restore --staged，
+// 旧路径的删除会留在暂存区，下一次提交就可能把它意外带上。这里把同类改名的旧路径一并传入。
+// 仅当索引侧状态确为 R（索引内改名）时才展开：若只是工作区改名（索引侧为 M 或 .），
+// 旧路径并不在索引里，传进 restore 会因 pathspec 不匹配让整条命令失败。
+func expandUnstagePaths(changes []GitChange, paths []string) []string {
+	originalPaths := make(map[string]string)
+	for _, change := range changes {
+		if change.Staged && change.Renamed && change.OriginalPath != "" && gitIndexStatus(change) == 'R' {
+			originalPaths[change.Path] = change.OriginalPath
+		}
+	}
+	if len(originalPaths) == 0 {
+		return paths
+	}
+	expanded := make([]string, 0, len(paths)*2)
+	seen := make(map[string]bool, len(paths)*2)
+	for _, path := range paths {
+		if !seen[path] {
+			seen[path] = true
+			expanded = append(expanded, path)
+		}
+		if original, ok := originalPaths[path]; ok && !seen[original] {
+			seen[original] = true
+			expanded = append(expanded, original)
+		}
+	}
+	return expanded
+}
+
+// gitIndexStatus 返回 porcelain v2 记录中的索引侧状态字符（XY 中的 X）。
+func gitIndexStatus(change GitChange) byte {
+	fields := strings.SplitN(change.porcelainState, " ", 3)
+	if len(fields) < 3 || len(fields[1]) != 2 {
+		return 0
+	}
+	return fields[1][0]
+}
+
 func (s *Server) gitAllPathsMutation(w http.ResponseWriter, r *http.Request, typ, label string, eligible func(GitChange) bool, execute func(context.Context, GitRunner, string, []string) error) {
 	var input struct {
 		StateToken string `json:"stateToken"`
@@ -453,7 +503,11 @@ func (s *Server) gitAllPathsMutation(w http.ResponseWriter, r *http.Request, typ
 		writeError(w, http.StatusConflict, errGitNoChanges)
 		return
 	}
-	result, err := s.executeGitOperationForWorkspace(r.Context(), runner, projectID, state.workspaceID, state.workspacePath, repo, typ, fmt.Sprintf("%s（%d 个文件）", label, len(paths)), state.snapshot, func(runner GitRunner) error {
+	summary := fmt.Sprintf("%s（%d 个文件）", label, len(paths))
+	if typ == "unstage" {
+		paths = expandUnstagePaths(state.changes, paths)
+	}
+	result, err := s.executeGitOperationForWorkspace(r.Context(), runner, projectID, state.workspaceID, state.workspacePath, repo, typ, summary, state.snapshot, func(runner GitRunner) error {
 		return execute(r.Context(), runner, repo, paths)
 	})
 	if err != nil {
@@ -497,8 +551,12 @@ func (s *Server) gitPathsMutation(w http.ResponseWriter, r *http.Request, typ st
 			return
 		}
 	}
-	result, err := s.executeGitOperationForWorkspace(r.Context(), runner, projectID, state.workspaceID, state.workspacePath, repo, typ, strings.Join(input.Paths, ", "), state.snapshot, func(runner GitRunner) error {
-		return execute(r.Context(), runner, repo, input.Paths)
+	paths := input.Paths
+	if typ == "unstage" {
+		paths = expandUnstagePaths(state.changes, paths)
+	}
+	result, err := s.executeGitOperationForWorkspace(r.Context(), runner, projectID, state.workspaceID, state.workspacePath, repo, typ, strings.Join(paths, ", "), state.snapshot, func(runner GitRunner) error {
+		return execute(r.Context(), runner, repo, paths)
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -1217,16 +1275,16 @@ func workspaceLeaseCompatible(existing, requested string) bool {
 }
 
 func (s *Server) gitMutationState(w http.ResponseWriter, r *http.Request, stateToken string) (GitRunner, string, string, gitStateToken, func(), bool) {
-	runner, repo, ok := s.getGitRunner(w, r)
-	if !ok {
-		return nil, "", "", gitStateToken{}, nil, false
-	}
-	projectID := chi.URLParam(r, "projectID")
-	workspace, err := s.resolveRequestWorkspaceFromRequest(r)
+	workspace, err := s.resolveGitWorkspace(r)
 	if err != nil {
 		writeProjectResolveError(w, err)
 		return nil, "", "", gitStateToken{}, nil, false
 	}
+	runner, repo, ok := s.gitRunnerForResolvedWorkspace(r.Context(), w, workspace)
+	if !ok {
+		return nil, "", "", gitStateToken{}, nil, false
+	}
+	projectID := workspace.Project.ID
 	workspaceKey := workspaceLeaseKey(workspace.Project, workspace.Workspace)
 	release, acquired := s.acquireWorkspace(workspaceKey, "git:"+uuid.NewString())
 	if !acquired {
@@ -1415,24 +1473,7 @@ func gitOperationFailure(err error) (status, code, message string) {
 }
 
 func readGitState(ctx context.Context, runner GitRunner, repo string) (GitSnapshot, []GitChange, map[string]string, error) {
-	if combined, ok := runner.(interface {
-		SnapshotAndChanges(context.Context, string) (GitSnapshot, []GitChange, error)
-	}); ok {
-		snapshot, changes, err := combined.SnapshotAndChanges(ctx, repo)
-		if err != nil {
-			return GitSnapshot{}, nil, nil, err
-		}
-		fingerprints, err := gitChangeFingerprintsWithContext(ctx, runner, repo, changes)
-		if err != nil {
-			return GitSnapshot{}, nil, nil, err
-		}
-		return snapshot, changes, fingerprints, nil
-	}
-	snapshot, err := runner.Snapshot(ctx, repo)
-	if err != nil {
-		return GitSnapshot{}, nil, nil, err
-	}
-	changes, err := runner.Changes(ctx, repo)
+	snapshot, changes, err := readGitSnapshotAndChanges(ctx, runner, repo)
 	if err != nil {
 		return GitSnapshot{}, nil, nil, err
 	}
@@ -1443,18 +1484,40 @@ func readGitState(ctx context.Context, runner GitRunner, repo string) (GitSnapsh
 	return snapshot, changes, fingerprints, nil
 }
 
-func gitChangeFingerprintsWithContext(ctx context.Context, runner GitRunner, repo string, changes []GitChange) (map[string]string, error) {
-	if batch, ok := runner.(interface {
-		GitChangeFingerprints(context.Context, string, []GitChange) (map[string]string, error)
+func readGitSnapshotAndChanges(ctx context.Context, runner GitRunner, repo string) (GitSnapshot, []GitChange, error) {
+	if combined, ok := runner.(interface {
+		SnapshotAndChanges(context.Context, string) (GitSnapshot, []GitChange, error)
 	}); ok {
-		return batch.GitChangeFingerprints(ctx, repo, changes)
+		return combined.SnapshotAndChanges(ctx, repo)
 	}
-	return gitChangeFingerprints(runner, repo, changes), nil
+	snapshot, err := runner.Snapshot(ctx, repo)
+	if err != nil {
+		return GitSnapshot{}, nil, err
+	}
+	changes, err := runner.Changes(ctx, repo)
+	if err != nil {
+		return GitSnapshot{}, nil, err
+	}
+	return snapshot, changes, nil
 }
 
-func gitChangeFingerprints(runner GitRunner, repo string, changes []GitChange) map[string]string {
+type gitFingerprintReader interface {
+	GitChangeFingerprints(context.Context, string, []GitChange) (map[string]string, error)
+}
+
+func gitChangeFingerprintsWithContext(ctx context.Context, runner GitRunner, repo string, changes []GitChange) (map[string]string, error) {
+	if batch, ok := runner.(gitFingerprintReader); ok {
+		return batch.GitChangeFingerprints(ctx, repo, changes)
+	}
+	return gitChangeFingerprints(ctx, runner, repo, changes)
+}
+
+func gitChangeFingerprints(ctx context.Context, runner GitRunner, repo string, changes []GitChange) (map[string]string, error) {
 	result := make(map[string]string, len(changes))
 	for _, change := range changes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		mode, size, mtimeNano, mtimeUnix, err := runner.lstat(repo, change.Path)
 		if err != nil {
 			result[change.Path] = "missing"
@@ -1462,7 +1525,7 @@ func gitChangeFingerprints(runner GitRunner, repo string, changes []GitChange) m
 		}
 		result[change.Path] = fmt.Sprintf("%d:%d:%d:%d", mode, size, mtimeNano, mtimeUnix)
 	}
-	return result
+	return result, ctx.Err()
 }
 
 func (s *Server) issueGitStateToken(projectID, workspaceID, workspacePath string, snapshot GitSnapshot, changes []GitChange, fingerprints map[string]string, now time.Time) string {
@@ -1702,18 +1765,37 @@ func validateGitOperationFilter(filter gitOperationFilter) error {
 	return nil
 }
 
+var errGitWorkspaceChanged = errors.New("工作区已切换，请刷新分支状态后重试。")
+
+func (s *Server) resolveGitWorkspace(r *http.Request) (resolvedConversationWorkspace, error) {
+	workspace, err := s.resolveRequestWorkspaceFromRequest(r)
+	if err != nil {
+		return resolvedConversationWorkspace{}, err
+	}
+	if expected := r.URL.Query().Get("workspaceId"); expected != "" && expected != workspace.Workspace.ID {
+		return resolvedConversationWorkspace{}, errGitWorkspaceChanged
+	}
+	return workspace, nil
+}
+
 // getGitRunner 根据项目的 runner 类型返回对应的 GitRunner 与仓库路径。
 // 本地项目使用本地 exec.Command；SSH 项目通过 SSH 在远端执行 git。
 func (s *Server) getGitRunner(w http.ResponseWriter, r *http.Request) (GitRunner, string, bool) {
-	workspace, err := s.resolveRequestWorkspaceFromRequest(r)
+	workspace, err := s.resolveGitWorkspace(r)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, errors.New("project not found"))
+		} else if errors.Is(err, errGitWorkspaceChanged) {
+			writeError(w, http.StatusConflict, err)
 		} else {
 			writeError(w, http.StatusInternalServerError, err)
 		}
 		return nil, "", false
 	}
+	return s.gitRunnerForResolvedWorkspace(r.Context(), w, workspace)
+}
+
+func (s *Server) gitRunnerForResolvedWorkspace(ctx context.Context, w http.ResponseWriter, workspace resolvedConversationWorkspace) (GitRunner, string, bool) {
 	project := workspace.Project
 	if project.Runner == "wsl-local" && runtime.GOOS == "windows" {
 		wslRunner, _ := s.wslAgentRunner().(*wslAgentRunner)
@@ -1746,7 +1828,7 @@ func (s *Server) getGitRunner(w http.ResponseWriter, r *http.Request) (GitRunner
 		writeError(w, http.StatusInternalServerError, errors.New("runner 不是 SSH 类型"))
 		return nil, "", false
 	}
-	repo, err := sshR.canonicalProjectPath(r.Context(), workspace.Workspace.Path)
+	repo, err := sshR.canonicalProjectPath(ctx, workspace.Workspace.Path)
 	if err != nil {
 		writeError(w, http.StatusConflict, err)
 		return nil, "", false

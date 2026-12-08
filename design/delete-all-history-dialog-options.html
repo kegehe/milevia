@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Milevia 清除全部历史对话弹窗 · 5 个方案对比台</title>
+<style>
+  :root{
+    /* 页面（深色台面） */
+    --pg-bg:#0c1210; --pg-card:#131c18; --pg-card2:#0f1714; --pg-line:#223029;
+    --pg-ink:#d8e5de; --pg-sub:#8fa89c; --pg-faint:#5c7268;
+    /* 应用（浅色 mock）——取自 conversation.css / style.css 真实 token */
+    --bg:#f3f8f4; --panel:#ffffff; --ink:#193d32; --muted:#5c766c;
+    --accent:#287360; --soft:#e8f5ed; --line-g:#d6e5dc; --lime:#c8e85a;
+    --danger:#c9664b; --danger-deep:#a64d35; --danger-line:#c76b4d;
+    --red:#d4523e; --red-ink:#8a2d22; --red-soft:#fdeee9; --red-line:#e5b39a;
+    font-size:15px;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{
+    background:var(--pg-bg); color:var(--pg-ink);
+    font-family:"Avenir Next","PingFang SC","Microsoft YaHei",ui-sans-serif,system-ui,sans-serif;
+    padding:28px 20px 60px;
+  }
+  .wrap{max-width:1080px;margin:0 auto}
+  h1{font-size:21px;font-weight:800;letter-spacing:.01em}
+  .lede{color:var(--pg-sub);font-size:13px;margin-top:6px;line-height:1.6}
+  .lede code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;color:var(--pg-ink);background:#1a2620;padding:1px 6px;border-radius:4px}
+  .lede b{color:#e8b9a5}
+
+  /* ---------- 方案切换 ---------- */
+  .tabs{display:flex;flex-wrap:wrap;gap:8px;margin:22px 0 14px}
+  .tab{
+    border:1px solid var(--pg-line); background:var(--pg-card2); color:var(--pg-sub);
+    padding:8px 14px; border-radius:10px; cursor:pointer; font-size:13px; font-weight:600;
+    display:flex; align-items:center; gap:8px; transition:all .15s ease;
+  }
+  .tab:hover{border-color:#31453b;color:var(--pg-ink)}
+  .tab.on{background:var(--accent);border-color:var(--accent);color:#fff}
+  .tab .rec{font-size:10px;font-weight:800;padding:2px 6px;border-radius:99px;background:#3d5a50;color:#a9d8c8}
+  .tab.on .rec{background:rgba(255,255,255,.22);color:#fff}
+  .tab .rec.warn{background:#5a3d34;color:#f0b7a2}
+
+  /* ---------- 方案说明 ---------- */
+  .note{border:1px solid var(--pg-line);background:var(--pg-card);border-radius:12px;padding:14px 16px;margin-bottom:14px}
+  .note h3{font-size:14px;color:var(--pg-ink);margin-bottom:6px}
+  .note p{font-size:12.5px;color:var(--pg-sub);line-height:1.7}
+  .note p b{color:var(--pg-ink)}
+  .note .try{color:#a9d8c8}
+
+  /* ---------- 舞台 ---------- */
+  .stage-shell{border:1px solid var(--pg-line);border-radius:16px;overflow:hidden;background:var(--pg-card2);padding:16px}
+  #stage{
+    position:relative; height:600px; border-radius:12px; overflow:hidden;
+    background:var(--bg); border:1px solid #2a3a33; color:var(--ink);
+    box-shadow:inset 0 0 0 1px rgba(255,255,255,.03);
+  }
+  /* mock 应用本体：会话页 + 打开的历史面板 */
+  .mock-top{height:44px;background:var(--panel);border-bottom:1px solid var(--line-g);display:flex;align-items:center;padding:0 16px;gap:14px}
+  .mock-mark{width:22px;height:22px;border-radius:6px;background:linear-gradient(135deg,#2c7567,#1f5c50);color:#fff;font-weight:800;font-size:12px;display:flex;align-items:center;justify-content:center}
+  .mock-top b{font-size:13px}
+  .mock-body{display:flex;height:calc(100% - 44px)}
+  .mock-main{flex:1;padding:18px}
+  .mock-main h3{font-size:14px;margin-bottom:12px}
+  .msgs{display:flex;flex-direction:column;gap:12px;max-width:520px}
+  .msg{border:1px solid #dde1eb;border-radius:6px;padding:10px 12px;background:#fff;font-size:12px;color:#3d5348;line-height:1.6}
+  .msg.user{margin-left:auto;border-color:#b8d9c7;background:#e5f4ea;max-width:70%}
+  .mock-hist{
+    position:absolute;top:44px;right:0;bottom:0;width:300px;background:#fff;border-left:1px solid var(--line-g);
+    padding:14px;display:flex;flex-direction:column;gap:8px;
+  }
+  .mock-hist h4{font-size:13px;color:var(--ink)}
+  .hist-item{border:1px solid #e3ece7;border-radius:8px;padding:8px 10px;font-size:11.5px;color:var(--muted)}
+  .hist-item b{display:block;color:var(--ink);font-size:12px}
+  .hist-foot{margin-top:auto;display:flex;justify-content:flex-end}
+  .hist-del{border:1px solid var(--red-line);border-radius:7px;padding:7px 12px;font-size:11.5px;font-weight:700;color:#b04a2e;background:#fff}
+  .hist-del:hover{background:#fff1ea}
+
+  /* 遮罩 + 弹窗 */
+  .backdrop{
+    position:absolute;inset:0;z-index:10;display:grid;place-items:center;padding:20px;
+    background:rgb(20 29 34 / 44%);backdrop-filter:blur(1.5px);
+    animation:fadeIn .18s ease;
+  }
+  .backdrop.hidden{display:none}
+  @keyframes fadeIn{from{opacity:0}to{opacity:1}}
+  @keyframes popIn{from{opacity:0;transform:translateY(10px) scale(.97)}to{opacity:1;transform:none}}
+  .dlg{animation:popIn .2s cubic-bezier(.2,.8,.2,1);box-shadow:0 24px 60px #070b1859;display:none}
+  .dlg.show{display:flex}
+  .dlg button{cursor:pointer;font-family:inherit}
+
+  /* ---------- 通用按钮 ---------- */
+  .btn{border:1px solid transparent;border-radius:7px;min-height:36px;padding:8px 14px;font-size:12px;font-weight:700;line-height:1;transition:all .15s ease}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .btn-sec{border-color:#c7dcd1;background:#fff;color:#3d5348}
+  .btn-sec:hover{border-color:#a3c9b7;background:#f2faf5}
+  .btn-danger{border-color:#b84431;background:#e25b44;color:#fff}
+  .btn-danger:hover{background:#d5513c}
+  .btn-danger.deep{border-color:#c76b4d;background:#c9664b}
+  .btn-danger.deep:hover{background:#ad5238}
+
+  /* ---------- 0 · 现状基准 ---------- */
+  .dlg-base{flex-direction:column;width:460px;border:1px solid #d6dbe7;border-radius:6px;background:#fbfcff;max-height:80vh;overflow:hidden}
+  .dlg-base header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #e1e5ee;padding:18px}
+  .dlg-base h2{margin:4px 0;color:#232c45;font-size:16px}
+  .dlg-base .bd-close{display:grid;width:30px;height:30px;place-items:center;border:1px solid #d0e1d8;border-radius:6px;background:#fcfefc;color:#668176;font-size:14px}
+  .dlg-base .bd-msg{padding:4px 18px 20px;color:#5f7169;font-size:13px;line-height:1.55}
+  .dlg-base footer{display:flex;justify-content:flex-end;gap:10px;border-top:1px solid #e1e5ee;padding:14px 18px}
+
+  /* ---------- A · 同族危险化 ---------- */
+  .dlg-a{flex-direction:column;width:460px;border:1px solid #e0cfc2;border-radius:8px;background:#fcfefc}
+  .dlg-a > header{display:flex;min-height:76px;align-items:center;justify-content:space-between;border-bottom:1px solid #eddcd2;padding:16px 20px;background:#fdf7f3}
+  .dlg-a .hd{display:flex;align-items:center;gap:11px}
+  .dlg-a .icon-tile{display:grid;width:36px;height:36px;flex:none;place-items:center;border:1px solid #e8b9a5;border-radius:7px;color:#c2492f;background:#fdeee9}
+  .dlg-a .icon-tile svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+  .dlg-a h2{margin:0;color:#3a2a22;font-size:18px;font-weight:700;line-height:1.25}
+  .dlg-a .bd-close{display:grid;width:30px;height:30px;place-items:center;border:1px solid #ecd6c9;border-radius:6px;background:#fdfcfa;color:#a08573;font-size:14px}
+  .dlg-a .bd-close:hover{color:#c2492f;border-color:#e8b9a5;background:#fdf1ea}
+  .dlg-a .bd-msg{margin:0;padding:18px 20px 20px;color:#7d6257;font-size:13px;line-height:1.65}
+  .dlg-a .bd-msg::before{display:block;width:24px;height:2px;margin-bottom:11px;border-radius:2px;background:#e2a08e;content:""}
+  .dlg-a .bd-msg small{display:block;margin-top:8px;color:#a08573;font-size:11.5px}
+  .dlg-a footer{display:flex;justify-content:flex-end;gap:10px;min-height:62px;align-items:center;border-top:1px solid #eddcd2;padding:12px 20px;background:#fdfaf7}
+
+  /* ---------- B · 居中警示卡 ---------- */
+  .dlg-b{flex-direction:column;align-items:center;width:420px;gap:14px;padding:28px 24px 22px;border:1px solid #d9e4dd;border-radius:12px;background:#fdfefd;text-align:center}
+  .dlg-b .icon-round{display:grid;width:52px;height:52px;place-items:center;border-radius:50%;background:var(--red-soft)}
+  .dlg-b .icon-round svg{width:24px;height:24px;fill:none;stroke:#d4523e;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .dlg-b h2{margin:0;color:#19332c;font-size:15px}
+  .dlg-b .bd-msg{color:#5f7169;font-size:13px;line-height:1.6}
+  .dlg-b .bd-msg small{display:block;margin-top:6px;color:#98a69e;font-size:11.5px}
+  .dlg-b footer{display:flex;gap:10px;padding-top:2px;width:100%}
+  .dlg-b footer .btn{flex:1 1 0}
+
+  /* ---------- C · 影响清单 + 按住确认 ---------- */
+  .dlg-c{flex-direction:column;width:440px;border:1px solid #dcc6b8;border-radius:12px;background:#fdfcfa;overflow:hidden}
+  .dlg-c > header{display:flex;align-items:center;gap:12px;padding:16px 20px 12px;border-bottom:0}
+  .dlg-c .icon-tile{display:grid;width:34px;height:34px;flex:none;place-items:center;border:1px solid #e8b9a5;border-radius:8px;color:#c2492f;background:#fdeee9}
+  .dlg-c .icon-tile svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+  .dlg-c h2{margin:0;color:#3a2a22;font-size:16px;font-weight:800}
+  .dlg-c .impact{display:flex;flex-direction:column;gap:8px;margin:2px 20px 16px;border:1px solid #e9d9cd;border-radius:9px;padding:12px 14px;background:#fff}
+  .dlg-c .impact li{display:flex;align-items:center;gap:9px;font-size:12.5px;line-height:1.5;color:#5f6f66;list-style:none}
+  .dlg-c .impact li b{color:#3a2a22}
+  .dlg-c .impact .ic{display:grid;width:18px;height:18px;flex:none;place-items:center;border-radius:50%;font-size:11px;font-weight:800}
+  .dlg-c .impact .ic.del{color:#c2492f;background:#fdeee9}
+  .dlg-c .impact .ic.keep{color:#2c7567;background:#e5f4ea}
+  .dlg-c .counts{display:flex;gap:8px;margin:0 20px 14px}
+  .dlg-c .counts div{flex:1;border:1px solid #e9d9cd;border-radius:8px;padding:8px 10px;text-align:center;background:#fdf7f3}
+  .dlg-c .counts b{display:block;font-size:16px;color:#c2492f;font-weight:800}
+  .dlg-c .counts span{font-size:10.5px;color:#a08573}
+  .dlg-c .hold-wrap{padding:0 20px 14px}
+  .hold-btn{
+    position:relative;display:flex;width:100%;align-items:center;justify-content:center;overflow:hidden;
+    min-height:42px;border:1px solid #b84431;border-radius:8px;background:#e25b44;color:#fff;
+    font-size:12.5px;font-weight:800;user-select:none;touch-action:none;
+  }
+  .hold-btn .fill{position:absolute;inset:0;width:0;background:#c33f28;transition:width .1s linear}
+  .hold-btn.holding .fill{width:100%;transition:width 1.2s linear}
+  .hold-btn span{position:relative;z-index:1}
+  .hold-btn:disabled{background:#dce7df;border-color:#c9d6ce;color:#809188}
+  .dlg-c .cancel-row{display:flex;justify-content:center;padding:0 20px 16px}
+  .dlg-c .cancel-row button{border:0;background:none;color:#8a9a8f;font-size:12px;text-decoration:underline;text-underline-offset:3px}
+  .dlg-c .cancel-row button:hover{color:#3a2a22}
+
+  /* ---------- D · 输入确认 ---------- */
+  .dlg-d{flex-direction:column;width:400px;gap:0;border:1px solid #d9c4b8;border-radius:12px;background:#fdfcfa;overflow:hidden}
+  .dlg-d .body{display:flex;flex-direction:column;align-items:center;gap:12px;padding:24px 24px 18px;text-align:center}
+  .dlg-d .icon-round{display:grid;width:46px;height:46px;place-items:center;border-radius:50%;background:var(--red-soft)}
+  .dlg-d .icon-round svg{width:22px;height:22px;fill:none;stroke:#d4523e;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .dlg-d h2{margin:0;color:#19332c;font-size:15px}
+  .dlg-d .bd-msg{color:#5f7169;font-size:12.5px;line-height:1.6}
+  .dlg-d .type-input{
+    width:100%;border:1px solid #e3d0c4;border-radius:8px;padding:10px 12px;background:#fff;color:#3a2a22;
+    font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;text-align:center;letter-spacing:.2em;outline:none;
+  }
+  .dlg-d .type-input:focus{border-color:#c2492f;box-shadow:0 0 0 3px #fdeee9}
+  .dlg-d .hint{font-size:11px;color:#a08573}
+  .dlg-d .hint code{font-family:inherit;font-weight:800;color:#c2492f;background:#fdeee9;padding:0 5px;border-radius:4px}
+  .dlg-d footer{display:flex;gap:10px;padding:12px 24px 20px}
+  .dlg-d footer .btn{flex:1 1 0}
+
+  /* ---------- E · 红色横幅 ---------- */
+  .dlg-e{flex-direction:column;width:480px;border-radius:12px;overflow:hidden;background:#fff;border:1px solid #b84431}
+  .dlg-e > header{
+    display:flex;align-items:center;gap:12px;padding:18px 20px;
+    background:linear-gradient(135deg,#c9442e,#a63a28);color:#fff;
+  }
+  .dlg-e .icon-round{display:grid;width:40px;height:40px;flex:none;place-items:center;border-radius:50%;background:rgba(255,255,255,.18)}
+  .dlg-e .icon-round svg{width:20px;height:20px;fill:none;stroke:#fff;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  .dlg-e h2{margin:0;font-size:16px;font-weight:800}
+  .dlg-e h2 small{display:block;margin-top:3px;font-size:11px;font-weight:600;color:#f6d9d0}
+  .dlg-e .impact{display:flex;flex-direction:column;gap:8px;padding:16px 20px}
+  .dlg-e .impact li{display:flex;align-items:center;gap:9px;font-size:12.5px;line-height:1.5;color:#5f6f66;list-style:none}
+  .dlg-e .impact li b{color:#3a2a22}
+  .dlg-e .impact .ic{display:grid;width:18px;height:18px;flex:none;place-items:center;border-radius:50%;font-size:11px;font-weight:800}
+  .dlg-e .impact .ic.del{color:#c2492f;background:#fdeee9}
+  .dlg-e .impact .ic.keep{color:#2c7567;background:#e5f4ea}
+  .dlg-e footer{display:flex;justify-content:flex-end;gap:10px;padding:12px 20px 16px;border-top:1px solid #f0e2da;background:#fdfaf8}
+
+  /* 重新打开 & toast */
+  .reopen{
+    position:absolute;z-index:20;left:50%;top:50%;transform:translate(-50%,-50%);
+    border:1px dashed #4a6156;background:#16211c;color:#a9d8c8;border-radius:10px;
+    padding:10px 18px;font-size:13px;font-weight:700;cursor:pointer;display:none;
+  }
+  .reopen.show{display:block}
+  .toast{
+    position:absolute;z-index:30;left:50%;bottom:18px;transform:translateX(-50%);
+    background:#16211c;color:#d8e5de;border:1px solid #31453b;border-radius:9px;
+    padding:9px 16px;font-size:12px;opacity:0;pointer-events:none;transition:opacity .25s ease;
+  }
+  .toast.show{opacity:1}
+
+  .foot-note{margin-top:16px;color:var(--pg-faint);font-size:12px;line-height:1.7}
+  .foot-note code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:var(--pg-sub)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>「清除全部历史对话」弹窗 · 5 个方案</h1>
+  <p class="lede">现状：这个弹窗走通用 <code>ConfirmDialog</code>，className <code>conversation-delete-all-dialog</code> 没有任何专属样式，落在最基础的蓝灰 <code>.modal</code> 上——和隔壁精心设计过的「关闭并新建会话」弹窗完全不是一个档次。以下方案全部使用应用既有 token（墨绿 <code>#193d32</code> / 青柠 <code>#c8e85a</code> / 赤陶红 <code>#c9664b</code>），每个弹窗<b>都可以真的点</b>：取消、关闭、确认、按住、输入都做了真实交互。</p>
+
+  <div class="tabs" id="tabs"></div>
+
+  <div class="note" id="note"></div>
+
+  <div class="stage-shell">
+    <div id="stage">
+      <!-- mock 应用：会话页 + 历史面板 -->
+      <div class="mock-top">
+        <div class="mock-mark">M</div><b>milevia · 关键家</b>
+      </div>
+      <div class="mock-body">
+        <div class="mock-main">
+          <h3>当前会话</h3>
+          <div class="msgs">
+            <div class="msg user">帮我看看最近的构建日志为什么变慢了</div>
+            <div class="msg">构建耗时从 42s 涨到 96s，主要新增在 vitest 全量并行阶段……</div>
+            <div class="msg user">好，先只优化并行策略</div>
+          </div>
+        </div>
+        <div class="mock-hist">
+          <h4>会话历史</h4>
+          <div class="hist-item"><b>修复历史弹窗空列表</b><span>今天 14:02 · 12 条消息</span></div>
+          <div class="hist-item"><b>清理发布脚本</b><span>昨天 · 31 条消息</span></div>
+          <div class="hist-item"><b>回退断点调试</b><span>11-20 · 8 条消息</span></div>
+          <div class="hist-foot"><button class="hist-del" id="hist-del-btn">清除全部历史…</button></div>
+        </div>
+      </div>
+
+      <!-- 0 · 现状基准 -->
+      <div class="backdrop" data-scene="base">
+        <section class="dlg dlg-base" role="dialog" aria-modal="true">
+          <header>
+            <h2>清除全部历史对话</h2>
+            <button class="bd-close" data-cancel title="关闭">✕</button>
+          </header>
+          <p class="bd-msg">将永久删除该项目下的全部会话历史（自动编排会话只读保留），无法恢复。</p>
+          <footer>
+            <button class="btn btn-sec" data-cancel>取消</button>
+            <button class="btn btn-danger" data-confirm>清除全部</button>
+          </footer>
+        </section>
+      </div>
+
+      <!-- A · 同族危险化 -->
+      <div class="backdrop hidden" data-scene="a">
+        <section class="dlg dlg-a" role="dialog" aria-modal="true">
+          <header>
+            <div class="hd">
+              <span class="icon-tile"><svg viewBox="0 0 24 24"><path d="M12 4.2 21 19.5H3L12 4.2Z"/><path d="M12 10.2v4.4"/><path d="M12 17.2v.2"/></svg></span>
+              <h2>清除全部历史对话</h2>
+            </div>
+            <button class="bd-close" data-cancel title="关闭">✕</button>
+          </header>
+          <p class="bd-msg">将永久删除该项目下的全部会话历史，包含全部消息与运行记录，<b>无法恢复</b>。
+            <small>自动编排会话保留为只读；项目文件不受影响。如有需要保留的结论，请先另存。</small>
+          </p>
+          <footer>
+            <button class="btn btn-sec" data-cancel>取消</button>
+            <button class="btn btn-danger deep" data-confirm>清除全部</button>
+          </footer>
+        </section>
+      </div>
+
+      <!-- B · 居中警示卡 -->
+      <div class="backdrop hidden" data-scene="b">
+        <section class="dlg dlg-b" role="dialog" aria-modal="true">
+          <span class="icon-round"><svg viewBox="0 0 24 24"><path d="M12 4.2 21 19.5H3L12 4.2Z"/><path d="M12 10.2v4.4"/><path d="M12 17.2v.2"/></svg></span>
+          <h2>清除全部历史对话？</h2>
+          <p class="bd-msg">将永久删除该项目下的全部会话历史，无法恢复。
+            <small>自动编排会话保留为只读；项目文件不受影响。</small>
+          </p>
+          <footer>
+            <button class="btn btn-sec" data-cancel>取消</button>
+            <button class="btn btn-danger" data-confirm>清除全部</button>
+          </footer>
+        </section>
+      </div>
+
+      <!-- C · 影响清单 + 按住确认 -->
+      <div class="backdrop hidden" data-scene="c">
+        <section class="dlg dlg-c" role="dialog" aria-modal="true">
+          <header>
+            <span class="icon-tile"><svg viewBox="0 0 24 24"><path d="M12 4.2 21 19.5H3L12 4.2Z"/><path d="M12 10.2v4.4"/><path d="M12 17.2v.2"/></svg></span>
+            <h2>清除全部历史对话</h2>
+          </header>
+          <div class="counts">
+            <div><b>23</b><span>条会话</span></div>
+            <div><b>412</b><span>条消息</span></div>
+            <div><b>67</b><span>次运行记录</span></div>
+          </div>
+          <ul class="impact">
+            <li><span class="ic del">✕</span><span>永久删除以上全部内容，<b>无法恢复</b></span></li>
+            <li><span class="ic keep">✓</span><span>自动编排会话保留（只读）</span></li>
+            <li><span class="ic keep">✓</span><span>项目文件与工作区不受影响</span></li>
+          </ul>
+          <div class="hold-wrap">
+            <button class="hold-btn" id="hold-btn"><span class="fill"></span><span id="hold-label">按住 1.2 秒确认清除</span></button>
+          </div>
+          <div class="cancel-row"><button data-cancel>取消，什么都不删</button></div>
+        </section>
+      </div>
+
+      <!-- D · 输入确认 -->
+      <div class="backdrop hidden" data-scene="d">
+        <section class="dlg dlg-d" role="dialog" aria-modal="true">
+          <div class="body">
+            <span class="icon-round"><svg viewBox="0 0 24 24"><path d="M12 4.2 21 19.5H3L12 4.2Z"/><path d="M12 10.2v4.4"/><path d="M12 17.2v.2"/></svg></span>
+            <h2>清除全部历史对话？</h2>
+            <p class="bd-msg">将永久删除该项目下的全部会话历史（23 条会话、412 条消息），无法恢复。<br>自动编排会话保留为只读。</p>
+            <input class="type-input" id="type-input" autocomplete="off" spellcheck="false" placeholder="····" aria-label="输入清除以确认">
+            <p class="hint">输入 <code>清除</code> 解锁按钮</p>
+          </div>
+          <footer>
+            <button class="btn btn-sec" data-cancel>取消</button>
+            <button class="btn btn-danger" id="type-confirm" disabled>清除全部</button>
+          </footer>
+        </section>
+      </div>
+
+      <!-- E · 红色横幅 -->
+      <div class="backdrop hidden" data-scene="e">
+        <section class="dlg dlg-e" role="dialog" aria-modal="true">
+          <header>
+            <span class="icon-round"><svg viewBox="0 0 24 24"><path d="M12 4.2 21 19.5H3L12 4.2Z"/><path d="M12 10.2v4.4"/><path d="M12 17.2v.2"/></svg></span>
+            <h2><small>不可恢复的破坏性操作</small>清除全部历史对话</h2>
+          </header>
+          <ul class="impact">
+            <li><span class="ic del">✕</span><span>永久删除 <b>23 条会话 · 412 条消息 · 67 次运行记录</b></span></li>
+            <li><span class="ic keep">✓</span><span>自动编排会话保留（只读），项目文件不受影响</span></li>
+          </ul>
+          <footer>
+            <button class="btn btn-sec" data-cancel>取消</button>
+            <button class="btn btn-danger" data-confirm>清除全部</button>
+          </footer>
+        </section>
+      </div>
+
+      <button class="reopen" id="reopen">↻ 重新打开弹窗</button>
+      <div class="toast" id="toast">（演示）已清除 23 条会话 —— 仅演示，未发生真实删除</div>
+    </div>
+  </div>
+
+  <p class="foot-note">
+    落地方式：给 <code>deleteAllHistoryConversations</code> 的 <code>openPendingConfirm</code> 增加 <code>icon</code>（现有 <code>ConfirmDialog</code> 已支持）
+    并为 <code>.conversation-delete-all-dialog</code> 补专属样式即可，与 <code>.conversation-clear-dialog</code>（conversation.css:3679）平行；
+    方案 C/D 需要扩展 <code>ConfirmDialog</code>（按住/输入确认 props），方案 E 需要允许替换 header 渲染。
+  </p>
+</div>
+
+<script>
+  const SCENES = [
+    { id:"base", name:"0 · 现状基准", rec:"", note:[
+      "<b>现状还原</b>：无专属样式，蓝灰底、无图标、默认红按钮。",
+      "问题：和「关闭并新建」弹窗放在一起时气质断裂——同为弹窗家族，一个有设计一个没有；正文一句话承担了全部信息量，破坏性没有任何视觉表达。" ] },
+    { id:"a", name:"A · 同族危险化", rec:"改动最小", note:[
+      "<b>沿用「关闭并新建」的结构语言</b>：标题栏 + 36px 图标块 + 分隔短线，但整套从绿切到赤陶红——同一个家族，不同的情绪。",
+      "取舍：摩擦最低（一键确认），靠文案的 <b>无法恢复</b> 加粗和红色视觉承担警示。适合你觉得「别让我多做事」的场景。" ] },
+    { id:"b", name:"B · 居中警示卡", rec:"备选", note:[
+      "<b>复用应用里已有的居中版式</b>（删除任务确认方案 D 同款）：无标题栏、警示圆标居中、按钮等宽铺满。视觉上最轻、最快。",
+      "取舍：轻，但信息量最少——只有一句话。适合追求「快进快出」。" ] },
+    { id:"c", name:"C · 影响清单 + 按住确认", rec:"首推", recType:"rec", note:[
+      "<b>把后果摆出来看</b>：删多少（会话/消息/运行记录三个数字）、删什么、留什么，一眼扫完；确认动作升级为<b>按住 1.2 秒</b>——想删就得停一下，手滑几乎不可能。",
+      "取舍：多一步操作；需要给 <code>ConfirmDialog</code> 扩展一个 hold 确认模式（键盘用户需提供 Enter 二次确认替代）。数字要从后端取，取不到时退化为纯文案。" ] },
+    { id:"d", name:"D · 输入确认", rec:"防手滑最强", note:[
+      "<b>最高摩擦</b>：输入「清除」二字才解锁按钮。这是删除不可恢复数据的教科书做法，误触概率为零。",
+      "取舍：打字打断心流，高频使用会嫌烦；对这类「一年也点不了几次」的按钮可以接受。" ] },
+    { id:"e", name:"E · 红色横幅", rec:"最戏剧化", note:[
+      "<b>全出血红色渐变横幅</b> + 白字大标题，把「这是大事」写到脸上。视觉冲击最强，信息用清单承载。",
+      "取舍：最重。在整体浅绿的应用里红横幅非常跳——如果你希望弹窗「看起来就可怕」，选它；如果希望克制，选 A 或 C。" ] },
+  ];
+
+  const tabsEl = document.getElementById("tabs");
+  const noteEl = document.getElementById("note");
+  const backdrops = [...document.querySelectorAll(".backdrop")];
+  const reopen = document.getElementById("reopen");
+  const toast = document.getElementById("toast");
+  let current = "c";
+
+  SCENES.forEach((s) => {
+    const b = document.createElement("button");
+    b.className = "tab";
+    b.dataset.id = s.id;
+    b.innerHTML = s.name + (s.rec ? ` <span class="rec${s.recType === "rec" ? "" : " warn"}">${s.rec}</span>` : "");
+    b.onclick = () => select(s.id);
+    tabsEl.appendChild(b);
+  });
+
+  function select(id) {
+    current = id;
+    [...tabsEl.children].forEach((t) => t.classList.toggle("on", t.dataset.id === id));
+    const s = SCENES.find((x) => x.id === id);
+    noteEl.innerHTML = s.note.map((p) => `<p>${p}</p>`).join("");
+    backdrops.forEach((bd) => {
+      const on = bd.dataset.scene === id;
+      bd.classList.toggle("hidden", !on);
+      if (on) reopenDialog(bd);
+    });
+    reopen.classList.remove("show");
+  }
+
+  function reopenDialog(bd) {
+    bd.classList.remove("hidden");
+    const dlg = bd.querySelector(".dlg");
+    // 重放入场动画
+    dlg.classList.remove("show");
+    void dlg.offsetWidth;
+    dlg.classList.add("show");
+    // 重置交互状态
+    const hold = bd.querySelector("#hold-btn");
+    if (hold) { hold.classList.remove("holding"); hold.disabled = false; document.getElementById("hold-label").textContent = "按住 1.2 秒确认清除"; }
+    const input = bd.querySelector("#type-input");
+    if (input) { input.value = ""; }
+    const tc = bd.querySelector("#type-confirm");
+    if (tc) tc.disabled = true;
+  }
+
+  // 关闭 / 确认 / 遮罩点击
+  let toastTimer = 0;
+  function showToast() {
+    toast.classList.add("show");
+    window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => toast.classList.remove("show"), 2200);
+  }
+  function close(bd) {
+    bd.classList.add("hidden");
+    reopen.classList.add("show");
+  }
+  backdrops.forEach((bd) => {
+    bd.querySelectorAll("[data-cancel]").forEach((el) => el.addEventListener("click", () => close(bd)));
+    bd.querySelectorAll("[data-confirm]").forEach((el) => el.addEventListener("click", () => { showToast(); close(bd); }));
+    bd.addEventListener("mousedown", (e) => { if (e.target === bd) e.preventDefault(); });
+    bd.addEventListener("click", (e) => { if (e.target === bd) close(bd); });
+  });
+  reopen.addEventListener("click", () => {
+    const bd = backdrops.find((x) => x.dataset.scene === current);
+    reopen.classList.remove("show");
+    reopenDialog(bd);
+  });
+  // 从 mock 历史面板按钮也能重新唤起
+  document.getElementById("hist-del-btn").addEventListener("click", () => {
+    const bd = backdrops.find((x) => x.dataset.scene === current);
+    reopen.classList.remove("show");
+    reopenDialog(bd);
+  });
+
+  // 方案 C：按住确认
+  const holdBtn = document.getElementById("hold-btn");
+  const holdLabel = document.getElementById("hold-label");
+  let holdDone = false;
+  const startHold = (e) => {
+    if (holdBtn.disabled) return;
+    e.preventDefault();
+    holdDone = false;
+    holdBtn.classList.add("holding");
+    holdLabel.textContent = "松手即取消…";
+  };
+  const cancelHold = () => {
+    if (!holdBtn.classList.contains("holding") || holdDone) return;
+    holdBtn.classList.remove("holding");
+    holdLabel.textContent = "按住 1.2 秒确认清除";
+  };
+  holdBtn.addEventListener("mousedown", startHold);
+  holdBtn.addEventListener("touchstart", startHold, { passive: false });
+  holdBtn.addEventListener("mouseup", cancelHold);
+  holdBtn.addEventListener("mouseleave", cancelHold);
+  holdBtn.addEventListener("touchend", cancelHold);
+  holdBtn.addEventListener("transitionend", () => {
+    if (!holdBtn.classList.contains("holding")) return;
+    holdDone = true;
+    holdBtn.classList.remove("holding");
+    holdBtn.disabled = true;
+    holdLabel.textContent = "已确认，正在清除…";
+    showToast();
+    setTimeout(() => close(holdBtn.closest(".backdrop")), 700);
+  });
+
+  // 方案 D：输入确认
+  const typeInput = document.getElementById("type-input");
+  const typeConfirm = document.getElementById("type-confirm");
+  typeInput.addEventListener("input", () => {
+    typeConfirm.disabled = typeInput.value.trim() !== "清除";
+    if (!typeConfirm.disabled) typeConfirm.focus();
+  });
+  typeConfirm.addEventListener("click", () => { showToast(); close(typeConfirm.closest(".backdrop")); });
+
+  select("c");
+</script>
+</body>
+</html>

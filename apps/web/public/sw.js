@@ -10,7 +10,8 @@
 //
 // Vite 构建时写入对应的版本和入口依赖。修改缓存策略时递增下面的缓存版本。
 const BUILD = { id: "dev", assets: [] };
-const CACHE = `milevia-shell-v6-${BUILD.id}`;
+const CACHE = `milevia-shell-v7-${BUILD.id}`;
+const STARTUP_ASSETS = new Set(BUILD.assets);
 // 只清理本应用自己的缓存：同一个 origin 上可能有别的页面也用 CacheStorage，
 // 不能因为版本升级就把别人的东西删掉。
 const CACHE_PREFIX = "milevia-shell-";
@@ -124,8 +125,9 @@ self.addEventListener("fetch", (event) => {
     }
     return response;
   }, async (cause) => {
-    // 导航统一使用安装时保存的外壳，资源只查当前版本下的完整 URL。
-    const cached = await caches.match(isNavigation ? SHELL : request, { cacheName: CACHE }).catch(() => undefined);
+    // 构建产物的内容由指纹 URL 确定。预缓存和浏览器的模块请求可能带不同的 Origin 头。
+    const ignoreVary = !isNavigation && !url.search && STARTUP_ASSETS.has(url.pathname);
+    const cached = await caches.match(isNavigation ? SHELL : request, { cacheName: CACHE, ignoreVary }).catch(() => undefined);
     if (cached) {
       const type = mediaType(cached);
       if (isNavigation ? isHTML(type) : isAssetType(type, url.pathname)) return cached;

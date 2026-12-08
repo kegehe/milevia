@@ -6,10 +6,8 @@ import "./markdown.css";
 import "./notification.css";
 import "./components/context-menu.css";
 import "./features/files/message-attachments.css";
-import { App } from "./App";
 import { getDesktopRuntime, isDesktop } from "./lib/runtime";
 import { purgeServiceWorkerState, serviceWorkerPolicy } from "./lib/service-worker";
-import { TrayPanel } from "./tray/TrayPanel";
 
 // 托盘面板窗口通过 Rust 注入 mode:"tray" 分流渲染：绕过主应用路由，
 // 只挂载轻量的品牌弹出面板（不含 WebSocket 轮询等主窗逻辑）。
@@ -64,7 +62,37 @@ if (!import.meta.env.DEV && isDesktop()) {
   );
 }
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>{isTray ? <TrayPanel /> : <App />}</StrictMode>
-);
+function showPageLoadError(error: unknown): void {
+  console.error("[Milevia] 页面加载失败", error);
+  root.render(
+    <main role="alert" style={{ padding: 24 }}>
+      <p>页面加载失败。</p>
+      <button className="secondary" type="button" onClick={() => window.location.reload()}>重新加载</button>
+    </main>,
+  );
+}
+
+const root = createRoot(document.getElementById("root")!, { onUncaughtError: showPageLoadError });
+root.render(<div role="status" aria-live="polite" style={{ padding: 24 }}>正在加载页面…</div>);
+
+async function bootstrap() {
+  if (isTray) {
+    const { TrayPanel } = await import("./tray/TrayPanel");
+    root.render(
+      <StrictMode>
+        <TrayPanel />
+      </StrictMode>,
+    );
+    return;
+  }
+
+  const { App } = await import("./App");
+  root.render(
+    <StrictMode>
+      <App />
+    </StrictMode>,
+  );
+}
+
+void bootstrap().catch(showPageLoadError);
 

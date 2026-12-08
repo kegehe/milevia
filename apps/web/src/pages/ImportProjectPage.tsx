@@ -104,7 +104,7 @@ export default function ImportProjectPage() {
 
   useEffect(() => {
     let cancelled = false;
-    api<{ roots?: { name: string; path: string; label?: string }[]; root?: string; id?: string }[]>("/api/runners")
+    api<{ roots?: { name: string; path: string; label?: string }[]; root?: string; id?: string }[]>("/api/runners?rootsOnly=1")
       .then((runners) => {
         if (cancelled) return;
         const rootsFromRunner: { name: string; path: string; label?: string; runnerId?: string }[] = [];

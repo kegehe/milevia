@@ -2413,11 +2413,8 @@ func TestReorderShortcutsScopeIsolation(t *testing.T) {
 func TestDefaultShortcutsSeedOnceAndDoNotReappearAfterDeletion(t *testing.T) {
 	server := newTestServer(t)
 	handler := server.routes()
-
-	first := httptest.NewRecorder()
-	handler.ServeHTTP(first, httptest.NewRequest(http.MethodPost, "/api/shortcuts/defaults", nil))
-	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"seeded":true`) || !strings.Contains(first.Body.String(), `"created":6`) {
-		t.Fatalf("first shortcut seed response: status=%d body=%s", first.Code, first.Body.String())
+	if _, _, err := server.ensureDefaultShortcuts(context.Background()); err != nil {
+		t.Fatalf("initialize default shortcuts: %v", err)
 	}
 	var count int
 	if err := server.db.QueryRow(`select count(*) from shortcuts`).Scan(&count); err != nil || count != 6 {
@@ -2425,6 +2422,9 @@ func TestDefaultShortcutsSeedOnceAndDoNotReappearAfterDeletion(t *testing.T) {
 	}
 	if _, err := server.db.Exec(`delete from shortcuts`); err != nil {
 		t.Fatalf("delete default shortcuts: %v", err)
+	}
+	if _, _, err := server.ensureDefaultShortcuts(context.Background()); err != nil {
+		t.Fatalf("repeat startup initialization: %v", err)
 	}
 
 	second := httptest.NewRecorder()
@@ -9874,6 +9874,14 @@ func TestProjectGitSummaryIssuesStateTokenAndStageRejectsStaleState(t *testing.T
 	if summary.StateToken == "" || summary.ObservedAt.IsZero() {
 		t.Fatalf("summary has no state token: %#v", summary)
 	}
+	overviewResponse := httptest.NewRecorder()
+	server.routes().ServeHTTP(overviewResponse, httptest.NewRequest(http.MethodGet, "/api/projects/git-project/git/summary?view=overview", nil))
+	var overview gitSummaryResponse
+	if err := json.Unmarshal(overviewResponse.Body.Bytes(), &overview); err != nil ||
+		overviewResponse.Code != http.StatusOK || overview.StateToken != "" || overview.ChangesRevision != "" ||
+		len(overview.Changes) != 1 || overview.Changes[0].Path != "feature.txt" || overview.Head != summary.Head {
+		t.Fatalf("overview status=%d body=%s", overviewResponse.Code, overviewResponse.Body.String())
+	}
 	writeGitTestFile(t, repo, "feature.txt", "second\n")
 	changed := httptest.NewRecorder()
 	server.routes().ServeHTTP(changed, httptest.NewRequest(http.MethodPost, "/api/projects/git-project/git/stage", bytes.NewBufferString(`{"paths":["feature.txt"],"stateToken":"`+summary.StateToken+`"}`)))
@@ -9911,6 +9919,14 @@ func TestProjectGitStagesAndUnstagesAllEligibleChanges(t *testing.T) {
 	if stage.Code != http.StatusAccepted {
 		t.Fatalf("stage all status=%d body=%s", stage.Code, stage.Body.String())
 	}
+	// 操作记录里的摘要会直接展示给用户，顺带守住中文文案不被写坏。
+	var stageSummary string
+	if err := server.db.QueryRow(`select request_summary from git_operations where project_id='git-project' and type='stage_all'`).Scan(&stageSummary); err != nil {
+		t.Fatalf("read stage-all summary: %v", err)
+	}
+	if stageSummary != "全部暂存" {
+		t.Fatalf("stage-all summary=%q, want 全部暂存", stageSummary)
+	}
 	if snapshot := gitSummaryForTest(t, server, "git-project"); snapshot.Worktree.Staged != 2 {
 		t.Fatalf("staged=%d, want 2", snapshot.Worktree.Staged)
 	}
@@ -9923,6 +9939,135 @@ func TestProjectGitStagesAndUnstagesAllEligibleChanges(t *testing.T) {
 	}
 	if snapshot := gitSummaryForTest(t, server, "git-project"); snapshot.Worktree.Staged != 0 || snapshot.Worktree.Untracked != 1 || snapshot.Worktree.Modified != 1 {
 		t.Fatalf("unexpected worktree after unstage all: %#v", snapshot.Worktree)
+	}
+}
+
+func TestProjectGitUnstagesInitialRepositoryWithoutHead(t *testing.T) {
+	server := newTestServer(t)
+	repo := newTempGitRepository(t)
+	writeGitTestFile(t, repo, "alpha.txt", "alpha\n")
+	writeGitTestFile(t, repo, "beta.txt", "beta\n")
+	runGitForTest(t, repo, "add", "alpha.txt", "beta.txt")
+	// 暂存后又改动工作区：无 HEAD 时 git rm --cached 默认会拒绝，必须能强制只移除索引条目。
+	writeGitTestFile(t, repo, "alpha.txt", "alpha edited\n")
+	seedGitProjectForTest(t, server, "git-project", repo)
+
+	// 逐项取消暂存：首次提交前没有 HEAD，仍应把条目移出索引并保留工作区文件。
+	summary := gitSummaryForTest(t, server, "git-project")
+	unstage := httptest.NewRecorder()
+	server.routes().ServeHTTP(unstage, httptest.NewRequest(http.MethodPost, "/api/projects/git-project/git/unstage", bytes.NewBufferString(`{"paths":["alpha.txt"],"stateToken":"`+summary.StateToken+`"}`)))
+	if unstage.Code != http.StatusAccepted {
+		t.Fatalf("unstage status=%d body=%s", unstage.Code, unstage.Body.String())
+	}
+	if snapshot := gitSummaryForTest(t, server, "git-project"); snapshot.Worktree.Staged != 1 || snapshot.Worktree.Untracked != 1 {
+		t.Fatalf("unexpected worktree after single unstage: %#v", snapshot.Worktree)
+	}
+	if content, err := os.ReadFile(filepath.Join(repo, "alpha.txt")); err != nil || string(content) != "alpha edited\n" {
+		t.Fatalf("alpha.txt changed after unstage: %q err=%v", content, err)
+	}
+
+	// 全部取消暂存：两个文件都回到未跟踪状态，内容原样保留。
+	summary = gitSummaryForTest(t, server, "git-project")
+	unstageAll := httptest.NewRecorder()
+	server.routes().ServeHTTP(unstageAll, httptest.NewRequest(http.MethodPost, "/api/projects/git-project/git/unstage-all", bytes.NewBufferString(`{"stateToken":"`+summary.StateToken+`"}`)))
+	if unstageAll.Code != http.StatusAccepted {
+		t.Fatalf("unstage all status=%d body=%s", unstageAll.Code, unstageAll.Body.String())
+	}
+	if snapshot := gitSummaryForTest(t, server, "git-project"); snapshot.Worktree.Staged != 0 || snapshot.Worktree.Untracked != 2 {
+		t.Fatalf("unexpected worktree after unstage all: %#v", snapshot.Worktree)
+	}
+	for name, want := range map[string]string{"alpha.txt": "alpha edited\n", "beta.txt": "beta\n"} {
+		content, err := os.ReadFile(filepath.Join(repo, name))
+		if err != nil || string(content) != want {
+			t.Fatalf("%s after unstage all = %q err=%v, want %q", name, content, err, want)
+		}
+	}
+}
+
+func TestProjectGitUnstageRenameRemovesBothSides(t *testing.T) {
+	server := newTestServer(t)
+	repo := newTempGitRepository(t)
+	writeGitTestFile(t, repo, "old-name.txt", "content\n")
+	runGitForTest(t, repo, "add", "old-name.txt")
+	runGitForTest(t, repo, "commit", "-m", "initial commit")
+	runGitForTest(t, repo, "mv", "old-name.txt", "new-name.txt")
+	// 无关的暂存项：只取消改名时它必须留在暂存区。
+	writeGitTestFile(t, repo, "keep.txt", "keep\n")
+	runGitForTest(t, repo, "add", "keep.txt")
+	seedGitProjectForTest(t, server, "git-project", repo)
+
+	summary := gitSummaryForTest(t, server, "git-project")
+	unstage := httptest.NewRecorder()
+	server.routes().ServeHTTP(unstage, httptest.NewRequest(http.MethodPost, "/api/projects/git-project/git/unstage", bytes.NewBufferString(`{"paths":["new-name.txt"],"stateToken":"`+summary.StateToken+`"}`)))
+	if unstage.Code != http.StatusAccepted {
+		t.Fatalf("unstage status=%d body=%s", unstage.Code, unstage.Body.String())
+	}
+	if staged := gitOutputForTest(t, repo, "diff", "--cached", "--name-only"); strings.TrimSpace(staged) != "keep.txt" {
+		t.Fatalf("staged after unstage rename = %q, want keep.txt only", staged)
+	}
+
+	// 批量入口同样要把改名的两端都移出索引。
+	runGitForTest(t, repo, "add", "-A")
+	summary = gitSummaryForTest(t, server, "git-project")
+	unstageAll := httptest.NewRecorder()
+	server.routes().ServeHTTP(unstageAll, httptest.NewRequest(http.MethodPost, "/api/projects/git-project/git/unstage-all", bytes.NewBufferString(`{"stateToken":"`+summary.StateToken+`"}`)))
+	if unstageAll.Code != http.StatusAccepted {
+		t.Fatalf("unstage all status=%d body=%s", unstageAll.Code, unstageAll.Body.String())
+	}
+	if staged := gitOutputForTest(t, repo, "diff", "--cached", "--name-only"); strings.TrimSpace(staged) != "" {
+		t.Fatalf("staged after unstage all = %q, want empty", staged)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "new-name.txt")); err != nil {
+		t.Fatalf("new-name.txt missing after unstage: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "old-name.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old-name.txt should stay renamed away, err=%v", err)
+	}
+}
+
+func TestProjectGitRejectsStaleWorkspaceInSameConversation(t *testing.T) {
+	server := newTestServer(t)
+	first, second := newTempGitRepository(t), newTempGitRepository(t)
+	runGitForTest(t, second, "commit", "--allow-empty", "-m", "initial")
+	runGitForTest(t, second, "branch", "feature")
+	seedGitProjectForTest(t, server, "git-project", first)
+	seedHandoffConversation(t, server, "git-conversation", "git-project", "idle", true)
+	now := time.Now().UTC()
+	if _, err := server.db.Exec(`insert into conversation_workspaces (id,conversation_id,generation,mode,path,state,created_at)
+		values ('first','git-conversation',1,'project_shared',?,'ready',?),('second','git-conversation',2,'isolated_worktree',?,'ready',?)`, first, now, second, now); err != nil {
+		t.Fatal(err)
+	}
+	router := server.routes()
+	request := func(method, path, body string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(method, path, strings.NewReader(body)))
+		if response.Code != want {
+			t.Fatalf("%s %s = %d, want %d: %s", method, path, response.Code, want, response.Body.String())
+		}
+		return response
+	}
+	const gitURL = "/api/projects/git-project/git/"
+	const query = "?conversationId=git-conversation"
+	request(http.MethodPost, "/api/conversations/git-conversation/workspaces/first/activate", "", http.StatusOK)
+	overviewResponse := request(http.MethodGet, gitURL+"summary"+query+"&view=overview", "", http.StatusOK)
+	var overview gitSummaryResponse
+	if err := json.Unmarshal(overviewResponse.Body.Bytes(), &overview); err != nil || overview.WorkspaceID != "first" || overview.StateToken != "" {
+		t.Fatalf("overview did not identify first workspace: %s", overviewResponse.Body.String())
+	}
+	request(http.MethodGet, gitURL+"branches"+query+"&workspaceId=first", "", http.StatusOK)
+	request(http.MethodPost, "/api/conversations/git-conversation/workspaces/second/activate", "", http.StatusOK)
+	request(http.MethodGet, gitURL+"branches"+query+"&workspaceId=first", "", http.StatusConflict)
+	request(http.MethodGet, gitURL+"summary"+query+"&workspaceId=first", "", http.StatusConflict)
+	currentResponse := request(http.MethodGet, gitURL+"summary"+query+"&workspaceId=second", "", http.StatusOK)
+	var current gitSummaryResponse
+	if err := json.Unmarshal(currentResponse.Body.Bytes(), &current); err != nil || current.WorkspaceID != "second" || current.StateToken == "" {
+		t.Fatalf("summary did not issue token for second workspace: %s", currentResponse.Body.String())
+	}
+	body := `{"branch":"feature","stateToken":"` + current.StateToken + `"}`
+	request(http.MethodPost, gitURL+"switch"+query+"&workspaceId=first", body, http.StatusConflict)
+	if branch := strings.TrimSpace(gitOutputForTest(t, second, "branch", "--show-current")); branch != "main" {
+		t.Fatalf("stale selection changed second workspace to %q", branch)
 	}
 }
 

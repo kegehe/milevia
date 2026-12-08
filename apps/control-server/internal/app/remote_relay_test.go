@@ -671,7 +671,7 @@ func (fs *brokenDirFilesystem) Stat(context.Context, string) (FileInfo, error) {
 func (fs *brokenDirFilesystem) Search(context.Context, string, string) ([]FileEntry, error) {
 	return nil, fmt.Errorf("not implemented")
 }
-func (fs *brokenDirFilesystem) WriteFile(context.Context, string, []byte, string, bool) error {
+func (fs *brokenDirFilesystem) WriteFile(context.Context, string, []byte, fileWriteOptions) error {
 	return fmt.Errorf("not implemented")
 }
 func (fs *brokenDirFilesystem) Mkdir(context.Context, string) error {

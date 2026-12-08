@@ -97,15 +97,26 @@ pnpm release 0.1.1 "修复了…\n新增了…"
 
 > 变体：`pnpm release:bump 0.1.1` 只同步版本号；`node scripts/release.mjs 0.1.1 --no-build` 不重新出包、签现有安装包。
 
+脚本维护两份用途不同的清单，发布前可先核对路径和下载地址：
+
+| 清单 | 生成位置 / 线上地址 | `platforms.windows-x86_64.url` 的默认下载地址 |
+|---|---|---|
+| 自建源主清单 | 本地 `release/updates/latest.json`，`--deploy` 后上传到 `https://keyanjia.info:8443/updates/latest.json` | `https://keyanjia.info:8443/updates/Milevia_{version}_x64-setup.exe` |
+| GitHub Pages 备用清单 | 仓库根 `latest.json`，推送后由 `https://kegehe.github.io/milevia/latest.json` 提供 | `https://github.com/kegehe/milevia/releases/download/v{version}/Milevia_{version}_x64-setup.exe` |
+
+`MILEVIA_DOWNLOAD_BASE` 可以覆盖自建源的域名。备用清单的下载地址始终指向 GitHub Release 资产，两份清单分别服务于主源和备用源。
+
 ### 第 2 步：同步正式生成的 Pages 清单
 
-`--deploy` 在确认 GitHub Release 资产可下载后会更新仓库根 `latest.json`。审核这份清单后，可将它提交并推送到 `main`：
+使用 `--deploy` 时，脚本会先上传并校验 GitHub Release 资产，再直接在仓库根生成备用清单 `latest.json`。审核该文件中的 GitHub 下载地址和签名后，将它提交并推送到 `main`，Pages 才会更新：
 
 ```powershell
-git add latest.json apps/desktop/src-tauri/tauri.conf.json
+git add latest.json apps/desktop/src-tauri/tauri.conf.json apps/desktop/src-tauri/Cargo.toml apps/desktop/package.json
 git commit -m "chore: 更新 latest.json 到 v0.1.1"
 git push origin main
 ```
+
+备用清单同步以仓库根 `latest.json` 为准。未带 `--deploy` 的运行只生成自建源本地预览，不会生成可供 Pages 同步的备用清单；需要正式同步时应使用 `--no-build --deploy` 重跑。
 
 > 若 push 因网络连不上，先设代理：`$env:HTTPS_PROXY="http://127.0.0.1:10808"; $env:HTTP_PROXY="http://127.0.0.1:10808"` 再 push。
 

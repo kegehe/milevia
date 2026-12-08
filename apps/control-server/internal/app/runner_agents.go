@@ -82,6 +82,10 @@ func (s *Server) resolveProbeTarget(runnerID string) (RunnerMeta, bool, string, 
 		// 与 runnerStatus 一致：WSL 可能因冷启动超时未注册，按需补一次探测。
 		s.ensureWSLRunner()
 	}
+	return s.registeredProbeTarget(runnerID)
+}
+
+func (s *Server) registeredProbeTarget(runnerID string) (RunnerMeta, bool, string, error) {
 	meta, ok := s.runnerRegistry.getMeta(runnerID)
 	if ok {
 		return meta, true, "", nil

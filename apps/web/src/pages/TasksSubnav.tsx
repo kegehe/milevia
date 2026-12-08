@@ -1,4 +1,5 @@
 import { useNavigate } from "react-router-dom";
+import "../tasks.css";
 
 export function TasksSubnav({ projectId, active }: { projectId: string; active: "board" | "schedules" }) {
   const navigate = useNavigate();

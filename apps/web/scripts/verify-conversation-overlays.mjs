@@ -24,7 +24,7 @@ const project = {
 };
 
 async function mockAPI(route) {
-  const pathname = new URL(route.request().url()).pathname;
+  const { pathname, searchParams } = new URL(route.request().url());
   const conversationRoute = /^\/api\/conversations\/([^/]+)(\/activate)?$/.exec(pathname);
   let data;
   if (pathname === "/api/projects/p") {
@@ -45,6 +45,14 @@ async function mockAPI(route) {
     data = { commands: [], authoritative: false, customAllowed: true };
   } else if (pathname.endsWith("/plugins")) {
     data = { plugins: [], note: "" };
+  } else if (pathname.endsWith("/skills")) {
+    const skill = { name: "fixture-skill", description: "Fixture skill", agent: current.agentId, source: "project", env: "windows" };
+    data = searchParams.get("view") === "plugins"
+      ? { status: "partial", skills: [
+        { ...skill, source: "plugin", description: "Shadowed fixture skill" },
+        { ...skill, source: "plugin", name: "fixture-plugin-skill" },
+      ] }
+      : { status: "complete", skills: [skill] };
   } else if (pathname.endsWith("/models")) {
     data = { models: [] };
   } else if (pathname.endsWith("/checkpoints")) {
@@ -64,13 +72,105 @@ async function verifyHistory(browser, base, viewport) {
   const pageErrors = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
   page.setDefaultTimeout(10_000);
+  const pluginResponse = Promise.withResolvers();
+  let pluginsRequested = false;
+  let pluginSkillReads = 0;
+  const pluginSkillsRequested = Promise.withResolvers();
+  let branchStateReads = 0;
+  let branchSwitches = 0;
+  let activeWorkspace = "first";
   try {
     await page.routeWebSocket("**/*", (socket) => socket.close());
     await page.route("**/api/**", mockAPI);
+    await page.route("**/api/projects/p/git/**", async (route) => {
+      const { pathname, searchParams } = new URL(route.request().url());
+      const overview = searchParams.get("view") === "overview";
+      if (!overview && searchParams.get("workspaceId") !== activeWorkspace) {
+        await route.fulfill({ status: 409, json: { error: "工作区已切换，请刷新分支状态后重试。" } });
+        return;
+      }
+      if (pathname.endsWith("/summary")) {
+        if (!overview) branchStateReads++;
+        await route.fulfill({ json: {
+          head: { branch: "main", oid: "abcdef0", ahead: 0, behind: 0 },
+          workspaceId: activeWorkspace,
+          worktree: {}, changes: [], stateToken: overview ? "" : `token-${activeWorkspace}`,
+        } });
+      } else if (pathname.endsWith("/branches")) {
+        await route.fulfill({ json: [{ name: "main", current: true }, { name: "feature", current: false }] });
+      } else if (pathname.endsWith("/switch")) {
+        branchSwitches++;
+        assert.equal(searchParams.get("conversationId"), current.id);
+        assert.deepEqual(route.request().postDataJSON(), { branch: "feature", remote: false, stateToken: `token-${activeWorkspace}` });
+        await route.fulfill({ json: { status: "succeeded" } });
+      } else {
+        await route.fallback();
+      }
+    });
+    await page.route((url) => url.pathname === "/api/projects/p/plugins" ||
+      (url.pathname === "/api/projects/p/skills" && url.searchParams.get("view") === "plugins"), async (route) => {
+      if (new URL(route.request().url()).pathname.endsWith("/skills")) {
+        pluginSkillsRequested.resolve();
+        if (++pluginSkillReads === 1) {
+          await route.fulfill({ json: { status: "failed", skills: [] } });
+          return;
+        }
+      } else {
+        pluginsRequested = true;
+      }
+      await pluginResponse.promise;
+      await route.fallback();
+    });
     const conversationURL = `${base}/projects/p/conversations`;
     await page.goto(`${conversationURL}/${current.id}`);
     const errorCard = page.locator(".error-card");
     await errorCard.hover();
+    await page.locator(".skill-block .quick-block-count").filter({ hasText: /^1$/ }).waitFor({ state: "attached" });
+    const pluginSkillsPending = await Promise.race([
+      pluginSkillsRequested.promise.then(() => true),
+      page.waitForTimeout(2_000).then(() => false),
+    ]);
+    assert.ok(pluginSkillsPending, "普通技能应在插件技能请求挂起时可见");
+    assert.ok(pluginsRequested, "插件请求应在技能显示时仍处于等待状态");
+    pluginResponse.resolve();
+    await page.locator(".skill-block .quick-block-count").filter({ hasText: /^2$/ }).waitFor({ state: "attached" });
+    assert.equal(pluginSkillReads, 2, "插件目录就绪后只补查一次");
+    await page.getByText("部分插件技能未能读取。").waitFor({ state: "attached" });
+    assert.equal(await page.locator(".skill-block .skill-tag").filter({ hasText: /^fixture-skill$/ }).getAttribute("data-tooltip-desc"), "Fixture skill");
+
+    if (viewport.width === 1280) {
+      await page.getByRole("button", { name: "main", exact: true }).click();
+      assert.equal(branchStateReads, 0, "打开分支列表无需读取完整工作区令牌");
+      await page.getByRole("button", { name: "feature", exact: true }).click();
+      const confirmSwitch = page.getByRole("dialog", { name: "切换分支" });
+      await confirmSwitch.waitFor();
+      assert.equal(branchStateReads, 1);
+      assert.equal(branchSwitches, 0);
+      await confirmSwitch.getByRole("button", { name: "切换分支", exact: true }).click();
+      await confirmSwitch.waitFor({ state: "hidden" });
+      assert.equal(branchSwitches, 1);
+
+      const branchButton = page.getByRole("button", { name: "main", exact: true });
+      const feature = page.getByRole("button", { name: "feature", exact: true });
+      const retry = page.getByRole("button", { name: "读取失败", exact: true });
+      await branchButton.click();
+      await feature.waitFor();
+      activeWorkspace = "second";
+      await feature.click();
+      await retry.waitFor();
+      assert.equal(await confirmSwitch.count(), 0);
+      assert.equal(branchSwitches, 1);
+      await retry.click();
+
+      await branchButton.click();
+      await feature.click();
+      await confirmSwitch.waitFor();
+      activeWorkspace = "third";
+      await confirmSwitch.getByRole("button", { name: "切换分支", exact: true }).click();
+      await retry.waitFor();
+      assert.equal(branchSwitches, 1);
+      await errorCard.hover();
+    }
 
     const openHistory = page.getByRole("button", { name: "会话历史", exact: true });
     const dialog = page.getByRole("dialog", { name: "会话历史" });
@@ -105,7 +205,177 @@ async function verifyHistory(browser, base, viewport) {
     assert.deepEqual(pageErrors, []);
     console.log(`通过 ${viewport.width}×${viewport.height}：点击重叠区域可切换会话，历史弹窗可关闭`);
   } finally {
+    pluginResponse.resolve();
     await page.close();
+  }
+}
+
+async function verifyIndependentWorkspaceLabels(browser, base) {
+  const page = await browser.newPage({ serviceWorkers: "block" });
+  page.setDefaultTimeout(10_000);
+  const fixtures = [
+    { id: current.id, generation: 1 },
+    { id: history[0].id, generation: 2 },
+    { id: history[1].id, generation: 3 },
+  ].map((item) => ({ ...item, started: Promise.withResolvers(), response: Promise.withResolvers(), reads: 0 }));
+  const [active, fast, slow] = fixtures;
+  try {
+    await page.addInitScript(({ activeID, tabIDs }) => {
+      sessionStorage.setItem("milevia.conversation-tabs.v1:p", JSON.stringify({
+        openConversationIds: tabIDs, activeConversationId: activeID,
+      }));
+    }, { activeID: active.id, tabIDs: fixtures.map((item) => item.id) });
+    await page.routeWebSocket("**/*", (socket) => socket.close());
+    await page.route("**/api/**", mockAPI);
+    await page.route("**/api/conversations/*/workspaces", async (route) => {
+      const id = new URL(route.request().url()).pathname.split("/")[3];
+      const fixture = fixtures.find((item) => item.id === id);
+      if (!fixture) return route.fallback();
+      fixture.reads++;
+      fixture.started.resolve();
+      await fixture.response.promise;
+      await route.fulfill({ json: [{
+        id: `${id}-workspace`, active: true, state: "ready", mode: "isolated_worktree", generation: fixture.generation,
+      }] });
+    });
+    await page.goto(`${base}/projects/p/conversations/${active.id}`);
+    await page.locator(".error-card").waitFor();
+    for (const fixture of fixtures) {
+      await fixture.started.promise;
+    }
+
+    const label = ({ id }) => page.locator(`#conversation-tab-${id} .conversation-tab-workspace`);
+    fast.response.resolve();
+    await label(fast).filter({ hasText: /^工作区 #2$/ }).waitFor();
+    active.response.resolve();
+    await label(active).filter({ hasText: /^工作区 #1$/ }).waitFor();
+    assert.equal(await label(slow).textContent(), "工作区");
+    slow.response.resolve();
+    await label(slow).filter({ hasText: /^工作区 #3$/ }).waitFor();
+    assert.deepEqual(fixtures.map((item) => item.reads), [1, 1, 1], "恢复标签时每个工作区只读取一次");
+    console.log("通过工作区标签：快速请求先显示，慢请求结束前无需重复查询");
+  } finally {
+    for (const fixture of fixtures) fixture.response.resolve();
+    await page.close();
+  }
+}
+
+async function verifyPageLoadRecovery(browser, base, modulePath, routePath = "/", errorText = "页面加载失败。") {
+  const page = await browser.newPage({ serviceWorkers: "block" });
+  try {
+    await page.route("**/api/**", mockAPI);
+    await page.routeWebSocket("**/*", (socket) => socket.close());
+    const match = (url) => url.pathname === modulePath;
+    await page.route(match, (route) => route.fulfill({ status: 503, body: "Temporary module load failure" }));
+    await page.goto(base + routePath);
+    await page.getByText(errorText, { exact: true }).waitFor();
+    await page.unroute(match);
+    await Promise.all([
+      page.waitForResponse((response) => match(new URL(response.url())) && response.ok()),
+      page.getByRole("button", { name: "重新加载", exact: true }).click(),
+    ]);
+    await page.getByRole("button", { name: "重新加载", exact: true }).waitFor({ state: "hidden" });
+    if (routePath !== "/") await page.locator(".error-card").waitFor();
+    console.log(`通过 ${modulePath}：模块加载失败后可重新加载`);
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifyRemoteSettingsNavigation(browser, base) {
+  const page = await browser.newPage({ serviceWorkers: "block" });
+  try {
+    await page.route("**/api/**", mockAPI);
+    await page.routeWebSocket("**/*", (socket) => socket.close());
+    await page.goto(base);
+    await page.getByRole("button", { name: "远程控制", exact: true }).click();
+    await page.locator(".mobile-home-settings").click();
+    await page.waitForURL(base + "/mobile/settings");
+    await page.getByRole("heading", { name: "Milevia 设置", exact: true }).waitFor();
+    await page.goBack();
+    await page.waitForURL(base + "/mobile");
+    await page.locator(".mobile-home-settings").waitFor();
+    await page.goForward();
+    await page.getByRole("button", { name: "返回首页", exact: true }).click();
+    await page.waitForURL(base + "/mobile");
+    await page.locator(".mobile-home-settings").waitFor();
+    await page.goto(base + "/mobile/settings/");
+    await page.getByRole("heading", { name: "Milevia 设置", exact: true }).waitFor();
+    console.log("通过移动网页设置：从首页进入、前进后退、返回远程页和直接打开");
+
+    await page.addInitScript((origin) => {
+      window.__MILEVIA_DESKTOP_RUNTIME__ = {
+        apiBase: origin, wsBase: origin.replace("http:", "ws:"), sessionToken: "fixture",
+      };
+    }, base);
+    await page.goto(base + "/mobile");
+    await page.locator(".desktop-remote").waitFor();
+    await page.waitForFunction(() => typeof window.__mileviaNavigate === "function");
+    await page.evaluate(() => window.__mileviaNavigate("/settings"));
+    await page.waitForURL(base + "/settings");
+    await page.getByRole("heading", { name: "Milevia 设置", exact: true }).waitFor();
+    console.log("通过桌面远程管理：直接打开后仍可通过桌面导航进入设置");
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifyShortcutSync(browser, base) {
+  const context = await browser.newContext({ serviceWorkers: "block" });
+  try {
+    const page = await context.newPage();
+    const other = await context.newPage();
+    const sockets = new Map();
+    let reads = 0;
+    const shortcutPath = "/api/projects/p/shortcuts";
+    const shortcutReads = (url) => url.pathname === shortcutPath;
+    let shortcuts = [];
+    for (const tab of [page, other]) {
+      await tab.route("**/api/**", mockAPI);
+      await tab.routeWebSocket("**/*", (ws) => ws.close());
+      await tab.routeWebSocket("**/ws/events", (ws) => {
+        sockets.set(tab, ws);
+        ws.onClose(() => {
+          if (sockets.get(tab) === ws) sockets.delete(tab);
+        });
+      });
+      await tab.route(shortcutReads, (route) => {
+        if (tab === page) reads++;
+        return route.fulfill({ json: shortcuts });
+      });
+    }
+    await page.addInitScript(() => {
+      const channel = new BroadcastChannel("app-state-events");
+      window.receivedStateEventIDs = [];
+      channel.onmessage = ({ data }) => window.receivedStateEventIDs.push(data.payload?.id);
+    });
+    const conversationURL = base + "/projects/p/conversations/current";
+    await page.goto(conversationURL);
+    await page.locator(".error-card").waitFor();
+    await other.goto(conversationURL);
+    await other.locator(".error-card").waitFor();
+    const ownSocket = sockets.get(page);
+    const otherSocket = sockets.get(other);
+    assert.ok(ownSocket && otherSocket);
+
+    const ownRefresh = page.waitForResponse((response) => shortcutReads(new URL(response.url())));
+    ownSocket.send(JSON.stringify({ id: "own-all", type: "all" }));
+    await ownRefresh;
+    const before = reads;
+    const otherRefresh = other.waitForResponse((response) => shortcutReads(new URL(response.url())));
+    otherSocket.send(JSON.stringify({ id: "other-all", type: "all" }));
+    await otherRefresh;
+
+    shortcuts = [{ id: "seed", name: "初始化后的快捷方式", kind: "prompt", template: "fixture", scope: "local", enabled: true, pinned: true, projectIds: [] }];
+    otherSocket.send(JSON.stringify({ id: "shortcuts-change", type: "shortcuts" }));
+    await page.getByRole("button", { name: "初始化后的快捷方式", exact: true }).waitFor();
+    assert.equal(reads, before + 1);
+    const forwarded = await page.evaluate(() => window.receivedStateEventIDs);
+    assert.ok(forwarded.includes("shortcuts-change"));
+    assert.ok(!forwarded.includes("other-all"));
+    console.log("通过快捷方式同步：本窗口补读、跨窗口变更通知和其他窗口连接隔离");
+  } finally {
+    await context.close();
   }
 }
 
@@ -136,6 +406,12 @@ try {
   browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined });
   await verifyHistory(browser, base, { width: 1280, height: 720 });
   await verifyHistory(browser, base, { width: 800, height: 740 });
+  await verifyIndependentWorkspaceLabels(browser, base);
+  await verifyPageLoadRecovery(browser, base, "/src/App.tsx");
+  await verifyPageLoadRecovery(browser, base, "/src/DesktopApp.tsx");
+  await verifyPageLoadRecovery(browser, base, "/src/pages/ConversationPage.tsx", "/projects/p/conversations/current", "面板加载失败");
+  await verifyRemoteSettingsNavigation(browser, base);
+  await verifyShortcutSync(browser, base);
 } finally {
   await browser?.close();
   await server.close();

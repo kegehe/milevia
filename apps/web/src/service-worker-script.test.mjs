@@ -19,14 +19,14 @@ const BUILT_SOURCE = SOURCE.replace('const BUILD = { id: "dev", assets: [] };',
   `const BUILD = ${JSON.stringify({ id: "test", shellHash: hash("sha256", STARTUP_SHELL), assets: [STARTUP_ASSET] })};`);
 const CACHE_NAME = vm.runInNewContext(`${BUILT_SOURCE}\nCACHE`, { self: { addEventListener() {} } });
 
-function fakeResponse({ body = "", contentType = "text/plain", ok = true, type = "basic" } = {}) {
+function fakeResponse({ body = "", contentType = "text/plain", ok = true, type = "basic", vary = null } = {}) {
   return {
     ok,
     type,
     body,
-    headers: { get: (name) => (name.toLowerCase() === "content-type" ? contentType : null) },
+    headers: { get: (name) => ({ "content-type": contentType, vary })[name.toLowerCase()] ?? null },
     arrayBuffer: async () => new TextEncoder().encode(body).buffer,
-    clone: () => fakeResponse({ body, contentType, ok, type }),
+    clone: () => fakeResponse({ body, contentType, ok, type, vary }),
   };
 }
 
@@ -75,7 +75,11 @@ function createScope({
       }
     },
     caches: {
-      match: async (input, { cacheName }) => stores.get(cacheName)?.get(keyOf(input)),
+      match: async (input, { cacheName, ignoreVary }) => {
+        const cached = stores.get(cacheName)?.get(keyOf(input));
+        if (!ignoreVary && cached?.headers.get("vary") === "Origin" && input.headers?.get("origin")) return undefined;
+        return cached;
+      },
       keys: async () => {
         if (failKeys) throw new Error("keys unavailable");
         return [...stores.keys()];
@@ -151,6 +155,18 @@ test("脚本缺失或同 URL 的缓存条目是 HTML 时，请求仍失败", asy
   });
   await assert.rejects(scope.dispatchFetch(fakeRequest(STARTUP_ASSET)), /network down/);
   await assert.rejects(scope.dispatchFetch(fakeRequest("/assets/invalid.js")), /network down/);
+});
+
+test("断网时指纹入口资源可以跨 Origin 请求头差异命中预缓存", async () => {
+  const script = fakeResponse({ contentType: "text/javascript", vary: "Origin" });
+  const otherAsset = "/assets/dynamic.js";
+  const scope = createScope({
+    network: () => { throw new Error("network down"); },
+    cachedAssets: [[STARTUP_ASSET, script], [otherAsset, script]],
+  });
+  const origin = new Headers({ Origin: ORIGIN });
+  assert.equal(await scope.dispatchFetch({ ...fakeRequest(STARTUP_ASSET), headers: origin }), script);
+  await assert.rejects(scope.dispatchFetch({ ...fakeRequest(otherAsset), headers: origin }), /network down/);
 });
 
 test("导航请求失败时回退到缓存外壳（网页的离线可用性保留）", async () => {

@@ -234,14 +234,14 @@ func TestOutboxPumpBacksOffWhileTheSameBatchKeepsComingBack(t *testing.T) {
 		agent.runOutboxPump(ctx, writeCh)
 	}()
 
-	// 头一秒钟**不许**退避：回执是攒 250ms 成批提交的，泵读第二遍时那批行必然还在，
-	// 那是正常收发的重叠、不是卡住。按"重复了几轮"升级退避会在这里误伤 ——
-	// 一次普通的收发就要白等几百毫秒。
-	early := 1 * time.Second
+	// 正常回执窗口（outboxAckHold）内**不许**升级退避：回执是攒批提交的，泵读第二遍时
+	// 那批行必然还在，那是正常收发的重叠、不是卡住。按"重复了几轮"升级退避会在这里
+	// 误伤 —— 一次普通的收发就要白等几百毫秒。
+	early := 1400 * time.Millisecond
 	time.Sleep(early)
 	afterEarly := atomic.LoadInt32(&requests)
 
-	// 一秒之后才算真的卡住，开始翻倍拉长。总共 5 秒里，固定 200ms 会读 25 次左右。
+	// 超过 outboxAckStallThreshold 之后才算真的卡住，开始翻倍拉长。
 	window := 5 * time.Second
 	time.Sleep(window - early)
 	cancel()

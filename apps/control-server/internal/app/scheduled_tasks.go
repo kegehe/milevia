@@ -27,7 +27,15 @@ const (
 	scheduledRunFailed      = "failed"
 	scheduledRunStopped     = "stopped"
 	scheduledRunInterrupted = "interrupted"
+	// 技能扫描不可用时按"已排队时长"做指数退避：30s → 60s → … → 10min。
+	// 调度循环是串行的，固定 30 秒重试会让一个持续不可用的项目反复占用
+	// 一轮校验（SSH 每次最多 15s+6s），把其它项目的定时任务一起拖住。
+	scheduledSkillRetryBase  = 30 * time.Second
+	scheduledSkillRetryMax   = 10 * time.Minute
+	scheduledSkillWaitReason = "正在等待技能扫描恢复"
 )
+
+var errScheduledSkillScanUnavailable = errors.New("技能暂时无法完整读取，请稍后重试")
 
 // ScheduledTask is an autonomous prompt that is eligible to run only while
 // the Milevia control service is alive. It deliberately does not reuse Task:
@@ -152,6 +160,7 @@ create index if not exists scheduled_task_runs_conversation on scheduled_task_ru
 		{"permission_mode_snapshot", "text not null default ''"},
 		{"profile_revision_snapshot", "text not null default ''"},
 		{"route_revision_snapshot", "text not null default ''"},
+		{"retry_after", "datetime"},
 	} {
 		if err := ensureColumn(ctx, s.db, "scheduled_task_runs", column.name, column.definition); err != nil {
 			return fmt.Errorf("add scheduled task run %s: %w", column.name, err)
@@ -225,7 +234,7 @@ func (s *Server) createScheduledTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.validateScheduledTaskSkills(r.Context(), project, task.AgentID, task.Skills); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+		writeScheduledTaskSkillError(w, err)
 		return
 	}
 	task.ID = uuid.NewString()
@@ -268,7 +277,7 @@ func (s *Server) updateScheduledTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.validateScheduledTaskSkills(r.Context(), project, task.AgentID, task.Skills); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+		writeScheduledTaskSkillError(w, err)
 		return
 	}
 	task.ID, task.CreatedAt = previous.ID, previous.CreatedAt
@@ -562,7 +571,7 @@ func parseScheduledTaskRunAt(value, timezone string) (time.Time, error) {
 	}
 	const localDateTimeLayout = "2006-01-02T15:04"
 	parsed, err := time.ParseInLocation(localDateTimeLayout, value, loc)
-	if err != nil || parsed.In(loc).Format(localDateTimeLayout) != value {
+	if err != nil || parsed.Second() != 0 || parsed.Format(localDateTimeLayout) != value {
 		return time.Time{}, errors.New("runAt must be an ISO timestamp or a valid local datetime in the selected timezone")
 	}
 	return parsed.UTC(), nil
@@ -622,8 +631,11 @@ func nextScheduledTaskOccurrence(task ScheduledTask, after time.Time) (*time.Tim
 		return nil, err
 	}
 	localAfter := after.In(loc)
-	for offset := 0; offset <= 8; offset++ {
-		date := localAfter.AddDate(0, 0, offset)
+	// 独立推进日历日期，不受本地时钟切换影响。
+	startDate := time.Date(localAfter.Year(), localAfter.Month(), localAfter.Day(), 0, 0, 0, 0, time.UTC)
+	// 如果第一个未来的每周时点被跳过，就把范围延伸到下一周。
+	for offset := 0; offset <= 14; offset++ {
+		date := startDate.AddDate(0, 0, offset)
 		if task.ScheduleType == scheduledTaskWeekly {
 			weekday := int(date.Weekday())
 			if weekday == 0 {
@@ -638,7 +650,8 @@ func nextScheduledTaskOccurrence(task ScheduledTask, after time.Time) (*time.Tim
 		// time.Date normalizes a wall-clock time that does not exist during a
 		// daylight-saving transition. Skipping that date is less surprising than
 		// silently running the task at a different local time.
-		if candidateLocal.Year() != date.Year() || candidateLocal.Month() != date.Month() || candidateLocal.Day() != date.Day() || candidateLocal.Hour() != clock.Hour() || candidateLocal.Minute() != clock.Minute() {
+		if candidateLocal.Year() != date.Year() || candidateLocal.Month() != date.Month() || candidateLocal.Day() != date.Day() ||
+			candidateLocal.Hour() != clock.Hour() || candidateLocal.Minute() != clock.Minute() || candidateLocal.Second() != 0 {
 			continue
 		}
 		if candidate.After(after) {
@@ -662,17 +675,55 @@ func (s *Server) validateScheduledTaskSkills(ctx context.Context, project Projec
 	if len(skills) == 0 {
 		return nil
 	}
-	available := s.discoverSkillsForProject(ctx, project, agentID)
-	byName := make(map[string]struct{}, len(available))
-	for _, skill := range available {
-		byName[skill.Name] = struct{}{}
+	missing := make(map[string]struct{}, len(skills))
+	for _, name := range skills {
+		missing[name] = struct{}{}
+	}
+	baseSkills, baseErr := s.discoverProjectSkills(ctx, project, agentID, skillViewBase)
+	for _, skill := range baseSkills {
+		delete(missing, skill.Name)
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	pluginSkills, pluginErr := s.discoverProjectSkills(ctx, project, agentID, skillViewPlugins)
+	for _, skill := range pluginSkills {
+		delete(missing, skill.Name)
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	if baseErr != nil || pluginErr != nil {
+		return errScheduledSkillScanUnavailable
 	}
 	for _, name := range skills {
-		if _, ok := byName[name]; !ok {
+		if _, ok := missing[name]; ok {
 			return fmt.Errorf("selected skill %q is not available for the selected agent", name)
 		}
 	}
 	return nil
+}
+
+func writeScheduledTaskSkillError(w http.ResponseWriter, err error) {
+	status := http.StatusBadRequest
+	if errors.Is(err, errScheduledSkillScanUnavailable) {
+		status = http.StatusServiceUnavailable
+	}
+	writeError(w, status, err)
+}
+
+// scheduledSkillRetryDelay 按这次运行已经排队多久返回下一次校验的间隔。
+// 环境持续不可用时不做次数上限，但间隔会指数增长到 scheduledSkillRetryMax，
+// 避免串行调度器每 30 秒被同一个 run 阻塞一整轮扫描。
+func scheduledSkillRetryDelay(queuedFor time.Duration) time.Duration {
+	delay := scheduledSkillRetryBase
+	for queuedFor >= delay && delay < scheduledSkillRetryMax {
+		delay *= 2
+	}
+	if delay > scheduledSkillRetryMax {
+		delay = scheduledSkillRetryMax
+	}
+	return delay
 }
 
 func scheduledTaskPrompt(prompt string, skills []string) string {
@@ -989,7 +1040,9 @@ func (s *Server) runDueScheduledTasks(ctx context.Context, now time.Time) {
 		}
 		return
 	}
-	rows, err := s.db.QueryContext(ctx, `select id from scheduled_task_runs where status=? and run_id='' order by created_at limit 32`, scheduledRunQueued)
+	rows, err := s.db.QueryContext(ctx, `select id from scheduled_task_runs
+		where status=? and run_id='' and (retry_after is null or retry_after<=?)
+		order by created_at limit 32`, scheduledRunQueued, now)
 	if err != nil {
 		log.Printf("list queued scheduled task runs: %v", err)
 		return
@@ -1180,6 +1233,22 @@ func (s *Server) launchScheduledTaskRun(ctx context.Context, scheduledRunID stri
 	// failScheduledTaskRun 的 reason 直接写进 scheduled_task_runs.failure_reason 并被
 	// 定时任务页渲染，所以一律走 errorText，不留裸的英文 err.Error()。
 	if err := s.validateScheduledTaskSkills(ctx, project, agentID, run.SkillsSnapshot); err != nil {
+		if errors.Is(err, errScheduledSkillScanUnavailable) {
+			if ctx.Err() != nil {
+				return
+			}
+			// 让这次运行继续排队，但按已排队时长退避；否则不可用的 runner
+			// 会在每个 tick 都占掉调度器的派发名额。
+			result, updateErr := s.db.ExecContext(ctx, `update scheduled_task_runs
+				set retry_after=?,failure_reason=? where id=? and status=? and run_id=''`,
+				time.Now().UTC().Add(scheduledSkillRetryDelay(time.Since(run.CreatedAt))), scheduledSkillWaitReason, run.ID, scheduledRunQueued)
+			if updateErr != nil {
+				log.Printf("defer scheduled run %s: %v", run.ID, updateErr)
+			} else if changed, _ := result.RowsAffected(); changed > 0 && run.FailureReason != scheduledSkillWaitReason {
+				s.broadcastStateEvent(stEvScheduledTasks, project.ID)
+			}
+			return
+		}
 		s.failScheduledTaskRun(scheduledRunID, errorText(err))
 		return
 	}

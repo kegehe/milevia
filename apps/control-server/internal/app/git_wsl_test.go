@@ -2,12 +2,92 @@ package app
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestWSLGitBatchesFingerprintsViaRunner(t *testing.T) {
+	distro := os.Getenv("MILEVIA_TEST_WSL_DISTRO")
+	if runtime.GOOS != "windows" || distro == "" {
+		t.Skip("requires Windows and MILEVIA_TEST_WSL_DISTRO")
+	}
+	local := t.TempDir()
+	name := "文件 with 'quotes' and $dollar.txt"
+	writeGitTestFile(t, local, name, "content\n")
+	repo := wslToUncPath(windowsToWSLMntPath(local), distro)
+	runner := newWSLGitRunner(distro)
+	changes := []GitChange{{Path: name}}
+	// 这么多长路径即使不编码也会超过 Windows 的 argv 上限。
+	for index := range 200 {
+		changes = append(changes, GitChange{Path: fmt.Sprintf("%03d-%s", index, strings.Repeat("x", 190))})
+	}
+	ctx := context.Background()
+	want, err := gitChangeFingerprints(ctx, runner, repo, changes[:1])
+	if err != nil || want[name] == "missing" {
+		t.Fatalf("individual stat = %v, err = %v", want, err)
+	}
+	got, err := gitChangeFingerprintsWithContext(ctx, runner, repo, changes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(changes) || got[name] != want[name] {
+		t.Fatalf("batch length = %d, fingerprint = %q, want %d and %q", len(got), got[name], len(changes), want[name])
+	}
+	for _, change := range changes[1:] {
+		if got[change.Path] != "missing" {
+			t.Fatalf("fingerprint for nonexistent file = %q", got[change.Path])
+		}
+	}
+}
+
+func TestWSLGitStateRejectsSubsecondEdit(t *testing.T) {
+	distro := os.Getenv("MILEVIA_TEST_WSL_DISTRO")
+	if runtime.GOOS != "windows" || distro == "" {
+		t.Skip("requires Windows and MILEVIA_TEST_WSL_DISTRO")
+	}
+	local := newTempGitRepository(t)
+	repo := wslToUncPath(windowsToWSLMntPath(local), distro)
+	runner := newWSLGitRunner(distro)
+	ctx := context.Background()
+	const name = "changed.txt"
+	file := filepath.Join(local, name)
+	second := time.Unix(1_700_000_000, 0)
+	writeAt := func(content string, when time.Time) {
+		t.Helper()
+		writeGitTestFile(t, local, name, content)
+		if err := os.Chtimes(file, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeAt("first", second.Add(100*time.Millisecond))
+	snapshot, changes, before, err := readGitState(ctx, runner, repo)
+	if err != nil || len(changes) != 1 || changes[0].Path != name {
+		t.Fatalf("initial Git state: changes=%v err=%v", changes, err)
+	}
+	server := &Server{gitStateTokens: make(map[string]gitStateToken)}
+	token := server.issueGitStateToken("project", "workspace", repo, snapshot, changes, before, time.Now())
+	if _, err := server.validateGitStateToken(ctx, runner, "project", "workspace", repo, token); err != nil {
+		t.Fatalf("unchanged state rejected: %v", err)
+	}
+
+	writeAt("other", second.Add(800*time.Millisecond))
+	_, current, after, err := readGitState(ctx, runner, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gitChangesRevision(changes, before) == gitChangesRevision(current, after) {
+		t.Fatal("an equal-size edit in the same second did not change the revision")
+	}
+	if _, err := server.validateGitStateToken(ctx, runner, "project", "workspace", repo, token); !errors.Is(err, errGitStateChanged) {
+		t.Fatalf("old token after subsecond edit: %v", err)
+	}
+}
 
 // 设 MILEVIA_TEST_WSL_DISTRO 后才连接本机发行版；普通单测不依赖已安装 WSL。
 func TestWSLGitRebaseStateIntegration(t *testing.T) {

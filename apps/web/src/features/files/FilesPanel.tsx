@@ -14,6 +14,8 @@ import { droppedFiles, uploadFiles, type UploadResult } from "./file-upload";
 import { FileMoveDialog } from "./FileMoveDialog";
 import { canMoveTo, isPathAtOrBelow, moveDestination, remapPathAfterChanges, validMoveResults, type FileMove, type FileMoveResult, type FileMoveSource } from "./file-move";
 import type { NavigationGuard } from "../../components/ProjectLayout";
+import "../../files.css";
+import "./code-file-view.css";
 
 interface FilesPanelProps {
   projectId: string;
@@ -545,9 +547,6 @@ export function FilesPanel({
           previewKind,
           contentLoaded: Boolean(res),
           omitted,
-          // 服务端对"能不能改"的判定（只有手机端会给）。少了这两行，那条
-          // 256–320 KiB 的只读带就形同不存在：界面会照 `isEditableFile` 亮出
-          // 「编辑」，用户改完按保存才失败。见 FileContent.editable。
           editable: res?.editable,
           readOnlyReason: res?.readOnlyReason,
         };
@@ -691,7 +690,7 @@ export function FilesPanel({
     const currentActive = openFilesRef.current.find(
       (f) => f.path === activeFilePath
     );
-    if (currentActive && currentActive.contentLoaded && isEditableFile(currentActive.stat) && !readOnly) {
+    if (currentActive && currentActive.contentLoaded && currentActive.editable !== false && isEditableFile(currentActive.stat) && !readOnly) {
       setEditingFile(currentActive.path);
     }
   }, [activeFilePath, readOnly]);
@@ -723,7 +722,7 @@ export function FilesPanel({
       return;
     }
     const file = openFilesRef.current.find((f) => f.path === currentEditing);
-    if (!file) return;
+    if (!file || file.editable === false) return;
     if (file.movePathUnconfirmed) {
       setError("文件位置无法确认，请从文件树重新打开后再保存。");
       return;
@@ -1357,8 +1356,9 @@ export function FilesPanel({
               {activeFile.isDirty && <textarea aria-label="未保存草稿" value={activeFile.content} readOnly spellCheck={false} />}
             </div>
           ) : activeFile ? (
-            editingFile === activeFile.path && activeFile.contentLoaded ? (
+            editingFile === activeFile.path && activeFile.contentLoaded && activeFile.editable !== false ? (
               <FileEditor
+                key={activeFile.tabId}
                 content={activeFile.content}
                 stat={activeFile.stat}
                 isSaving={isSaving}

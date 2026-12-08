@@ -7,7 +7,6 @@ import { useProjectContext } from "../stores/useProjectStore";
 import { useActiveConversationId } from "../lib/use-active-conversation";
 import { isDesktop } from "../lib/runtime";
 import type { ProjectLayoutOutletContext } from "../components/ProjectLayout";
-import "../files.css";
 
 export default function FilesPage() {
   const { projectId } = useParams<{ projectId: string }>();

@@ -1,0 +1,102 @@
+/* 文件预览和 Git 冲突编辑器共用的源码查看器样式。 */
+.file-editor-codemirror {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.file-editor-codemirror .cm-editor {
+  height: 100%;
+  font-size: var(--cm-font-size, 13px);
+}
+
+/* CodeMirror 浅色主题覆盖（与网站绿色工作室主题一致）。
+   变量定义在 .files-panel 上；Git 冲突编辑器不在该容器内，因此每处都带一份
+   与 files.css 相同的兜底值，避免整段主题在 Git 页失效。 */
+.file-editor-codemirror .cm-editor.cm-light {
+  color: var(--file-text, #19332c);
+  background-color: var(--file-bg-soft, #f5faf7);
+}
+.file-editor-codemirror .cm-editor.cm-light .cm-cursor {
+  border-left-color: var(--file-accent, #2c7567);
+}
+.file-editor-codemirror .cm-editor.cm-light .cm-activeLine {
+  background-color: var(--file-accent-soft, #eaf5ee);
+}
+.file-editor-codemirror .cm-editor.cm-light .cm-selectionBackground,
+.file-editor-codemirror .cm-editor.cm-light.cm-focused .cm-selectionBackground {
+  background-color: var(--file-accent-active, #ddf1e5) !important;
+}
+.file-editor-codemirror .cm-editor.cm-light .cm-gutters {
+  background-color: var(--file-bg-soft, #f5faf7);
+  color: var(--file-text-faint, #71887e);
+  border-right: 1px solid var(--file-border, #d9e8df);
+}
+.file-editor-codemirror .cm-editor.cm-light .cm-activeLineGutter {
+  background-color: var(--file-accent-soft, #eaf5ee);
+  color: var(--file-text-muted, #31594f);
+}
+.file-editor-codemirror .cm-editor.cm-light .cm-matchingBracket {
+  background-color: var(--file-accent-active, #ddf1e5);
+  color: var(--file-text, #19332c);
+  font-weight: 700;
+}
+.file-editor-codemirror .cm-editor.cm-light .cm-searchMatch {
+  background-color: var(--file-warning-bg, #fff5d9);
+}
+.file-editor-codemirror .cm-editor.cm-light .cm-foldPlaceholder {
+  background-color: var(--file-accent-soft, #eaf5ee);
+  border: none;
+  color: var(--file-primary, #55a697);
+}
+
+.file-editor-codemirror .cm-scroller { overflow: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.file-editor-codemirror .cm-gutters { background: #f8fcf9; border-right: 1px solid #dce9e1; color: #789087; }
+.file-editor-codemirror .cm-activeLine, .file-editor-codemirror .cm-activeLineGutter { background: #edf8f1; }
+.file-editor-codemirror .cm-searchMatch { background: #fde68a; }
+.file-editor-codemirror .cm-searchMatch-selected { background: #e89b3c; }
+
+.file-editor-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex: 1;
+  color: var(--file-text-faint, #71887e);
+  font-size: 13px;
+}
+
+.file-editor-spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--file-border-input, #c8dcd1);
+  border-top-color: var(--file-primary, #55a697);
+  border-radius: 50%;
+  animation: file-editor-spin 0.6s linear infinite;
+}
+
+@keyframes file-editor-spin {
+  to { transform: rotate(360deg); }
+}
+
+.file-editor-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  flex: 1;
+  padding: 20px;
+  color: var(--file-error, #a54a39);
+  font-size: 13px;
+}
+
+.file-editor-error button {
+  border: 1px solid var(--file-border-input, #c8dcd1);
+  border-radius: 5px;
+  padding: 6px 14px;
+  color: var(--file-text-muted, #31594f);
+  background: var(--file-bg-input, #f7fbf8);
+  font-size: 12px;
+  cursor: pointer;
+}

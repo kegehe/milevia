@@ -4,7 +4,7 @@
   "version": "0.1.15",
   "identifier": "com.milevia.desktop",
   "build": {
-    "beforeDevCommand": "node ../web/node_modules/vite/bin/vite.js --config ../web/vite.config.ts --host 127.0.0.1 --port 1420 --strictPort",
+    "beforeDevCommand": "node scripts/start-vite.mjs",
     "devUrl": "http://127.0.0.1:1420",
     "frontendDist": "../../web/dist"
   },

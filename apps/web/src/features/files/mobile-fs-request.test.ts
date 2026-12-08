@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  contentOmittedFrom,
   createMobileFsRequest,
   MobileFsError,
   type MobileRpcReply,
@@ -212,6 +213,23 @@ test("SQLite 预览将取消信号交给中继且跳过已取消的读取", asyn
   assert.deepEqual(calls, [{ op: "fs.sqlite.rows", signal: controller.signal }]);
 });
 
+test("文件搜索将取消信号交给中继且跳过已取消的请求", async () => {
+  const controller = new AbortController();
+  const calls: Array<{ op: string; signal?: AbortSignal }> = [];
+  const adapter = createMobileFsRequest({
+    transport: async (op, _params, _timeoutMs, signal) => {
+      calls.push({ op, signal });
+      return ok({});
+    },
+  });
+  const path = `${PROJECT}/fs/search?query=report`;
+  const pending = adapter.request(path, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  await assert.rejects(adapter.request(path, { signal: controller.signal }), { name: "AbortError" });
+  assert.deepEqual(calls, [{ op: "fs.search", signal: controller.signal }]);
+});
+
 // 请求进行中电脑掉线（中继断开 / 被新连接顶替）：云端就地判死在途请求，回包是
 // HTTP 200 + ok:false，`error` 里是云端写的机器串。适配器会原样显示它，所以必须
 // 按 code 翻成中文 —— 用户不知道 "instance_offline" 是什么，也不知道该等还是该重试。
@@ -290,6 +308,27 @@ test("二进制文件被省略时的说明要说它是二进制，不能说成�
       // 说成"太大"是给了用户一个改不掉的理由 —— 他没法把 exe 弄小。
       assert.doesNotMatch(error.message, /太大/);
       assert.match(error.message, /不是文本文件/);
+      return true;
+    },
+  );
+});
+
+test("非 UTF-8 文本显示编码只读提示", async () => {
+  const { transport } = makeTransport(() => ok(openPayload({
+    content: null,
+    version: "",
+    editable: false,
+    omittedReason: "unsupported_text_encoding",
+    readOnlyReason: "unsupported_text_encoding",
+  })));
+  const adapter = createMobileFsRequest({ transport });
+  await assert.rejects(
+    () => adapter.request(`${PROJECT}/fs/read?path=notes.txt`),
+    (error: unknown) => {
+      const omitted = contentOmittedFrom(error);
+      assert.ok(omitted);
+      assert.equal(omitted.reason, "unsupported_text_encoding");
+      assert.match(omitted.message, /只读.*UTF-8/);
       return true;
     },
   );

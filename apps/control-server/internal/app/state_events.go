@@ -18,8 +18,7 @@ import (
 // 即使个别变更点忘记广播，兜底慢轮询仍能最终收敛；事件只负责缩短延迟与减少请求。
 
 const (
-	// stEvAll 表示同时刷新全部订阅的数据（项目状态 + 定时任务）。订阅者连接
-	// 建立后立即推送一帧，让首次连接/重连即补齐挂起期间遗漏的变化。
+	// stEvAll 会在新连接建立时发送，用于补齐断线期间遗漏的变化。
 	stEvAll = "all"
 	// stEvProjects 表示某项目的状态聚合已变化（列表页 running / 会话数 /
 	// 活跃标题 / 优化建议分析）。ProjectID 为空表示所有项目都可能变化。
@@ -30,6 +29,7 @@ const (
 	// stEvNotifications 表示通知行已被服务端删除（项目/会话/定时任务删除等），
 	// 客户端应重新拉取未读列表以修正角标，而不是只靠下次重连。
 	stEvNotifications = "notifications"
+	stEvShortcuts     = "shortcuts"
 )
 
 // StateEvent 是推送给 /ws/events 订阅者的粗粒度失效信号。
@@ -107,9 +107,6 @@ func (s *Server) subscribeStateEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 连接建立即推一帧全量信号，让前端立即补齐挂起期间的变化并建立明确来源。
-	s.broadcastStateEvent(stEvAll, "")
-
 	defer func() {
 		stopHeartbeat()
 		s.stateEventSubMu.Lock()
@@ -136,6 +133,8 @@ func (s *Server) addStateEventSubscriber(conn *websocket.Conn, sub *stateEventSu
 		return false
 	}
 	s.stateEventSubMu.Lock()
+	// 先排入初始帧，再允许这个订阅者接收实时变更。
+	sub.send <- StateEvent{ID: uuid.NewString(), Type: stEvAll}
 	s.stateEventSubs[conn] = sub
 	s.stateEventSubMu.Unlock()
 	return true

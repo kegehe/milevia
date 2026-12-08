@@ -20,6 +20,7 @@ import { GitWorkbench, type GitWorkbenchHandle } from "./GitWorkbench";
 import { createMobileGitRequest, STALE_STATE_NOTICE } from "./mobile-git-request";
 import type { MobileRpcTransport } from "../remote/mobile-rpc";
 import "../../git.css";
+import "../files/code-file-view.css";
 
 export interface MobileGitPanelHandle {
   /** 退出详情层（diff / 冲突解决）。返回 false 表示已在最外层，宿主该退整个视图。 */

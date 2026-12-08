@@ -745,55 +745,6 @@
   overflow: hidden;
 }
 
-.file-editor-codemirror {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-}
-
-.file-editor-codemirror .cm-editor {
-  height: 100%;
-  font-size: var(--cm-font-size, 13px);
-}
-
-/* CodeMirror 浅色主题覆盖（与网站绿色工作室主题一致） */
-.file-editor-codemirror .cm-editor.cm-light {
-  color: var(--file-text);
-  background-color: var(--file-bg-soft);
-}
-.file-editor-codemirror .cm-editor.cm-light .cm-cursor {
-  border-left-color: var(--file-accent);
-}
-.file-editor-codemirror .cm-editor.cm-light .cm-activeLine {
-  background-color: var(--file-accent-soft);
-}
-.file-editor-codemirror .cm-editor.cm-light .cm-selectionBackground,
-.file-editor-codemirror .cm-editor.cm-light.cm-focused .cm-selectionBackground {
-  background-color: var(--file-accent-active) !important;
-}
-.file-editor-codemirror .cm-editor.cm-light .cm-gutters {
-  background-color: var(--file-bg-soft);
-  color: var(--file-text-faint);
-  border-right: 1px solid var(--file-border);
-}
-.file-editor-codemirror .cm-editor.cm-light .cm-activeLineGutter {
-  background-color: var(--file-accent-soft);
-  color: var(--file-text-muted);
-}
-.file-editor-codemirror .cm-editor.cm-light .cm-matchingBracket {
-  background-color: var(--file-accent-active);
-  color: var(--file-text);
-  font-weight: 700;
-}
-.file-editor-codemirror .cm-editor.cm-light .cm-searchMatch {
-  background-color: var(--file-warning-bg);
-}
-.file-editor-codemirror .cm-editor.cm-light .cm-foldPlaceholder {
-  background-color: var(--file-accent-soft);
-  border: none;
-  color: var(--file-primary);
-}
-
 .file-editor-toolbar {
   display: flex;
   align-items: center;
@@ -866,51 +817,6 @@
 .file-editor-cancel:hover {
   border-color: var(--file-primary-hover-border);
   background: var(--file-accent-soft);
-}
-
-.file-editor-loading {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  flex: 1;
-  color: var(--file-text-faint);
-  font-size: 13px;
-}
-
-.file-editor-spinner {
-  width: 16px;
-  height: 16px;
-  border: 2px solid var(--file-border-input);
-  border-top-color: var(--file-primary);
-  border-radius: 50%;
-  animation: file-editor-spin 0.6s linear infinite;
-}
-
-@keyframes file-editor-spin {
-  to { transform: rotate(360deg); }
-}
-
-.file-editor-error {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  flex: 1;
-  padding: 20px;
-  color: var(--file-error);
-  font-size: 13px;
-}
-
-.file-editor-error button {
-  border: 1px solid var(--file-border-input);
-  border-radius: 5px;
-  padding: 6px 14px;
-  color: var(--file-text-muted);
-  background: var(--file-bg-input);
-  font-size: 12px;
-  cursor: pointer;
 }
 
 /* ─── 空状态 ──────────────────────────────────────────────────────────────── */
@@ -1153,7 +1059,6 @@
 @media (max-width: 520px) { .file-tree-search { display: block; }.file-tree-toolbar { gap: 4px; }.file-tree-action, .file-tree-refresh { width: 29px; height: 29px; }.file-tab-select { padding-right: 7px; padding-left: 8px; }.file-tab-name { max-width: 112px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.file-viewer-toolbar { padding-right: 10px; padding-left: 10px; }.file-viewer-file-path { max-width: 0; flex: 1; }.file-viewer-font-size { display: none; }.file-viewer-edit-btn { padding: 0 8px; }.files-dialog { width: calc(100vw - 20px); }.files-dialog > header, .files-dialog-actions { padding-right: 14px; padding-left: 14px; }.files-dialog > input, .files-dialog > p { margin-right: 14px; margin-left: 14px; }.files-dialog > input { width: calc(100% - 28px); } }
 
 /* Multi-format file previews. */
-.file-editor-codemirror { flex: 1; min-height: 0; overflow: hidden; }.file-editor-codemirror .cm-editor { height: 100%; font-size: var(--cm-font-size, 13px); }.file-editor-codemirror .cm-scroller { overflow: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }.file-editor-codemirror .cm-gutters { background: #f8fcf9; border-right: 1px solid #dce9e1; color: #789087; }.file-editor-codemirror .cm-activeLine, .file-editor-codemirror .cm-activeLineGutter { background: #edf8f1; }.file-editor-codemirror .cm-searchMatch { background: #fde68a; }.file-editor-codemirror .cm-searchMatch-selected { background: #e89b3c; }
 .file-preview-mode { display: flex; flex: none; gap: 4px; border-bottom: 1px solid #dce9e1; padding: 6px 12px; background: #f4faf6; }.file-preview-mode button, .sqlite-pagination button, .json-more { min-height: 28px; border: 1px solid #c7dbd0; border-radius: 5px; padding: 0 9px; color: #345f52; background: #fff; font-size: 11px; cursor: pointer; }.file-preview-mode button.active { border-color: #267b67; color: #fff; background: #2c7567; }.file-preview-mode button:disabled, .sqlite-pagination button:disabled { opacity: .55; cursor: default; }
 .json-viewer { display: flex; min-height: 0; flex: 1; flex-direction: column; overflow: hidden; }.json-tree { min-height: 0; overflow: auto; padding: 12px 14px 24px; color: #244b40; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; line-height: 1.65; }.json-node { min-width: max-content; }.json-node-head, .json-scalar { display: flex; align-items: baseline; gap: 2px; min-height: 22px; }.json-children { margin-left: 10px; border-left: 1px solid #dce9e1; padding-left: 10px; }.json-toggle { width: 18px; height: 18px; border: 1px solid #c7dbd0; border-radius: 3px; padding: 0; color: #427265; background: #fff; cursor: pointer; }.json-key { color: #1f6055; }.json-separator, .json-summary { color: #789087; }.json-value.string { color: #2c7567; }.json-value.number, .json-value.boolean { color: #9b6648; }.json-value.null { color: #a4583c; }.json-path-copy { margin-left: 7px; border: 0; padding: 0 4px; color: #698379; background: transparent; font-size: 10px; cursor: pointer; }.json-path-copy:hover { color: #1f6055; }.json-more { margin: 6px 0; }
 .sqlite-viewer { display: grid; min-height: 0; flex: 1; grid-template-columns: minmax(150px, 220px) minmax(0, 1fr); overflow: hidden; }.sqlite-objects { overflow: auto; border-right: 1px solid #dce9e1; padding: 8px; background: #f8fcf9; }.sqlite-objects button { display: flex; width: 100%; min-height: 30px; align-items: center; gap: 6px; border: 0; border-radius: 4px; padding: 4px 7px; overflow: hidden; color: #365d51; background: transparent; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }.sqlite-objects button span { flex: none; color: #789087; font-size: 10px; }.sqlite-objects button.active { color: #1e5145; background: #dff1e7; font-weight: 700; }.sqlite-data { display: flex; min-width: 0; min-height: 0; flex-direction: column; }.sqlite-columns { display: flex; gap: 6px; overflow-x: auto; border-bottom: 1px solid #dce9e1; padding: 7px 10px; color: #607b71; background: #fbfefb; font: 10px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }.sqlite-columns span { border: 1px solid #d5e4dc; border-radius: 3px; padding: 2px 4px; }.sqlite-table-wrap { min-height: 0; flex: 1; overflow: auto; }.sqlite-table-wrap table { min-width: 100%; border-collapse: collapse; color: #294e43; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }.sqlite-table-wrap th, .sqlite-table-wrap td { max-width: 380px; border-right: 1px solid #e1ece5; border-bottom: 1px solid #e1ece5; padding: 7px 9px; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; }.sqlite-table-wrap th { position: sticky; top: 0; color: #31594f; background: #edf8f1; font-weight: 700; }.sqlite-table-wrap tr:hover td { background: #f5faf6; }.sqlite-pagination { display: flex; align-items: center; justify-content: flex-end; gap: 8px; border-top: 1px solid #dce9e1; padding: 7px 10px; color: #698379; font-size: 11px; background: #f8fcf9; }.file-preview-message { display: grid; min-height: 0; flex: 1; place-items: center; padding: 24px; color: #607b71; font-size: 13px; text-align: center; }.file-preview-message.error { color: #a24230; }
@@ -1330,3 +1235,17 @@
 .mobile-files .file-tree-head { min-height: 40px; padding: 6px 10px 0; }
 .mobile-files .file-tree-toolbar { padding: 8px 10px; }
 .mobile-files .file-viewer-file-meta { display: none; }
+
+/* 加载/刷新图标的旋转只是装饰，不承载信息：开启「减少动态效果」时必须停转。
+   本块必须排在上方 `.file-tree-head-actions .file-tree-refresh` 扁平化规则之后 ——
+   同特异性下只看源码顺序，排前面的话透明底色会盖掉这里的静态「忙」底色。
+   停转后状态改由静态忙底色 + progress 光标 + 工具提示/aria-busy 表达，仍可一眼辨认。 */
+@media (prefers-reduced-motion: reduce) {
+  .file-tree-refresh:disabled { cursor: progress; }
+  .file-tree-refresh:disabled .file-tree-action-icon { animation: none; }
+  .file-tree-head-actions .file-tree-refresh:disabled {
+    border: 1px solid #bcdccb;
+    background: #dcefe4;
+    color: #2c7567;
+  }
+}

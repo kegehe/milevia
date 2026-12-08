@@ -19,6 +19,15 @@ test("移动端事件流按设备、令牌与可见性隔离生命周期", () =>
   assert.match(source, /void refreshSnapshotRef\.current\(\);\s*refreshGitRef\.current\(\);/);
 });
 
+test("共享常驻连接下仍启动 10 秒兜底快照轮询", () => {
+  // 项目磁贴的 running、任务与会话结构只存在于快照里；实时事件被页面认领后
+  // 不会再触发刷新，因此兜底轮询必须在 shared 模式（不跑 runStream）下也启动。
+  assert.match(source, /\}, 10_000\);/);
+  assert.match(source, /startFallbackTimer\(\);\s*\n\s*\/\/ 页面只订阅常驻连接/);
+  // 周期兜底必须静默：移动网络抖动时不能每 10 秒弹一次同步失败提示。
+  assert.match(source, /void refreshSnapshotRef\.current\(\{ silent: true \}\);/);
+});
+
 test("移动端事件流清理所有轮询和节流定时器", () => {
   assert.match(source, /window\.clearInterval\(fallbackTimer\)/);
   assert.match(source, /window\.clearTimeout\(refreshTimer\)/);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { TASK_TRANSFER_DESCRIPTION_LIMIT, TASK_TRANSFER_MAX_TASKS, parseTaskTransferFile, previewTaskImport, taskTransferFileName, taskTransferImportBody } from "./task-transfer";
+import { TASK_TRANSFER_DESCRIPTION_LIMIT, TASK_TRANSFER_MAX_TASKS, createLatestSelection, parseTaskTransferFile, previewTaskImport, taskTransferFileName, taskTransferImportBody } from "./task-transfer";
 
 const fileText = (tasks: unknown[], extra: Record<string, unknown> = {}) =>
   JSON.stringify({ format: "milevia.tasks", version: 1, tasks, ...extra });
@@ -153,4 +153,19 @@ test("truncates project names without splitting surrogate pairs", () => {
   const name = taskTransferFileName("😀".repeat(50), day);
   assert.equal(name, "任务-" + "😀".repeat(40) + "-20261027.json");
   assert.equal((name as string & { isWellFormed?: () => boolean }).isWellFormed?.(), true);
+});
+
+test("latest selection drops results of an older pick", () => {
+  const selection = createLatestSelection();
+  const first = selection.begin();
+  assert.equal(selection.isCurrent(first), true);
+  // 用户在后选文件读取完成前又选了一份：先选的令牌立即过期。
+  const second = selection.begin();
+  assert.equal(selection.isCurrent(first), false);
+  // 先选文件的读取晚到（无论成功还是失败），都不允许覆盖后选文件的状态。
+  assert.equal(selection.isCurrent(second), true);
+  // 后选读取失败后用户重新选择：失败的令牌也随之过期，旧文件更不可能复活预览。
+  const third = selection.begin();
+  assert.equal(selection.isCurrent(second), false);
+  assert.equal(selection.isCurrent(third), true);
 });

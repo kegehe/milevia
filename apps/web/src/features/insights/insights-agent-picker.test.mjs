@@ -11,11 +11,20 @@ import test from "node:test";
 const normalize = (text) => text.replace(/\r\n/g, "\n");
 const panel = normalize(await readFile(new URL("./InsightsPanel.tsx", import.meta.url), "utf8"));
 const styles = normalize(await readFile(new URL("./insights.css", import.meta.url), "utf8"));
+const desktopPage = await readFile(new URL("../../pages/InsightsPage.tsx", import.meta.url), "utf8");
+const mobilePanel = await readFile(new URL("../optimization/MobileOptimizationPanel.tsx", import.meta.url), "utf8");
 
 /** 断言"不该出现"之前先剥注释：注释里原样写出的选择器会把否定断言喂饱。 */
 const stripComments = (text) => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
 const code = stripComments(panel);
 const css = stripComments(styles);
+
+test("桌面端显示内联分析设置，手机端使用底部抽屉", () => {
+  assert.match(desktopPage, /<InsightsPanel variant="desktop"/);
+  assert.match(mobilePanel, /<InsightsPanel variant="mobile"/);
+  assert.match(code, /\{!isMobile && !running && \(\s*<section className="insights-pickers"/);
+  assert.match(code, /\{isMobile && startDrawerOpen && createPortal\(/);
+});
 
 test("图标判据只有一份：走 agentLogoKey + AgentLogo，不在这里自建白名单", () => {
   assert.match(code, /const logo = agentLogoKey\(id\);/);

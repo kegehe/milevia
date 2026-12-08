@@ -3,6 +3,7 @@
 import { useOutletContext, useParams } from "react-router-dom";
 import { GitWorkbench } from "../features/git/GitWorkbench";
 import "../git.css";
+import "../features/files/code-file-view.css";
 import { ProjectLayoutOutletContext } from "../components/ProjectLayout";
 import { useProjectContext } from "../stores/useProjectStore";
 import { useActiveConversationId } from "../lib/use-active-conversation";

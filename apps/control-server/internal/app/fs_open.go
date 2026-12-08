@@ -69,9 +69,9 @@ type fsOpenResponse struct {
 	// 离通道上限还有多远，后者是用户看到的"文件多大"。
 	Bytes int `json:"bytes"`
 	// OmittedReason 是"这次为什么没给内容"的**唯一判据**：空串表示内容就在 Content 里。
-	// 取值只有 fsOmittedTooLarge / fsOmittedBinary。
+	// 取值为 fsOmittedTooLarge、fsOmittedBinary 或 fsReadOnlyUnsupportedText。
 	OmittedReason string `json:"omittedReason,omitempty"`
-	// Editable 是文件**本身**能否编辑的唯一判据（太大或二进制为 false）。
+	// Editable 是文件本身能否编辑的判据。
 	// 它与"AI 正在运行所以编辑被锁定"是两件事：后者是每次写入时才判定的动态条件
 	// （workspace lease），生命周期不同，不能合成一个字段。
 	Editable       bool   `json:"editable"`
@@ -120,6 +120,13 @@ func (s *Server) fsOpenFile(w http.ResponseWriter, r *http.Request) {
 	content, err := filesystem.ReadFile(r.Context(), path)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if content.ReadOnlyReason == fsReadOnlyUnsupportedText {
+		response.Stat = content.Stat
+		response.OmittedReason = content.ReadOnlyReason
+		response.ReadOnlyReason = content.ReadOnlyReason
+		writeJSON(w, http.StatusOK, response)
 		return
 	}
 	// Stat 与 Read 之间两件事都可能发生：文件被写大了，或者它本来就是 base64 编码的

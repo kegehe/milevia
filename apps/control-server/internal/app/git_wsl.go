@@ -59,13 +59,17 @@ func (b *wslGitBackend) scriptCommand(ctx context.Context, script string) *exec.
 }
 
 func (b *wslGitBackend) run(ctx context.Context, cmd *exec.Cmd, stdin []byte, label string, scope ...string) ([]byte, error) {
+	return b.runWithOutputLimit(ctx, cmd, stdin, gitOutputLimit, label, scope...)
+}
+
+func (b *wslGitBackend) runWithOutputLimit(ctx context.Context, cmd *exec.Cmd, stdin []byte, outputLimit int, label string, scope ...string) ([]byte, error) {
 	timeout := b.timeout
 	if timeout <= 0 {
 		timeout = gitCommandTimeout
 	}
 	commandCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	output := newGitOutputCollector(gitOutputLimit)
+	output := newGitOutputCollector(outputLimit)
 	cmd.Stdout = output.stdoutWriter()
 	cmd.Stderr = output.stderrWriter()
 	if stdin != nil {
@@ -149,6 +153,8 @@ func (b *wslGitBackend) writeTempFile(content []byte) (string, func(), error) {
 	return "", nil, errors.New("WSL Git backend does not use host temporary files")
 }
 
+const wslGitStat = "LC_ALL=C TZ=UTC0 stat -c '%f %s %y' -- "
+
 func (b *wslGitBackend) lstat(repo, rel string) (os.FileMode, int64, int64, int64, error) {
 	if err := validateGitPath(rel); err != nil {
 		return 0, 0, 0, 0, err
@@ -158,19 +164,15 @@ func (b *wslGitBackend) lstat(repo, rel string) (os.FileMode, int64, int64, int6
 		return 0, 0, 0, 0, err
 	}
 	path := wslInnerToken(linuxRepo + "/" + rel)
-	out, err := b.runScript(context.Background(), "stat -c '%f %s %Y' -- "+path, "stat", repo)
+	out, err := b.runScript(context.Background(), wslGitStat+path, "stat", repo)
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
-	fields := strings.Fields(string(out))
-	if len(fields) != 3 {
-		return 0, 0, 0, 0, errors.New("invalid WSL stat output")
-	}
-	return parseWSLStatFields(fields)
+	return parseWSLStatFields(strings.Fields(string(out)))
 }
 
 func parseWSLStatFields(fields []string) (os.FileMode, int64, int64, int64, error) {
-	if len(fields) != 3 {
+	if len(fields) != 5 {
 		return 0, 0, 0, 0, errors.New("invalid WSL stat output")
 	}
 	rawMode, err := strconv.ParseUint(fields[0], 16, 32)
@@ -181,7 +183,7 @@ func parseWSLStatFields(fields []string) (os.FileMode, int64, int64, int64, erro
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
-	mtime, err := strconv.ParseInt(fields[2], 10, 64)
+	mtime, err := time.Parse("2006-01-02 15:04:05.999999999 -0700", strings.Join(fields[2:], " "))
 	if err != nil {
 		return 0, 0, 0, 0, err
 	}
@@ -192,7 +194,7 @@ func parseWSLStatFields(fields []string) (os.FileMode, int64, int64, int64, erro
 	case 0120000:
 		mode |= os.ModeSymlink
 	}
-	return mode, size, mtime * int64(time.Second), mtime, nil
+	return mode, size, mtime.UnixNano(), mtime.Unix(), nil
 }
 
 // GitChangeFingerprints batches all metadata reads into one WSL process. A
@@ -210,23 +212,28 @@ func (b *wslGitBackend) GitChangeFingerprints(ctx context.Context, repo string, 
 	var script strings.Builder
 	for index, change := range changes {
 		if err := validateGitPath(change.Path); err != nil {
-			return nil, err
+			// 与无法检查路径时的逐文件 lstat 回退保持一致。
+			fmt.Fprintf(&script, "printf '%d:missing\\n'\n", index)
+			continue
 		}
-		path := wslInnerToken(linuxRepo + "/" + change.Path)
-		fmt.Fprintf(&script, "printf '%d:'; stat -c '%%f %%s %%Y' -- %s 2>/dev/null || printf 'missing'; printf '\\n';", index, path)
+		path := shellQuote(linuxRepo + "/" + change.Path)
+		fmt.Fprintf(&script, "if fields=$(%s%s 2>/dev/null); then printf '%d:%%s\\n' \"$fields\"; else printf '%d:missing\\n'; fi\n", wslGitStat, path, index, index)
 	}
-	out, err := b.runScript(ctx, script.String(), "stat", repo)
+	// 通过 stdin 传路径，避免大型工作区超出 Windows 命令行长度上限。
+	// 每条输出记录都有长度上限，并包含完整时间戳。
+	outputLimit := max(gitOutputLimit, len(changes)*96)
+	out, err := b.runWithOutputLimit(ctx, b.scriptCommand(ctx, "exec sh -s"), []byte(script.String()), outputLimit, "stat", repo)
 	if err != nil {
 		return nil, err
 	}
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	if len(lines) != len(changes) {
+		return nil, errors.New("incomplete WSL Git stat output")
+	}
+	for index, line := range lines {
 		indexText, fieldsText, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		index, parseErr := strconv.Atoi(indexText)
-		if parseErr != nil || index < 0 || index >= len(changes) {
-			continue
+		if !ok || indexText != strconv.Itoa(index) {
+			return nil, errors.New("invalid WSL Git stat output")
 		}
 		if fieldsText == "missing" {
 			result[changes[index].Path] = "missing"
@@ -237,11 +244,6 @@ func (b *wslGitBackend) GitChangeFingerprints(ctx context.Context, repo string, 
 			return nil, parseErr
 		}
 		result[changes[index].Path] = fmt.Sprintf("%d:%d:%d:%d", mode, size, mtimeNano, mtimeUnix)
-	}
-	for _, change := range changes {
-		if _, ok := result[change.Path]; !ok {
-			result[change.Path] = "missing"
-		}
 	}
 	return result, nil
 }

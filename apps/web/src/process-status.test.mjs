@@ -5,7 +5,7 @@ import test from "node:test";
 const provider = await readFile(new URL("./components/ProcessStatusProvider.tsx", import.meta.url), "utf8");
 const dashboard = await readFile(new URL("./pages/DashboardPage.tsx", import.meta.url), "utf8");
 const types = await readFile(new URL("./lib/types.ts", import.meta.url), "utf8");
-const app = await readFile(new URL("./App.tsx", import.meta.url), "utf8");
+const app = await readFile(new URL("./DesktopApp.tsx", import.meta.url), "utf8");
 
 // ProcessStatusProvider 暴露独立 hook 并独占进程状态（单一 owner 约束）
 test("ProcessStatusProvider: 暴露 useProcessStatusMap hook 并持有独立 Context", () => {
@@ -54,7 +54,7 @@ test("types: 新增 RunStatus/ProjectProcessStatus/RunStatusEvent，ProjectStatu
 });
 
 // App 根部挂载：Provider 树位于 NotificationProvider 与 ProjectProvider 之间
-test("App: 根部挂载 ProcessStatusProvider 与 LiveEventsProvider（Notification → LiveEvents → ProcessStatus → Project）", () => {
+test("DesktopApp: 根部挂载 ProcessStatusProvider 与 LiveEventsProvider（Notification → LiveEvents → ProcessStatus → Project）", () => {
   assert.match(app, /<NotificationProvider>\s*\n\s*<LiveEventsProvider>/);
   assert.match(app, /<LiveEventsProvider>\s*\n\s*<ProcessStatusProvider>/);
   assert.match(app, /<ProcessStatusProvider>\s*\n\s*<ProjectProvider>/);

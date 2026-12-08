@@ -13,7 +13,10 @@ import { createMobileInsightsRequest } from "/src/features/insights/mobile-insig
 const mode = new URLSearchParams(location.search).get("mode");
 const now = new Date().toISOString();
 const finding = { id: "00000000-0000-0000-0000-000000000001", projectId: "p", scanId: "s", type: "bug", severity: "high", title: "回归建议", summary: "检查真实交互", status: "open", createdAt: now };
-const state = window.__insights = { calls: [], errors: [], scan: null };
+const findings = mode === "slow-verify"
+  ? [finding, { ...finding, id: "00000000-0000-0000-0000-000000000002", title: "另一条建议" }]
+  : [finding];
+const state = window.__insights = { calls: [], errors: [], scan: null, pendingLists: [] };
 if (mode === "linked") {
   state.scan = { id: "s", projectId: "p", status: "completed", findingsCount: 1, suppressedCount: 0, createdAt: now };
   finding.linkedTaskStatus = "running";
@@ -34,13 +37,39 @@ const adapter = createMobileInsightsRequest({ transport: async (op, params, time
     if (mode === "error") return { ok: false, status: 503, error: "目标电脑状态读取失败" };
     data = { entries, runner: { id: "target", local: mode !== "ssh", agents: entries.map(entry => ({ id: entry.id, status: mode === "unavailable" || entry.id === "codex" ? "unavailable" : "ready" })) } };
   } else if (op === "insights.list") {
-    data = { defaultAgent: "codex", scan: state.scan, findings: [finding], events: [], hasScan: !!state.scan, suppressedCount: 0, openCount: 1 };
+    if (state.failNextList) {
+      state.failNextList = false;
+      state.failedListCount = (state.failedListCount ?? 0) + 1;
+      return { ok: false, status: 503, error: "建议列表暂不可用" };
+    }
+    if (mode === "slow-list" && state.scan?.status === "running") {
+      await new Promise(resolve => state.pendingLists.push(resolve));
+    }
+    const events = (mode === "refresh-error" || mode === "slow-list") && state.scan
+      ? [{ id: "e", seq: 1, level: "info", ts: now, message: "分析日志已恢复" }]
+      : [];
+    data = { defaultAgent: "codex", scan: state.scan, findings, events, hasScan: !!state.scan, suppressedCount: 0, openCount: findings.length, verification: state.verification };
   } else if (op === "insights.scan") {
+    if (mode === "scan-rejected") return { ok: false, status: 409, error: "项目当前无法开始分析" };
     state.scan = { id: "s", projectId: "p", status: "running", findingsCount: 0, suppressedCount: 0, createdAt: now };
+    if (mode === "scan-response-lost") throw new Error("启动响应连接中断");
+    state.failNextList = mode === "refresh-error";
+    data = state.scan;
   } else if (op === "insights.cancel") {
     state.scan.status = "cancelled";
   } else if (op === "insights.verify") {
-    finding.verificationResult = "valid";
+    if (state.verification || state.verifySubmitting) return { ok: false, status: 409, error: "该项目正在复核建议，请稍候再试" };
+    if (mode === "slow-verify" && params.findingIds.length === 1) {
+      state.verifySubmitting = true;
+      await new Promise(resolve => { state.releaseVerify = resolve; });
+      state.verifySubmitting = false;
+      state.failNextList = true;
+      state.verification = { id: "v", status: "running", message: "服务端正在复核", totalCount: 1, processedCount: 0, createdAt: now };
+      state.finishVerify = () => { state.verification = null; };
+    }
+    for (const item of findings) {
+      if (params.findingIds.length === 0 || params.findingIds.includes(item.id)) item.verificationResult = "valid";
+    }
   } else throw new Error("unexpected operation: " + op);
   return { ok: true, status: 200, data: structuredClone(data) };
 } });
@@ -74,8 +103,10 @@ try {
   browser = await chromium.launch({ headless: true });
   const forbidden = [];
   const pageErrors = [];
-  for (const mode of ["local", "ssh", "linked", "unavailable", "error"]) {
+  for (const mode of ["local", "ssh", "linked", "unavailable", "error", "refresh-error", "slow-list", "slow-verify", "scan-response-lost", "scan-rejected"]) {
     const page = await browser.newPage({ viewport: { width: 412, height: 915 } });
+    page.setDefaultTimeout(8_000);
+    if (mode === "slow-list" || mode === "slow-verify") await page.clock.install();
     page.on("pageerror", error => pageErrors.push(error.message));
     await page.route("**/api/**", route => {
       forbidden.push(route.request().url());
@@ -112,9 +143,58 @@ try {
         await page.waitForFunction(() => [...document.querySelectorAll("button")].some(button => button.textContent.trim() === "添加到任务" && !button.disabled), undefined, { timeout: 7000 });
       }
       await drawerStart.click();
+      if (mode === "scan-rejected") {
+        await page.waitForFunction(() => window.__insights.errors.includes("项目当前无法开始分析"));
+        await drawerStart.and(page.locator(":enabled")).waitFor();
+        assert.equal(await page.locator(".insights-scan-prog").count(), 0);
+        console.log(`PASS mobile insights: ${mode}`);
+        await page.close();
+        continue;
+      }
+      const progress = page.locator(".insights-scan-prog");
+      await progress.waitFor();
+      assert.equal(await progress.locator(".insights-progress-log").count(), 0);
+      await progress.locator(".insights-scan-log-toggle").click();
+      const log = progress.locator(".insights-progress-log");
+      await log.waitFor();
+      if (mode === "slow-list") {
+        await page.waitForFunction(() => window.__insights.pendingLists.length === 1);
+        await page.clock.runFor(2_100);
+        assert.equal(await page.evaluate(() => window.__insights.pendingLists.length), 1, "轮询应等待上一条列表响应");
+        await page.evaluate(() => window.__insights.pendingLists.shift()());
+      }
+      if (mode === "refresh-error" || mode === "slow-list") await log.getByText("分析日志已恢复").waitFor();
       await page.getByRole("button", { name: "停止分析", exact: true }).click();
       await verifyAll.click();
-      await page.getByRole("button", { name: "重新验证", exact: true }).click();
+      const firstCard = page.locator(".insight-card").filter({ hasText: "回归建议" });
+      const firstVerify = firstCard.getByRole("button", { name: "重新验证", exact: true });
+      if (mode === "slow-verify") {
+        const otherVerify = page.locator(".insight-card").filter({ hasText: "另一条建议" })
+          .getByRole("button", { name: "重新验证", exact: true });
+        await otherVerify.waitFor();
+        await firstVerify.and(page.locator(":enabled")).evaluate((first, other) => {
+          first.click();
+          other.click();
+        }, await otherVerify.elementHandle());
+        await page.waitForFunction(() => typeof window.__insights.releaseVerify === "function");
+        await page.clock.runFor(2_100);
+        assert.equal(await firstCard.getByRole("button", { name: "验证中…", exact: true }).isDisabled(), true);
+        assert.equal(await otherVerify.isDisabled(), true, "提交复核时另一条建议应禁用");
+        const batchBusy = page.getByRole("button", { name: "正在验证…", exact: true });
+        assert.equal(await batchBusy.isDisabled(), true);
+        await page.evaluate(() => window.__insights.releaseVerify());
+        await page.waitForFunction(() => window.__insights.failedListCount === 1);
+        await page.clock.runFor(2_100);
+        await page.getByText("服务端正在复核").waitFor();
+        assert.equal(await otherVerify.isDisabled(), true, "服务端复核期间应保持禁用");
+        assert.equal(await batchBusy.isDisabled(), true);
+        await page.evaluate(() => window.__insights.finishVerify());
+        await page.clock.runFor(2_100);
+        await otherVerify.and(page.locator(":enabled")).waitFor();
+        await verifyAll.and(page.locator(":enabled")).waitFor();
+      } else {
+        await firstVerify.click();
+      }
       await page.waitForFunction(() => window.__insights.calls.filter(call => call.op === "insights.verify").length === 2);
       const { calls, errors } = await page.evaluate(() => window.__insights);
       assert.deepEqual(errors, []);

@@ -53,6 +53,7 @@ async function openPreview(t, tables = [people, broken], mobile = false) {
   page.setDefaultTimeout(5000);
   await page.setContent('<div id="root" class="files-panel" style="height: 240px"></div>');
   await page.addStyleTag({ path: fileURLToPath(new URL("../src/files.css", import.meta.url)) });
+  await page.addStyleTag({ path: fileURLToPath(new URL("../src/features/files/code-file-view.css", import.meta.url)) });
   await page.addScriptTag({ content: script.text });
   await page.evaluate(({ path, mobile }) => window.openDatabase(path, mobile), { path, mobile });
   await reply(page, 0, "tables", { path }, { tables });

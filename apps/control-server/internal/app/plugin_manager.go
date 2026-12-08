@@ -1981,18 +1981,18 @@ func (s *Server) updatePluginMarketplaces(w http.ResponseWriter, r *http.Request
 
 // ── 技能面板联动 ─────────────────────────────────────────────────────────────
 
-// disabledPluginPaths 返回当前环境下处于禁用状态的插件安装路径。
-// 读失败时返回 nil —— 读不到不等于没有，不能因此把技能的可用性改口。
-func (s *Server) disabledPluginPaths(ctx context.Context, project Project, agentID string) []string {
+// disabledPluginPaths 返回已知的禁用路径，并报告扫描是否完整。
+func (s *Server) disabledPluginPaths(ctx context.Context, project Project, agentID string) ([]string, error) {
 	// 没有路径解析器时无法确定该拉起哪个可执行文件；按"读不到"处理，不能误判成"全部启用"。
 	if s.paths == nil {
-		return nil
+		return nil, nil
 	}
 	agents := []string{agentID}
 	if agentID == "" {
 		agents = []string{"claude-code", "codex", "qoder"}
 	}
 	state := map[string]bool{}
+	var statusErr error
 	for _, id := range agents {
 		if _, ok := pluginAdapterFor(id); !ok {
 			continue
@@ -2000,6 +2000,7 @@ func (s *Server) disabledPluginPaths(ctx context.Context, project Project, agent
 		// 技能过滤只关心启用状态，不需要市场清单。
 		view, err := s.pluginListWith(ctx, project.Runner, id, project.Path, false, false)
 		if err != nil {
+			statusErr = err
 			continue
 		}
 		for _, plugin := range view.Plugins {
@@ -2036,7 +2037,7 @@ func (s *Server) disabledPluginPaths(ctx context.Context, project Project, agent
 		}
 	}
 	sort.Strings(disabled)
-	return disabled
+	return disabled, statusErr
 }
 
 func pluginPathKey(path string) string {

@@ -18,7 +18,7 @@ import { MessageAttachmentPicker, uploadMessageFiles } from "../features/files/M
 import { attachmentMessageBody, mergeMessageAttachments, readAttachmentDraft } from "../features/files/message-attachment-model";
 import { TaskQueue } from "../features/tasks/TaskQueue";
 import { ProjectAiConfigDialog } from "../features/run/ProjectAiConfigDialog";
-import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ConfirmDialog, type ConfirmImpactItem } from "../components/ConfirmDialog";
 import { AgentLogo } from "../components/AgentLogo";
 import { agentLogoKey } from "../lib/cli-tools-view";
 import { useProjectContext } from "../stores/useProjectStore";
@@ -69,7 +69,7 @@ import { isFinishedRunEvent, reconcileActiveRun, runStatusIsFinished } from "../
 import { useDocumentVisible } from "../lib/useDocumentVisible";
 import { coalesceRefresh } from "../lib/refresh-coalesce";
 import { createTimelineEventSelector } from "../lib/timeline-events";
-import { useLiveStateEventsFor } from "../components/LiveEventsProvider";
+import { useLiveStateEvents, useLiveStateEventsFor } from "../components/LiveEventsProvider";
 import { markdownCodeComponents } from "../components/MarkdownCodeBlock";
 import { ServiceLogo } from "../components/ServiceLogo";
 import { transportLabel } from "../features/mcp/mcp-model";
@@ -859,68 +859,102 @@ function ContextRing({ usage }: { usage: ConversationUsageResponse | null }) {
 // 上半是当前分支详情（短 SHA / ↑↓ 待推送落后 / N处未提交改动，「工作区干净」只在服务端计数为 0 时画）
 // 和「查看改动」直达 Git 工作台；分隔线下半才是切换列表。刷新时机：挂载、会话切换、run 开始与结束
 // （runKey 变化）——分支切换发生在 Git 工作台页面，回到会话页时组件重挂载即取新值。
+type ComposerGitSnapshot = GitSnapshot & { workspaceId?: string };
+
+function gitWorkspaceQuery(conversationID: string, workspaceID: string) {
+  const params = new URLSearchParams({ workspaceId: workspaceID });
+  if (conversationID) params.set("conversationId", conversationID);
+  return `?${params}`;
+}
+
 function ComposerBranchPill({ projectID, conversationID, runKey }: { projectID: string; conversationID: string; runKey: string }) {
   const navigate = useNavigate();
-  const [snapshot, setSnapshot] = useState<GitSnapshot | null>(null);
-  const [branches, setBranches] = useState<GitBranch[]>([]);
+  const [snapshot, setSnapshot] = useState<ComposerGitSnapshot | null>(null);
+  const [branchList, setBranchList] = useState<{ workspaceID: string; branches: GitBranch[] } | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [preparingSwitch, setPreparingSwitch] = useState(false);
   const [switching, setSwitching] = useState(false);
   // 切换分支沿用全站自绘确认框（原生 confirm 在桌面外壳里很突兀）。点分支只打开
   // 确认层，真正的切换在确认后执行 —— 与「移除工作区」「回退对话」同一套。
-  const [pendingSwitch, setPendingSwitch] = useState<GitBranch | null>(null);
+  const [pendingSwitch, setPendingSwitch] = useState<{ branch: GitBranch; stateToken: string; workspaceID: string } | null>(null);
   const [phase, setPhase] = useState<"loading" | "ready" | "error">("loading");
   const [errorText, setErrorText] = useState("");
-  const branchRequestSeq = useRef(0);
-  // requestSeq 标识"最新一次请求"：切换会话/工作区时 props 变化会重发请求，
-  // 旧会话的响应若晚到，据此丢弃——分支胶囊绝不能显示上一个工作区的分支。
-  const requestSeq = useRef(0);
+  const summaryRequest = useRef<AbortController | null>(null);
+  const branchRequest = useRef<AbortController | null>(null);
+  const workspaceQuery = conversationID ? `?conversationId=${encodeURIComponent(conversationID)}` : "";
 
   const load = useCallback(async () => {
-    const seq = requestSeq.current += 1;
+    summaryRequest.current?.abort();
+    const controller = new AbortController();
+    summaryRequest.current = controller;
     // 已有快照先留着显示，新响应到了再换，避免每次刷新都闪一下空态。
     setPhase((prev) => (prev === "ready" ? prev : "loading"));
     try {
-      const query = conversationID ? `?conversationId=${encodeURIComponent(conversationID)}` : "";
-      const data = await api<GitSnapshot>(`/api/projects/${projectID}/git/summary${query}`);
-      if (seq !== requestSeq.current) return;
+      const query = workspaceQuery ? `${workspaceQuery}&view=overview` : "?view=overview";
+      const data = await api<ComposerGitSnapshot>(`/api/projects/${projectID}/git/summary${query}`, { signal: controller.signal });
+      if (controller.signal.aborted) return;
       setSnapshot(data);
       setPhase("ready");
     } catch (cause) {
-      if (seq !== requestSeq.current) return;
+      if (controller.signal.aborted) return;
       setPhase((prev) => (prev === "ready" ? prev : "error"));
       setErrorText(cause instanceof Error ? cause.message : "分支读取失败");
     }
-  }, [projectID, conversationID]);
+  }, [projectID, workspaceQuery]);
 
   const loadBranches = useCallback(async () => {
-    const seq = ++branchRequestSeq.current;
+    const workspaceID = snapshot?.workspaceId;
+    branchRequest.current?.abort();
+    const controller = new AbortController();
+    branchRequest.current = controller;
     try {
-      const query = conversationID ? `?conversationId=${encodeURIComponent(conversationID)}` : "";
-      const data = await api<GitBranch[]>(`/api/projects/${projectID}/git/branches${query}`);
-      if (seq !== branchRequestSeq.current) return;
-      setBranches(data.filter((branch) => !branch.remote));
+      if (!workspaceID) throw new Error("无法确认 Git 工作区，请重启控制服务后重试。");
+      const query = gitWorkspaceQuery(conversationID, workspaceID);
+      const data = await api<GitBranch[]>(`/api/projects/${projectID}/git/branches${query}`, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      setBranchList({ workspaceID, branches: data.filter((branch) => !branch.remote) });
       setMenuOpen(true);
     } catch (cause) {
-      if (seq !== branchRequestSeq.current) return;
+      if (controller.signal.aborted) return;
       setErrorText(cause instanceof Error ? cause.message : "分支读取失败");
       setPhase("error");
     }
-  }, [projectID, conversationID]);
+  }, [conversationID, projectID, snapshot?.workspaceId]);
 
-  const switchBranch = useCallback((branch: GitBranch) => {
-    if (!snapshot?.stateToken || branch.current || switching) return;
-    setMenuOpen(false);
-    setPendingSwitch(branch);
-  }, [snapshot, switching]);
+  const switchBranch = useCallback(async (branch: GitBranch) => {
+    if (!branchList || branch.current || preparingSwitch || switching) return;
+    const { workspaceID } = branchList;
+    branchRequest.current?.abort();
+    const controller = new AbortController();
+    branchRequest.current = controller;
+    setPreparingSwitch(true);
+    try {
+      const query = gitWorkspaceQuery(conversationID, workspaceID);
+      const state = await api<ComposerGitSnapshot>(`/api/projects/${projectID}/git/summary${query}`, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (state.workspaceId !== workspaceID) throw new Error("工作区已切换，请刷新分支状态后重试。");
+      if (!state.stateToken) throw new Error("无法读取工作区状态");
+      setSnapshot(state);
+      setMenuOpen(false);
+      setPendingSwitch({ branch, stateToken: state.stateToken, workspaceID });
+    } catch (cause) {
+      if (controller.signal.aborted) return;
+      setErrorText(cause instanceof Error ? cause.message : "工作区状态读取失败");
+      setMenuOpen(false);
+      setPhase("error");
+    } finally {
+      if (!controller.signal.aborted) setPreparingSwitch(false);
+    }
+  }, [branchList, conversationID, preparingSwitch, projectID, switching]);
 
   const switchBranchConfirmed = useCallback(async () => {
-    const branch = pendingSwitch;
-    if (!branch || !snapshot?.stateToken || switching) return;
+    if (!pendingSwitch || switching) return;
+    const { branch, stateToken, workspaceID } = pendingSwitch;
     // 确认层先留着显示"处理中"，切换结束（成功或失败）再收掉 —— 与移除工作区/回退同一套反馈。
     setSwitching(true);
     try {
-      const query = conversationID ? `?conversationId=${encodeURIComponent(conversationID)}` : "";
-      const result = await api<{ status: string; errorMessage?: string }>(`/api/projects/${projectID}/git/switch${query}`, { method: "POST", body: JSON.stringify({ branch: branch.name, remote: false, stateToken: snapshot.stateToken }) });
+      const query = gitWorkspaceQuery(conversationID, workspaceID);
+      const result = await api<{ status: string; errorMessage?: string }>(`/api/projects/${projectID}/git/switch${query}`, { method: "POST", body: JSON.stringify({ branch: branch.name, remote: false, stateToken }) });
       if (result.status !== "succeeded") throw new Error(result.errorMessage || "分支切换失败");
       setMenuOpen(false);
       await load();
@@ -931,25 +965,34 @@ function ComposerBranchPill({ projectID, conversationID, runKey }: { projectID: 
       setSwitching(false);
       setPendingSwitch(null);
     }
-  }, [conversationID, load, pendingSwitch, projectID, snapshot, switching]);
+  }, [conversationID, load, pendingSwitch, projectID, switching]);
 
   useEffect(() => {
     if (!menuOpen) return;
-    const close = (event: MouseEvent) => {
-      if (!(event.target as Element).closest(".branch-switcher")) setMenuOpen(false);
+    const dismiss = () => {
+      branchRequest.current?.abort();
+      setPreparingSwitch(false);
+      setMenuOpen(false);
     };
-    const key = (event: KeyboardEvent) => { if (event.key === "Escape") setMenuOpen(false); };
+    const close = (event: MouseEvent) => {
+      if (!(event.target as Element).closest(".branch-switcher")) dismiss();
+    };
+    const key = (event: KeyboardEvent) => { if (event.key === "Escape") dismiss(); };
     document.addEventListener("mousedown", close);
     document.addEventListener("keydown", key);
     return () => { document.removeEventListener("mousedown", close); document.removeEventListener("keydown", key); };
   }, [menuOpen]);
 
   useEffect(() => {
-    branchRequestSeq.current += 1;
     setMenuOpen(false);
     // 会话/工作区切换（或新一轮开始）时收掉确认层：分支名属于上一个工作区，留着会切错。
     setPendingSwitch(null);
+    setPreparingSwitch(false);
     void load();
+    return () => {
+      summaryRequest.current?.abort();
+      branchRequest.current?.abort();
+    };
   }, [load, runKey]);
 
   // 未提交改动数优先用服务端给的 changes 清单（一个文件同时 staged+modified 只算一处），
@@ -971,7 +1014,8 @@ function ComposerBranchPill({ projectID, conversationID, runKey }: { projectID: 
     return <span className="branch-pill" title="正在读取分支状态…"><BranchPillIcon />…</span>;
   }
   const head = snapshot.head;
-  const switchConfirm = pendingSwitch && createPortal(<ConfirmDialog title="切换分支" confirmLabel="切换分支" busy={switching} message={<>将切换到分支 <b>{pendingSwitch.name}</b>。工作区必须干净且没有正在运行的 AI 任务，是否继续？</>} onConfirm={switchBranchConfirmed} onCancel={() => { if (!switching) setPendingSwitch(null); }} />, document.body);
+  const branches = branchList?.branches ?? [];
+  const switchConfirm = pendingSwitch && createPortal(<ConfirmDialog title="切换分支" confirmLabel="切换分支" busy={switching} message={<>将切换到分支 <b>{pendingSwitch.branch.name}</b>。工作区必须干净且没有正在运行的 AI 任务，是否继续？</>} onConfirm={switchBranchConfirmed} onCancel={() => { if (!switching) setPendingSwitch(null); }} />, document.body);
   // 状态卡对 detached / 正常分支是同一份 JSX，只差胶囊本身（原先两份菜单各写一遍，收口到这里）。
   const branchCard = menuOpen && (
     <div className="branch-card" role="group" aria-label="分支">
@@ -987,20 +1031,20 @@ function ComposerBranchPill({ projectID, conversationID, runKey }: { projectID: 
         {dirtyCount > 0 ? <span className="stat amber">{`${dirtyCount}处未提交改动`}</span> : <span className="stat">工作区干净</span>}
       </div>
       <div className="bc-actions">
-        <button type="button" className="bc-btn" onClick={() => { setMenuOpen(false); navigate(`/projects/${projectID}/git`); }}>
+          <button type="button" className="bc-btn" onClick={() => { setMenuOpen(false); navigate(`/projects/${projectID}/git`); }}>
           查看改动
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6" /></svg>
         </button>
       </div>
       <hr className="bc-div" />
       <div className="bc-label">切换到</div>
-      {branches.length === 0 ? <div className="bc-empty">没有可切换的本地分支</div> : branches.map((branch) => <button key={branch.name} type="button" title={branch.name} className={branch.current ? "bc-row current" : "bc-row"} disabled={branch.current || switching} onClick={() => void switchBranch(branch)}><span className="name">{branch.current && <span className="bc-check" aria-hidden="true">✓</span>}{branch.name}</span>{branch.current && <small>当前</small>}</button>)}
+      {branches.length === 0 ? <div className="bc-empty">没有可切换的本地分支</div> : branches.map((branch) => <button key={branch.name} type="button" title={branch.name} className={branch.current ? "bc-row current" : "bc-row"} disabled={branch.current || preparingSwitch || switching} onClick={() => void switchBranch(branch)}><span className="name">{branch.current && <span className="bc-check" aria-hidden="true">✓</span>}{branch.name}</span>{branch.current && <small>当前</small>}</button>)}
     </div>
   );
   if (head.detached) {
     return (
       <span className="branch-switcher">
-        <button type="button" className="branch-pill detached" title={`工作区处于 detached HEAD（${head.oid.slice(0, 7)}），点击打开分支状态卡`} onClick={() => menuOpen ? setMenuOpen(false) : void loadBranches()}>
+        <button type="button" className="branch-pill detached" disabled={preparingSwitch || switching} title={`工作区处于 detached HEAD（${head.oid.slice(0, 7)}），点击打开分支状态卡`} onClick={() => menuOpen ? setMenuOpen(false) : void loadBranches()}>
           <BranchPillIcon />
           detached HEAD
           {dirtyCount > 0 && <span className="dirty">·{dirtyCount}处改动</span>}
@@ -1014,7 +1058,7 @@ function ComposerBranchPill({ projectID, conversationID, runKey }: { projectID: 
   const syncBits = [head.ahead > 0 ? `↑${head.ahead}` : "", head.behind > 0 ? `↓${head.behind}` : ""].filter(Boolean).join("");
   return (
     <span className="branch-switcher">
-      <button type="button" className="branch-pill" disabled={switching} title={`当前分支 ${head.branch} · 点击打开分支状态卡`} onClick={() => menuOpen ? setMenuOpen(false) : void loadBranches()}>
+      <button type="button" className="branch-pill" disabled={preparingSwitch || switching} title={`当前分支 ${head.branch} · 点击打开分支状态卡`} onClick={() => menuOpen ? setMenuOpen(false) : void loadBranches()}>
         <BranchPillIcon />
         <span className="branch-name">{head.branch || "（空仓库）"}</span>
         {syncBits && <span className="sync">{syncBits}</span>}
@@ -1031,7 +1075,7 @@ function BranchPillIcon() {
   return <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="2.2" /><circle cx="6" cy="18" r="2.2" /><circle cx="18" cy="8" r="2.2" /><path d="M6 8.2v7.6M18 10.2c0 3.6-4.4 3.4-7.6 4" /></svg>;
 }
 
-function ComposerRunnerInfo({ runnerID, agentID, projectID, conversationID, isGitRepo, run, runLabel, usage, readOnly, stopping, finalizing = false, onStop }: { runnerID: string; agentID: AgentID; projectID: string; conversationID: string; isGitRepo: boolean; run: string; runLabel: string; usage: ConversationUsageResponse | null; readOnly: boolean; stopping: boolean; finalizing?: boolean; onStop: () => void }) {
+function ComposerRunnerInfo({ runnerID, agentID, projectID, conversationID, gitWorkspaceID, isGitRepo, run, runLabel, usage, readOnly, stopping, finalizing = false, onStop }: { runnerID: string; agentID: AgentID; projectID: string; conversationID: string; gitWorkspaceID?: string; isGitRepo: boolean; run: string; runLabel: string; usage: ConversationUsageResponse | null; readOnly: boolean; stopping: boolean; finalizing?: boolean; onStop: () => void }) {
   const [runner, setRunner] = useState<RunnerInfo | null>(null);
   const [checking, setChecking] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<CheckUpdateResult | null>(null);
@@ -1044,36 +1088,37 @@ function ComposerRunnerInfo({ runnerID, agentID, projectID, conversationID, isGi
   // 自动检查的缓存键：按 runner + agent 隔离，10 分钟内不重复请求 npm。
   const cacheKey = `milevia:update-check:${runnerID}:${agentID}`;
   const autoChecked = useRef(false);
-  // 切换 runner 或 agent 时重置自动检查守卫，确保每个工具都会被检查一次。
-  useEffect(() => { autoChecked.current = false; }, [cacheKey]);
+  const runnerRequest = useRef<AbortController | null>(null);
 
-  const refreshRunner = useCallback(async (): Promise<RunnerInfo | null> => {
+  const refreshRunner = useCallback(async (replace = false) => {
+    if (runnerRequest.current && !replace) return;
+    runnerRequest.current?.abort();
+    const request = new AbortController();
+    runnerRequest.current = request;
     try {
-      const list = await api<RunnerInfo[]>("/api/runners");
-      const match = list.find((r) => r.id === runnerID);
-      if (match) {
-        setRunner(match);
-        return match;
-      }
+      const result = await api<RunnerInfo>(`/api/runners/${encodeURIComponent(runnerID)}/status`, { signal: request.signal });
+      if (!request.signal.aborted) setRunner(result);
     } catch {
       /* ignore — runner info is best-effort */
+    } finally {
+      if (runnerRequest.current === request) runnerRequest.current = null;
     }
-    return null;
   }, [runnerID]);
 
+  const hasConversation = Boolean(conversationID);
   useEffect(() => {
-    void refreshRunner();
-  }, [refreshRunner]);
+    if (!hasConversation) return;
+    void refreshRunner(true);
+    return () => { runnerRequest.current?.abort(); };
+  }, [hasConversation, refreshRunner]);
 
   const handleCheckUpdate = useCallback(async (silent = false): Promise<void> => {
     if (!silent) setChecking(true);
     // 手动检查先清空旧结果以便 UI 反映"检查中"；静默检查保留旧结果，避免后台失败时抹掉已有结论。
     if (!silent) setUpdateInfo(null);
     try {
-      // ⚠️ 带 force：这一页**自己**有一套检查窗口（localStorage 记时间戳，10 分钟内不自动
-      // 复查、之后每 30 分钟静默复查）。服务端若再缓存一层，用户点「检查更新」就会拿到
-      // 那份缓存读数 —— 而这句话的意思恰恰是"现在去查一次"。
-      const result = await api<CheckUpdateResult>(`/api/runners/${runnerID}/agents/${encodeURIComponent(agentID)}/check-update?force=true`, { method: "POST" });
+      const query = silent ? "" : "?force=true";
+      const result = await api<CheckUpdateResult>(`/api/runners/${encodeURIComponent(runnerID)}/agents/${encodeURIComponent(agentID)}/check-update${query}`, { method: "POST" });
       setUpdateInfo(result);
       // 记录检查时间戳，供自动检查的缓存窗口使用。
       try { window.localStorage.setItem(cacheKey, String(Date.now())); } catch { /* localStorage 可能在隐私模式下不可用 */ }
@@ -1130,7 +1175,7 @@ function ComposerRunnerInfo({ runnerID, agentID, projectID, conversationID, isGi
     } finally {
       setUpdating(false);
       // 从后端拉取最新 runner 信息，刷新版本号与状态
-      await refreshRunner();
+      await refreshRunner(true);
       // 重置自动检查守卫并清除缓存时间戳：runner 状态恢复 ready 后，主动检查 effect 会
       // 自动复查一次（缓存已失效，必然执行），立即展示"已是最新版本"。
       autoChecked.current = false;
@@ -1157,7 +1202,7 @@ function ComposerRunnerInfo({ runnerID, agentID, projectID, conversationID, isGi
       {/* 非 Git 目录项目没有分支可读：/api/projects/{id}/git/summary 对它一律 409，
           画出来就是一条常驻的「读取失败」胶囊（点了也永远失败）。判据与 GitWorkbenchPage、
           手机端共用 NON_GIT_BRANCH 这一个哨兵，由宿主演算后传进来。 */}
-      {isGitRepo && <ComposerBranchPill projectID={projectID} conversationID={conversationID} runKey={run} />}
+      {isGitRepo && gitWorkspaceID !== undefined && <ComposerBranchPill key={`${conversationID}:${gitWorkspaceID}`} projectID={projectID} conversationID={conversationID} runKey={run} />}
       {run && <button className="runner-stop" type="button" disabled={readOnly || finalizing} onClick={onStop} title={finalizing ? "执行已结束，正在保存回退快照" : readOnly ? "只读会话无法停止" : stopping ? "再次请求停止当前对话" : "停止当前对话"} aria-label={finalizing ? "正在保存回退快照" : readOnly ? "只读会话无法停止" : stopping ? "再次请求停止当前对话" : "停止当前对话"}><span aria-hidden="true"></span>{finalizing ? "保存快照中" : stopping ? "再次停止" : "停止"}</button>}
       {!run && tool?.status === "ready" && <button type="button" className="runner-inline-btn" disabled={checking || updating} onClick={() => void handleCheckUpdate()}>{checking ? "检查中..." : "检查更新"}</button>}
       {!run && !updating && hasUpdate && autoUpdatable && <button type="button" className="runner-inline-btn update-available" onClick={() => setShowConfirm(true)}>更新至 {latestVersion || updateInfo?.latestVersion}</button>}
@@ -1691,6 +1736,12 @@ function AgentTree({ agent, selectedID, select, depth }: { agent: AgentNode; sel
   return <div className="agent-tree-branch"><button className={`agent-tree-row ${agent.id === selectedID ? "selected" : ""}`} style={{ paddingLeft: `${12 + cappedDepth * 16}px` }} onClick={() => select(agent.id)}><span className={`agent-status ${agent.status}`}></span><span><b>{agent.summary}</b><small>{agentStatusLabel(agent.status)} · {agent.logs.length} 条记录</small></span></button>{agent.children.map((child) => <AgentTree key={child.id} agent={child} selectedID={selectedID} select={select} depth={depth + 1} />)}</div>;
 }
 
+function conversationWorkspaceLabel(items: ConversationWorkspace[]): string {
+  const active = items.find((item) => item.active && item.state === "ready");
+  if (!active) return "工作区";
+  return active.mode === "isolated_worktree" ? `工作区 #${active.generation}` : "项目工作区";
+}
+
 function ConversationTabStrip({ state, conversations, workspaceLabels, select, close, create, openHistory }: {
   state: ConversationTabsState;
   conversations: Conversation[];
@@ -2083,6 +2134,7 @@ export default function ConversationPage() {
   const [conversation, setConversation] = useState<Conversation | null>(null);
   const suppressConversationRestoreRef = useRef(false);
   const [conversationWorkspaces, setConversationWorkspaces] = useState<ConversationWorkspace[]>([]);
+  const [workspaceLookupConversationID, setWorkspaceLookupConversationID] = useState("");
   const [conversationCheckpoints, setConversationCheckpoints] = useState<ConversationCheckpoint[]>([]);
   const [checkpointBusy, setCheckpointBusy] = useState(false);
   // 节点按 runId 索引：节点与消息的稳定关联是 run（不是内容），界面据此把回退入口挂到
@@ -2107,6 +2159,20 @@ export default function ConversationPage() {
     }
   }, [fail, projectApi]);
   const [conversationWorkspaceLabels, setConversationWorkspaceLabels] = useState<Record<string, string>>({});
+  const workspaceLabelsRef = useRef(conversationWorkspaceLabels);
+  useLayoutEffect(() => {
+    workspaceLabelsRef.current = conversationWorkspaceLabels;
+  }, [conversationWorkspaceLabels]);
+  const workspaceRequests = useRef(new Map<string, Promise<ConversationWorkspace[]>>());
+  const loadConversationWorkspaces = useCallback((conversationID: string) => {
+    const requests = workspaceRequests.current;
+    const pending = requests.get(conversationID);
+    if (pending) return pending;
+    const request = projectApi<ConversationWorkspace[]>(`/api/conversations/${conversationID}/workspaces`)
+      .finally(() => { requests.delete(conversationID); });
+    requests.set(conversationID, request);
+    return request;
+  }, [projectApi]);
   const [archiveWorkspaceID, setArchiveWorkspaceID] = useState("");
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [conversationHistory, setConversationHistory] = useState<Conversation[]>([]);
@@ -2137,16 +2203,21 @@ export default function ConversationPage() {
       return;
     }
     let cancelled = false;
-    void projectApi<ConversationWorkspace[]>(`/api/conversations/${conversation.id}/workspaces`)
+    void loadConversationWorkspaces(conversation.id)
       .then((items) => {
         if (cancelled) return;
         setConversationWorkspaces(items);
-        const active = items.find((item) => item.active && item.state === "ready");
-        if (active) setConversationWorkspaceLabels((current) => ({ ...current, [conversation.id]: active.mode === "isolated_worktree" ? `工作区 #${active.generation}` : "项目工作区" }));
+        const label = conversationWorkspaceLabel(items);
+        setConversationWorkspaceLabels((current) => current[conversation.id] === label ? current : { ...current, [conversation.id]: label });
       })
-      .catch((cause) => { if (!cancelled) fail(cause instanceof Error ? cause.message : "无法读取会话工作区"); });
+      .catch((cause) => {
+        if (cancelled) return;
+        setConversationWorkspaces([]);
+        fail(cause instanceof Error ? cause.message : "无法读取会话工作区");
+      })
+      .finally(() => { if (!cancelled) setWorkspaceLookupConversationID(conversation.id); });
     return () => { cancelled = true; };
-  }, [conversation?.id, fail, projectApi]);
+  }, [conversation?.id, fail, loadConversationWorkspaces]);
 
   useEffect(() => {
     if (!conversation?.id) {
@@ -2156,24 +2227,28 @@ export default function ConversationPage() {
     void refreshConversationCheckpoints(conversation.id);
   }, [conversation?.id, refreshConversationCheckpoints]);
 
+  const openWorkspaceTabIDs = conversationTabs.openConversationIds.join(",");
   useEffect(() => {
-    const openIDs = conversationTabs.openConversationIds;
-    if (openIDs.length === 0) return;
+    const openIDs = openWorkspaceTabIDs ? openWorkspaceTabIDs.split(",") : [];
+    const activeID = conversation?.id;
+    // 某一次读取完成即可更新标签，不必重启其它读取。
+    const labels = workspaceLabelsRef.current;
     let cancelled = false;
-    void Promise.all(openIDs.map(async (conversationID) => {
-      try {
-        const items = await projectApi<ConversationWorkspace[]>(`/api/conversations/${conversationID}/workspaces`);
-        const active = items.find((item) => item.active && item.state === "ready");
-        return [conversationID, active ? (active.mode === "isolated_worktree" ? `工作区 #${active.generation}` : "项目工作区") : "工作区"] as const;
-      } catch {
-        return [conversationID, "工作区"] as const;
-      }
-    })).then((entries) => {
-      if (cancelled) return;
-      setConversationWorkspaceLabels((current) => ({ ...current, ...Object.fromEntries(entries) }));
-    });
+    if (Object.keys(labels).some((id) => id !== activeID && !openIDs.includes(id))) {
+      setConversationWorkspaceLabels((current) =>
+        Object.fromEntries(Object.entries(current).filter(([id]) => id === activeID || openIDs.includes(id))));
+    }
+    for (const id of openIDs) {
+      if (id === activeID || labels[id] !== undefined) continue;
+      void loadConversationWorkspaces(id).then((items) => {
+        if (cancelled) return;
+        const label = conversationWorkspaceLabel(items);
+        setConversationWorkspaceLabels((current) =>
+          current[id] === undefined ? { ...current, [id]: label } : current);
+      }).catch(() => { /* 标签页选择变化时会重试。 */ });
+    }
     return () => { cancelled = true; };
-  }, [conversationTabs.openConversationIds.join(","), projectApi]);
+  }, [openWorkspaceTabIDs, conversation?.id, loadConversationWorkspaces]);
 
   useEffect(() => {
     const candidates = conversationWorkspaces.filter((item) => item.mode === "isolated_worktree" && item.state === "ready" && !item.active);
@@ -2415,10 +2490,23 @@ export default function ConversationPage() {
   const [plugins, setPlugins] = useState<{name:string; version?:string; description?:string; status:string; enabled?:boolean; stateKnown?:boolean; managed?:boolean}[]>([]);
   const [pluginsNote, setPluginsNote] = useState("");
   const [skillsLoading, setSkillsLoading] = useState(false);
+  const [pluginSkillsLoading, setPluginSkillsLoading] = useState(false);
+  const [skillScanNote, setSkillScanNote] = useState("");
+  const loadSidebarResource = useMemo(() => {
+    const pending = new Map<string, Promise<unknown>>();
+    return <T,>(key: string, load: () => Promise<T>): Promise<T> => {
+      const existing = pending.get(key);
+      if (existing) return existing as Promise<T>;
+      const request = load().finally(() => pending.delete(key));
+      pending.set(key, request);
+      return request;
+    };
+  }, [projectId, projectApi]);
   // 常用命令目录（GET /api/projects/{id}/commands，见 docs/37）。命令标签据此标注
   // "当前 CLI 未提供"，命令选择器据此列出可选命令。
   const [commandCatalog, setCommandCatalog] = useState<ProjectCommands | null>(null);
   const [commandCatalogLoading, setCommandCatalogLoading] = useState(false);
+  const commandCatalogRequestVersion = useRef(0);
   // 技能按来源分组后，各来源组的折叠状态。插件组（系统/官方自带，含大量 marketplace 样板）默认折叠。
   const [skillGroupsCollapsed, setSkillGroupsCollapsed] = useState<Partial<Record<Skill["source"], boolean>>>({ plugin: true });
   // 插件包列表（技能块底部「插件」来源组）的折叠状态，默认折叠——与旧 <details> 收起语义一致，
@@ -2488,7 +2576,7 @@ export default function ConversationPage() {
   // 游标倒回最新一页的边界：已经翻过的页要重翻一遍，按钮也会在明明已经到底之后重新亮起。
   // messages / events 该合并照旧合并（按 id 去重），只有分页状态受这个标记保护。
   const pagedBackRef = useRef(false);
-  const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message: React.ReactNode; confirmLabel?: string; busyLabel?: string; danger?: boolean; className?: string; icon?: React.ReactNode; onConfirm: () => void; onCancel: () => void } | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message?: React.ReactNode; confirmLabel?: string; busyLabel?: string; danger?: boolean; className?: string; icon?: React.ReactNode; holdMs?: number; holdLabel?: string; meta?: string; impact?: ConfirmImpactItem[]; onConfirm: () => void; onCancel: () => void } | null>(null);
   const [pendingConfirmBusy, setPendingConfirmBusy] = useState(false);
   // pendingConfirm 是全页共用的一格。每个打开者领一个递增令牌，清理时只清"还是自己的"那一格 ——
   // 否则 A 会话上那个慢操作（移除工作区/回退）的 finally 会把期间在 B 会话上打开的新确认框一起清掉。
@@ -2496,7 +2584,7 @@ export default function ConversationPage() {
   const pendingConfirmRef = useRef(pendingConfirm);
   pendingConfirmRef.current = pendingConfirm;
 
-  const openPendingConfirm = (config: { title: string; message: React.ReactNode; confirmLabel?: string; busyLabel?: string; danger?: boolean; className?: string; icon?: React.ReactNode; onConfirm: () => void; onCancel: () => void }) => {
+  const openPendingConfirm = (config: { title: string; message?: React.ReactNode; confirmLabel?: string; busyLabel?: string; danger?: boolean; className?: string; icon?: React.ReactNode; holdMs?: number; holdLabel?: string; meta?: string; impact?: ConfirmImpactItem[]; onConfirm: () => void; onCancel: () => void }) => {
     const token = ++pendingConfirmTokenRef.current;
     pendingConfirmBusyRef.current = false;
     setPendingConfirmBusy(false);
@@ -3070,10 +3158,11 @@ export default function ConversationPage() {
       .finally(() => setLoadingMoreConversationHistory(false));
   }, [conversationHistoryCursor, fail, historyQuery, loadingMoreConversationHistory, requestConversationHistory]);
 
-  const refreshShortcuts = useCallback(async () => {
-    if (!projectId) return;
-    setShortcuts(await projectApi<Shortcut[]>(`/api/projects/${projectId}/shortcuts?includeDisabled=true`));
-  }, [projectId, projectApi]);
+  const refreshShortcuts = useMemo(() => coalesceRefresh(async () => {
+    if (!projectId || !conversationPageActiveRef.current || projectIDRef.current !== projectId) return;
+    const items = await projectApi<Shortcut[]>(`/api/projects/${projectId}/shortcuts?includeDisabled=true`);
+    if (conversationPageActiveRef.current && projectIDRef.current === projectId) setShortcuts(items);
+  }), [projectId, projectApi]);
 
   const openConversationHistory = () => {
     openDialogParam("history");
@@ -3243,74 +3332,22 @@ export default function ConversationPage() {
     return () => { cancelled = true; abort.abort(); };
   }, [projectId, urlConversationId, readOnlyConversation, clearing, fail, refreshConversationHistory, projectApi, navigate, conversationURL, rememberConversationTab, removeUnavailableConversationTabs, reopenArchivedConversation]);
 
-  // 加载快捷方式
-  useEffect(() => {
-    if (!projectId) return;
-    let cancelled = false;
-    void (async () => {
-      try {
-        await projectApi("/api/shortcuts/defaults", { method: "POST" });
-        if (!cancelled) await refreshShortcuts();
-      } catch (cause) { if (!cancelled) fail(cause instanceof Error ? cause.message : "无法加载快捷任务"); }
-    })();
-    return () => { cancelled = true; };
-  }, [fail, refreshShortcuts, projectApi, projectId]);
-
-  // 加载 Skill：按当前会话 agentId 过滤展示对应 CLI 的技能。失败时静默为空。
-  useEffect(() => {
-    if (!projectId) return;
-    const agentId = conversation?.agentId || "claude-code";
-    let cancelled = false;
-    // agentId 变化（切换到另一 CLI 的会话）时先清空旧技能，避免短暂显示上一 CLI 的技能。
-    setSkills([]);
-    setPlugins([]);
-    setPluginsNote("");
-    setSkillsLoading(true);
-    void (async () => {
-      const [skillResult, pluginResult] = await Promise.allSettled([
-        attachmentRequest<Skill[]>(`/api/projects/${projectId}/skills?agentId=${encodeURIComponent(agentId)}`),
-        attachmentRequest<{plugins: typeof plugins; note?:string}>(`/api/projects/${projectId}/plugins?agentId=${encodeURIComponent(agentId)}`),
-      ]);
-      if (cancelled) return;
-      if (skillResult.status === "fulfilled") setSkills(skillResult.value);
-      if (pluginResult.status === "fulfilled") { setPlugins(pluginResult.value.plugins); setPluginsNote(pluginResult.value.note || ""); }
-      else setPluginsNote("插件目录暂时无法读取。");
-      setSkillsLoading(false);
-    })();
-    return () => { cancelled = true; };
-  }, [projectId, conversation?.agentId, attachmentRequest, conversationWorkspaces.find((item) => item.active)?.id]);
-
-  // 加载常用命令目录（docs/37）：命令标签的"未提供"提示与命令选择器都用它。
-  // probe=0：只是打开项目不该拉起 CLI 进程——目录优先来自真实运行的采样，冷启动时
-  // 由用户打开选择器或点「刷新」再探测。加载失败静默为空（选择器会显示候选并说明）。
-  useEffect(() => {
-    if (!projectId) return;
-    const agentId = conversation?.agentId || "claude-code";
-    let cancelled = false;
-    setCommandCatalog(null);
-    setCommandCatalogLoading(true);
-    void (async () => {
-      try {
-        const view = await projectApi<ProjectCommands>(`/api/projects/${projectId}/commands?agentId=${encodeURIComponent(agentId)}&probe=0`);
-        if (!cancelled) setCommandCatalog(view);
-      } catch { if (!cancelled) setCommandCatalog(null); }
-      finally { if (!cancelled) setCommandCatalogLoading(false); }
-    })();
-    return () => { cancelled = true; };
-  }, [projectId, conversation?.agentId, projectApi]);
-
   // refreshCommandCatalog 主动重取（含探针）：用户在命令选择器里点「刷新目录」时调用。
   const refreshCommandCatalog = useCallback(async () => {
-    if (!projectId) return;
-    const agentId = conversationRef.current?.agentId || "claude-code";
+    const current = conversationRef.current;
+    if (!projectId || !current) return;
+    const agentId = current.agentId || "claude-code";
+    const version = ++commandCatalogRequestVersion.current;
+    const isCurrent = () => commandCatalogRequestVersion.current === version &&
+      (conversationRef.current?.agentId || "claude-code") === agentId;
     setCommandCatalogLoading(true);
     try {
       const view = await projectApi<ProjectCommands>(`/api/projects/${projectId}/commands?agentId=${encodeURIComponent(agentId)}&refresh=1`);
-      setCommandCatalog(view);
+      if (isCurrent()) setCommandCatalog(view);
     } catch (cause) {
-      fail(cause instanceof Error ? cause.message : "无法读取命令目录");
+      if (isCurrent()) fail(cause instanceof Error ? cause.message : "无法读取命令目录");
     } finally {
-      setCommandCatalogLoading(false);
+      if (isCurrent()) setCommandCatalogLoading(false);
     }
   }, [projectId, projectApi, fail]);
 
@@ -3339,7 +3376,7 @@ export default function ConversationPage() {
       const data = await projectApi<
         | { unchanged: true; historyVersion: string }
         | (ConversationReplayPage & { unchanged?: false; historyVersion?: string })
-      >(`/api/conversations/${conversation.id}?limit=400&historyVersion=${version}`, { signal: abort.signal });
+      >(`/api/conversations/${conversation.id}?limit=150&activeLimit=400&historyVersion=${version}`, { signal: abort.signal });
       if (!isCurrentConversation() || historyVisibilityRef.current !== visibilityAtRequest) return;
       if (!data.unchanged) {
         const hadHistory = historyVersion !== "";
@@ -3554,6 +3591,104 @@ export default function ConversationPage() {
       try { socket.close(); } catch { /* already closed */ }
     };
   }, [conversation?.id, fail, recordAssistantOutput, refreshConversationCheckpoints, refreshUsage, projectApi]);
+
+  const loadShortcuts = useCallback(() => {
+    void refreshShortcuts().catch((cause) => {
+      if (conversationPageActiveRef.current && projectIDRef.current === projectId) {
+        fail(cause instanceof Error ? cause.message : "无法加载快捷任务");
+      }
+    });
+  }, [fail, projectId, refreshShortcuts]);
+  useEffect(loadShortcuts, [loadShortcuts]);
+  useLiveStateEvents((event) => {
+    if (event.type === "shortcuts" || event.type === "all") loadShortcuts();
+  });
+
+  const sidebarConversationID = conversation?.id;
+  const sidebarAgentID = conversation ? conversation.agentId || "claude-code" : "";
+  const sidebarWorkspaceID = conversationWorkspaces.find((item) => item.active)?.id;
+  useEffect(() => {
+    setSkills([]);
+    setPlugins([]);
+    setPluginsNote("");
+    setSkillScanNote("");
+    setPluginSkillsLoading(false);
+    setSkillsLoading(Boolean(sidebarAgentID));
+    if (!projectId || !sidebarConversationID || !sidebarAgentID || workspaceLookupConversationID !== sidebarConversationID) return;
+
+    let cancelled = false;
+    const agent = encodeURIComponent(sidebarAgentID);
+    const skillPath = `/api/projects/${projectId}/skills?agentId=${agent}`;
+    const pluginPath = `/api/projects/${projectId}/plugins?agentId=${agent}`;
+    const scope = `${sidebarConversationID}:${sidebarWorkspaceID ?? ""}`;
+    type SkillScan = { skills: Skill[]; status: "complete" | "partial" | "failed" };
+    const catalogReady = loadSidebarResource(`${scope}:${pluginPath}`, () => attachmentRequest<{ plugins: typeof plugins; note?: string }>(pluginPath))
+      .then((result) => {
+        if (cancelled) return false;
+        setPlugins(result.plugins);
+        setPluginsNote(result.note || "");
+        return true;
+      })
+      .catch(() => {
+        if (!cancelled) setPluginsNote("插件目录暂时无法读取。");
+        return false;
+      });
+    void loadSidebarResource(`${scope}:${skillPath}&view=base`, () => attachmentRequest<SkillScan | Skill[]>(`${skillPath}&view=base`))
+      .then((result) => {
+        if (cancelled) return;
+        if (Array.isArray(result)) {
+          setSkills(result);
+          return;
+        }
+        setSkills(result.skills);
+        const baseNote = result.status === "failed" ? "无法读取用户和项目技能。" :
+          result.status === "partial" ? "部分用户或项目技能未能读取。" : "";
+        setSkillScanNote(baseNote);
+        setPluginSkillsLoading(true);
+        const path = `${skillPath}&view=plugins`;
+        const loadPluginSkills = () => loadSidebarResource(`${scope}:${path}`, () => attachmentRequest<SkillScan>(path))
+          .catch((): SkillScan => ({ status: "failed", skills: [] }));
+        void loadPluginSkills()
+          .then(async (pluginResult) => {
+            if (!cancelled && pluginResult.status === "failed" && await catalogReady && !cancelled) {
+              return loadPluginSkills();
+            }
+            return pluginResult;
+          })
+          .then((pluginResult) => {
+            if (cancelled) return;
+            const merged = new Map(result.skills.map((skill) => [skill.name, skill]));
+            for (const skill of pluginResult.skills) {
+              if (merged.get(skill.name)?.source !== "project") merged.set(skill.name, skill);
+            }
+            setSkills([...merged.values()].sort((a, b) => a.name.localeCompare(b.name)));
+            const pluginNote = pluginResult.status === "failed" ? "无法读取插件技能。" :
+              pluginResult.status === "partial" ? "部分插件技能未能读取。" : "";
+            setSkillScanNote(baseNote + pluginNote);
+          })
+          .catch(() => { if (!cancelled) setSkillScanNote(baseNote + "无法读取插件技能。"); })
+          .finally(() => { if (!cancelled) setPluginSkillsLoading(false); });
+      })
+      .catch(() => { if (!cancelled) setSkillScanNote("无法读取技能。"); })
+      .finally(() => { if (!cancelled) setSkillsLoading(false); });
+    return () => { cancelled = true; };
+  }, [projectId, sidebarConversationID, sidebarWorkspaceID, sidebarAgentID, workspaceLookupConversationID, attachmentRequest, loadSidebarResource]);
+
+  // 打开会话只读取已知命令目录。主动刷新时才允许启动 CLI 探针。
+  useEffect(() => {
+    const version = ++commandCatalogRequestVersion.current;
+    setCommandCatalog(null);
+    setCommandCatalogLoading(Boolean(sidebarAgentID));
+    if (!projectId || !sidebarAgentID) return;
+
+    const agentId = sidebarAgentID;
+    const path = `/api/projects/${projectId}/commands?agentId=${encodeURIComponent(agentId)}&probe=0`;
+    void loadSidebarResource(path, () => projectApi<ProjectCommands>(path))
+      .then((view) => { if (commandCatalogRequestVersion.current === version) setCommandCatalog(view); })
+      .catch(() => {})
+      .finally(() => { if (commandCatalogRequestVersion.current === version) setCommandCatalogLoading(false); });
+    return () => { commandCatalogRequestVersion.current++; };
+  }, [projectId, sidebarAgentID, projectApi, loadSidebarResource]);
 
   // 刷新使用统计
   useEffect(() => {
@@ -4589,10 +4724,24 @@ export default function ConversationPage() {
 
 	const deleteAllHistoryConversations = () => {
 		if (!projectId || deletingConversation || deleteAllConversationsBusy) return;
+		// 会话数只在两个前提下才敢给真实值：没在搜索（搜索时列表是过滤后的匹配结果，
+		// 不代表项目总量，而 DELETE 端点删的是项目下全部）、且分页加载到底（无游标）。
+		// 缺任一前提就退化为"100+"或干脆不给数字；消息与运行记录没有现成计数，
+		// 清单里用文案表达，不编数字。
+		const searching = historyQuery.trim() !== "";
+		const count = conversationHistory.length;
+		const meta = searching ? undefined : conversationHistoryCursor ? "100+ 条会话将删除" : count > 0 ? `${count} 条会话将删除` : "没有可删除的会话";
 		const token = openPendingConfirm({
 			title: "清除全部历史对话",
-			message: "将永久删除该项目下的全部会话历史（自动编排会话只读保留），无法恢复。",
-			confirmLabel: "清除全部",
+			meta,
+			impact: [
+				{ tone: "del", text: <>永久删除项目下全部会话历史，<b>包含所有消息与运行记录</b>，无法恢复</> },
+				{ tone: "keep", text: "自动编排会话保留（只读）" },
+				{ tone: "keep", text: "项目文件与工作区不受影响" },
+			],
+			holdMs: 1200,
+			holdLabel: "按住 1.2 秒确认清除",
+			busyLabel: "正在清除…",
 			danger: true,
 			className: "conversation-delete-all-dialog",
 			onConfirm: () => {
@@ -5161,8 +5310,8 @@ export default function ConversationPage() {
           <span className="quick-tag-heading-label"><SkillTagIcon /><span className="quick-tag-heading-title">技能 (Skill)</span></span>
           <span className="skill-source-hint" title="全部来源"> {skillsLoading ? "加载中" : `${skills.length} 个`}</span>
         </div>;
-    const body = skillsLoading ? <div className="quick-tag-list"><div className="quick-tag-empty skill-loading">加载中…</div></div>
-      : skills.length === 0 ? <div className="quick-tag-list"><div className="quick-tag-empty skill-empty">未发现 Skill</div></div>
+    const body = skillsLoading || (pluginSkillsLoading && skills.length === 0) ? <div className="quick-tag-list"><div className="quick-tag-empty skill-loading">加载中…</div></div>
+      : skills.length === 0 ? !skillScanNote && <div className="quick-tag-list"><div className="quick-tag-empty skill-empty">未发现 Skill</div></div>
       : <div className="skill-source-groups">{skillSources.map((source) => {
           const group = skillsBySource(source);
           if (group.length === 0) return null;
@@ -5185,13 +5334,15 @@ export default function ConversationPage() {
             </div>
           );
         })}</div>;
+    const scanNotice = skillScanNote && <div className="quick-tag-empty" role="status">{skillScanNote}</div>;
     return collapsible
       ? <div className={`quick-block skill-block${collapsed ? " collapsed" : ""}`}>
           {heading}
           {!collapsed && body}
+          {!collapsed && scanNotice}
           {!collapsed && pluginSection}
         </div>
-      : <div className="quick-tag-group skill-tags">{heading}{body}{pluginSection}</div>;
+      : <div className="quick-tag-group skill-tags">{heading}{body}{scanNotice}{pluginSection}</div>;
   };
 
   return <>
@@ -5324,7 +5475,7 @@ export default function ConversationPage() {
             <span className="composer-send-wrap"><button className="primary composer-action composer-send" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || savingCheckpoint || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff}><ComposerActionIcon action="send" /><span>{sending ? "发送中" : "发送"}</span></button><button className={`composer-send-more${showSendMenu ? " open" : ""}`} type="button" title="发送方式" aria-label="发送方式" aria-haspopup="menu" aria-expanded={showSendMenu} disabled={readOnlyConversation || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={() => setShowSendMenu((value) => !value)}><svg className="composer-send-more-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9.5 12 15.5 18 9.5" /></svg></button>{showSendMenu && <span className="send-menu" role="menu"><button className="send-menu-item" type="button" role="menuitem" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || savingCheckpoint || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={(evt) => { setShowSendMenu(false); evt.currentTarget.form?.requestSubmit(); }}><ComposerActionIcon action="send" /><span><b>立即发送</b><small>{canSteer ? "交给 " + activeAgentName + "；运行中会插入当前任务，模型在下一个工具结果后看到" : "交给 " + activeAgentName + "；当前会话不支持中途插入，会排在本轮之后"}</small></span></button><button className="send-menu-item" type="button" role="menuitem" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={() => void scheduleSend()}><ComposerActionIcon action="schedule" /><span><b>预约发送</b><small>等当前任务（含子代理）全部结束后，作为新的一轮发送</small></span></button></span>}</span>
           </div>
         </div>
-        <ComposerRunnerInfo runnerID={project.runner} agentID={conversation?.agentId || "claude-code"} projectID={project.id} conversationID={conversation?.id || ""} isGitRepo={project.gitBranch !== NON_GIT_BRANCH} run={run} runLabel={savingCheckpoint ? "执行已完成，正在保存回退快照" : runLabel} usage={usage} readOnly={readOnlyConversation} stopping={stopping} finalizing={savingCheckpoint} onStop={() => void stopRun()} />
+        <ComposerRunnerInfo key={`${project.runner}:${conversation?.agentId ?? ""}`} runnerID={project.runner} agentID={conversation?.agentId || "claude-code"} projectID={project.id} conversationID={conversation?.id || ""} gitWorkspaceID={conversation && workspaceLookupConversationID !== conversation.id ? undefined : sidebarWorkspaceID ?? ""} isGitRepo={project.gitBranch !== NON_GIT_BRANCH} run={run} runLabel={savingCheckpoint ? "执行已完成，正在保存回退快照" : runLabel} usage={usage} readOnly={readOnlyConversation} stopping={stopping} finalizing={savingCheckpoint} onStop={() => void stopRun()} />
         {pendingSendContent !== null && <div className="composer-pending"><span className="composer-pending-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13.2" r="6.2" /><path d="M12 10.5V13l1.8 1.2" /></svg></span><span className="composer-pending-text"><b>已预约发送</b><small>{run ? "等待当前任务完成..." : "等待子代理完成..."}<span className="composer-pending-preview">{pendingSendContent ? (pendingSendContent.length > 40 ? `${pendingSendContent.slice(0, 40)}…` : pendingSendContent) : "已引用的技能"}</span></small></span><button className="composer-pending-cancel" type="button" title="撤回预约并带回输入框" onClick={cancelScheduledSend}>取消</button></div>}
         </fieldset>
       </form>
@@ -5342,6 +5493,6 @@ export default function ConversationPage() {
     {showAiConfig && <ProjectAiConfigDialog projectId={project.id} runnerID={project.runner} close={closeAiConfig} />}
     {shortcutEditor && <ShortcutEditor projectID={project.id} state={shortcutEditor} close={() => setShortcutEditor(null)} refresh={refreshShortcuts} fail={fail} agentID={conversation?.agentId || "claude-code"} catalog={commandCatalog} catalogLoading={commandCatalogLoading} refreshCatalog={refreshCommandCatalog} />}
     {shortcutVariables && <ShortcutVariablesDialog state={shortcutVariables} close={() => setShortcutVariables(null)} run={(variables) => { setShortcutVariables(null); void runShortcut(shortcutVariables.shortcut, variables, true); }} />}
-    {pendingConfirm && createPortal(<ConfirmDialog title={pendingConfirm.title} message={pendingConfirm.message} confirmLabel={pendingConfirm.confirmLabel} busyLabel={pendingConfirm.busyLabel} danger={pendingConfirm.danger} busy={pendingConfirmBusy} className={pendingConfirm.className} icon={pendingConfirm.icon} onConfirm={pendingConfirm.onConfirm} onCancel={pendingConfirm.onCancel} />, document.body)}
+    {pendingConfirm && createPortal(<ConfirmDialog title={pendingConfirm.title} message={pendingConfirm.message} confirmLabel={pendingConfirm.confirmLabel} busyLabel={pendingConfirm.busyLabel} danger={pendingConfirm.danger} busy={pendingConfirmBusy} className={pendingConfirm.className} icon={pendingConfirm.icon} holdMs={pendingConfirm.holdMs} holdLabel={pendingConfirm.holdLabel} meta={pendingConfirm.meta} impact={pendingConfirm.impact} onConfirm={pendingConfirm.onConfirm} onCancel={pendingConfirm.onCancel} />, document.body)}
   </>;
 }

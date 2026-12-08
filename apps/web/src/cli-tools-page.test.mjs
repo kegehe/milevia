@@ -18,7 +18,7 @@ import test from "node:test";
 
 const raw = await readFile(new URL("./pages/CliToolsPage.tsx", import.meta.url), "utf8");
 const css = await readFile(new URL("./pages/cli-tools.css", import.meta.url), "utf8");
-const app = await readFile(new URL("./App.tsx", import.meta.url), "utf8");
+const app = await readFile(new URL("./DesktopApp.tsx", import.meta.url), "utf8");
 const dashboard = await readFile(new URL("./pages/DashboardPage.tsx", import.meta.url), "utf8");
 const model = await readFile(new URL("./lib/cli-diagnosis.ts", import.meta.url), "utf8");
 const view = await readFile(new URL("./lib/cli-tools-view.ts", import.meta.url), "utf8");
@@ -147,7 +147,7 @@ test("安装与升级都要先确认，且确认框里点明目标环境", () =>
 });
 
 test("路由与首页入口都已接上", () => {
-  assert.match(app, /import CliToolsPage from "\.\/pages\/CliToolsPage";/);
+  assert.match(app, /const CliToolsPage = lazy\(\(\) => import\("\.\/pages\/CliToolsPage"\)\);/);
   assert.match(app, /<Route path="\/cli-tools" element=\{<CliToolsPage \/>\} \/>/);
   assert.match(dashboard, /navigate\("\/cli-tools"\)/);
   assert.match(dashboard, /<CliToolsIcon \/>/);

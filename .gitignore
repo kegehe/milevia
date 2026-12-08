@@ -95,3 +95,7 @@ apps/outputs/
 
 # 本地 AI 工具的工作目录（与上面的 .agents/ .claude/ 同类）
 .trae/
+
+# Python 字节码缓存（如 scripts/gen-banners.py 运行时产生）
+__pycache__/
+*.py[cod]

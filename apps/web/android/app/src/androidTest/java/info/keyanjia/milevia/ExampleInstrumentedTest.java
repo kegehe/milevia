@@ -1,4 +1,4 @@
-package com.getcapacitor.myapp;
+package info.keyanjia.milevia;
 
 import static org.junit.Assert.*;
 
@@ -18,9 +18,11 @@ public class ExampleInstrumentedTest {
 
     @Test
     public void useAppContext() throws Exception {
-        // Context of the app under test.
+        // 被测应用的上下文
         Context appContext = InstrumentationRegistry.getInstrumentation().getTargetContext();
 
-        assertEquals("com.getcapacitor.app", appContext.getPackageName());
+        // 断言被测应用的包名，须与 app/build.gradle 中的 applicationId 保持一致；
+        // 若后续修改 applicationId，请同步更新此处，避免误报失败。
+        assertEquals("info.keyanjia.milevia", appContext.getPackageName());
     }
 }

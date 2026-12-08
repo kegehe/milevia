@@ -113,7 +113,7 @@ function SettingCard({ title, description, children, wide, danger }: { title: st
   </div>;
 }
 
-export default function SettingsPage() {
+export default function SettingsPage({ homePath = "/" }: { homePath?: string }) {
   const navigate = useNavigate();
   const mobileSettings = !isDesktop();
   const tabOrder = mobileSettings ? MOBILE_TAB_ORDER : DESKTOP_TAB_ORDER;
@@ -422,7 +422,7 @@ export default function SettingsPage() {
   return <main className="settings-page">
     {storageConfirmOpen && <div className="backdrop" role="dialog" aria-modal="true" aria-labelledby="settings-clean-storage-title"><section className="modal dialog-studio settings-confirm-dialog"><header><div><h2 id="settings-clean-storage-title">清理数据库</h2></div><button type="button" className="dialog-close" title="关闭" aria-label="关闭" onClick={() => setStorageConfirmOpen(false)}>×</button></header><p>将删除数据库中遗留的流式分片（stream_event）与 thinking_tokens 遥测 —— 这些数据界面从不读取，只是历史遗留，并回收文件里已释放的页（必要时会重写整个数据库文件，期间其它操作会明显变慢）。会话消息、任务、任务结果和用量统计不会被删除；清理期间请不要运行任务。</p><footer><button type="button" className="secondary" onClick={() => setStorageConfirmOpen(false)}>取消</button><button type="button" className="primary danger" onClick={() => void cleanupStorage()}>确认清理</button></footer></section></div>}
     <header className="settings-header">
-      <div className="settings-header-main"><button type="button" className="settings-back" title="返回首页" aria-label="返回首页" onClick={() => navigate("/")}><BackIcon /></button><div><h1>Milevia 设置</h1></div></div>
+      <div className="settings-header-main"><button type="button" className="settings-back" title="返回首页" aria-label="返回首页" onClick={() => navigate(homePath)}><BackIcon /></button><div><h1>Milevia 设置</h1></div></div>
     </header>
     <div className="settings-tabs" role="tablist" aria-label="设置分组" ref={tabsRef} onKeyDown={onTabKeyDown}>{tabOrder.map((id) => <button key={id} type="button" role="tab" id={`settings-tab-${id}`} aria-selected={activeTab === id} aria-controls={`settings-panel-${id}`} tabIndex={activeTab === id ? 0 : -1} className={activeTab === id ? "active" : ""} onClick={() => selectTab(id)}>{TAB_LABELS[id].tab}</button>)}</div>
     <div className="settings-board">

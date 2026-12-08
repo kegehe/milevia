@@ -507,16 +507,29 @@ type Server struct {
 	// （探测与列表解耦的来龙去脉见 project_availability.go）。
 	availabilityMu  sync.Mutex
 	codexProbeCache map[string]codexProbeCacheEntry
-	// snapshotSkillsMu 保护 snapshotSkillsCache：**快照专用**的技能列表短 TTL 缓存。
-	// 技能扫描（尤其 SSH 远端的 find+cat）比一次 SQL 贵几个数量级，而快照只要有事件推进
-	// 就会重建（3 秒节流）。技能只在安装/卸载时变化，60 秒的陈旧窗口完全够用。
+	// snapshotSkillsMu 保护 snapshotSkillsCache / snapshotSkillsLoading / snapshotSkillsRetry：
+	// **快照专用**的技能列表短 TTL 缓存。
+	// 技能扫描（尤其 SSH 远端的 find+cat、WSL 的 wsl.exe 调用）比一次 SQL 贵几个数量级，
+	// 绝不能挂在快照响应路径上同步执行：一次慢扫描就会让 Agent 的 60 秒 HTTP 超时丢掉
+	// 整份快照，云端状态（项目 running、任务、会话）随之长期停留在旧值。
+	// 现在快照只读缓存并触发后台补扫；技能只在安装/卸载时变化，60 秒的陈旧窗口完全够用。
 	// 桌面端的 listSkills 不经过这里，仍是实时扫描。
 	snapshotSkillsMu      sync.Mutex
 	snapshotSkillsCache   map[string]snapshotSkillsEntry
-	conflictSuggestMu     sync.Mutex
-	conflictSuggestions   map[string]*gitConflictSuggestion
-	conflictSuggestActive map[string]bool
-	terminals             *terminalManager
+	snapshotSkillsLoading map[string]struct{}
+	snapshotSkillsRetry   map[string]time.Time
+	// snapshotSkillsFailures 记录连续失败次数，用于指数退避。持续失败的项目（SSH 不可达、
+	// WSL 未启动）如果只按固定间隔重试，数量一多就会把 3 个扫描槽位长期占满。
+	snapshotSkillsFailures map[string]int
+	// snapshotSkillsScan 允许测试替换后台扫描实现；生产为 nil 时使用 discoverProjectSkills。
+	snapshotSkillsScan func(context.Context, Project, string, skillView) ([]Skill, error)
+	// snapshotSkillsScanSlots 限制后台补扫的并发数。缓存集中过期时一次快照会触发
+	// 多个项目的扫描；没有上限，十几个 wsl.exe / SSH find+cat 会同时压上来。
+	snapshotSkillsScanSlots chan struct{}
+	conflictSuggestMu       sync.Mutex
+	conflictSuggestions     map[string]*gitConflictSuggestion
+	conflictSuggestActive   map[string]bool
+	terminals               *terminalManager
 }
 
 // runnerAgentKey scopes CLI maintenance to one tool on one Runner.
@@ -2814,8 +2827,12 @@ func (s *Server) validateProject(w http.ResponseWriter, r *http.Request) {
 		if !gitReady {
 			branch = "非 Git 目录"
 		}
-		claudeReady := sshR.Ready(r.Context())
-		codexReady := sshR.CodexReady(r.Context())
+		var claudeVersion, codexVersion string
+		var probes sync.WaitGroup
+		probes.Go(func() { claudeVersion = sshR.Version(r.Context()) })
+		probes.Go(func() { codexVersion = sshR.CodexVersion(r.Context()) })
+		probes.Wait()
+		claudeReady, codexReady := claudeVersion != "", codexVersion != ""
 		meta, _ := s.runnerRegistry.getMeta(runnerID)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"path":          path,
@@ -2827,8 +2844,8 @@ func (s *Server) validateProject(w http.ResponseWriter, r *http.Request) {
 			"agentReady":    claudeReady || codexReady,
 			"performance":   "remote",
 			"runnerName":    meta.Name,
-			"claudeVersion": agentVersionFromOutput(sshR.Version(r.Context())),
-			"codexVersion":  agentVersionFromOutput(sshR.CodexVersion(r.Context())),
+			"claudeVersion": claudeVersion,
+			"codexVersion":  codexVersion,
 		})
 		return
 	}
@@ -2864,11 +2881,9 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 	}
 	// For SSH runners, skip local path validation.
 	if strings.HasPrefix(runnerID, "ssh-") {
-		// Keep the runner registered until the project row is committed. This
-		// shares the lock used by SSH connection deletion and replacement.
 		s.projectLifecycleMu.Lock()
-		defer s.projectLifecycleMu.Unlock()
 		projectRunner, ok := s.runnerRegistry.get(runnerID)
+		s.projectLifecycleMu.Unlock()
 		if !ok {
 			writeError(w, http.StatusBadRequest, errors.New("runner not found"))
 			return
@@ -2883,23 +2898,33 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err)
 			return
 		}
-		// 不在加载时强制要求远端已装 Claude：环境不可用时项目照常登记，就绪度如实回落，
-		// 用户后续可在 CLI 工具管理页安装。claudeReady 仍在下方写入项目行。
-		claudeReady := sshR.Ready(r.Context())
-		branch, gitReady := "", false
-		if out, err := sshR.client.execCommand(r.Context(), fmt.Sprintf("cd %s && git rev-parse --abbrev-ref HEAD 2>/dev/null", shellQuote(path))); err == nil {
-			branch = strings.TrimSpace(string(out))
-			gitReady = branch != ""
-		}
-		if !gitReady {
+		var claudeReady, codexReady bool
+		var branch string
+		var probes sync.WaitGroup
+		probes.Go(func() { claudeReady = sshR.Ready(r.Context()) })
+		probes.Go(func() { codexReady = sshR.CodexReady(r.Context()) })
+		probes.Go(func() {
+			if out, err := sshR.client.execCommand(r.Context(), fmt.Sprintf("cd %s && git rev-parse --abbrev-ref HEAD 2>/dev/null", shellQuote(path))); err == nil {
+				branch = strings.TrimSpace(string(out))
+			}
+		})
+		probes.Wait()
+		if branch == "" {
 			branch = "非 Git 目录"
 		}
 		name := strings.TrimSpace(input.Name)
 		if name == "" {
 			name = pathpkg.Base(path)
 		}
+		// 这把锁覆盖注册校验与数据库写入。上面的 SSH 调用不会因此拖慢
+		// 其它项目的激活或发送。
+		s.projectLifecycleMu.Lock()
+		defer s.projectLifecycleMu.Unlock()
+		if current, ok := s.runnerRegistry.get(runnerID); !ok || current != sshR {
+			writeError(w, http.StatusConflict, errors.New("SSH 连接已变更，请重新选择项目"))
+			return
+		}
 		meta, _ := s.runnerRegistry.getMeta(runnerID)
-		codexReady := sshR.CodexReady(r.Context())
 		p := Project{
 			ID:          uuid.NewString(),
 			Name:        name,
@@ -2921,10 +2946,8 @@ func (s *Server) createProject(w http.ResponseWriter, r *http.Request) {
 			if lookupErr == nil {
 				existing.RunnerID = existing.Runner
 				s.decorateProjectPresentation(&existing)
-				// SSH 项目的 codex 就绪由 decorateProjectAvailability 按 runner 探测远端
-				// （见 projectCodexProbe），本机 codexReady 参数不参与；传 false 避免
-				// 对本机 codex 做无意义的探测。
-				s.decorateProjectAvailability(&existing, false)
+				existing.ClaudeReady, existing.CodexReady = claudeReady, codexReady
+				existing.AgentReady = claudeReady || codexReady
 				writeJSON(w, http.StatusOK, existing)
 				return
 			}
@@ -3610,6 +3633,7 @@ func (s *Server) pruneConversationHistories(ctx context.Context) error {
 // large history database. Callers should invoke it after the HTTP listener is
 // available so maintenance cannot delay service readiness.
 func (s *Server) StartBackgroundMaintenance() {
+	s.startDefaultShortcutInitialization()
 	// WSL 保活与数据库维护互不依赖，各自一个 goroutine：唤醒发行版要等冷启动（可达
 	// 数十秒），不能让它排在历史裁剪后面，否则用户第一次点开 WSL 项目时它还没跑完。
 	s.startWSLKeepAlive()
@@ -4462,6 +4486,15 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = parsed
 	}
+	activeLimit := limit
+	if rawLimit := r.URL.Query().Get("activeLimit"); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed < limit || parsed > 1000 {
+			writeError(w, http.StatusBadRequest, errors.New("activeLimit must be between limit and 1000"))
+			return
+		}
+		activeLimit = parsed
+	}
 	cursor, err := decodeConversationPageCursor(r.URL.Query().Get("cursor"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -4490,6 +4523,9 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 		if found {
 			activeRunID = &runID
 		}
+	}
+	if activeRunID != nil && r.URL.Query().Get("cursor") == "" && !messagesOnly {
+		limit = activeLimit
 	}
 	var historyVersion string
 	if r.URL.Query().Has("historyVersion") && r.URL.Query().Get("cursor") == "" && !messagesOnly {
@@ -5223,6 +5259,36 @@ func (s *Server) reorderShortcuts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) seedDefaultShortcuts(w http.ResponseWriter, r *http.Request) {
+	seeded, created, err := s.ensureDefaultShortcuts(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"seeded": seeded, "created": created})
+}
+
+func (s *Server) startDefaultShortcutInitialization() {
+	s.runWG.Go(func() {
+		s.initializeDefaultShortcuts(s.runtimeCtx, 30*time.Second)
+	})
+}
+
+func (s *Server) initializeDefaultShortcuts(ctx context.Context, retryDelay time.Duration) {
+	for ctx.Err() == nil {
+		attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_, _, err := s.ensureDefaultShortcuts(attempt)
+		cancel()
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		log.Printf("initialize default shortcuts: %v; retrying in %s", err, retryDelay)
+		if !sleepWithContext(ctx, retryDelay) {
+			return
+		}
+	}
+}
+
+func (s *Server) ensureDefaultShortcuts(ctx context.Context) (bool, int, error) {
 	const seedKey = "common_shortcuts_v1"
 	defaults := []struct {
 		name, kind, template, group, action string
@@ -5236,53 +5302,53 @@ func (s *Server) seedDefaultShortcuts(w http.ResponseWriter, r *http.Request) {
 		// 跑一次会真的执行、要花钱），换成目录内的技能命令（见 docs/37 §2.4）。
 		{"代码审查", "command_request", "/code-review", "常用命令", "confirm"},
 	}
-	tx, err := s.db.BeginTx(r.Context(), nil)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
+		return false, 0, err
 	}
 	defer tx.Rollback()
 	var value string
-	err = tx.QueryRowContext(r.Context(), `select value from app_metadata where key=?`, seedKey).Scan(&value)
+	err = tx.QueryRowContext(ctx, `select value from app_metadata where key=?`, seedKey).Scan(&value)
 	if err == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"seeded": false, "created": 0})
-		return
+		return false, 0, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		writeError(w, http.StatusInternalServerError, err)
-		return
+		return false, 0, err
 	}
 	now := time.Now().UTC()
 	created := 0
 	for _, shortcut := range defaults {
 		var exists bool
-		if err := tx.QueryRowContext(r.Context(), `select exists(select 1 from shortcuts where scope='local' and kind=? and name=?)`, shortcut.kind, shortcut.name).Scan(&exists); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
+		if err := tx.QueryRowContext(ctx, `select exists(select 1 from shortcuts where scope='local' and kind=? and name=?)`, shortcut.kind, shortcut.name).Scan(&exists); err != nil {
+			return false, 0, err
 		}
 		if exists {
 			continue
 		}
 		id := uuid.NewString()
-		if _, err := tx.ExecContext(r.Context(), `insert into shortcuts (id,name,description,kind,template,scope,default_action,group_name,pinned,enabled,sort_order,created_at,updated_at) values (?,?,?,?,?,'local',?,?,1,1,0,?,?)`, id, shortcut.name, "", shortcut.kind, shortcut.template, shortcut.action, shortcut.group, now, now); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
+		if _, err := tx.ExecContext(ctx, `insert into shortcuts (id,name,description,kind,template,scope,default_action,group_name,pinned,enabled,sort_order,created_at,updated_at) values (?,?,?,?,?,'local',?,?,1,1,0,?,?)`, id, shortcut.name, "", shortcut.kind, shortcut.template, shortcut.action, shortcut.group, now, now); err != nil {
+			return false, 0, err
 		}
-		if _, err := tx.ExecContext(r.Context(), `insert into shortcut_audit_events (id,shortcut_id,action,payload,created_at) values (?,?,?,?,?)`, uuid.NewString(), id, "created", mustJSON(map[string]any{"name": shortcut.name, "source": "default"}), now); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
+		if _, err := tx.ExecContext(ctx, `insert into shortcut_audit_events (id,shortcut_id,action,payload,created_at) values (?,?,?,?,?)`, uuid.NewString(), id, "created", mustJSON(map[string]any{"name": shortcut.name, "source": "default"}), now); err != nil {
+			return false, 0, err
 		}
 		created++
 	}
-	if _, err := tx.ExecContext(r.Context(), `insert into app_metadata (key,value) values (?,?)`, seedKey, now.Format(time.RFC3339Nano)); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
+	if _, err := tx.ExecContext(ctx, `insert into app_metadata (key,value) values (?,?)`, seedKey, now.Format(time.RFC3339Nano)); err != nil {
+		return false, 0, err
+	}
+	if created > 0 {
+		if _, err := tx.ExecContext(ctx, `update remote_instance set snapshot_revision=snapshot_revision+1,updated_at=?`, now); err != nil {
+			return false, 0, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
+		return false, 0, err
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"seeded": true, "created": created})
+	if created > 0 {
+		s.broadcastStateEvent(stEvShortcuts, "")
+	}
+	return true, created, nil
 }
 
 // migrateLegacyReviewShortcut 修复 v1 种子数据里那条已失效的默认命令。
@@ -9268,6 +9334,13 @@ func (s *Server) wslLocalRunnerMeta(distro, home string) RunnerMeta {
 func (s *Server) listRunners(w http.ResponseWriter, r *http.Request) {
 	metas := s.runnerRegistry.list()
 	result := make([]map[string]any, len(metas))
+	if r.URL.Query().Get("rootsOnly") == "1" {
+		for index, meta := range metas {
+			result[index] = map[string]any{"id": meta.ID, "root": meta.Root, "roots": meta.Roots}
+		}
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
 	// 各台机器**并行**探测：它们彼此无关，而耗时是叠加的。
 	//
 	// 串行时首屏耗时是各台之和（WSL 冷启动 7s 起，每台 SSH 再加一次往返与

@@ -41,12 +41,47 @@ type Config struct {
 // the point is that a freshly stored event wakes every stream immediately
 // instead of costing each connected phone a full poll interval of dead time.
 type eventBroker struct {
-	mu   sync.Mutex
-	subs map[chan string]string
+	mu            sync.Mutex
+	subs          map[chan string]string
+	pairedStreams map[string]map[context.Context]context.CancelFunc
 }
 
 func newEventBroker() *eventBroker {
-	return &eventBroker{subs: map[chan string]string{}}
+	return &eventBroker{
+		subs:          map[chan string]string{},
+		pairedStreams: map[string]map[context.Context]context.CancelFunc{},
+	}
+}
+
+func (b *eventBroker) trackPairedStream(parent context.Context, tokenHash string) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	b.mu.Lock()
+	if b.pairedStreams[tokenHash] == nil {
+		b.pairedStreams[tokenHash] = map[context.Context]context.CancelFunc{}
+	}
+	b.pairedStreams[tokenHash][ctx] = cancel
+	b.mu.Unlock()
+	return ctx, func() {
+		cancel()
+		b.mu.Lock()
+		streams := b.pairedStreams[tokenHash]
+		delete(streams, ctx)
+		if len(streams) == 0 {
+			delete(b.pairedStreams, tokenHash)
+		}
+		b.mu.Unlock()
+	}
+}
+
+func (b *eventBroker) cancelPairedStreams(tokenHashes []string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, tokenHash := range tokenHashes {
+		for _, cancel := range b.pairedStreams[tokenHash] {
+			cancel()
+		}
+		delete(b.pairedStreams, tokenHash)
+	}
 }
 
 // subscribe registers a listener for exactly one instance. Filtering here rather
@@ -315,9 +350,18 @@ func (s *Server) limit(limiter *rateLimiter, scope string) func(http.Handler) ht
 
 type instanceScopeKey struct{}
 
+type pairedAccess struct {
+	instanceID string
+	tokenHash  string
+}
+
+func pairedAccessFromRequest(r *http.Request) pairedAccess {
+	access, _ := r.Context().Value(instanceScopeKey{}).(pairedAccess)
+	return access
+}
+
 func scopedInstance(r *http.Request) string {
-	value, _ := r.Context().Value(instanceScopeKey{}).(string)
-	return value
+	return pairedAccessFromRequest(r).instanceID
 }
 
 func authorizedInstance(r *http.Request, instanceID string) bool {
@@ -359,15 +403,16 @@ type eventEnvelope struct {
 const (
 	cloudEventRetentionPerInstance = 5000
 	cloudEventPruneInterval        = 100
-	// eventNotifyChannel is the PostgreSQL NOTIFY channel carrying instance IDs.
-	// Only the instance ID travels in the payload, which keeps it far below the
-	// 8000 byte NOTIFY limit and avoids duplicating event bodies.
+	// eventNotifyChannel 在有新事件或移动端令牌被撤销时唤醒该实例的事件流。
+	// payload 只带实例 ID，既远低于 NOTIFY 的 8000 字节上限，也避免重复事件正文。
 	eventNotifyChannel = "milevia_events"
 	// mobileStreamFallbackInterval bounds how long a mobile stream can stay
 	// stale if a notification is lost — while the LISTEN connection reconnects,
 	// or when a subscriber channel overflowed. Notifications are the fast path;
 	// this only guarantees convergence.
 	mobileStreamFallbackInterval = 2 * time.Second
+	// 限制每次 SSE 写入的耗时，同时允许空闲连接保持打开。
+	mobileStreamWriteTimeout = 10 * time.Second
 	// cloudEventBatchSize is the most events one page of a drain reads.
 	cloudEventBatchSize = 100
 	// cloudEventCatchUpPerDrain caps how many events a single drain delivers
@@ -757,37 +802,70 @@ func (s *Server) agentConfirmPairing(w http.ResponseWriter, r *http.Request) {
 	// state and the token activation must commit together: a crash between
 	// them would otherwise leave a phone reading "confirmed" while its token
 	// still cannot authenticate.
-	tx, err := s.db.Begin(r.Context())
+	ctx := r.Context()
+	tx, err := s.beginBindingChange(ctx, instanceID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	defer tx.Rollback(r.Context())
-	result, err := tx.Exec(r.Context(), `update pairing_sessions set status='confirmed' where pairing_id=$1 and instance_id=$2 and status='claimed' and expires_at>now()`, pairingID, instanceID)
-	if err != nil {
+	defer tx.Rollback(ctx)
+	if ok, authErr := s.checkAgentCredential(r, instanceID, tx); agentAuthDenied(w, ok, authErr) {
+		return
+	}
+	var status string
+	err = tx.QueryRow(ctx, `select status from pairing_sessions
+		where pairing_id=$1 and instance_id=$2 and expires_at>statement_timestamp()`, pairingID, instanceID).Scan(&status)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if result.RowsAffected() != 1 {
+	if status == "cancelled" {
+		writeError(w, http.StatusConflict, errors.New("pairing token is no longer available"))
+		return
+	}
+	if status != "claimed" {
 		writeError(w, http.StatusConflict, errors.New("pairing is not ready for confirmation"))
 		return
 	}
 	// 这台电脑同一时间只服务一台手机：确认新手机的那一刻，把该电脑上其它手机令牌
 	// 全部作废（"顶替"）。**必须和下面那句激活在同一个事务里** —— 拆成两步就会出现
 	// "两台手机同时有效"的窗口，而那正是这条约束要禁止的状态。
-	// 旧手机随后会拿到 401：它已有的降级路径会把用户送回配对页，文案见手机端 401 分支。
-	if _, err := tx.Exec(r.Context(), `update cloud_access_tokens set revoked_at=now() where instance_id=$1 and revoked_at is null and pairing_id<>$2`, instanceID, pairingID); err != nil {
+	activated, err := tx.Exec(ctx, `update cloud_access_tokens set activated_at=now()
+		where pairing_id=$1 and instance_id=$2 and activated_at is null and revoked_at is null
+		and (expires_at is null or expires_at > statement_timestamp())`, pairingID, instanceID)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if _, err := tx.Exec(r.Context(), `update cloud_access_tokens set activated_at=now() where pairing_id=$1 and activated_at is null and revoked_at is null`, pairingID); err != nil {
+	if activated.RowsAffected() > 1 {
+		writeError(w, http.StatusConflict, errors.New("pairing token is no longer available"))
+		return
+	}
+	status = "confirmed"
+	if activated.RowsAffected() == 0 {
+		status = "cancelled"
+	}
+	if _, err := tx.Exec(ctx, `update pairing_sessions set status=$2 where pairing_id=$1`, pairingID, status); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if err := tx.Commit(r.Context()); err != nil {
+	var revoked []string
+	if status == "confirmed" {
+		revoked, err = revokeMobileTokens(ctx, tx, instanceID, pairingID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	if status == "cancelled" {
+		writeError(w, http.StatusConflict, errors.New("pairing token is no longer available"))
+		return
+	}
+	s.events.cancelPairedStreams(revoked)
 	writeJSON(w, http.StatusOK, map[string]any{"status": "confirmed", "pairingId": pairingID, "instanceId": instanceID})
 }
 
@@ -858,12 +936,64 @@ func (s *Server) agentRevokeBindings(w http.ResponseWriter, r *http.Request) {
 	if ok, authErr := s.agentAuth(r, instanceID); agentAuthDenied(w, ok, authErr) {
 		return
 	}
-	result, err := s.db.Exec(r.Context(), `update cloud_access_tokens set revoked_at=now() where instance_id=$1 and revoked_at is null`, instanceID)
+	ctx := r.Context()
+	tx, err := s.beginBindingChange(ctx, instanceID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "revoked", "instanceId": instanceID, "revoked": result.RowsAffected()})
+	defer tx.Rollback(ctx)
+	if ok, authErr := s.checkAgentCredential(r, instanceID, tx); agentAuthDenied(w, ok, authErr) {
+		return
+	}
+	revoked, err := revokeMobileTokens(ctx, tx, instanceID, "")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.events.cancelPairedStreams(revoked)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "revoked", "instanceId": instanceID, "revoked": len(revoked)})
+}
+
+// beginBindingChange 用咨询锁把同一台电脑的绑定变更串行化（跨请求、跨服务端）。
+func (s *Server) beginBindingChange(ctx context.Context, instanceID string) (pgx.Tx, error) {
+	// 拿到锁之后的语句必须能看到等待锁期间已提交的绑定变更。
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtextextended('milevia-bindings:' || $1, 0))`, instanceID); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, err
+	}
+	return tx, nil
+}
+
+type rowQuerier interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+// PostgreSQL 只在撤销事务提交之后才发出唤醒；超过 NOTIFY 载荷上限的 ID
+// 仍由事件流的轮询兜底。
+func revokeMobileTokens(ctx context.Context, db rowQuerier, instanceID, exceptPairingID string) ([]string, error) {
+	var revoked []string
+	err := db.QueryRow(ctx, `with revoked as (
+		update cloud_access_tokens set revoked_at=now()
+		where instance_id=$1 and revoked_at is null and ($2='' or pairing_id<>$2)
+		returning token_hash, pairing_id
+	), cancelled as (
+		update pairing_sessions p set status='cancelled'
+		from revoked where p.pairing_id=revoked.pairing_id and p.instance_id=$1
+		and p.status in ('claimed', 'confirmed')
+	)
+	select array_agg(token_hash),
+		case when count(*) > 0 and octet_length($1::text) < 8000 then pg_notify($3, $1) end
+	from revoked`, instanceID, exceptPairingID, eventNotifyChannel).Scan(&revoked, nil)
+	return revoked, err
 }
 
 func (s *Server) pairingStatus(w http.ResponseWriter, r *http.Request) {
@@ -1012,28 +1142,27 @@ func (s *Server) claimPairingSession(w http.ResponseWriter, r *http.Request, pai
 		writeError(w, 410, errors.New("pairing code has expired or was already used"))
 		return
 	}
-	result, err := s.db.Exec(r.Context(), `update pairing_sessions set status='claimed',claimed_at=now() where pairing_id=$1 and status='pending' and expires_at>now()`, pairingID)
-	if err != nil {
-		writeError(w, 500, err)
-		return
-	}
-	changed := result.RowsAffected()
-	if changed != 1 {
-		writeError(w, 409, errors.New("pairing code was already claimed"))
-		return
-	}
 	var tokenBytes [32]byte
 	if _, err := rand.Read(tokenBytes[:]); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	accessToken := fmt.Sprintf("mvt_%x", tokenBytes[:])
-	// The token is recorded against its pairing session but stays inactive:
-	// userAuth rejects tokens with a null activated_at, and only the desktop
-	// side (agentConfirmPairing) can activate it. Claiming a QR code therefore
-	// grants nothing on its own — the person at the computer must confirm.
-	if _, err := s.db.Exec(r.Context(), `insert into cloud_access_tokens(token_hash,instance_id,expires_at,pairing_id,device_name,platform) values($1,$2,$3,$4,$5,$6)`, hashCode(accessToken), instanceID, time.Now().UTC().Add(90*24*time.Hour), pairingID, deviceName, platform); err != nil {
+	// 认领二维码时就要把未激活令牌建好，桌面端随后看到会话才能直接确认。
+	result, err := s.db.Exec(r.Context(), `with claimed as (
+		update pairing_sessions set status='claimed',claimed_at=now()
+		where pairing_id=$1 and status='pending' and expires_at>now()
+		returning pairing_id, instance_id
+	)
+	insert into cloud_access_tokens(token_hash,instance_id,expires_at,pairing_id,device_name,platform)
+	select $2,instance_id,$3,pairing_id,$4,$5 from claimed`,
+		pairingID, hashCode(accessToken), time.Now().UTC().Add(90*24*time.Hour), deviceName, platform)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if result.RowsAffected() != 1 {
+		writeError(w, 409, errors.New("pairing code was already claimed"))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "claimed", "pairingId": pairingID, "instanceId": instanceID, "accessToken": accessToken, "pendingConfirmation": true})
@@ -1112,23 +1241,47 @@ func (s *Server) mobileEventStream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, errors.New("instance access denied"))
 		return
 	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		writeError(w, http.StatusInternalServerError, errors.New("streaming is unavailable"))
 		return
+	}
+	access := pairedAccessFromRequest(r)
+	ctx := r.Context()
+	if access.tokenHash != "" {
+		streamContext, untrack := s.events.trackPairedStream(ctx, access.tokenHash)
+		defer untrack()
+		ctx = streamContext
 	}
 	lastSequence, hasResumeCursor := mobileStreamResumeCursor(r)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache, no-store")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
-	writeEvent := func(event eventEnvelope) {
-		data, _ := json.Marshal(event)
-		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", event.AgentSequence, data)
-		flusher.Flush()
+	response := http.NewResponseController(w)
+	writeFrame := func(format string, args ...any) error {
+		if err := response.SetWriteDeadline(time.Now().Add(mobileStreamWriteTimeout)); err == nil {
+			defer response.SetWriteDeadline(time.Time{})
+		} else if !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, format, args...); err != nil {
+			return err
+		}
+		return response.Flush()
 	}
-	fmt.Fprint(w, ": connected\n\n")
-	flusher.Flush()
+	writeEvent := func(event eventEnvelope) error {
+		data, err := json.Marshal(event)
+		if err != nil {
+			return err
+		}
+		return writeFrame("id: %d\ndata: %s\n\n", event.AgentSequence, data)
+	}
+	if err := writeFrame(": connected\n\n"); err != nil {
+		return
+	}
 	// PostgreSQL notifications are the fast path: a stored event wakes this
 	// stream within one round trip instead of waiting out a poll interval. The
 	// slow fallback poll exists only so that a missed notification — during a
@@ -1163,13 +1316,13 @@ func (s *Server) mobileEventStream(w http.ResponseWriter, r *http.Request) {
 	// already has their result — and, because delivery is bounded per pass,
 	// those stale events would delay the live ones behind them.
 	if !hasResumeCursor {
-		if newest, err := s.instanceEventCursor(r.Context(), instanceID); err == nil {
+		if newest, err := s.instanceEventCursor(ctx, instanceID); err == nil {
 			lastSequence = newest
 		}
 	}
 	// Deliver whatever is already queued before blocking, so a fresh connection
 	// does not start with an empty round trip of waiting.
-	ok, more := s.drainInstanceEvents(r.Context(), instanceID, &lastSequence, sentSequences, writeEvent)
+	ok, more := s.drainInstanceEvents(ctx, instanceID, access.tokenHash, &lastSequence, sentSequences, writeEvent)
 	if !ok {
 		return
 	}
@@ -1190,11 +1343,12 @@ func (s *Server) mobileEventStream(w http.ResponseWriter, r *http.Request) {
 	scheduleCatchUp(more)
 	for {
 		select {
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		case <-keepalive.C:
-			fmt.Fprint(w, ": keepalive\n\n")
-			flusher.Flush()
+			if err := writeFrame(": keepalive\n\n"); err != nil {
+				return
+			}
 			continue
 		case <-notifications:
 		case <-catchUp:
@@ -1206,7 +1360,7 @@ func (s *Server) mobileEventStream(w http.ResponseWriter, r *http.Request) {
 		// while the read below is in flight stays queued and causes another
 		// pass, so collapsing here cannot swallow an event.
 		collapseNotifications()
-		ok, more := s.drainInstanceEvents(r.Context(), instanceID, &lastSequence, sentSequences, writeEvent)
+		ok, more := s.drainInstanceEvents(ctx, instanceID, access.tokenHash, &lastSequence, sentSequences, writeEvent)
 		if !ok {
 			return
 		}
@@ -1221,6 +1375,20 @@ func (s *Server) instanceEventCursor(ctx context.Context, instanceID string) (in
 	err := s.db.QueryRow(ctx, `select coalesce(max(agent_sequence),0) from cloud_events where instance_id=$1`, instanceID).Scan(&newest)
 	return newest, err
 }
+
+const activeMobileToken = `revoked_at is null and activated_at is not null and (expires_at is null or expires_at > statement_timestamp())`
+
+func activeMobileTokenInstance(ctx context.Context, db rowQuerier, tokenHash string) (string, error) {
+	var instanceID string
+	err := db.QueryRow(ctx, `select instance_id from cloud_access_tokens where token_hash=$1 and `+activeMobileToken, tokenHash).Scan(&instanceID)
+	return instanceID, err
+}
+
+// 鉴权与事件读取必须用同一份快照：撤销可能在空闲流检查与随后任一次
+// 事件查询之间提交。
+const mobileStreamReadAccess = `($4='' or exists (
+	select 1 from cloud_access_tokens where token_hash=$4 and instance_id=$1 and ` + activeMobileToken + `
+))`
 
 // drainInstanceEvents delivers everything the stream has not sent yet.
 //
@@ -1239,11 +1407,19 @@ func (s *Server) instanceEventCursor(ctx context.Context, instanceID string) (in
 // It reports whether the stream should keep running, and whether a full batch
 // was still waiting when the per-pass cap was reached — the caller uses that to
 // come straight back instead of waiting for the next wake-up.
-func (s *Server) drainInstanceEvents(ctx context.Context, instanceID string, lastSequence *int64, sentSequences map[int64]struct{}, writeEvent func(eventEnvelope)) (ok bool, more bool) {
+func (s *Server) drainInstanceEvents(ctx context.Context, instanceID, tokenHash string, lastSequence *int64, sentSequences map[int64]struct{}, writeEvent func(eventEnvelope) error) (ok bool, more bool) {
+	// 已撤销或已过期的流即使没有事件也必须退出。
+	if tokenHash != "" {
+		if scope, err := activeMobileTokenInstance(ctx, s.db, tokenHash); err != nil || scope != instanceID {
+			return false, false
+		}
+	}
 	delivered := 0
 	pending := false
 	for {
-		rows, err := s.db.Query(ctx, `select event_id,agent_sequence,type,task_id,task_run_id,payload,created_at from cloud_events where instance_id=$1 and agent_sequence>$2 order by agent_sequence limit $3`, instanceID, *lastSequence, cloudEventBatchSize)
+		rows, err := s.db.Query(ctx, `select event_id,agent_sequence,type,task_id,task_run_id,payload,created_at
+			from cloud_events where instance_id=$1 and agent_sequence>$2 and `+mobileStreamReadAccess+`
+			order by agent_sequence limit $3`, instanceID, *lastSequence, cloudEventBatchSize, tokenHash)
 		if err != nil {
 			return false, false
 		}
@@ -1257,7 +1433,10 @@ func (s *Server) drainInstanceEvents(ctx context.Context, instanceID string, las
 			}
 			event.InstanceID = instanceID
 			event.Payload = json.RawMessage(payload)
-			writeEvent(event)
+			if err := writeEvent(event); err != nil {
+				rows.Close()
+				return false, false
+			}
 			sentSequences[event.AgentSequence] = struct{}{}
 			*lastSequence = event.AgentSequence
 			batch++
@@ -1287,7 +1466,9 @@ func (s *Server) drainInstanceEvents(ctx context.Context, instanceID string, las
 	if windowFloor < 0 {
 		windowFloor = 0
 	}
-	rows, err := s.db.Query(ctx, `select event_id,agent_sequence,type,task_id,task_run_id,payload,created_at from cloud_events where instance_id=$1 and agent_sequence>$2 and agent_sequence<=$3 order by agent_sequence limit $4`, instanceID, windowFloor, *lastSequence, cloudEventBatchSize)
+	rows, err := s.db.Query(ctx, `select event_id,agent_sequence,type,task_id,task_run_id,payload,created_at
+		from cloud_events where instance_id=$1 and agent_sequence>$2 and agent_sequence<=$3 and `+mobileStreamReadAccess+`
+		order by agent_sequence limit $5`, instanceID, windowFloor, *lastSequence, tokenHash, cloudEventBatchSize)
 	if err != nil {
 		return false, false
 	}
@@ -1303,7 +1484,9 @@ func (s *Server) drainInstanceEvents(ctx context.Context, instanceID string, las
 		}
 		event.InstanceID = instanceID
 		event.Payload = json.RawMessage(payload)
-		writeEvent(event)
+		if err := writeEvent(event); err != nil {
+			return false, false
+		}
 		sentSequences[event.AgentSequence] = struct{}{}
 	}
 	if err := rows.Err(); err != nil {
@@ -1327,11 +1510,9 @@ func (s *Server) userAuth(next http.Handler) http.Handler {
 		// returned by claimPairing is therefore inert until someone at the
 		// computer approves the pairing, which is what makes the confirmation
 		// step a real authorization boundary rather than a client-side ritual.
-		var instanceID string
-		var expires *time.Time
 		hashed := hashCode(provided)
-		err := s.db.QueryRow(r.Context(), `select instance_id,expires_at from cloud_access_tokens where token_hash=$1 and revoked_at is null and activated_at is not null`, hashed).Scan(&instanceID, &expires)
-		if errors.Is(err, pgx.ErrNoRows) || (err == nil && expires != nil && !expires.After(time.Now().UTC())) {
+		instanceID, err := activeMobileTokenInstance(r.Context(), s.db, hashed)
+		if errors.Is(err, pgx.ErrNoRows) {
 			writeError(w, http.StatusUnauthorized, errors.New("invalid user token"))
 			return
 		}
@@ -1366,7 +1547,8 @@ func (s *Server) userAuth(next http.Handler) http.Handler {
 		//      两台机器正常都跟着 NTP 走，偏差远小于 45 秒的判定阈值，因此不做额外校正；
 		//      真出现"手机明明在用却显示未同步"且 age 接近一个整分钟的偏移，先查桌面时钟。
 		_, _ = s.db.Exec(r.Context(), `update cloud_access_tokens set last_used_at=now() where token_hash=$1 and (last_used_at is null or last_used_at < now() - interval '30 seconds')`, hashed)
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), instanceScopeKey{}, instanceID)))
+		access := pairedAccess{instanceID: instanceID, tokenHash: hashed}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), instanceScopeKey{}, access)))
 	})
 }
 
@@ -1442,11 +1624,18 @@ func (s *Server) agentOriginAllowed(origin string) bool {
 // transient DB failure as 401 would cascade into re-registration and orphaned
 // instances on every connection during an outage.
 func (s *Server) agentAuth(r *http.Request, instanceID string) (bool, error) {
+	if s.db == nil {
+		return s.checkAgentCredential(r, instanceID, nil)
+	}
+	return s.checkAgentCredential(r, instanceID, s.db)
+}
+
+func (s *Server) checkAgentCredential(r *http.Request, instanceID string, db rowQuerier) (bool, error) {
 	provided := r.Header.Get("X-Milevia-Agent-Token")
-	if s.db != nil {
+	if db != nil {
 		var tokenHash string
 		var revokedAt *time.Time
-		err := s.db.QueryRow(r.Context(), `select token_hash,revoked_at from cloud_agent_credentials where instance_id=$1`, instanceID).Scan(&tokenHash, &revokedAt)
+		err := db.QueryRow(r.Context(), `select token_hash,revoked_at from cloud_agent_credentials where instance_id=$1`, instanceID).Scan(&tokenHash, &revokedAt)
 		if err == nil {
 			if revokedAt != nil {
 				return false, nil
@@ -1568,34 +1757,47 @@ func (s *Server) revokeInstanceTokens(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("scope must be either mobile or agent"))
 		return
 	}
-	if scope == "mobile" {
-		if _, err := s.db.Exec(r.Context(), `update cloud_access_tokens set revoked_at=now() where instance_id=$1 and revoked_at is null`, instanceID); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"status": "revoked", "scope": "mobile", "instanceId": instanceID})
-		return
-	}
-	tx, err := s.db.Begin(r.Context())
+	ctx := r.Context()
+	tx, err := s.beginBindingChange(ctx, instanceID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	defer tx.Rollback(r.Context())
-	if _, err := tx.Exec(r.Context(), `update cloud_access_tokens set revoked_at=now() where instance_id=$1 and revoked_at is null`, instanceID); err != nil {
+	defer tx.Rollback(ctx)
+	// 等待绑定锁期间可能已有替换或退役提交。写入前按当前令牌状态再判一次。
+	if tokenHash := pairedAccessFromRequest(r).tokenHash; tokenHash != "" {
+		scope, err := activeMobileTokenInstance(ctx, tx, tokenHash)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && scope != instanceID) {
+			writeError(w, http.StatusUnauthorized, errors.New("invalid user token"))
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	revoked, err := revokeMobileTokens(ctx, tx, instanceID, "")
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if _, err := tx.Exec(r.Context(), `update cloud_agent_credentials set revoked_at=now() where instance_id=$1 and revoked_at is null`, instanceID); err != nil {
+	if scope == "agent" {
+		if _, err := tx.Exec(ctx, `update cloud_agent_credentials set revoked_at=now() where instance_id=$1 and revoked_at is null`, instanceID); err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		if _, err := tx.Exec(ctx, `update cloud_instances set status='offline',updated_at=now() where instance_id=$1`, instanceID); err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if _, err := tx.Exec(r.Context(), `update cloud_instances set status='offline',updated_at=now() where instance_id=$1`, instanceID); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if err := tx.Commit(r.Context()); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+	s.events.cancelPairedStreams(revoked)
+	if scope == "mobile" {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "revoked", "scope": "mobile", "instanceId": instanceID})
 		return
 	}
 	// Drop the active relay connection as soon as credentials are revoked. The

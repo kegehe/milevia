@@ -26,26 +26,21 @@ func TestStateEventsWebSocketContract(t *testing.T) {
 	}
 	defer connection.Close()
 
-	// 连接建立即推一帧 all（服务端 subscribeStateEvents 调 broadcastStateEvent(stEvAll, "")）。
-	// 先读完这一帧，避免干扰后续断言。
 	connection.SetReadDeadline(time.Now().Add(2 * time.Second))
-	if _, _, err := connection.ReadMessage(); err != nil {
-		t.Fatalf("read initial all frame: %v", err)
+	var initial StateEvent
+	if err := connection.ReadJSON(&initial); err != nil || initial.Type != stEvAll || initial.ID == "" {
+		t.Fatalf("read initial all frame: event=%+v err=%v", initial, err)
 	}
 
-	// 等待订阅者注册，再广播，确保帧被本连接收到。
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		server.stateEventSubMu.Lock()
-		registered := len(server.stateEventSubs) == 1
-		server.stateEventSubMu.Unlock()
-		if registered {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("state event WebSocket was not registered")
-		}
-		time.Sleep(10 * time.Millisecond)
+	second, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Origin": []string{httpServer.URL}})
+	if err != nil {
+		t.Fatalf("dial second /ws/events: %v", err)
+	}
+	defer second.Close()
+	second.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var secondInitial StateEvent
+	if err := second.ReadJSON(&secondInitial); err != nil || secondInitial.Type != stEvAll || secondInitial.ID == "" || secondInitial.ID == initial.ID {
+		t.Fatalf("read second connection's initial frame: event=%+v err=%v", secondInitial, err)
 	}
 
 	server.broadcastStateEvent(stEvScheduledTasks, "proj-1")
@@ -70,6 +65,10 @@ func TestStateEventsWebSocketContract(t *testing.T) {
 	}
 	if id, ok := raw["id"].(string); !ok || id == "" {
 		t.Fatalf("frame must carry a deduplication id: %v", raw)
+	}
+	var secondChange StateEvent
+	if err := second.ReadJSON(&secondChange); err != nil || secondChange.ID != raw["id"] || secondChange.Type != stEvScheduledTasks {
+		t.Fatalf("second connection did not receive the same live change: event=%+v err=%v", secondChange, err)
 	}
 }
 

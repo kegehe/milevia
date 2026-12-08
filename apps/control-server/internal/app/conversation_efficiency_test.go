@@ -116,6 +116,52 @@ func TestConversationHistoryVersionReconcilesPersistedChanges(t *testing.T) {
 	}
 }
 
+func TestConversationHistoryExpandsWhenRunStarts(t *testing.T) {
+	server := newTestServer(t)
+	seedCheckpointConversation(t, server)
+	handler := server.routes()
+	now := time.Now().UTC()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := server.db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`insert into runs(id,conversation_id,status,created_at) values('active-replay','checkpoint-conversation','completed',?)`, now)
+	exec(`insert into events(id,conversation_id,run_id,type,payload,created_at) values
+		('event-a','checkpoint-conversation','active-replay','assistant','{}',?),
+		('event-b','checkpoint-conversation','active-replay','assistant','{}',?)`, now, now.Add(time.Second))
+	type replay struct {
+		Events    []Event `json:"events"`
+		Version   string  `json:"historyVersion"`
+		Unchanged bool    `json:"unchanged"`
+	}
+	get := func(version string) replay {
+		t.Helper()
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet,
+			"/api/conversations/checkpoint-conversation?limit=1&activeLimit=2&historyVersion="+version, nil))
+		var result replay
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s err=%v", response.Code, response.Body.String(), err)
+		}
+		return result
+	}
+	idle := get("")
+	if len(idle.Events) != 1 || idle.Version == "" {
+		t.Fatalf("unexpected idle history: %+v", idle)
+	}
+	exec(`update conversations set status='running' where id='checkpoint-conversation'`)
+	exec(`update runs set status='running' where id='active-replay'`)
+	running := get(idle.Version)
+	if running.Unchanged || running.Version == idle.Version || len(running.Events) != 2 {
+		t.Fatalf("active run did not expand history: %+v", running)
+	}
+	if again := get(running.Version); !again.Unchanged {
+		t.Fatalf("active history version was not reused: %+v", again)
+	}
+}
+
 func TestConversationHistoryVersionLooksUpLatestInsertsByIndex(t *testing.T) {
 	server := newTestServer(t)
 	for _, item := range []struct{ table, predicate, index string }{

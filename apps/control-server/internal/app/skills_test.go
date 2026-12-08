@@ -2,12 +2,17 @@ package app
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseSkillFrontmatter(t *testing.T) {
@@ -123,8 +128,14 @@ func TestScanAndResolveLocalSkills(t *testing.T) {
 	add(filepath.Join(proj, ".claude/skills"), skillAgentClaude, skillSourceProject, false, 3)
 	add(filepath.Join(proj, ".codex/skills"), skillAgentCodex, skillSourceProject, false, 4)
 
-	scans := scanLocalSkills(context.Background(), roots)
-	skills := resolveSkillScans(scans)
+	scans, err := scanLocalSkills(context.Background(), roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skills, err := resolveSkillScans(scans)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// 断言：user-skill 项目版胜出；proj-skill、plugin-skill、codex-user 均在；plugin 不出现。
 	byName := map[string]Skill{}
@@ -157,7 +168,14 @@ func TestScanSkillTreeFindsCodexSystemSkills(t *testing.T) {
 	makeSkillTree(t, base, ".system", "skill-creator", "Create skills", false)
 
 	root := skillScanRoot{absPath: base, agent: skillAgentCodex, source: skillSourceUser, env: "windows", recursive: true}
-	skills := resolveSkillScans(scanSkillTree(context.Background(), root))
+	scans, err := scanLocalSkills(context.Background(), []skillScanRoot{root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	skills, err := resolveSkillScans(scans)
+	if err != nil {
+		t.Fatal(err)
+	}
 	byName := map[string]Skill{}
 	for _, skill := range skills {
 		byName[skill.Name] = skill
@@ -244,19 +262,436 @@ func TestDiscoverLocalSkillRootsWSL(t *testing.T) {
 	}
 }
 
-func TestFilterSkillsByAgent(t *testing.T) {
-	all := []Skill{
-		{Name: "a", Agent: skillAgentClaude},
-		{Name: "b", Agent: skillAgentCodex},
-		{Name: "c", Agent: skillAgentClaude},
+func TestParseWSLSkillRecordsPreservesScanPriority(t *testing.T) {
+	roots := []skillScanRoot{
+		{absPath: wslToUncPath("/home/u/.codex/skills", "Ubuntu"), agent: skillAgentCodex, source: skillSourceUser, env: "wsl", priority: 3},
+		{absPath: wslToUncPath("/home/u/project/.agents/skills", "Ubuntu"), agent: skillAgentCodex, source: skillSourceProject, env: "wsl", priority: 23},
 	}
-	got := filterSkillsByAgent(all, skillAgentClaude)
-	want := []Skill{{Name: "a", Agent: skillAgentClaude}, {Name: "c", Agent: skillAgentClaude}}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("filter: got %+v want %+v", got, want)
+	output := strings.Join([]string{
+		"1", "/home/u/project/.agents/skills/review/SKILL.md", "---\nname: review\ndescription: project\n---",
+		"0", "/home/u/.codex/skills/.system/review/SKILL.md", "---\nname: review\ndescription: user\n---",
+		"0", "/home/u/.codex/skills/.system/review/nested/SKILL.md", "",
+		"0", "/home/u/.codex/skills/incomplete/SKILL.md", "truncated",
+	}, "\x00")
+	skills, err := resolveSkillScans(parseWSLSkillRecords([]byte(output), roots, "Ubuntu"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if n := len(filterSkillsByAgent(all, "")); n != 3 {
-		t.Errorf("empty agent filter should pass all, got %d", n)
+	if len(skills) != 1 || skills[0].Name != "review" || skills[0].Source != skillSourceProject || skills[0].Description != "project" {
+		t.Fatalf("unexpected WSL skills: %+v", skills)
+	}
+}
+
+func TestSkillScanOutputReportsIncompleteResults(t *testing.T) {
+	record := []byte("0\x00/home/u/.codex/skills/demo/SKILL.md\x00---\nname: demo\n---\n\x00")
+	complete := append(append([]byte(nil), record...), skillScanComplete...)
+	if output, err := skillScanOutput(complete); err != nil || string(output) != string(record) {
+		t.Fatalf("completed scan returned %q, %v", output, err)
+	}
+	if output, err := skillScanOutput(record); !errors.Is(err, errSkillScanIncomplete) || string(output) != string(record) {
+		t.Fatalf("scan without completion token returned %q, %v", output, err)
+	}
+	oversized := []byte(strings.Repeat("x", nativeSkillOutputLimit) + skillScanComplete)
+	if _, err := skillScanOutput(oversized); !errors.Is(err, errSkillScanIncomplete) {
+		t.Fatalf("oversized scan returned %v", err)
+	}
+}
+
+func TestSkillScanTransmitsFrontmatterOnly(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh unavailable")
+	}
+	dir := t.TempDir()
+	makeSkillTree(t, dir, ".claude/skills", "demo", "Example", false)
+	file := filepath.Join(dir, ".claude", "skills", "demo", skillFile)
+	metadata := "---\nname: demo\ndescription: Example\n---\n"
+	if err := os.WriteFile(file, []byte(metadata+strings.Repeat("body-marker\n", 10000)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	root := shellQuote(filepath.ToSlash(filepath.Dir(filepath.Dir(file))))
+	out, err := exec.CommandContext(ctx, sh, "-c", skillScanScript([]string{skillFindAndCat(root, "", "")})).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := skillScanOutput(out)
+	if err != nil || !strings.Contains(string(output), metadata) || strings.Contains(string(output), "body-marker") {
+		t.Fatalf("unexpected metadata output: %q, %v", output, err)
+	}
+}
+
+func TestSkillScanDistinguishesMissingAndBlockedRoots(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh unavailable")
+	}
+	root := t.TempDir()
+	makeSkillTree(t, root, "readable root", "visible", "Readable skill", false)
+	blocked := filepath.Join(root, "blocked")
+	if err := os.MkdirAll(filepath.Join(blocked, "skills"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(blocked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(blocked, 0o700) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(ctx, sh, "-c", `test ! -x "$1"`, "sh", filepath.ToSlash(blocked)).Run(); err != nil {
+		t.Skip("test account can traverse directories without execute permission")
+	}
+	visible := skillFindAndCat(shellQuote(filepath.ToSlash(filepath.Join(root, "readable root"))), "", "")
+	for _, fixture := range []struct {
+		name string
+		dir  string
+		want error
+	}{
+		{"missing", filepath.Join(root, "missing", "skills"), nil},
+		{"blocked", filepath.Join(blocked, "skills"), errSkillScanIncomplete},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			check := skillFindAndCat(shellQuote(filepath.ToSlash(fixture.dir)), "", "")
+			out, err := exec.CommandContext(ctx, sh, "-c", skillScanScript([]string{check, visible})).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			records, err := skillScanOutput(out)
+			if !errors.Is(err, fixture.want) || !strings.Contains(string(records), "name: visible") {
+				t.Fatalf("unexpected scan: %q, %v", records, err)
+			}
+		})
+	}
+}
+
+func TestSkillScanSkipsUnreadableMetadata(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh unavailable")
+	}
+	root := t.TempDir()
+	makeSkillTree(t, root, ".", "unreadable", "hidden", false)
+	makeSkillTree(t, root, ".", "readable", "visible", false)
+	// 不依赖账户权限，强制制造读取错误。
+	script := `head() {
+  case "$4" in
+    */unreadable/SKILL.md) return 1 ;;
+    *) command head "$@" ;;
+  esac
+}
+` + nativeSkillRecords
+	unreadable := filepath.ToSlash(filepath.Join(root, "unreadable", skillFile))
+	readable := filepath.ToSlash(filepath.Join(root, "readable", skillFile))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, sh, "-c", script, "sh", "0", unreadable, readable).Output()
+	var exited *exec.ExitError
+	if !errors.As(err, &exited) || exited.ExitCode() != 1 {
+		t.Fatalf("expected incomplete scan: %q, %v", out, err)
+	}
+	if strings.Contains(string(out), "/unreadable/") || !strings.Contains(string(out), "name: readable") {
+		t.Fatalf("inconsistent skill records: %q", out)
+	}
+}
+
+// waitRemoteSnapshotSkillsIdle 等待某个 key 的后台补扫结束。
+// remoteSnapshotSkills 只读缓存并异步补扫，测试断言缓存内容前必须先等它落地。
+func waitRemoteSnapshotSkillsIdle(t *testing.T, s *Server, key string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		s.snapshotSkillsMu.Lock()
+		_, loading := s.snapshotSkillsLoading[key]
+		s.snapshotSkillsMu.Unlock()
+		if !loading {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("后台技能扫描未在期限内结束")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// remoteSnapshotSkills 的契约是“只读缓存、不扫描”。这里用一个真正阻塞的扫描器证明
+// 请求路径不会等它：旧实现是同步扫描，WSL/SSH 项目让 /api/remote/snapshot 跑到
+// 35~67 秒，Agent 60 秒超时后整份快照都丢了。
+func TestRemoteSnapshotSkillsDoesNotWaitForBackgroundScan(t *testing.T) {
+	s := newTestServer(t)
+	project := Project{ID: "skill-nonblocking", Path: t.TempDir(), Runner: "windows-local"}
+	key := project.ID + "\x00" + project.Runner + "\x00" + project.Path + "\x00" + skillAgentCodex
+	s.snapshotSkillsMu.Lock()
+	s.snapshotSkillsCache = map[string]snapshotSkillsEntry{
+		key: {skills: []Skill{{Name: "cached"}}, at: time.Now().Add(-2 * remoteSnapshotSkillsTTL)},
+	}
+	s.snapshotSkillsMu.Unlock()
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+	s.snapshotSkillsScan = func(context.Context, Project, string, skillView) ([]Skill, error) {
+		close(started)
+		<-release
+		return []Skill{{Name: "fresh"}}, nil
+	}
+
+	begin := time.Now()
+	skills := s.remoteSnapshotSkills(context.Background(), project, skillAgentCodex)
+	if elapsed := time.Since(begin); elapsed > 500*time.Millisecond {
+		t.Fatalf("snapshot skill read blocked for %s", elapsed)
+	}
+	if len(skills) != 1 || skills[0].Name != "cached" {
+		t.Fatalf("stale cache was not returned while scanning: %+v", skills)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background scan was not started")
+	}
+	close(release)
+	waitRemoteSnapshotSkillsIdle(t, s, key)
+	s.snapshotSkillsMu.Lock()
+	entry := s.snapshotSkillsCache[key]
+	s.snapshotSkillsMu.Unlock()
+	if len(entry.skills) != 1 || entry.skills[0].Name != "fresh" {
+		t.Fatalf("background scan result was not cached: %+v", entry.skills)
+	}
+}
+
+// 部分成功的扫描（WSL 原生扫描失败但 UNC 回退扫到了技能、插件状态查询失败等）
+// 必须照常缓存并返回给手机：桌面端的 /skills?view=base 同样把这种结果标成 partial
+// 后返回。丢弃部分结果会让手机端“永远没有技能”，而桌面端看得到。
+func TestRemoteSnapshotSkillsKeepsPartialScanResults(t *testing.T) {
+	s := newTestServer(t)
+	project := Project{ID: "skill-partial", Path: t.TempDir(), Runner: "windows-local"}
+	key := project.ID + "\x00" + project.Runner + "\x00" + project.Path + "\x00" + skillAgentCodex
+	s.snapshotSkillsScan = func(context.Context, Project, string, skillView) ([]Skill, error) {
+		return []Skill{{Name: "partial"}}, errSkillScanIncomplete
+	}
+	if skills := s.remoteSnapshotSkills(context.Background(), project, skillAgentCodex); len(skills) != 0 {
+		t.Fatalf("first scan should return empty before the background scan completes: %+v", skills)
+	}
+	waitRemoteSnapshotSkillsIdle(t, s, key)
+	s.snapshotSkillsMu.Lock()
+	entry, cached := s.snapshotSkillsCache[key]
+	_, retrying := s.snapshotSkillsRetry[key]
+	failures := s.snapshotSkillsFailures[key]
+	s.snapshotSkillsMu.Unlock()
+	if !cached || len(entry.skills) != 1 || entry.skills[0].Name != "partial" {
+		t.Fatalf("partial scan result was not cached: cached=%v skills=%+v", cached, entry.skills)
+	}
+	if !retrying || failures != 1 {
+		t.Fatalf("partial result must be served and backed off: retrying=%v failures=%d", retrying, failures)
+	}
+	// 部分结果的缓存窗口被缩短到退避窗口：约 30 秒后重新尝试完整扫描。
+	if age := time.Since(entry.at); age < remoteSnapshotSkillsTTL-remoteSnapshotSkillsRetryDelay-5*time.Second {
+		t.Fatalf("partial result cache window is too long: age=%s", age)
+	}
+	if skills := s.remoteSnapshotSkills(context.Background(), project, skillAgentCodex); len(skills) != 1 || skills[0].Name != "partial" {
+		t.Fatalf("partial result was not returned to the snapshot: %+v", skills)
+	}
+}
+
+// 已有完整结果时，新一轮只扫到部分结果不能把完整列表换掉（手机端技能会无谓缩水）；
+// 保留旧值并进入退避重试即可。
+func TestRemoteSnapshotSkillsKeepsPreviousResultWhenPartial(t *testing.T) {
+	s := newTestServer(t)
+	project := Project{ID: "skill-partial-previous", Path: t.TempDir(), Runner: "windows-local"}
+	key := project.ID + "\x00" + project.Runner + "\x00" + project.Path + "\x00" + skillAgentCodex
+	s.snapshotSkillsMu.Lock()
+	s.snapshotSkillsCache = map[string]snapshotSkillsEntry{
+		key: {skills: []Skill{{Name: "complete"}}, at: time.Now().Add(-2 * remoteSnapshotSkillsTTL), complete: true},
+	}
+	delete(s.snapshotSkillsRetry, key)
+	delete(s.snapshotSkillsFailures, key)
+	s.snapshotSkillsMu.Unlock()
+	s.snapshotSkillsScan = func(context.Context, Project, string, skillView) ([]Skill, error) {
+		return []Skill{{Name: "partial"}}, errSkillScanIncomplete
+	}
+	if skills := s.remoteSnapshotSkills(context.Background(), project, skillAgentCodex); len(skills) != 1 || skills[0].Name != "complete" {
+		t.Fatalf("previous complete result was not returned: %+v", skills)
+	}
+	waitRemoteSnapshotSkillsIdle(t, s, key)
+	s.snapshotSkillsMu.Lock()
+	entry := s.snapshotSkillsCache[key]
+	_, retrying := s.snapshotSkillsRetry[key]
+	failures := s.snapshotSkillsFailures[key]
+	s.snapshotSkillsMu.Unlock()
+	if len(entry.skills) != 1 || entry.skills[0].Name != "complete" {
+		t.Fatalf("partial result replaced the previous complete list: %+v", entry.skills)
+	}
+	if !retrying || failures != 1 {
+		t.Fatalf("partial result must schedule a retry: retrying=%v failures=%d", retrying, failures)
+	}
+}
+
+// 已有部分结果时，后续的部分结果仍然要写入：环境持续部分失败不代表技能没变。
+func TestRemoteSnapshotSkillsRefreshesPartialCache(t *testing.T) {
+	s := newTestServer(t)
+	project := Project{ID: "skill-partial-refresh", Path: t.TempDir(), Runner: "windows-local"}
+	key := project.ID + "\x00" + project.Runner + "\x00" + project.Path + "\x00" + skillAgentCodex
+	s.snapshotSkillsMu.Lock()
+	s.snapshotSkillsCache = map[string]snapshotSkillsEntry{
+		key: {skills: []Skill{{Name: "old-partial"}}, at: time.Now().Add(-2 * remoteSnapshotSkillsTTL)},
+	}
+	delete(s.snapshotSkillsRetry, key)
+	delete(s.snapshotSkillsFailures, key)
+	s.snapshotSkillsMu.Unlock()
+	s.snapshotSkillsScan = func(context.Context, Project, string, skillView) ([]Skill, error) {
+		return []Skill{{Name: "new-partial"}}, errSkillScanIncomplete
+	}
+	if skills := s.remoteSnapshotSkills(context.Background(), project, skillAgentCodex); len(skills) != 1 || skills[0].Name != "old-partial" {
+		t.Fatalf("stale partial result was not returned before refresh: %+v", skills)
+	}
+	waitRemoteSnapshotSkillsIdle(t, s, key)
+	s.snapshotSkillsMu.Lock()
+	entry := s.snapshotSkillsCache[key]
+	_, retrying := s.snapshotSkillsRetry[key]
+	failures := s.snapshotSkillsFailures[key]
+	s.snapshotSkillsMu.Unlock()
+	if len(entry.skills) != 1 || entry.skills[0].Name != "new-partial" || entry.complete {
+		t.Fatalf("partial cache was not refreshed: %+v", entry)
+	}
+	if !retrying || failures != 1 {
+		t.Fatalf("partial result must be served and backed off: retrying=%v failures=%d", retrying, failures)
+	}
+}
+
+// 补扫 goroutine 里的 panic 必须被兜住：裸 goroutine 逃逸的 panic 会带走整个控制服务。
+func TestRemoteSnapshotSkillsRecoversFromScanPanic(t *testing.T) {
+	s := newTestServer(t)
+	project := Project{ID: "skill-panic", Path: t.TempDir(), Runner: "windows-local"}
+	key := project.ID + "\x00" + project.Runner + "\x00" + project.Path + "\x00" + skillAgentCodex
+	s.snapshotSkillsScan = func(context.Context, Project, string, skillView) ([]Skill, error) {
+		panic("scan exploded")
+	}
+	if skills := s.remoteSnapshotSkills(context.Background(), project, skillAgentCodex); len(skills) != 0 {
+		t.Fatalf("first scan should return empty before the background scan completes: %+v", skills)
+	}
+	waitRemoteSnapshotSkillsIdle(t, s, key)
+	s.snapshotSkillsMu.Lock()
+	_, cached := s.snapshotSkillsCache[key]
+	retryAt, retrying := s.snapshotSkillsRetry[key]
+	s.snapshotSkillsMu.Unlock()
+	if cached || !retrying || time.Until(retryAt) <= 0 {
+		t.Fatalf("panicking scan must be backed off, not cached: cached=%v retrying=%v retryAt=%s", cached, retrying, retryAt)
+	}
+}
+
+func TestRemoteSnapshotSkillsCachesSuccessfulScan(t *testing.T) {
+	s := newTestServer(t)
+	project := Project{ID: "skill-success", Path: t.TempDir(), Runner: "windows-local"}
+	key := project.ID + "\x00" + project.Runner + "\x00" + project.Path + "\x00" + skillAgentCodex
+	scans := 0
+	s.snapshotSkillsScan = func(context.Context, Project, string, skillView) ([]Skill, error) {
+		scans++
+		return []Skill{{Name: "ok"}}, nil
+	}
+	if skills := s.remoteSnapshotSkills(context.Background(), project, skillAgentCodex); len(skills) != 0 {
+		t.Fatalf("first scan should return empty before the background scan completes: %+v", skills)
+	}
+	waitRemoteSnapshotSkillsIdle(t, s, key)
+	s.snapshotSkillsMu.Lock()
+	entry, cached := s.snapshotSkillsCache[key]
+	s.snapshotSkillsMu.Unlock()
+	if !cached || len(entry.skills) != 1 || entry.skills[0].Name != "ok" {
+		t.Fatalf("successful scan was not cached: cached=%v skills=%+v", cached, entry.skills)
+	}
+	// 新鲜缓存不得再触发扫描。
+	s.snapshotSkillsScan = func(context.Context, Project, string, skillView) ([]Skill, error) {
+		t.Error("fresh cache must not trigger another scan")
+		return nil, nil
+	}
+	if skills := s.remoteSnapshotSkills(context.Background(), project, skillAgentCodex); len(skills) != 1 || skills[0].Name != "ok" {
+		t.Fatalf("fresh cache was not returned: %+v", skills)
+	}
+	if scans != 1 {
+		t.Fatalf("scan count = %d, want 1", scans)
+	}
+}
+
+func TestRemoteSnapshotSkillsBacksOffOnRepeatedFailures(t *testing.T) {
+	s := newTestServer(t)
+	project := Project{ID: "skill-backoff", Path: t.TempDir(), Runner: "windows-local"}
+	key := project.ID + "\x00" + project.Runner + "\x00" + project.Path + "\x00" + skillAgentCodex
+	s.snapshotSkillsScan = func(context.Context, Project, string, skillView) ([]Skill, error) {
+		return nil, errSkillScanIncomplete
+	}
+	var previousWait time.Duration
+	for attempt := 1; attempt <= 3; attempt++ {
+		// 模拟退避到期：删掉重试时刻，但不重置连续失败次数。
+		s.snapshotSkillsMu.Lock()
+		delete(s.snapshotSkillsRetry, key)
+		s.snapshotSkillsMu.Unlock()
+		s.remoteSnapshotSkills(context.Background(), project, skillAgentCodex)
+		waitRemoteSnapshotSkillsIdle(t, s, key)
+		s.snapshotSkillsMu.Lock()
+		retryAt, retrying := s.snapshotSkillsRetry[key]
+		failures := s.snapshotSkillsFailures[key]
+		s.snapshotSkillsMu.Unlock()
+		if !retrying || failures != attempt {
+			t.Fatalf("attempt %d: retrying=%v failures=%d", attempt, retrying, failures)
+		}
+		wait := time.Until(retryAt)
+		if attempt > 1 && wait <= previousWait {
+			t.Fatalf("retry delay did not grow: attempt=%d wait=%s previous=%s", attempt, wait, previousWait)
+		}
+		previousWait = wait
+	}
+}
+
+func TestRemoteSnapshotDoesNotCacheIncompleteSkills(t *testing.T) {
+	s := newTestServer(t)
+	ctx := context.Background()
+	project := Project{ID: "skill-cache", Path: t.TempDir(), Runner: "ssh-unavailable"}
+	key := project.ID + "\x00" + project.Runner + "\x00" + project.Path + "\x00" + skillAgentCodex
+	// 快照路径不等扫描：没有缓存时先返回空数组，扫描结果只走后台。
+	if skills := s.remoteSnapshotSkills(ctx, project, skillAgentCodex); len(skills) != 0 {
+		t.Fatalf("first scan should return empty before the background scan completes: %+v", skills)
+	}
+	waitRemoteSnapshotSkillsIdle(t, s, key)
+	s.snapshotSkillsMu.Lock()
+	cached := len(s.snapshotSkillsCache)
+	s.snapshotSkillsMu.Unlock()
+	if cached != 0 {
+		t.Fatalf("failed first scan was cached: %d entries", cached)
+	}
+	s.snapshotSkillsMu.Lock()
+	s.snapshotSkillsCache = map[string]snapshotSkillsEntry{
+		key: {skills: []Skill{{Name: "last-complete"}}, at: time.Now().Add(-2 * remoteSnapshotSkillsTTL), complete: true},
+	}
+	// 清掉上一轮失败留下的退避记录，确保这一次真的会触发后台补扫。
+	delete(s.snapshotSkillsRetry, key)
+	lastScan := s.snapshotSkillsCache[key].at
+	s.snapshotSkillsMu.Unlock()
+	if skills := s.remoteSnapshotSkills(ctx, project, skillAgentCodex); len(skills) != 1 || skills[0].Name != "last-complete" {
+		t.Fatalf("failed scan replaced last complete result: %+v", skills)
+	}
+	waitRemoteSnapshotSkillsIdle(t, s, key)
+	s.snapshotSkillsMu.Lock()
+	defer s.snapshotSkillsMu.Unlock()
+	if s.snapshotSkillsCache[key].at != lastScan {
+		t.Fatal("failed scan extended the fresh cache window")
+	}
+}
+
+func TestSkillViewsShowUnavailableSSHScanWithoutChangingLegacyArray(t *testing.T) {
+	server := newTestServer(t)
+	_, err := server.db.Exec(`insert into projects (id,name,path,runner,git_branch,claude_ready,created_at)
+		values ('ssh-skill-project','Skill project','/srv/project','ssh-offline','main',0,?)`, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ query, want string }{
+		{"?agentId=codex", "[]"},
+		{"?agentId=codex&view=base", "{\"skills\":[],\"status\":\"failed\"}"},
+	} {
+		recorder := httptest.NewRecorder()
+		server.routes().ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/projects/ssh-skill-project/skills"+tc.query, nil))
+		if recorder.Code != http.StatusOK || !json.Valid(recorder.Body.Bytes()) || strings.TrimSpace(recorder.Body.String()) != tc.want {
+			t.Fatalf("%s: status=%d body=%s", tc.query, recorder.Code, recorder.Body.String())
+		}
 	}
 }
 
@@ -282,6 +717,20 @@ func TestParseRemoteSkillOutput(t *testing.T) {
 	codexOnly := parseRemoteSkillOutput(output, home, proj, skillAgentCodex)
 	if len(codexOnly) != 1 || codexOnly[0].Name != "beta" {
 		t.Errorf("codex-only filter: %+v", codexOnly)
+	}
+}
+
+// 远端 find 会递归列出技能目录内部的 SKILL.md；与本地/WSL 一致，只保留外层技能。
+func TestParseRemoteSkillOutputPrunesNestedSkills(t *testing.T) {
+	home := "/home/u"
+	proj := "/home/u/work/app"
+	marker := remoteSkillOutputMarker
+	output := "" +
+		marker + "/home/u/work/app/.codex/skills/outer/SKILL.md\n---\nname: outer\n---\n" +
+		marker + "/home/u/work/app/.codex/skills/outer/inner/SKILL.md\n---\nname: inner\n---\n"
+	skills := parseRemoteSkillOutput(output, home, proj, skillAgentCodex)
+	if len(skills) != 1 || skills[0].Name != "outer" {
+		t.Fatalf("nested remote skill should be pruned: %+v", skills)
 	}
 }
 
@@ -368,7 +817,7 @@ func TestRemoteSkillsUseAnchoredRootsAndNativePriority(t *testing.T) {
 }
 
 // TestDiscoverSkillsForProjectLocalWindows 验证本地 windows 分支 + agentId 过滤，
-// 走完整的 discoverSkillsForProject（resolveAgentTargetEnv -> 扫描 -> 去重 -> 过滤）。
+// 走完整的 discoverProjectSkills（resolveAgentTargetEnv -> 扫描 -> 去重 -> 过滤）。
 // 用零值 Server：本地路径不触 DB，也不触 runnerRegistry。
 func TestDiscoverSkillsForProjectLocalWindows(t *testing.T) {
 	if runtime.GOOS != "windows" {
@@ -384,7 +833,7 @@ func TestDiscoverSkillsForProjectLocalWindows(t *testing.T) {
 
 	// 本地 windows 分支会合并真实用户/插件技能 + 项目级技能，因此不断言精确数量，
 	// 只断言：项目级 claude 技能存在、agentId 过滤正确（claude 结果不含 codex 技能）。
-	claudeSkills := s.discoverSkillsForProject(context.Background(), p, skillAgentClaude)
+	claudeSkills, _ := s.discoverProjectSkills(context.Background(), p, skillAgentClaude, "")
 	byName := map[string]Skill{}
 	for _, sk := range claudeSkills {
 		byName[sk.Name] = sk
@@ -402,7 +851,7 @@ func TestDiscoverSkillsForProjectLocalWindows(t *testing.T) {
 		t.Errorf("claude-agent query must not include codex project skill")
 	}
 
-	codexSkills := s.discoverSkillsForProject(context.Background(), p, skillAgentCodex)
+	codexSkills, _ := s.discoverProjectSkills(context.Background(), p, skillAgentCodex, "")
 	byNameCodex := map[string]Skill{}
 	for _, sk := range codexSkills {
 		byNameCodex[sk.Name] = sk
@@ -416,7 +865,7 @@ func TestDiscoverSkillsForProjectLocalWindows(t *testing.T) {
 		}
 	}
 
-	all := s.discoverSkillsForProject(context.Background(), p, "")
+	all, _ := s.discoverProjectSkills(context.Background(), p, "", "")
 	byNameAll := map[string]Skill{}
 	for _, sk := range all {
 		byNameAll[sk.Name] = sk

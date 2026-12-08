@@ -77,6 +77,41 @@ func TestRemoteRelayRejectsDesktopSessionOutsideDesktopMode(t *testing.T) {
 	}
 }
 
+func TestRemotePairingConfirmationPreservesConflict(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		cloudCode int
+		wantCode  int
+	}{
+		{name: "pairing conflict", cloudCode: http.StatusConflict, wantCode: http.StatusConflict},
+		{name: "cloud failure", cloudCode: http.StatusServiceUnavailable, wantCode: http.StatusBadGateway},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/v1/agent/pairings/pairing-1/confirm" {
+					t.Errorf("unexpected cloud request %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(test.cloudCode)
+			}))
+			defer cloud.Close()
+			server := &Server{config: Config{
+				Mode:             "desktop-api",
+				SessionToken:     "session-1",
+				RemoteCloudURL:   cloud.URL,
+				RemoteCloudToken: "agent-1",
+				RemoteInstanceID: "instance-1",
+			}}
+			request := httptest.NewRequest(http.MethodPost, "/api/remote/pairing/confirm", strings.NewReader(`{"pairingId":"pairing-1"}`))
+			request.Header.Set("X-Milevia-Session", "session-1")
+			response := httptest.NewRecorder()
+			server.remoteAgentOnly(http.HandlerFunc(server.confirmRemotePairing)).ServeHTTP(response, request)
+			if response.Code != test.wantCode {
+				t.Fatalf("desktop confirmation status = %d, want %d: %s", response.Code, test.wantCode, response.Body.String())
+			}
+		})
+	}
+}
+
 func seedRemoteOutbox(t *testing.T, s *Server, db *sql.DB, taskID string, at time.Time) string {
 	t.Helper()
 	tx, err := db.Begin()

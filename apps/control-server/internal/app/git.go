@@ -225,6 +225,13 @@ func (runner *gitCLIRunner) Unstage(ctx context.Context, repo string, paths []st
 			return err
 		}
 	}
+	// 首次提交前还没有 HEAD，restore --staged 无从解析来源，会把整次取消暂存判为失败。
+	// 这种情况下把条目直接从索引移除即可，--cached 保证工作区内容原样保留，文件回到未跟踪状态。
+	// --force 仅在"暂存内容与工作区、HEAD 都不同"时需要，配合 --cached 不会改动工作区。
+	if _, err := runner.backend.runGit(ctx, repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err != nil {
+		_, err := runner.backend.runGitPaths(ctx, repo, []string{"--literal-pathspecs", "rm", "--cached", "--force", "--ignore-unmatch"}, paths)
+		return err
+	}
 	_, err := runner.backend.runGitPaths(ctx, repo, []string{"--literal-pathspecs", "restore", "--staged"}, paths)
 	return err
 }
@@ -294,6 +301,13 @@ func (runner *gitCLIRunner) RemoveUntracked(repo string, paths []string) error {
 
 func (runner *gitCLIRunner) lstat(repo, path string) (os.FileMode, int64, int64, int64, error) {
 	return runner.backend.lstat(repo, path)
+}
+
+func (runner *gitCLIRunner) GitChangeFingerprints(ctx context.Context, repo string, changes []GitChange) (map[string]string, error) {
+	if backend, ok := runner.backend.(gitFingerprintReader); ok {
+		return backend.GitChangeFingerprints(ctx, repo, changes)
+	}
+	return gitChangeFingerprints(ctx, runner, repo, changes)
 }
 
 func (runner *gitCLIRunner) readFile(repo, path string) ([]byte, error) {

@@ -303,6 +303,19 @@ try {
     });
   });
 
+  // 直接导航时，任务样式必须在打开任何会话页之前就加载好。
+  for (const [path, list] of [
+    ["board", ".task-board-columns"],
+    ["schedules", ".scheduled-task-list"],
+  ]) {
+    await page.goto(`${base}/tasks/${path}`);
+    const taskList = page.locator(list);
+    await taskList.waitFor();
+    assert.equal(await taskList.evaluate(element => getComputedStyle(element).display), "grid");
+    const taskNavIcon = page.locator(".tasks-subnav button.active svg");
+    assert.equal(await taskNavIcon.evaluate(element => getComputedStyle(element).width), "15px");
+  }
+
   await page.goto(`${base}/conversations/c`);
   const queueDelete = page.locator(".task-queue-delete");
   await queueDelete.press("Enter");
@@ -370,6 +383,11 @@ try {
 
   await page.goto(`${base}/insights`);
   const insightsHeading = page.getByRole("heading", { name: "优化建议", exact: true });
+  await insightsHeading.waitFor();
+  const insightsTab = page.getByRole("tab", { name: "优化建议", exact: true });
+  assert.equal(await insightsTab.locator("svg").evaluate(icon => getComputedStyle(icon).width), "16px");
+  assert.equal(await page.getByRole("tablist", { name: "项目工作区" }).evaluate(tabs => getComputedStyle(tabs).display), "flex");
+  assert.equal(await page.locator(".workspace-tab-panel").evaluate(panel => getComputedStyle(panel).overflowY), "auto");
   const insightCard = (title) => page.locator(".insight-card").filter({ hasText: title });
   await verifyDialog(page, {
     trigger: insightCard(insight.title).locator(".insight-action.danger"), title: "删除建议", confirmLabel: "删除",

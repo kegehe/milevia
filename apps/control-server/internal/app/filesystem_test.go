@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,8 +14,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/pkg/sftp"
 )
 
 func TestFSListingAbsolutePathsFollowActiveWorkspace(t *testing.T) {
@@ -307,7 +312,7 @@ func TestLocalFilesystemWriteFilePreservesExistingMode(t *testing.T) {
 		t.Fatalf("create script: %v", err)
 	}
 	fs := &LocalFilesystem{projectPath: root}
-	if err := fs.WriteFile(context.Background(), "script.sh", []byte("#!/bin/sh\necho new\n"), "", false); err != nil {
+	if err := fs.WriteFile(context.Background(), "script.sh", []byte("#!/bin/sh\necho new\n"), fileWriteOptions{}); err != nil {
 		t.Fatalf("write script: %v", err)
 	}
 	info, err := os.Stat(path)
@@ -333,7 +338,7 @@ func TestLocalFilesystemReadFileReturnsContentVersion(t *testing.T) {
 	if first.Version == "" {
 		t.Fatal("first version is empty")
 	}
-	if err := fs.WriteFile(context.Background(), "notes.txt", []byte("second"), "", false); err != nil {
+	if err := fs.WriteFile(context.Background(), "notes.txt", []byte("second"), fileWriteOptions{}); err != nil {
 		t.Fatalf("write second version: %v", err)
 	}
 	second, err := fs.ReadFile(context.Background(), "notes.txt")
@@ -359,7 +364,7 @@ func TestLocalFilesystemWriteFileRejectsChangedExpectedVersion(t *testing.T) {
 	if err := os.WriteFile(path, []byte("external update"), 0o644); err != nil {
 		t.Fatalf("modify file externally: %v", err)
 	}
-	if err := fs.WriteFile(context.Background(), "notes.txt", []byte("stale replacement"), initial.Version, false); !errors.Is(err, errFileVersionConflict) {
+	if err := fs.WriteFile(context.Background(), "notes.txt", []byte("stale replacement"), fileWriteOptions{expectedVersion: initial.Version}); !errors.Is(err, errFileVersionConflict) {
 		t.Fatalf("write error = %v, want version conflict", err)
 	}
 	got, err := os.ReadFile(path)
@@ -378,7 +383,7 @@ func TestLocalFilesystemCreateOnlyDoesNotOverwriteExistingFile(t *testing.T) {
 		t.Fatalf("create file: %v", err)
 	}
 	fs := &LocalFilesystem{projectPath: root}
-	if err := fs.WriteFile(context.Background(), "notes.txt", []byte(""), "", true); !errors.Is(err, errFileAlreadyExists) {
+	if err := fs.WriteFile(context.Background(), "notes.txt", []byte(""), fileWriteOptions{createOnly: true}); !errors.Is(err, errFileAlreadyExists) {
 		t.Fatalf("write error = %v, want file already exists", err)
 	}
 	got, err := os.ReadFile(path)
@@ -483,7 +488,7 @@ func TestLocalFilesystemWriteFileRejectsFinalSymlink(t *testing.T) {
 	}
 
 	fs := &LocalFilesystem{projectPath: root}
-	if err := fs.WriteFile(context.Background(), "link.txt", []byte("replacement"), "", false); err == nil {
+	if err := fs.WriteFile(context.Background(), "link.txt", []byte("replacement"), fileWriteOptions{}); err == nil {
 		t.Fatal("write through symlink succeeded")
 	}
 	content, err := os.ReadFile(target)
@@ -600,4 +605,170 @@ func TestFSWriteFileRejectsStaleContentVersion(t *testing.T) {
 	if string(got) != "current content" {
 		t.Fatalf("file content = %q, want current content", got)
 	}
+}
+
+func TestFSTextEditingRespectsUTF8Encoding(t *testing.T) {
+	server, root := newFSRelayTestServer(t)
+	router := server.routes()
+	const endpoint = "/api/projects/file-project/fs/"
+	request := func(method, path string, body []byte) *httptest.ResponseRecorder {
+		t.Helper()
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(method, endpoint+path, bytes.NewReader(body)))
+		return response
+	}
+	for _, tc := range []struct {
+		name     string
+		original []byte
+		editable bool
+	}{
+		{"gbk.txt", encodeGBK(t, strings.Repeat("header\n", 80)+"原来的行\n保留的中文\n"), false},
+		{"utf16le.txt", []byte("o\x00l\x00d\x00\r\x00\n\x00k\x00e\x00e\x00p\x00\r\x00\n\x00"), false},
+		{"utf8.txt", []byte("原来的行\n保留的中文和 �\n"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(root, tc.name)
+			if err := os.WriteFile(path, tc.original, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			response := request(http.MethodGet, "read?path="+tc.name, nil)
+			var preview struct {
+				Content        string `json:"content"`
+				Version        string `json:"version"`
+				Editable       *bool  `json:"editable"`
+				ReadOnlyReason string `json:"readOnlyReason"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &preview); response.Code != http.StatusOK || err != nil {
+				t.Fatalf("read: %d %s (%v)", response.Code, response.Body.String(), err)
+			}
+			opened := relayRPCData(t, server, map[string]any{
+				"op": "fs.open", "projectId": "file-project", "params": map[string]string{"path": tc.name},
+			})
+
+			lines := strings.Split(preview.Content, "\n")
+			lines[0] = "修改后的行"
+			updated := strings.Join(lines, "\n")
+			save := func(version string) *httptest.ResponseRecorder {
+				t.Helper()
+				body, err := json.Marshal(map[string]string{"path": tc.name, "content": updated, "expectedVersion": version})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return request(http.MethodPut, "write", body)
+			}
+			if preview.Version != contentVersion(tc.original) {
+				t.Fatalf("read version does not match original bytes: %q", preview.Version)
+			}
+			response = save(preview.Version)
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.editable {
+				const want = "修改后的行\n保留的中文和 �\n"
+				if response.Code != http.StatusOK || string(got) != want {
+					t.Fatalf("UTF-8 save: %d %s, file = %q", response.Code, response.Body.String(), got)
+				}
+				if (preview.Editable != nil && !*preview.Editable) || opened["editable"] != true {
+					t.Fatalf("UTF-8 file is not editable: desktop=%+v, relay=%v", preview, opened)
+				}
+				return
+			}
+			if response.Code != http.StatusBadRequest || !bytes.Equal(got, tc.original) {
+				t.Fatalf("read-only save: %d %s, original bytes preserved = %t", response.Code, response.Body.String(), bytes.Equal(got, tc.original))
+			}
+			if response := save(""); response.Code != http.StatusBadRequest {
+				t.Fatalf("unversioned read-only save: %d %s", response.Code, response.Body.String())
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, tc.original) {
+				t.Fatalf("unversioned save changed read-only bytes: %x (%v)", got, err)
+			}
+			if preview.Editable == nil || *preview.Editable || preview.ReadOnlyReason != fsReadOnlyUnsupportedText || preview.Content != "" {
+				t.Fatalf("desktop preview did not mark the file read-only: %+v", preview)
+			}
+			if opened["editable"] != false || opened["readOnlyReason"] != fsReadOnlyUnsupportedText || opened["omittedReason"] != fsReadOnlyUnsupportedText || opened["content"] != nil {
+				t.Fatalf("relay preview did not mark the file read-only: %v", opened)
+			}
+		})
+	}
+}
+
+func TestSFTPTextEditingRejectsNonUTF8(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	handlers := sftp.InMemHandler()
+	handlers.FileList = &changingSFTPTextPath{FileLister: handlers.FileList}
+	requestServer := sftp.NewRequestServer(serverConn, handlers)
+	go func() { _ = requestServer.Serve() }()
+	t.Cleanup(func() { _ = requestServer.Close() })
+	client, err := sftp.NewClientPipe(clientConn, clientConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Mkdir("/project"); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	fs := &SFTPFilesystem{client: &sshClient{sftpClient: client}, rootPath: "/project"}
+	const path = "notes.txt"
+	original := encodeGBK(t, "原来的行\n保留的中文\n")
+	if err := fs.WriteFile(ctx, path, original, fileWriteOptions{createOnly: true}); err != nil {
+		t.Fatalf("upload GBK file: %v", err)
+	}
+	preview, err := fs.ReadFile(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.ReadOnlyReason != fsReadOnlyUnsupportedText || preview.Editable == nil || *preview.Editable {
+		t.Fatalf("SFTP preview did not mark GBK read-only: %+v", preview)
+	}
+	err = fs.WriteFile(ctx, path, []byte("修改后的行\n"), fileWriteOptions{expectedVersion: preview.Version, textEdit: true})
+	if !errors.Is(err, errFileUnsupportedText) {
+		t.Fatalf("SFTP save: %v", err)
+	}
+	raw, _, err := fs.OpenRead(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if got, err := io.ReadAll(raw); err != nil || !bytes.Equal(got, original) {
+		t.Fatalf("SFTP file changed: %x (%v)", got, err)
+	}
+
+	t.Run("path changes during validation", func(t *testing.T) {
+		safe := []byte("可编辑文本\n")
+		if err := fs.WriteFile(ctx, "safe.txt", safe, fileWriteOptions{createOnly: true}); err != nil {
+			t.Fatal(err)
+		}
+		err := fs.WriteFile(ctx, "alias.txt", []byte("replacement"), fileWriteOptions{
+			expectedVersion: contentVersion(safe),
+			textEdit:        true,
+		})
+		if !errors.Is(err, errFileVersionConflict) {
+			t.Fatalf("SFTP write across path change: %v", err)
+		}
+		after, err := fs.ReadFile(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Version != preview.Version {
+			t.Fatal("SFTP write changed the originally resolved GBK file")
+		}
+	})
+}
+
+type changingSFTPTextPath struct {
+	sftp.FileLister
+	resolves atomic.Int32
+}
+
+func (lister *changingSFTPTextPath) RealPath(path string) (string, error) {
+	if path != "/project/alias.txt" {
+		return path, nil
+	}
+	if lister.resolves.Add(1) == 1 {
+		return "/project/notes.txt", nil
+	}
+	return "/project/safe.txt", nil
 }

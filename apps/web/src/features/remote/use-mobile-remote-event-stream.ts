@@ -66,7 +66,9 @@ export async function consumeMobileEventStream(url: string, token: string, lastE
   }
 }
 
-type RefreshSnapshot = () => Promise<unknown> | unknown;
+// 周期兜底刷新传 silent：移动网络抖动时，非静默的失败会每 10 秒弹一次
+// “当前显示的是最近一次同步快照”，而这条兜底的本意只是安静地对齐状态。
+type RefreshSnapshot = (options?: { silent?: boolean }) => Promise<unknown> | unknown;
 
 export function useMobileRemoteEventStream(options: {
   instanceID: string;
@@ -108,11 +110,16 @@ export function useMobileRemoteEventStream(options: {
     let fallbackTimer: number | null = null;
     let refreshTimer: number | null = null;
     let gitRefreshTimer: number | null = null;
+    // 兜底快照轮询在 effect 内无条件启动，shared 常驻连接模式下同样生效。
+    // 页面会认领大多数实时事件（返回 true 表示不需要额外刷新），而项目磁贴的
+    // running、任务/会话结构只存在于快照里，必须有一条周期性的权威对齐通道。
+    // 10 秒：控制服务的快照组装已不再做技能扫描（毫秒级响应），而手机端停在
+    // 项目列表页时，“运行中/未运行”只能靠它更新。
     const startFallbackTimer = () => {
       if (fallbackTimer !== null) return;
       fallbackTimer = window.setInterval(() => {
-        if (visibleRef.current) void refreshSnapshotRef.current();
-      }, 15_000);
+        if (visibleRef.current) void refreshSnapshotRef.current({ silent: true });
+      }, 10_000);
     };
     const scheduleSnapshotRefresh = () => {
       if (refreshTimer !== null) return;

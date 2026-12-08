@@ -1,9 +1,5 @@
 // 工作区面板错误边界 — 子面板在渲染期抛错时只替换该面板，而不是白掉整页。
 //
-// 全站没有别的 ErrorBoundary，而 React 的默认行为是把抛错的那棵子树整个卸载，
-// 于是任何一次渲染期异常都会表现成"整页空白"（已实测：根提交 parents=null 让
-// Git 工作台分支页整页空白）。这一层是"渲染异常不再打白整页"的唯一保障。
-//
 // 两条实现约束：
 // 1. 不额外包一层 DOM：正常路径直接返回 children，`.workspace-content` 的 flex
 //    布局（`> .workspace-tab-panel { flex: 1 }`）才不会被打断。
@@ -12,6 +8,12 @@
 
 import { Component, type ErrorInfo, type PropsWithChildren } from "react";
 
+export class WorkspacePageLoadError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+  }
+}
+
 // 与 ProjectLayout 的 ErrorAlertIcon 同一图形，错误语义保持一致。
 function PanelErrorIcon() {
   return <svg className="workspace-panel-error-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5v4.5M12 16.5h.01M10.3 4.5 2.6 18a2 2 0 0 0 1.74 3h15.32a2 2 0 0 0 1.74-3L13.7 4.5a2 2 0 0 0-3.4 0Z" /></svg>;
@@ -19,13 +21,13 @@ function PanelErrorIcon() {
 
 // 兜底界面独立成组件：SSR 的 renderToString 不会把子组件抛出的错误交给边界
 // （客户端才会），拆开之后这条 UI 才能被直接渲染断言。
-export function WorkspacePanelErrorFallback({ message, onRetry }: { message: string; onRetry: () => void }) {
+export function WorkspacePanelErrorFallback({ message, onRetry, reloadPage = false }: { message: string; onRetry: () => void; reloadPage?: boolean }) {
   return <div className="workspace-panel-error" role="alert">
     <PanelErrorIcon />
-    <b>这个面板出错了</b>
-    <p>其他面板仍可正常使用。可以点「重试」，或切到别的标签再切回来。</p>
+    <b>{reloadPage ? "面板加载失败" : "这个面板出错了"}</b>
+    {!reloadPage && <p>其他面板仍可正常使用。可以点「重试」，或切到别的标签再切回来。</p>}
     <pre>{message}</pre>
-    <button className="secondary" type="button" onClick={onRetry}>重试</button>
+    <button className="secondary" type="button" onClick={onRetry}>{reloadPage ? "重新加载" : "重试"}</button>
   </div>;
 }
 
@@ -59,6 +61,10 @@ export class WorkspacePanelErrorBoundary extends Component<Props, State> {
   render() {
     const { error } = this.state;
     if (!error) return this.props.children;
+    // React.lazy 会在本次页面加载期间记住被拒绝的 import。
+    if (error instanceof WorkspacePageLoadError) {
+      return <WorkspacePanelErrorFallback message={error.message} reloadPage onRetry={() => window.location.reload()} />;
+    }
     return <WorkspacePanelErrorFallback message={error.message || String(error)} onRetry={() => this.setState({ error: null })} />;
   }
 }

@@ -38,13 +38,26 @@ func TestEnsureWSLRunnerRecoversWhenMissing(t *testing.T) {
 	if _, err := detectDefaultWSLDistro(context.Background()); err != nil {
 		t.Skipf("no WSL on this host, skip: %v", err)
 	}
-	s := &Server{runnerRegistry: newRunnerRegistry(), runtimeCtx: context.Background()}
+	db := newRemoteTestDB(t)
+	defer db.Close()
+	s := &Server{db: db, runnerRegistry: newRunnerRegistry(), runtimeCtx: context.Background()}
+	if err := s.migrateRemoteControl(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	s.ensureWSLRunner()
 	if _, ok := s.runnerRegistry.getMeta("wsl-local"); !ok {
 		t.Fatal("ensureWSLRunner did not register wsl-local even though WSL is present")
 	}
 	if s.wslDistro == "" || s.wslHome == "" {
 		t.Fatalf("ensureWSLRunner registered runner without distro/home state: distro=%q home=%q", s.wslDistro, s.wslHome)
+	}
+	s.ensureWSLRunner()
+	var sequence, revision int64
+	if err := db.QueryRow(`select last_agent_sequence,snapshot_revision from remote_instance`).Scan(&sequence, &revision); err != nil {
+		t.Fatal(err)
+	}
+	if sequence != 0 || revision != 1 {
+		t.Fatalf("after registering WSL: event sequence=%d, snapshot revision=%d, want 0 and 1", sequence, revision)
 	}
 }
 

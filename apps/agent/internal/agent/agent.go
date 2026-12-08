@@ -88,6 +88,15 @@ const (
 	snapshotMinOutstandingEvents = 5
 )
 
+// snapshotLocalReadTimeout 限定组装快照时的每次回环读取（overview + snapshot）。
+// HTTP 客户端自带的 60 秒超时是最后一道防线，但在这里太长了：本地控制服务
+// 组装快照超过几十秒就会触发它，导致云端副本停留在旧值、手机端也收不到结构性
+// 状态更新。快速失败能让下一轮 tick 立即重试，而不是每次白等一分钟。
+//
+// 只约束本地读取：下面的云端上传仍沿用客户端的完整超时，慢速移动网络下的大
+// 快照仍有足够时间传完。
+const snapshotLocalReadTimeout = 10 * time.Second
+
 // Outbox long polling. The local control server holds /api/remote/outbox open
 // until the outbox gains a row, so a new event reaches the relay in one round
 // trip rather than on a poll tick.
@@ -101,33 +110,33 @@ const (
 	// had nothing to wait for. Without this the loop would busy-poll the local
 	// API, which is exactly what the old fixed ticker existed to prevent.
 	outboxIdleFallback = 200 * time.Millisecond
-	// outboxAckGrace paces the loop while the rows it just read are still in
-	// the outbox because the cloud has not acknowledged them yet. Rows are only
-	// deleted by /api/remote/outbox/ack, so without this pause the long poll
-	// hands back the same batch as fast as the local database answers and the
-	// relay re-sends every row on each pass. Re-sending is kept deliberately
-	// (rather than skipped) because it is also the recovery path for an
-	// acknowledgement lost in flight.
-	outboxAckGrace = 200 * time.Millisecond
+	// outboxAckHold 是同一**条**事件在重发之前至少等待的时长。行只有在云端回执
+	// 经 outboxAckFlushDelay 攒批提交后才会从 outbox 删掉，所以一次成功发送后，
+	// 这些行在正常回执期间必然还会被读回来（这正是"重复"的常见来源，与故障无关）。
+	// 先等过这个窗口再重发，一次正常收发就只上传一遍；等待并不取消重发，回执真的
+	// 丢了照样在窗口结束时补发。
+	//
+	// 按 event_id 逐条计时，而不是按整批签名：批次会因新事件加入或部分确认而变化，
+	// 按批次判断会把刚发过、还在等回执的旧事件随新批次再传一遍。
+	outboxAckHold = outboxAckFlushDelay + 250*time.Millisecond // 攒批窗口 + 一次本地提交的余量
 	// outboxAckStallThreshold 是一批事件"原样退回来"多久之后才算真的卡住。
 	//
-	// 它存在的唯一目的是把正常路径和故障路径分开：回执是攒 250ms 成批提交的，所以
-	// 每次发完读第二遍时那批行必然还在 outbox 里（这正是"重复"的常见来源，与故障
-	// 无关）。一秒钟之内不升级退避，正常收发的额外等待就只有 outboxAckGrace 本身。
+	// 它存在的唯一目的是把正常路径和故障路径分开：outboxAckHold 已经盖住了正常
+	// 回执窗口，超过一秒钟还退回来才升级退避，正常收发的额外等待就只有等待本身。
 	outboxAckStallThreshold = time.Second
-	// outboxAckBackoffMaxShift bounds the exponential backoff applied once a
-	// batch has been stalled that long: 200ms << 5 = 6.4s.
+	// outboxAckBackoffMaxShift 限定批次被判定卡住后的最大退避：500ms << 4 = 8 秒。
+	// 比改造前的 6.4 秒更慢：云端长期不回执时重传的是同一批事件，间隔越长越省下行。
 	//
-	// 一个固定 200ms 的等待在正常情况下就够用了（云端确认一到，行就被删掉，
-	// 下一轮读到的是新的一批）。但真机上出现过队列里有一批**永远确认不掉**的行
-	// （云端既不发 ack 也不发 reject，见 cloud-control 对 storeEvent 错误的分类），
-	// 这时固定 200ms 就变成"每秒把同一批事件重推 5 次"：云端对每一条重发再回一次
-	// ack，agent 再确认一次。实测一条连接 4.5 小时被灌了 792 MB 下行，绝大部分是
-	// 这种对同一批老事件的重复回执，读循环也被它拖住。
+	// 正常路径上云端确认一到，行就被删掉，下一轮读到的是新的一批。但真机上出现过
+	// 队列里有一批**永远确认不掉**的行（云端既不发 ack 也不发 reject，见
+	// cloud-control 对 storeEvent 错误的分类），这时固定节奏就变成"每秒把同一批
+	// 事件重推好几次"：云端对每一条重发再回一次 ack，agent 再确认一次。实测一条
+	// 连接 4.5 小时被灌了 792 MB 下行，绝大部分是这种对同一批老事件的重复回执，
+	// 读循环也被它拖住。
 	//
 	// 退避不会拖慢正常投递：只要云端在确认，行就会被删掉，批次内容随之改变，
 	// 计时随即归零。只有真的卡住的那批才会越等越久。
-	outboxAckBackoffMaxShift = 5
+	outboxAckBackoffMaxShift = 4
 	// outboxRetryDelay keeps a failing local read from spinning.
 	outboxRetryDelay = 2 * time.Second
 )
@@ -570,7 +579,9 @@ func (a *Agent) syncSnapshot(ctx context.Context) error {
 		// field. Its event sequence remains a compatible snapshot version.
 		SnapshotRevision *int64 `json:"snapshotRevision"`
 	}
-	overviewOK := a.localGet(ctx, "/api/remote/overview", &overview) == nil
+	overviewCtx, cancelOverview := context.WithTimeout(ctx, snapshotLocalReadTimeout)
+	overviewOK := a.localGet(overviewCtx, "/api/remote/overview", &overview) == nil
+	cancelOverview()
 	if overviewOK {
 		overviewRevision := overview.LastAgentSequence
 		if overview.SnapshotRevision != nil {
@@ -588,7 +599,10 @@ func (a *Agent) syncSnapshot(ctx context.Context) error {
 		}
 	}
 	var snapshot json.RawMessage
-	if err := a.localGet(ctx, "/api/remote/snapshot", &snapshot); err != nil {
+	snapshotCtx, cancelSnapshot := context.WithTimeout(ctx, snapshotLocalReadTimeout)
+	err := a.localGet(snapshotCtx, "/api/remote/snapshot", &snapshot)
+	cancelSnapshot()
+	if err != nil {
 		return err
 	}
 	sequence := overview.LastAgentSequence
@@ -823,6 +837,20 @@ func (a *Agent) monitorCommand(ctx context.Context, commandID string, writeCh ch
 	}
 }
 
+// outboxPumpState 是发件泵在两次读之间保留的状态，只有 runOutboxPump 这个
+// goroutine 访问。
+type outboxPumpState struct {
+	// signature 是上一次读到的行 id，只用来判断"这批行是否原样退回来"，进而
+	// 决定要不要升级退避。
+	signature string
+	// sentAt 记录每条事件最近一次**真正发出去**的时刻（按 event_id）。同一行只要
+	// 还在 outbox 里就会被反复读回来，这里的时刻保证它在一个回执窗口内不会重发；
+	// 批次里新增或残留的其他行不影响这条判断。
+	sentAt map[string]time.Time
+	// stalledSince 是这批行第一次原样退回的时刻，用来驱动退避。
+	stalledSince time.Time
+}
+
 // runOutboxPump forwards queued events to the relay for as long as the
 // connection lives.
 //
@@ -830,15 +858,9 @@ func (a *Agent) monitorCommand(ctx context.Context, commandID string, writeCh ch
 // and no traffic. The pacing lives in syncOutbox, which is what keeps the loop
 // from becoming a busy poll against the local API.
 func (a *Agent) runOutboxPump(ctx context.Context, writeCh chan<- any) {
-	// lastBatch is the signature of the previous read, so the pump can tell a
-	// genuinely new batch from one that is still waiting for its
-	// acknowledgement. batchStalledSince records when that batch first came back
-	// unchanged, which is what drives the backoff in syncOutbox.
-	// Only this goroutine touches either of them.
-	var lastBatch string
-	var batchStalledSince time.Time
+	var state outboxPumpState
 	for {
-		err := a.syncOutbox(ctx, writeCh, &lastBatch, &batchStalledSince)
+		err := a.syncOutbox(ctx, writeCh, &state)
 		if ctx.Err() != nil {
 			return
 		}
@@ -854,13 +876,13 @@ func (a *Agent) runOutboxPump(ctx context.Context, writeCh chan<- any) {
 	}
 }
 
-// syncOutbox forwards the pending outbox rows to the relay, then returns.
+// syncOutbox 把 outbox 中待发的事件转发给中继，然后返回。
 //
-// Three forms of pacing keep the caller's loop off the local API: an immediately
-// answered empty read is walked at outboxIdleFallback, a batch that comes back
-// unchanged is walked at outboxAckGrace with an exponential backoff on top
-// (outboxAckBackoffMaxShift), and a failing read is walked by the caller.
-func (a *Agent) syncOutbox(ctx context.Context, writeCh chan<- any, lastBatch *string, batchStalledSince *time.Time) error {
+// 三种节奏让调用方的循环不会空转本地 API：立即返回的空读取按 outboxIdleFallback
+// 等待；仍在等待回执的事件先等 outboxAckHold 再补发（同一批行持续原样退回、
+// 超过 outboxAckStallThreshold 后再叠加指数退避，上限见 outboxAckBackoffMaxShift）；
+// 读取失败则由调用方决定等待。
+func (a *Agent) syncOutbox(ctx context.Context, writeCh chan<- any, state *outboxPumpState) error {
 	var items []outboxItem
 	started := time.Now()
 	// The wait parameter asks the local server to hold this request open until
@@ -870,8 +892,7 @@ func (a *Agent) syncOutbox(ctx context.Context, writeCh chan<- any, lastBatch *s
 		return err
 	}
 	if len(items) == 0 {
-		*lastBatch = ""
-		*batchStalledSince = time.Time{}
+		*state = outboxPumpState{}
 		// An empty answer that came back instantly means the request was not
 		// held. Pace the next attempt so this loop cannot become a busy poll.
 		if time.Since(started) < time.Second {
@@ -880,38 +901,78 @@ func (a *Agent) syncOutbox(ctx context.Context, writeCh chan<- any, lastBatch *s
 		return nil
 	}
 	signature := outboxBatchSignature(items)
-	repeated := signature == *lastBatch
-	*lastBatch = signature
+	repeated := signature == state.signature
+	state.signature = signature
+	if !repeated {
+		state.stalledSince = time.Time{}
+	} else if state.stalledSince.IsZero() {
+		state.stalledSince = time.Now()
+	}
+	// wait 是每条事件两次上传之间的最小间隔。正常路径上就是回执窗口
+	// outboxAckHold；同一批行迟迟不确认时再按卡住时长放大。
+	wait := outboxAckHold
+	if repeated {
+		// 这些行仍在队列里，说明云端还没有确认它们（或确认尚未在本地提交）。
+		// 同一批行反复原样退回时继续放大等待：云端永远无法确认的行（既不被接受
+		// 也不被拒绝，见 cloud-control 的错误分类）否则会让这个循环在连接存续
+		// 期间不断重发同一批上百条事件。
+		//
+		// 退避的判据是"这批原样退回来**多久了**"，不是"重复了几轮"。回执是攒
+		// outboxAckFlushDelay 成批提交的，所以正常收发时这批行必然会再被读到一次 ——
+		// 按轮次算会误伤，按时间算则只在真的卡住（超过 outboxAckStallThreshold）
+		// 之后才开始拉长。
+		if stalled := time.Since(state.stalledSince); stalled > outboxAckStallThreshold {
+			wait <<= min(int(stalled/outboxAckStallThreshold), outboxAckBackoffMaxShift)
+		}
+	}
+	// 逐条判断，而不是整批判断：批次会因新事件加入或部分确认而变化，整批比较会
+	// 把刚发过、还在等回执的旧事件随新批次再传一遍。只有"这一条自己"过了等待
+	// 窗口才补发。
+	now := time.Now()
+	pending := make(map[string]struct{}, len(items))
+	var nextRetry time.Duration
+	sentAny := false
 	for _, item := range items {
+		pending[item.EventID] = struct{}{}
+		if last, ok := state.sentAt[item.EventID]; ok {
+			if remaining := wait - now.Sub(last); remaining > 0 {
+				if nextRetry == 0 || remaining < nextRetry {
+					nextRetry = remaining
+				}
+				continue
+			}
+		}
 		instanceID, _ := a.credentials()
 		if !sendMessage(ctx, writeCh, map[string]any{"kind": "event", "eventId": item.EventID, "agentSequence": item.AgentSequence, "instanceId": instanceID, "type": item.Type, "taskId": item.TaskID, "taskRunId": item.TaskRunID, "payload": item.Payload, "createdAt": item.CreatedAt}) {
 			return ctx.Err()
 		}
-	}
-	if repeated {
-		// These rows are still queued, so the cloud has not acknowledged them.
-		// Hold off before reading them again, and back off further the longer the
-		// same batch keeps coming back: a row the cloud can never acknowledge (it
-		// is neither accepted nor rejected — see cloud-control's error
-		// classification) would otherwise keep this loop re-sending the same
-		// hundred events five times a second for as long as the connection lives.
-		//
-		// 退避的判据是"这批原样退回来**多久了**"，不是"重复了几轮"。轮次判据在
-		// 正常路径上也会误伤：回执现在是攒 250ms 成批提交的，所以泵读第二遍时那批
-		// 行**必然**还没被删掉 —— 按轮次算的话，一次普通的收发就会白白多等几百毫秒。
-		// 按时间算则只在真的卡住（超过 outboxAckStallThreshold）之后才开始拉长。
-		if batchStalledSince.IsZero() {
-			*batchStalledSince = time.Now()
+		if state.sentAt == nil {
+			state.sentAt = make(map[string]time.Time, len(items))
 		}
-		stalled := time.Since(*batchStalledSince)
-		shift := 0
-		if stalled > outboxAckStallThreshold {
-			shift = min(int(stalled/outboxAckStallThreshold), outboxAckBackoffMaxShift)
-		}
-		return sleepOrCancel(ctx, outboxAckGrace<<shift)
+		state.sentAt[item.EventID] = time.Now()
+		sentAny = true
 	}
-	*batchStalledSince = time.Time{}
-	return nil
+	// outbox 按 agent_sequence 升序返回；正常路径下已发送未确认的行一定还落在
+	// 本次读到的前 limit 条里。不在本次结果中的旧记录说明对应行已被确认、被云端
+	// 拒绝，或暂时移出了投递窗口（本地服务的 attempts/next_attempt_at 过滤），
+	// 清理掉以免状态无限增长。最后一种情况下该行重新出现时会多传一次，不影响
+	// 正确性。
+	for eventID := range state.sentAt {
+		if _, ok := pending[eventID]; !ok {
+			delete(state.sentAt, eventID)
+		}
+	}
+	if sentAny {
+		// 这一轮有新事件（或到期需要补发的行），立刻回去读下一批：期间到达的新
+		// 事件不应被等待窗口挡住。
+		return nil
+	}
+	if nextRetry <= 0 {
+		// 理论上到不了这里：只要还有行没被跳过，就一定发过；全部被跳过则每条都
+		// 有正的剩余等待。兜底避免忙等。
+		nextRetry = outboxIdleFallback
+	}
+	return sleepOrCancel(ctx, nextRetry)
 }
 
 // outboxBatchSignature identifies a read batch by the ids the server returned,

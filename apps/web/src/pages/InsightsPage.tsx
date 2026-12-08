@@ -25,7 +25,7 @@ export default function InsightsPage() {
 
   return (
     <div className="workspace-tab-panel">
-      <InsightsPanel projectID={projectId} runnerID={project.runner} request={api} fail={setError} onOpenFile={openFile} />
+      <InsightsPanel variant="desktop" projectID={projectId} runnerID={project.runner} request={api} fail={setError} onOpenFile={openFile} />
     </div>
   );
 }

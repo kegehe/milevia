@@ -93,6 +93,100 @@ func TestFSUploadBinaryFiles(t *testing.T) {
 			t.Fatalf("text changed: %q, %v", got, err)
 		}
 	})
+	t.Run("NUL in text payload is rejected before writing", func(t *testing.T) {
+		const existing = "existing.txt"
+		const original = "中文\nhello"
+		if err := os.WriteFile(filepath.Join(root, existing), []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			path       string
+			createOnly bool
+		}{
+			{existing, false},
+			{"new-with-nul.txt", true},
+		} {
+			response := write(tc.path, "text\x00with NUL", "", tc.createOnly)
+			if response.Code != http.StatusBadRequest {
+				t.Fatalf("write %s: %d %s", tc.path, response.Code, response.Body.String())
+			}
+		}
+		if got, err := os.ReadFile(filepath.Join(root, existing)); err != nil || string(got) != original {
+			t.Fatalf("text changed: %q, %v", got, err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "new-with-nul.txt")); !os.IsNotExist(err) {
+			t.Fatalf("text write created a file: %v", err)
+		}
+	})
+	t.Run("text payload must explicitly contain valid Unicode", func(t *testing.T) {
+		path := filepath.Join(root, "payload.txt")
+		const original = "原始内容\n"
+		if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		send := func(body []byte) *httptest.ResponseRecorder {
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/api/projects/project/fs/write", bytes.NewReader(body)))
+			return response
+		}
+		for _, body := range [][]byte{
+			[]byte("{\"path\":\"payload.txt\",\"content\":\"\xff\"}"),
+			[]byte("{\"path\":\"payload.txt\",\"content\":\"\\ud800\"}"),
+			[]byte("{\"path\":\"payload.txt\",\"content\":\"\\udc00\"}"),
+			[]byte("{\"path\":\"payload.txt\",\"content\":\"\\ud800\\ud800\\udc00\"}"),
+			[]byte("{\"path\":\"payload.txt\",\"content\":null}"),
+			[]byte("{\"path\":\"payload.txt\"}"),
+		} {
+			if response := send(body); response.Code != http.StatusBadRequest {
+				t.Errorf("write %q: %d %s", body, response.Code, response.Body.String())
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != original {
+				t.Fatalf("invalid write changed the file: %q (%v)", got, err)
+			}
+		}
+		status, reply := relayRPC(t, server, map[string]any{
+			"op": "fs.write", "projectId": "project",
+			"params": json.RawMessage("{\"path\":\"payload.txt\",\"content\":\"\\ud800\"}"),
+		})
+		if status != http.StatusOK || reply["ok"] != false || reply["status"] != float64(http.StatusBadRequest) {
+			t.Fatalf("relay accepted malformed text: %d %v", status, reply)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != original {
+			t.Fatalf("invalid relay write changed the file: %q (%v)", got, err)
+		}
+		for _, tc := range []struct{ content, want string }{
+			{"\"\\ud83d\\ude00\\ufffd\\\\ud800\"", "😀�\\ud800"},
+			{"\"\"", ""},
+		} {
+			body := []byte("{\"path\":\"payload.txt\",\"content\":" + tc.content + "}")
+			if response := send(body); response.Code != http.StatusOK {
+				t.Fatalf("valid text write: %d %s", response.Code, response.Body.String())
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != tc.want {
+				t.Fatalf("valid text was changed: %q (%v)", got, err)
+			}
+		}
+	})
+	t.Run("binary replacement uses raw bytes", func(t *testing.T) {
+		path := "assets/replacement.bin"
+		original := []byte{0xff, 0, 0xfe}
+		if err := os.WriteFile(filepath.Join(root, path), original, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if response := write(path, "text edit", "", false); response.Code != http.StatusBadRequest {
+			t.Fatalf("text write to binary file: %d %s", response.Code, response.Body.String())
+		}
+		if got, err := os.ReadFile(filepath.Join(root, path)); err != nil || !bytes.Equal(got, original) {
+			t.Fatalf("text write changed binary file: %x (%v)", got, err)
+		}
+		updated := []byte{0, 255, 128}
+		if response := write(path, base64.StdEncoding.EncodeToString(updated), "base64", false); response.Code != http.StatusOK {
+			t.Fatalf("replace binary file: %d %s", response.Code, response.Body.String())
+		}
+		if got, err := os.ReadFile(filepath.Join(root, path)); err != nil || !bytes.Equal(got, updated) {
+			t.Fatalf("binary replacement differs: %x (%v)", got, err)
+		}
+	})
 	for _, tc := range []struct{ name, content, encoding string }{
 		{"invalid.bin", "not base64!", "base64"},
 		{"unknown.bin", "hello", "hex"},

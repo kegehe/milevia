@@ -10,6 +10,7 @@ import { api } from "../lib/api";
 import { useLiveStateEventsFor } from "./LiveEventsProvider";
 import { literalNameClass } from "../lib/utils";
 import { useProjectContext } from "../stores/useProjectStore";
+import "./project-layout.css";
 
 export interface ProjectLayoutOutletContext {
   project: Project;

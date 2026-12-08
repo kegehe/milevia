@@ -2282,7 +2282,7 @@ test("mobile conversation header collapses to one line with an overflow menu", (
   // isDesktop() 恒为 false、整页只挂 MobileRemotePage —— 于是"我装的是哪一版"没有来源。
   // 守三件事：菜单里真的渲染它、值来自原生 App.getInfo、读不到时整行不出现（不摆空占位）。
   assert.match(page, /className="mobile-home-settings"/);
-  assert.match(page, /onClick=\{\(\) => navigate\("\/settings"\)\}/);
+  assert.match(page, /onClick=\{\(\) => navigate\(Capacitor\.isNativePlatform\(\) \? "\/settings" : "\/mobile\/settings"\)\}/);
   // 读值那条链的两条硬性质（拿**函数体**来断，别把注释原文写进锚点 —— 改一句措辞就误报）：
   //   ① 非原生端**先**返回 null（Web 端 App.getInfo() 会抛 unimplemented，不能走到它）；
   //   ② 异常必须被吞成 null：读不到版本不该在启动路径上冒红字。
@@ -3517,20 +3517,20 @@ test("mobile file view is a sub-state of the conversation, wired to the relay ad
   // 中继信封的余量），而 isEditableFile 只看扩展名与 isText。少了这一条，那条
   // 256–320 KiB 的只读带就形同不存在 —— 界面亮出「编辑」，用户改完按保存才失败。
   assert.match(fileViewer, /const serverReadOnly = editable === false;/);
-  assert.match(fileViewer, /const canEdit = !omittedMessage && !serverReadOnly && isEditableFile\(stat\)/);
+  assert.match(fileViewer, /const canEdit = previewMessage === undefined && !serverReadOnly && isEditableFile\(stat\) && activePreviewKind !== "large" && activePreviewKind !== "sqlite";/);
   assert.match(filesPanel, /editable: res\?\.editable,/);
   assert.match(filesPanel, /readOnlyReason: res\?\.readOnlyReason,/);
   assert.match(filesPanel, /editable=\{activeFile\.editable\}/);
   assert.match(filesPanel, /readOnlyReason=\{activeFile\.readOnlyReason\}/);
   // 按钮不渲染 ≠ 说清了原因：只读那句解释必须**另起一支**，否则用户只看到
   // 一个没有「编辑」的工具条，看不出是文件太大还是别的什么。
-  assert.match(fileViewer, /\{!canEdit && !omittedMessage && serverReadOnly && <span className="file-viewer-readonly-hint">\{readOnlyHint\}<\/span>\}/);
+  assert.match(fileViewer, /\{previewMessage === undefined && serverReadOnly && <span className="file-viewer-readonly-hint">\{readOnlyHint\}<\/span>\}/);
   assert.match(fileViewer, /const readOnlyHint = readOnlyReason === "binary_file" \? "只读 · 非文本文件" : "只读 · 文件较大";/);
   assert.match(filesPanel, /omittedMessage=\{activeFile\.omitted\?\.message\}/);
   assert.match(filesPanel, /const reason = contentOmittedFrom\(error\);\n\s*if \(!reason\) throw error;\n\s*omitted = reason;/);
 
   // ⑦ 编辑器：手机端必须软换行（窄屏上横向滚代码没法读，还会和边缘返回手势抢事件）。
-  assert.match(codeFileView, /setExtensions\(\s*wrap\s*\? \[\.\.\.languageExtensions, module\.EditorView\.lineWrapping, \.\.\.viewExtras\]\s*: \[\.\.\.languageExtensions, \.\.\.viewExtras\]\s*\);/);
+  assert.match(codeFileView, /if \(wrap\) extensions\.push\(module\.EditorView\.lineWrapping\);/);
   assert.match(fileEditor, /<CodeFileView content=\{content\} filename=\{stat\.name\} fontSize=\{fontSize\} editable=\{!readOnly\} onChange=\{readOnly \? undefined : onChange\} wrap=\{mobile\} \/>/);
   // 软键盘避让：量的是"编辑器顶边到键盘顶边"，不是整个可视高度 ——
   // 编辑器上方还压着 sticky 顶栏，只按可视高度压，工具栏仍会落在键盘下面。

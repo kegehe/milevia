@@ -10,6 +10,7 @@ const types = await readFile(new URL("./lib/types.ts", import.meta.url), "utf8")
 const timelineLib = await readFile(new URL("./lib/timeline.ts", import.meta.url), "utf8");
 const utilsLib = await readFile(new URL("./lib/utils.ts", import.meta.url), "utf8");
 const projectLayout = await readFile(new URL("./components/ProjectLayout.tsx", import.meta.url), "utf8");
+const projectLayoutStyles = await readFile(new URL("./components/project-layout.css", import.meta.url), "utf8");
 const conversationPage = await readFile(new URL("./pages/ConversationPage.tsx", import.meta.url), "utf8");
 const conversationLayoutHook = await readFile(new URL("./lib/use-conversation-layout.ts", import.meta.url), "utf8");
 const taskQueue = await readFile(new URL("./features/tasks/TaskQueue.tsx", import.meta.url), "utf8");
@@ -72,7 +73,7 @@ test("stopping an unanswered direct prompt restores it to the composer", () => {
   // （后端 writeGitReadError），画出来就是一条永远「读取失败」、点了也永远失败的胶囊。
   // 判据与 GitWorkbenchPage / 手机端共用 NON_GIT_BRANCH 哨兵，不许就地另写一份。
   assert.match(conversationPage, /import \{ NON_GIT_BRANCH \} from "\.\.\/lib\/types";/);
-  assert.match(conversationPage, /\{isGitRepo && <ComposerBranchPill projectID=\{projectID\} conversationID=\{conversationID\} runKey=\{run\} \/>\}/);
+  assert.match(conversationPage, /\{isGitRepo && gitWorkspaceID !== undefined && <ComposerBranchPill key=\{[^}]+\}[\s\S]*?projectID=\{projectID\} conversationID=\{conversationID\} runKey=\{run\} \/>\}/);
   assert.match(conversationPage, /api<GitBranch\[]>\(`\/api\/projects\/\$\{projectID\}\/git\/branches/);
   assert.match(conversationPage, /api<\{ status: string; errorMessage\?: string \}>\(`\/api\/projects\/\$\{projectID\}\/git\/switch/);
   assert.doesNotMatch(conversationPage, /onClick=\{\(\) => navigate\(`\/projects\/\$\{projectID\}\/git`\)\}/);
@@ -498,7 +499,7 @@ test("head actions portal into the project header so the canvas grid stays clean
   assert.doesNotMatch(stylesheet, /\.head-actions-menu\s*\{[^}]*display:\s*contents/s);
   assert.match(conversationPage, /createPortal[\s\S]*head-actions-menu[\s\S]*head-actions-slot/);
   assert.match(projectLayout, /head-actions-slot/);
-  assert.match(stylesheet, /\.head-actions-slot\s*\{/);
+  assert.match(projectLayoutStyles, /\.head-actions-slot\s*\{/);
 });
 
 test("project workspaces expose global request failures", () => {
@@ -510,7 +511,7 @@ test("project workspaces expose global request failures", () => {
 });
 
 test("desktop conversation is a full-height three-column workspace", () => {
-  assert.match(workspaceStyles, /\.chat\s*\{[^}]*height:\s*100dvh;[^}]*min-height:\s*0;[^}]*overflow:\s*hidden;/s);
+  assert.match(projectLayoutStyles, /\.chat\s*\{[^}]*height:\s*100dvh;[^}]*min-height:\s*0;[^}]*overflow:\s*hidden;/s);
   assert.match(workspaceStyles, /\.conversation-canvas\s*\{[^}]*position:\s*relative;[^}]*width:\s*100%;[^}]*min-height:\s*0;[^}]*grid-template-columns:\s*minmax\(260px,\s*300px\)\s+minmax\(440px,\s*1fr\)\s+minmax\(280px,\s*340px\);/s);
   assert.match(workspaceStyles, /\.quick-tag-rail\s*\{[^}]*align-self:\s*stretch;[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto;/s);
   assert.match(workspaceStyles, /\.task-queue-rail\s*\{[^}]*display:\s*flex;[^}]*min-width:\s*0;[^}]*min-height:\s*0;[^}]*border-left:/s);
@@ -552,7 +553,7 @@ test("Codex and Claude use the same version check and update controls", () => {
   // 两个工具走**同一条**泛化端点，工具由 agentID 带上。原先那句
   // `agentID === "codex" ? "codex" : "claude"` 是"把工具名映射成路径段"，
   // 新增工具会被指向 Claude 的路径；这里额外钉住它不许回来。
-  assert.match(conversationPage, /\/api\/runners\/\$\{runnerID\}\/agents\/\$\{encodeURIComponent\(agentID\)\}\/check-update/);
+  assert.match(conversationPage, /\/api\/runners\/\$\{encodeURIComponent\(runnerID\)\}\/agents\/\$\{encodeURIComponent\(agentID\)\}\/check-update/);
   assert.match(conversationPage, /\/api\/runners\/\$\{runnerID\}\/agents\/\$\{encodeURIComponent\(agentID\)\}\/update/);
   assert.doesNotMatch(conversationPage, /agentPath/);
   assert.match(conversationPage, /!run && tool\?\.status === "ready" && <button type="button" className="runner-inline-btn"/);
@@ -567,7 +568,7 @@ test("Codex and Claude use the same version check and update controls", () => {
 test("approval and task-board views keep working inside the workspace", () => {
   assert.match(workspaceStyles, /\.chat-center > \.composer\.has-approval\s*\{[^}]*padding-top:\s*0;/s);
   assert.match(workspaceStyles, /\.chat-center \.approval-banner-body\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*flex-wrap:\s*wrap;[^}]*padding:\s*12px\s+0;/s);
-  assert.match(workspaceStyles, /\.workspace-content > \.workspace-tab-panel\s*\{[^}]*min-height:\s*0;[^}]*flex:\s*1;[^}]*overflow:\s*auto;/);
+  assert.match(projectLayoutStyles, /\.workspace-content > \.workspace-tab-panel\s*\{[^}]*min-height:\s*0;[^}]*flex:\s*1;[^}]*overflow:\s*auto;/);
 });
 
 test("Git workbench, project runner, and terminal are first-class workspace tabs", () => {
@@ -584,8 +585,9 @@ test("Git workbench, project runner, and terminal are first-class workspace tabs
   assert.match(projectLayout, /\["ArrowLeft", "ArrowRight", "Home", "End"\]/);
   assert.doesNotMatch(projectLayout, /const \[showGit, setShowGit\]/);
   assert.doesNotMatch(projectLayout, /const \[showRun, setShowRun\]/);
-  assert.match(workspaceStyles, /\.workspace-tabs\s*\{[^}]*display:\s*flex;[^}]*overflow-x:\s*auto;/s);
-  assert.match(workspaceStyles, /\.workspace-content\s*\{[^}]*display:\s*flex;[^}]*min-height:\s*0;[^}]*flex:\s*1;[^}]*overflow:\s*hidden;/s);
+  assert.match(projectLayout, /import "\.\/project-layout\.css";/);
+  assert.match(projectLayoutStyles, /\.workspace-tabs\s*\{[^}]*display:\s*flex;[^}]*overflow-x:\s*auto;/s);
+  assert.match(projectLayoutStyles, /\.workspace-content\s*\{[^}]*display:\s*flex;[^}]*min-height:\s*0;[^}]*flex:\s*1;[^}]*overflow:\s*hidden;/s);
   // 装载 effect：`active && isGitRepo` 时发首屏读取，依赖 [active, isGitRepo, reload]。
   // 写成多行是因为它开头还有一句"身份变了就作废在飞的冲突总览"（见 GitWorkbench 里的说明）。
   assert.match(
@@ -775,9 +777,16 @@ test("history dialog deletes one conversation and clears all history", () => {
   assert.match(conversationPage, /title="删除此会话"/);
 
   // 全部历史对话清除：确认后 DELETE 项目级端点，按返回的 deletedIds 关闭 Tab。
+  // 方案C：影响清单 + 按住 1.2 秒确认（holdMs），不再用一键 confirmLabel。
   assert.match(conversationPage, /const deleteAllHistoryConversations = \(\) => \{/);
   assert.match(conversationPage, /title: "清除全部历史对话"/);
-  assert.match(conversationPage, /confirmLabel: "清除全部"/);
+  assert.match(conversationPage, /holdMs: 1200,/);
+  assert.match(conversationPage, /holdLabel: "按住 1\.2 秒确认清除",/);
+  assert.match(conversationPage, /\{ tone: "del", text: <>永久删除项目下全部会话历史，<b>包含所有消息与运行记录<\/b>，无法恢复<\/> \}/);
+  assert.match(conversationPage, /\{ tone: "keep", text: "自动编排会话保留（只读）" \}/);
+  // 计数诚实性：搜索态下列表是过滤结果不代表总量（DELETE 删的是项目下全部），必须不给数字。
+  assert.match(conversationPage, /const searching = historyQuery\.trim\(\) !== "";/);
+  assert.match(conversationPage, /const meta = searching \? undefined :/);
   assert.match(conversationPage, /const deleteAllHistoryConversationsConfirmed = async \(\) => \{/);
 	assert.match(conversationPage, /apiWithTimeout<\{ deleted: number; skipped: number; deletedIds\?: string\[\] \}>\(`\/api\/projects\/\$\{projectId\}\/conversations`, \{ method: "DELETE" \}, 0, 120_000\)/);
   assert.match(conversationPage, /deletedIDs = result\.deletedIds \|\| \[\];/);

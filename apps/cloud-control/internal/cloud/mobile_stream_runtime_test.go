@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -67,8 +69,9 @@ func insertStreamTestEvents(t *testing.T, server *Server, instanceID string, fro
 func drainInto(t *testing.T, server *Server, instanceID string, cursor *int64, sent map[int64]struct{}) []int64 {
 	t.Helper()
 	var delivered []int64
-	ok, _ := server.drainInstanceEvents(context.Background(), instanceID, cursor, sent, func(event eventEnvelope) {
+	ok, _ := server.drainInstanceEvents(context.Background(), instanceID, "", cursor, sent, func(event eventEnvelope) error {
 		delivered = append(delivered, event.AgentSequence)
+		return nil
 	})
 	if !ok {
 		t.Fatal("drain reported a failure")
@@ -200,8 +203,9 @@ func TestDrainInstanceEventsCatchesUpPastThePerDrainCap(t *testing.T) {
 	total := 0
 	for pass := 0; pass < 10 && cursor < 1000; pass++ {
 		var delivered []int64
-		ok, more := server.drainInstanceEvents(context.Background(), instanceID, &cursor, sent, func(event eventEnvelope) {
+		ok, more := server.drainInstanceEvents(context.Background(), instanceID, "", &cursor, sent, func(event eventEnvelope) error {
 			delivered = append(delivered, event.AgentSequence)
+			return nil
 		})
 		if !ok {
 			t.Fatal("drain reported a failure")
@@ -256,4 +260,117 @@ func TestDrainInstanceEventsBackfillsAnOutOfOrderArrival(t *testing.T) {
 	if again := drainInto(t, server, instanceID, &cursor, sent); len(again) != 0 {
 		t.Fatalf("the backfilled event was delivered twice: %v", again)
 	}
+}
+
+func TestDrainInstanceEventsStopsReadingAfterRevocation(t *testing.T) {
+	server, instanceID := newStreamRuntimeServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	writer, err := pgx.Connect(ctx, server.config.DatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close(context.Background())
+
+	// 构造一个向后批次，在回填窗口内留一个缺口。
+	insertStreamTestEvents(t, server, instanceID, 1, 1)
+	insertStreamTestEvents(t, server, instanceID, 3, cloudEventBatchSize+1)
+	tokenHash := hashCode(newID())
+	if _, err := writer.Exec(ctx, `insert into cloud_access_tokens(token_hash,instance_id,activated_at) values($1,$2,now())`, tokenHash, instanceID); err != nil {
+		t.Fatal(err)
+	}
+
+	var cursor int64
+	var delivered []int64
+	ok, _ := server.drainInstanceEvents(ctx, instanceID, tokenHash, &cursor, map[int64]struct{}{}, func(event eventEnvelope) error {
+		delivered = append(delivered, event.AgentSequence)
+		if event.AgentSequence != 1 {
+			return nil
+		}
+		// 在第一次查询开始后撤销，然后每轮补一条事件。
+		if _, err := revokeMobileTokens(ctx, writer, instanceID, ""); err != nil {
+			t.Errorf("revoke during drain: %v", err)
+			return err
+		}
+		if _, err := writer.Exec(ctx, `insert into cloud_events(event_id,instance_id,agent_sequence,type,created_at)
+			values ($1 || '-backfill',$1,2,'assistant.message',now()),
+			       ($1 || '-forward',$1,$2,'task.run_succeeded',now())`, instanceID, cloudEventBatchSize+2); err != nil {
+			t.Errorf("write events after revocation: %v", err)
+			return err
+		}
+		return nil
+	})
+	if !ok {
+		t.Fatal("drain failed")
+	}
+	for _, sequence := range delivered {
+		if sequence == 2 || sequence == cloudEventBatchSize+2 {
+			t.Errorf("delivered post-revocation sequence %d", sequence)
+		}
+	}
+	if len(delivered) != cloudEventBatchSize {
+		t.Errorf("delivered %d events, want %d from the initial batch", len(delivered), cloudEventBatchSize)
+	}
+}
+
+func TestRevokeMobileTokensNotifiesOnlyForCommittedChanges(t *testing.T) {
+	server, instanceID := newStreamRuntimeServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	insertStreamTestEvents(t, server, instanceID, 1, 1)
+	if _, err := server.db.Exec(ctx, `insert into cloud_access_tokens(token_hash,instance_id,activated_at) values($1,$2,now())`, hashCode(newID()), instanceID); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := pgx.Connect(ctx, server.config.DatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close(context.Background())
+	if _, err := listener.Exec(ctx, "listen "+eventNotifyChannel); err != nil {
+		t.Fatal(err)
+	}
+	waitForInstance := func(timeout time.Duration) error {
+		waitCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		for {
+			notification, err := listener.WaitForNotification(waitCtx)
+			if err != nil || notification.Payload == instanceID {
+				return err
+			}
+		}
+	}
+	expectQuiet := func() {
+		t.Helper()
+		if err := waitForInstance(100 * time.Millisecond); err == nil {
+			t.Fatalf("expected no notification, got %v", err)
+		} else if ctx.Err() != nil || !pgconn.Timeout(err) {
+			t.Fatalf("listen failed: %v", err)
+		}
+	}
+	tx, err := server.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if revoked, err := revokeMobileTokens(ctx, tx, instanceID, ""); err != nil || len(revoked) != 1 {
+		t.Fatalf("revoke in transaction: count=%d err=%v", len(revoked), err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	expectQuiet()
+
+	if revoked, err := revokeMobileTokens(ctx, server.db, instanceID, ""); err != nil || len(revoked) != 1 {
+		t.Fatalf("commit revocation: count=%d err=%v", len(revoked), err)
+	}
+	if err := waitForInstance(time.Second); err != nil {
+		t.Fatalf("committed revocation never notified: %v", err)
+	}
+	if revoked, err := revokeMobileTokens(ctx, server.db, strings.Repeat("a", 8000), ""); err != nil || len(revoked) != 0 {
+		t.Errorf("revoke unknown long instance ID: count=%d err=%v", len(revoked), err)
+	}
+	if revoked, err := revokeMobileTokens(ctx, server.db, instanceID, ""); err != nil || len(revoked) != 0 {
+		t.Fatalf("repeat revocation: count=%d err=%v", len(revoked), err)
+	}
+	expectQuiet()
 }

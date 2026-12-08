@@ -30,7 +30,17 @@ export default defineConfig({
           }
         }
         for (const output of Object.values(bundle)) {
-          if (output.type === "chunk" && output.isEntry) collectStartupAssets(output.fileName);
+          if (output.type !== "chunk") continue;
+          const moduleID = output.facadeModuleId?.replaceAll("\\", "/");
+          // 手机端入口会按需加载这些 chunk，包括离线重载后，以及没有已打开
+          // 页面时的 Service Worker 更新。
+          if (output.isEntry || moduleID?.endsWith("/src/App.tsx") ||
+              moduleID?.endsWith("/src/components/MobileRemoteProvider.tsx") ||
+              moduleID?.endsWith("/src/stores/useProjectStore.tsx") ||
+              moduleID?.endsWith("/src/pages/SettingsPage.tsx") ||
+              moduleID?.endsWith("/src/pages/MobileRemotePage.tsx")) {
+            collectStartupAssets(output.fileName);
+          }
         }
 
         const urls = [...assets].sort().map((fileName) => `/${fileName}`);

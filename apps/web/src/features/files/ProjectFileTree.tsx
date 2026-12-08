@@ -549,6 +549,7 @@ export function ProjectFileTree({
    * 命中的文件 —— 正是这次要修的毛病换了个样子重现。
    */
   const searchSeqRef = useRef(0);
+  const searchRequestRef = useRef<AbortController | null>(null);
 
   /**
    * 作废"当前这一次"搜索：还在飞的响应回来会被丢掉，界面也不再显示"搜索中"。
@@ -558,6 +559,8 @@ export function ProjectFileTree({
    */
   const invalidateSearch = useCallback(() => {
     searchSeqRef.current += 1;
+    searchRequestRef.current?.abort();
+    searchRequestRef.current = null;
     setSearchPending(false);
   }, []);
 
@@ -579,6 +582,7 @@ export function ProjectFileTree({
     invalidateSearch();
     setSearchResults(null);
     setSearchQuery("");
+    return () => { searchRequestRef.current?.abort(); };
   }, [projectId, conversationId, invalidateSearch, cancelScheduledSearch]);
 
   const showError = useCallback((message: string) => {
@@ -811,20 +815,24 @@ export function ProjectFileTree({
       return;
     }
     const seq = ++searchSeqRef.current;
+    searchRequestRef.current?.abort();
+    const controller = new AbortController();
+    searchRequestRef.current = controller;
     setSearchPending(true);
     try {
       const params = new URLSearchParams({ query });
-		if (conversationId) params.set("conversationId", conversationId);
+      if (conversationId) params.set("conversationId", conversationId);
       if (copyAbsolutePath) params.set("includeAbsolutePath", "true");
       else if (uploadToSelection) params.set("includeWorkspaceId", "true");
       if (uploadToSelection) params.set("pathSeparator", "slash");
       const workspaceId = provider.getItem("root")?.data.workspaceId;
       if (workspaceId) params.set("workspaceId", workspaceId);
       const res = await request<SearchResponse>(
-        `/api/projects/${projectId}/fs/search?${params.toString()}`
+        `/api/projects/${projectId}/fs/search?${params.toString()}`,
+        { signal: controller.signal }
       );
       // 等这段时间里词被改过、或又搜过一次：这份结果已经不是用户要看的了，丢掉。
-      if (seq !== searchSeqRef.current) return;
+      if (seq !== searchSeqRef.current || controller.signal.aborted) return;
       if (provider !== currentProviderRef.current || workspaceId !== provider.getItem("root")?.data.workspaceId) return;
       if (uploadToSelection && (!workspaceId || res.workspaceId !== workspaceId)) {
         throw new Error("工作区已切换，请刷新文件树后重试。");
@@ -848,13 +856,16 @@ export function ProjectFileTree({
       setSearchResults({ query, entries, workspaceId: res.workspaceId, activeIndex: 0 });
       setError(null);
     } catch (err) {
-      if (seq !== searchSeqRef.current) return;
+      if (seq !== searchSeqRef.current || controller.signal.aborted) return;
       setSearchResults(null);
       showError(err instanceof Error ? err.message : "搜索失败");
     } finally {
       // 只有"这一趟仍是最新的一趟"时才由它收尾；否则收尾权在更新那趟（或改词/刷树）手上，
       // 这里清掉会把它们的"搜索中"也一并抹掉。
-      if (seq === searchSeqRef.current) setSearchPending(false);
+      if (searchRequestRef.current === controller) {
+        searchRequestRef.current = null;
+        if (!controller.signal.aborted) setSearchPending(false);
+      }
     }
   }, [searchQuery, projectId, request, onFileSelect, showError, conversationId, copyAbsolutePath, provider, uploadToSelection]);
 
@@ -1006,7 +1017,10 @@ export function ProjectFileTree({
             type="button"
             className="file-tree-refresh"
             onClick={handleRefresh}
-            title="刷新"
+            // 减少动态效果时图标不转，状态要靠文字兜底：悬停提示与读屏都能听出「正在加载」。
+            // 用「加载」而不是「刷新」：这个 loading 同时覆盖目录展开等加载，不只工具栏刷新。
+            title={loading ? "正在加载…" : "刷新"}
+            aria-busy={loading}
             disabled={loading}
           >
             <TreeActionIcon name="refresh" />

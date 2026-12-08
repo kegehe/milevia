@@ -237,6 +237,29 @@ export function taskTransferImportBody(file: TaskExportFile): { format: string; 
   return { format: file.format, version: file.version, tasks: file.tasks };
 }
 
+/**
+ * 连续选择文件时只认最后一次选择。
+ *
+ * File.text() 是异步的：先选的大文件可能晚于后选文件返回。若不核对顺序，旧读取的结果
+ * 会覆盖新文件的预览和文件名，用户确认后导入的其实是旧文件；后选文件读取失败时，旧文件
+ * 晚到的成功结果也会把错误提示顶掉。每次选择先 begin() 拿令牌，异步结果落地前用
+ * isCurrent() 判断，过期结果直接丢弃。
+ */
+export function createLatestSelection() {
+  let latest = 0;
+  return {
+    /** 开始一次新的选择，返回本次令牌。 */
+    begin(): number {
+      latest += 1;
+      return latest;
+    },
+    /** 令牌是否仍代表最后一次选择；过期令牌的结果必须丢弃。 */
+    isCurrent(token: number): boolean {
+      return token === latest;
+    },
+  };
+}
+
 /** 任务-<项目名>-YYYYMMDD.json；项目名替换 Windows 非法字符并截断。 */
 export function taskTransferFileName(projectName: string, date: Date = new Date()): string {
   // 按 code point 截断：String.slice 会切断代理对，留下孤立 surrogate，Windows 文件名会变成乱码。

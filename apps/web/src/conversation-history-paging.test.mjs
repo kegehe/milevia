@@ -47,7 +47,7 @@ test("running conversations reconcile persisted messages even when realtime even
   assert.doesNotMatch(conversationPage, /conversation\?\.status !== "running"/);
   assert.doesNotMatch(conversationPage, /if \(!data\.activeRunId\) \{/);
   assert.match(conversationPage, /pollHistoryRef\.current = \(\) => reload\(undefined, true\);/);
-  assert.match(conversationPage, /\?limit=400&historyVersion=\$\{version\}/);
+  assert.match(conversationPage, /\?limit=150&activeLimit=400&historyVersion=\$\{version\}/);
   assert.match(conversationPage, /if \(!data\.unchanged\) \{[\s\S]*?historyActiveRunID = data\.activeRunId;/);
   assert.match(conversationPage, /historyVersion = data\.historyVersion \|\| "";/);
   assert.match(conversationPage, /const activeRunID = historyActiveRunID;\s*setRun\(\(current\) => reconcileActiveRun\(current, runAtRequest, activeRunID,/);

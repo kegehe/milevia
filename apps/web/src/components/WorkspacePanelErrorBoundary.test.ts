@@ -86,11 +86,11 @@ test("keeps ProjectLayout wiring the boundary around the outlet, keyed by pathna
 });
 
 test("styles the fallback inside the workspace content area", () => {
-  const styles = readFileSync(new URL("../conversation.css", import.meta.url), "utf8");
+  const styles = readFileSync(new URL("./project-layout.css", import.meta.url), "utf8");
   const rule = /\.workspace-content > \.workspace-panel-error \{([^}]*)\}/.exec(styles);
 
   // 兜底 UI 会直接替代 .workspace-tab-panel，必须自己撑满并接管滚动。
-  assert.ok(rule, "conversation.css 里缺少 .workspace-content > .workspace-panel-error 规则");
+  assert.ok(rule, "project-layout.css 里缺少 .workspace-content > .workspace-panel-error 规则");
   assert.match(rule[1], /flex: 1;/);
   assert.match(rule[1], /overflow: auto;/);
 });

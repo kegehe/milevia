@@ -26,6 +26,6 @@ export const MobileOptimizationPanel = memo(function MobileOptimizationPanel({ p
   const initialAgentRef = useRef(defaultAgentID);
   return <section className="mobile-optimization" role="dialog" aria-modal="true" aria-labelledby="mobile-optimization-title">
     <header className="mobile-optimization-header"><div><small>优化建议</small><h2 id="mobile-optimization-title">{project.name}</h2></div><button type="button" onClick={onClose} aria-label="关闭优化建议">×</button></header>
-    <div className="mobile-optimization-content"><InsightsPanel projectID={project.id} runnerID={project.runner} request={request} fail={fail} defaultAgentID={initialAgentRef.current} onAgentChange={onAgentChange} onOpenFile={onOpenFile} /></div>
+    <div className="mobile-optimization-content"><InsightsPanel variant="mobile" projectID={project.id} runnerID={project.runner} request={request} fail={fail} defaultAgentID={initialAgentRef.current} onAgentChange={onAgentChange} onOpenFile={onOpenFile} /></div>
   </section>;
 });

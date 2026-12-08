@@ -6,7 +6,7 @@
 
 import { ChangeEvent, FormEvent, useRef, useState } from "react";
 
-import { TASK_TRANSFER_MAX_BYTES, TASK_TRANSFER_MAX_TASKS, parseTaskTransferFile, previewTaskImport, taskTransferFileName, taskTransferImportBody } from "../../lib/task-transfer";
+import { TASK_TRANSFER_MAX_BYTES, TASK_TRANSFER_MAX_TASKS, createLatestSelection, parseTaskTransferFile, previewTaskImport, taskTransferFileName, taskTransferImportBody } from "../../lib/task-transfer";
 import type { Request, Task, TaskExportFile, TaskImportResult } from "./task-model";
 
 type TransferMode = "export" | "import";
@@ -30,6 +30,8 @@ export function TaskTransferDialog({ mode, projectID, projectName, tasks, reques
   const [dedupe, setDedupe] = useState(true);
   const [imported, setImported] = useState<TaskImportResult | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  // 读取期间文件输入仍可用，先选文件的读取可能晚于后选文件返回；只认最后一次选择。
+  const pickSelection = useRef(createLatestSelection());
 
   const totalCount = tasks.length;
   const activeCount = tasks.filter((task) => task.status !== "done" && task.status !== "cancelled").length;
@@ -58,6 +60,8 @@ export function TaskTransferDialog({ mode, projectID, projectName, tasks, reques
     // 清空 value：同一个文件再次选择时也要触发 change。
     event.target.value = "";
     if (!picked) return;
+    // 每次选择都换令牌：比本次更早的读取结果（含错误）一律丢弃。
+    const token = pickSelection.current.begin();
     setLocalError(null);
     setImported(null);
     if (picked.size > TASK_TRANSFER_MAX_BYTES) {
@@ -69,9 +73,11 @@ export function TaskTransferDialog({ mode, projectID, projectName, tasks, reques
     try {
       text = await picked.text();
     } catch {
+      if (!pickSelection.current.isCurrent(token)) return;
       setLocalError("无法读取文件，请重试。");
       return;
     }
+    if (!pickSelection.current.isCurrent(token)) return;
     const parsed = parseTaskTransferFile(text);
     if (!parsed.ok) {
       setImportFile(null);

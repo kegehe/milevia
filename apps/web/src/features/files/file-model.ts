@@ -37,22 +37,18 @@ export interface FileInfo {
   mimeType: string;
 }
 
+export type FileOmittedReason = "too_large" | "binary" | "unsupported_text_encoding";
+export const unsupportedTextPreviewMessage = "只读 · 此文件无法按 UTF-8 文本安全预览或编辑。";
+
 export interface FileContent {
   content: string;
   encoding?: "base64";
   version: string;
   stat: FileInfo;
-  /**
-   * 服务端判定的"这个文件能不能改"。**只有手机端会有**（走 `/fs/open`），桌面端是
-   * undefined，界面回落到 `isEditableFile(stat)` 那个本地判据。
-   *
-   * 为什么必须信服务端：能不能编辑不取决于文件本身，而取决于**内容能不能原样发回去** ——
-   * 那要减去 JSON 转义与中继信封的余量，而这两个数只有服务端知道。客户端按扩展名
-   * 自己判，会把一个 300 KiB 的源码文件标成可编辑，用户改完按保存才失败。
-   */
+  /** 服务端可按文件编码或中继大小限制禁止编辑。 */
   editable?: boolean;
   /** `editable` 为 false 时的原因，用来在界面上说清"为什么不能改"。 */
-  readOnlyReason?: "file_too_large" | "binary_file";
+  readOnlyReason?: "file_too_large" | "binary_file" | "unsupported_text_encoding";
 }
 
 export interface TreeResponse {
@@ -91,22 +87,16 @@ export interface OpenFile {
   previewRefresh?: { error?: string };
   contentLoaded: boolean;
   /**
-   * 服务端**故意没给内容**时（文件太大 / 不是文本）的原因与说明。
+   * 服务端省略预览内容时的原因与说明。
    *
    * 非空时这个标签页只能渲染元信息卡：内容字段是空的，而 `previewKind` 是按扩展名
    * 算出来的（一个大 .ts 文件仍然算出 "source"）—— 按它渲染就是一个空白编辑器，
    * 用户会以为文件是空的。手机端才有这个状态。
    */
-  omitted?: { message: string; reason: "too_large" | "binary" };
-  /**
-   * 服务端说了"这个文件不能编辑"（`/fs/open` 的 `editable: false`）。只有手机端会有。
-   *
-   * 它与 `omitted` 是两件事：`omitted` 是**连内容都没给**，这个是**给了完整内容但
-   * 不该改**（内容大到发不回去）。手机端有一条 256–320 KiB 的只读带，桌面端没有，
-   * 所以这里必须是可选字段：桌面端为 undefined，一概沿用原来的本地判据。
-   */
+  omitted?: { message: string; reason: FileOmittedReason };
+  /** 打开文件时服务端返回的编辑限制。 */
   editable?: boolean;
-  readOnlyReason?: "file_too_large" | "binary_file";
+  readOnlyReason?: FileContent["readOnlyReason"];
 }
 
 // ─── 语言检测 ───────────────────────────────────────────────────────────────

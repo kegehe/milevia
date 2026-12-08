@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -14,8 +15,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -523,12 +527,12 @@ func (s *Server) fsSearch(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Path            string `json:"path"`
-		WorkspaceID     string `json:"workspaceId"`
-		Content         string `json:"content"`
-		Encoding        string `json:"encoding"`
-		ExpectedVersion string `json:"expectedVersion"`
-		CreateOnly      bool   `json:"createOnly"`
+		Path            string          `json:"path"`
+		WorkspaceID     string          `json:"workspaceId"`
+		Content         json.RawMessage `json:"content"`
+		Encoding        string          `json:"encoding"`
+		ExpectedVersion string          `json:"expectedVersion"`
+		CreateOnly      bool            `json:"createOnly"`
 	}
 	if !decode(w, r, &req) {
 		return
@@ -546,15 +550,25 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("path 必填"))
 		return
 	}
-	content := []byte(req.Content)
+	value, err := decodeFSWriteContent(req.Content)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	var content []byte
 	switch req.Encoding {
 	case "": // 兼容现有的文本编辑、新建调用。
+		if strings.IndexByte(value, 0) >= 0 {
+			writeError(w, http.StatusBadRequest, errors.New("无法保存含 NUL 字节的文本"))
+			return
+		}
+		content = []byte(value)
 	case "base64":
-		if len(req.Content) > base64.StdEncoding.EncodedLen(maxFileSize) {
+		if len(value) > base64.StdEncoding.EncodedLen(maxFileSize) {
 			writeError(w, http.StatusBadRequest, errors.New("文件过大，最大支持 10 MiB"))
 			return
 		}
-		content, err = base64.StdEncoding.Strict().DecodeString(req.Content)
+		content, err = base64.StdEncoding.Strict().DecodeString(value)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, errors.New("文件内容不是有效的 base64"))
 			return
@@ -580,7 +594,12 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 		s.writeFSError(w, err)
 		return
 	}
-	if err := fs.WriteFile(r.Context(), req.Path, content, req.ExpectedVersion, req.CreateOnly); err != nil {
+	options := fileWriteOptions{
+		expectedVersion: req.ExpectedVersion,
+		createOnly:      req.CreateOnly,
+		textEdit:        req.Encoding == "" && !req.CreateOnly,
+	}
+	if err := fs.WriteFile(r.Context(), req.Path, content, options); err != nil {
 		if errors.Is(err, errFileVersionConflict) || errors.Is(err, errFileAlreadyExists) {
 			writeError(w, http.StatusConflict, err)
 			return
@@ -589,6 +608,56 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": contentVersion(content)})
+}
+
+func decodeFSWriteContent(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 || raw[0] != '"' {
+		return "", errors.New("content 必须是字符串")
+	}
+	if !utf8.Valid(raw) {
+		return "", errors.New("文件内容包含无效 UTF-8 字节")
+	}
+	var content string
+	if err := json.Unmarshal(raw, &content); err != nil {
+		return "", err
+	}
+	if strings.ContainsRune(content, utf8.RuneError) && !validFileContentSurrogates(raw) {
+		return "", errors.New("文件内容包含未配对的 Unicode 代理项")
+	}
+	return content, nil
+}
+
+// JSON 解析器已校验转义语法。这里检查 UTF-16 转义是否成对，
+// 否则 encoding/json 会静默替换成 U+FFFD。
+func validFileContentSurrogates(raw []byte) bool {
+	var highPending bool
+	for {
+		next := bytes.IndexByte(raw, '\\')
+		if next < 0 {
+			return !highPending
+		}
+		raw = raw[next+1:]
+		if highPending && (next != 0 || raw[0] != 'u') {
+			return false
+		}
+		if raw[0] != 'u' {
+			raw = raw[1:]
+			continue
+		}
+		code, _ := strconv.ParseUint(string(raw[1:5]), 16, 16)
+		raw = raw[5:]
+		if highPending {
+			if code < 0xdc00 || code > 0xdfff {
+				return false
+			}
+			highPending = false
+		} else if utf16.IsSurrogate(rune(code)) {
+			if code >= 0xdc00 {
+				return false
+			}
+			highPending = true
+		}
+	}
 }
 
 func (s *Server) fsMkdir(w http.ResponseWriter, r *http.Request) {

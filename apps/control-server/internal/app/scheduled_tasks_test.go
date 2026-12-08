@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -158,6 +161,100 @@ func TestSkipMissedScheduledTasksDoesNotReplayWhileMileviaWasClosed(t *testing.T
 	claimed, err := server.claimDueScheduledTaskRuns(context.Background(), now)
 	if err != nil || len(claimed) != 0 {
 		t.Fatalf("missed schedules must not be replayed: claimed=%#v err=%v", claimed, err)
+	}
+}
+
+func TestScheduledTaskSkipsWeeklyDaylightSavingGap(t *testing.T) {
+	due := time.Date(2026, time.March, 1, 7, 30, 0, 0, time.UTC)       // 02:30 EST
+	wantNext := time.Date(2026, time.March, 15, 6, 30, 0, 0, time.UTC) // 02:30 EDT
+	for _, tc := range []struct {
+		name    string
+		restart bool
+	}{
+		{name: "dispatch both due tasks"},
+		{name: "restart after missed tasks", restart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				time.Sleep(time.Until(due.Add(-20 * time.Second)))
+				ctx := t.Context()
+				config := Config{
+					DatabasePath:             filepath.Join(t.TempDir(), "scheduled.db"),
+					WorkspaceGuardDir:        t.TempDir(),
+					DisableSupervisionWorker: true,
+					DisableWSLProbe:          true,
+				}
+				dispatched := make(chan struct{}, 2)
+				runner := runnerFunc(func(_ context.Context, _ AgentRunRequest, sink AgentRunSink) error {
+					dispatched <- struct{}{}
+					sink.AssistantText("scheduled output", "")
+					return nil
+				})
+				server, err := NewWithRunner(ctx, config, runner)
+				if err != nil {
+					t.Fatalf("start server: %v", err)
+				}
+				defer server.Close()
+				for _, input := range []scheduledTaskInput{
+					{Title: "weekly", ScheduleType: scheduledTaskWeekly, Timezone: "America/New_York", TimeOfDay: "02:30", Weekdays: []int{7}},
+					{Title: "once", ScheduleType: scheduledTaskOnce, Timezone: "UTC", RunAt: due.Format(time.RFC3339)},
+				} {
+					insertTestProject(t, server, input.Title, t.TempDir())
+					input.Prompt, input.AgentID, input.PermissionMode = "Check", "claude-code", "full_control"
+					task, err := scheduledTaskFromInput(input.Title, input, time.Now().UTC())
+					if err != nil || task.NextRunAt == nil || !task.NextRunAt.Equal(due) {
+						t.Fatalf("create %s task due at %v: next=%v err=%v", input.Title, due, task.NextRunAt, err)
+					}
+					task.ID = input.Title
+					if err := server.insertScheduledTask(ctx, task); err != nil {
+						t.Fatalf("insert %s task: %v", task.ID, err)
+					}
+				}
+
+				if tc.restart {
+					server.Close()
+					time.Sleep(time.Until(due.Add(time.Minute)))
+					server, err = NewWithRunner(ctx, config, runner)
+					if err != nil {
+						t.Fatalf("restart server after missed schedules: %v", err)
+					}
+					defer server.Close()
+				} else {
+					time.Sleep(time.Until(due))
+					timeout := time.NewTimer(time.Second)
+					defer timeout.Stop()
+					for range 2 {
+						select {
+						case <-dispatched:
+						case <-timeout.C:
+							t.Fatal("scheduler did not dispatch both due tasks on the same tick")
+						}
+					}
+				}
+
+				for _, id := range []string{"weekly", "once"} {
+					runs, err := server.scheduledTaskRuns(ctx, id, 2)
+					if err != nil {
+						t.Fatalf("list %s runs: %v", id, err)
+					}
+					if tc.restart {
+						if len(runs) != 0 {
+							t.Fatalf("replayed missed %s task: %+v", id, runs)
+						}
+					} else if len(runs) != 1 || runs[0].RunID == "" || !runs[0].ScheduledFor.Equal(due) {
+						t.Fatalf("expected one dispatched %s run for %v, got %+v", id, due, runs)
+					}
+				}
+				weekly, err := server.scheduledTaskByID(ctx, "weekly")
+				if err != nil || !weekly.Enabled || weekly.NextRunAt == nil || !weekly.NextRunAt.Equal(wantNext) {
+					t.Fatalf("expected enabled weekly task due at %v, got %+v (err=%v)", wantNext, weekly, err)
+				}
+				once, err := server.scheduledTaskByID(ctx, "once")
+				if err != nil || once.Enabled || once.NextRunAt != nil {
+					t.Fatalf("expected disabled one-time task, got %+v (err=%v)", once, err)
+				}
+			})
+		})
 	}
 }
 
@@ -486,6 +583,31 @@ func TestNextScheduledTaskOccurrenceSkipsNonexistentDaylightSavingTime(t *testin
 	}
 }
 
+func TestNextScheduledTaskOccurrenceKeepsDateAcrossMidnightClockChange(t *testing.T) {
+	task := ScheduledTask{ScheduleType: scheduledTaskWeekly, Timezone: "America/Sao_Paulo", TimeOfDay: "01:30", Weekdays: []int{7}}
+	after := time.Date(2018, time.November, 3, 3, 30, 0, 0, time.UTC) // Saturday 00:30 local
+	want := time.Date(2018, time.November, 4, 3, 30, 0, 0, time.UTC)  // Sunday 01:30 local, after clocks jumped at midnight
+	next, err := nextScheduledTaskOccurrence(task, after)
+	if err != nil || next == nil || !next.Equal(want) {
+		t.Fatalf("next occurrence = %v, want %v (err=%v)", next, want, err)
+	}
+}
+
+func TestScheduledTasksSkipMissingStartOfMinute(t *testing.T) {
+	// 1950 年初，亚丁把时钟拨快了六秒。
+	const timezone = "Asia/Aden"
+	if parsed, err := parseScheduledTaskRunAt("1950-01-01T00:00", timezone); err == nil {
+		t.Errorf("one-time schedule accepted a nonexistent local time: %v", parsed)
+	}
+	task := ScheduledTask{ScheduleType: scheduledTaskDaily, Timezone: timezone, TimeOfDay: "00:00"}
+	after := time.Date(1949, time.December, 31, 20, 0, 0, 0, time.UTC)
+	want := time.Date(1950, time.January, 1, 21, 0, 0, 0, time.UTC) // January 2 at 00:00 local
+	next, err := nextScheduledTaskOccurrence(task, after)
+	if err != nil || next == nil || !next.Equal(want) {
+		t.Fatalf("next occurrence = %v, want %v (err=%v)", next, want, err)
+	}
+}
+
 func mustScheduledProject(t *testing.T, server *Server, projectID string) Project {
 	t.Helper()
 	project, err := server.getProjectByID(context.Background(), projectID)
@@ -606,6 +728,94 @@ func projectConversationCount(t *testing.T, server *Server, projectID string) in
 		t.Fatalf("count project conversations: %v", err)
 	}
 	return count
+}
+
+func TestScheduledTaskLooksUpPluginSkillsWhenNeeded(t *testing.T) {
+	server := newTestServer(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	project := Project{Path: t.TempDir(), Runner: server.localRunnerID()}
+	makeSkillTree(t, project.Path, ".cursor/skills", "project-skill", "Project skill", false)
+	makeSkillTree(t, filepath.Join(home, ".cursor"), "", "plugin-skill", "Plugin skill", true)
+	ctx := context.Background()
+	if err := server.validateScheduledTaskSkills(ctx, project, "cursor", []string{"project-skill", "plugin-skill"}); err != nil {
+		t.Fatalf("available plugin skill did not pass validation: %v", err)
+	}
+	if err := server.validateScheduledTaskSkills(ctx, project, "cursor", []string{"plugin-skill", "missing-skill"}); err == nil || errors.Is(err, errScheduledSkillScanUnavailable) {
+		t.Fatalf("a complete scan should reject the missing skill: %v", err)
+	}
+}
+
+// 技能扫描持续不可用时，重试间隔必须随排队时长增长并封顶，
+// 避免串行调度器每隔 30 秒被同一个 run 拖住一整轮扫描。
+func TestScheduledSkillRetryDelayBacksOff(t *testing.T) {
+	cases := []struct {
+		queuedFor time.Duration
+		want      time.Duration
+	}{
+		{0, scheduledSkillRetryBase},
+		{scheduledSkillRetryBase, 2 * scheduledSkillRetryBase},
+		{10 * scheduledSkillRetryBase, 16 * scheduledSkillRetryBase},
+		{time.Hour, scheduledSkillRetryMax},
+	}
+	for _, tc := range cases {
+		if got := scheduledSkillRetryDelay(tc.queuedFor); got != tc.want {
+			t.Errorf("delay(%s) = %s, want %s", tc.queuedFor, got, tc.want)
+		}
+	}
+}
+
+func TestScheduledTaskRetriesIncompleteSkillScan(t *testing.T) {
+	server := newTestServer(t)
+	server.runner = runnerFunc(func(_ context.Context, _ AgentRunRequest, sink AgentRunSink) error {
+		sink.AssistantText("scheduled output", "")
+		return nil
+	})
+	server.runnerRegistry.register(server.localRunnerID(), server.runner, server.localRunnerMeta())
+	projectID := seedScheduledTaskProject(t, server)
+	ctx := context.Background()
+	project, err := server.getProjectByID(ctx, projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setRunner := func(id string) {
+		t.Helper()
+		if _, err := server.db.Exec(`update projects set runner=?,runner_id=? where id=?`, id, id, projectID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRunner("ssh-unavailable")
+	now := time.Now().UTC()
+	task := scheduledTestTask(projectID, "skill-wait", "Skill wait", now)
+	task.Skills = []string{"scheduled-fixture-skill"}
+	if err := server.insertScheduledTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := server.enqueueScheduledTaskRun(ctx, task, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.launchScheduledTaskRun(ctx, queued.ID)
+	waiting, err := server.scheduledTaskRunByID(ctx, queued.ID)
+	if err != nil || waiting.Status != scheduledRunQueued || waiting.ConversationID != "" || waiting.FailureReason != scheduledSkillWaitReason {
+		t.Fatalf("scan failure should leave the run queued without a conversation: %+v, %v", waiting, err)
+	}
+	var retryAfter time.Time
+	if err := server.db.QueryRow(`select retry_after from scheduled_task_runs where id=?`, queued.ID).Scan(&retryAfter); err != nil {
+		t.Fatal(err)
+	}
+	makeSkillTree(t, project.Path, ".claude/skills", task.Skills[0], "Scheduled fixture", false)
+	setRunner(server.localRunnerID())
+	server.runDueScheduledTasks(ctx, retryAfter.Add(-time.Second))
+	if waiting, err = server.scheduledTaskRunByID(ctx, queued.ID); err != nil || waiting.Status != scheduledRunQueued {
+		t.Fatalf("scheduler bypassed the retry time: %+v, %v", waiting, err)
+	}
+	server.runDueScheduledTasks(ctx, retryAfter)
+	started, err := server.scheduledTaskRunByID(ctx, queued.ID)
+	if err != nil || started.RunID == "" || started.Status == scheduledRunQueued {
+		t.Fatalf("scheduler did not dispatch the recovered run: %+v, %v", started, err)
+	}
 }
 
 // 工作区被占用是"稍后再试"，不是失败：占位会话必须留着并在下次派发时复用，
