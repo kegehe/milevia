@@ -103,7 +103,7 @@ func TestSupervisionWorkflowAppliesFilesRunsRealCheckReviewsAndReleases(t *testi
 		if err := s.db.QueryRow(`select phase from supervision_tasks where session_id=?`, ss.ID).Scan(&phase); err != nil {
 			return err
 		}
-		action := supervisionWorkflowAction{SessionID: ss.ID, TaskID: taskID, RequirementsRevision: 1, PlanRevision: 1, ContextID: pc.ID, Instruction: "依据当前任务和证据实施或审查"}
+		action := supervisionWorkflowAction{SessionID: ss.ID, TaskID: taskID, RequirementsRevision: 1, PlanRevision: 1, ContextID: pc.ID}
 		var proposal any = action
 		switch phase {
 		case "pending":
@@ -112,6 +112,7 @@ func TestSupervisionWorkflowAppliesFilesRunsRealCheckReviewsAndReleases(t *testi
 			proposal = plan
 		case "ready":
 			action.Type = "dispatch_implementation"
+			action.Instruction = "依据当前任务和证据实施或审查"
 			proposal = action
 		case "implemented":
 			action.Type = "request_verification"
@@ -119,6 +120,7 @@ func TestSupervisionWorkflowAppliesFilesRunsRealCheckReviewsAndReleases(t *testi
 			proposal = action
 		case "verified":
 			action.Type = "request_review"
+			action.Instruction = "依据当前任务和证据实施或审查"
 			proposal = action
 		case "reviewed":
 			action.Type = "record_acceptance"

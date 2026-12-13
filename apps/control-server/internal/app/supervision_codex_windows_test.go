@@ -99,7 +99,7 @@ func testSupervisionCodexInstalledContract(t *testing.T, mode string) {
 	request.Container = supervisionJobPrefix + uuid.NewString()
 	resolved, resumed := false, false
 	request.Resolved = func(info supervisionCLIInfo) error {
-		resolved = info.AgentID == "codex" && info.Version == "0.166.0" && info.Contract == supervisionCodexContract && strings.EqualFold(filepath.Ext(info.Path), ".exe")
+		resolved = info.AgentID == "codex" && info.Version != "" && info.Contract == supervisionCodexContract && strings.EqualFold(filepath.Ext(info.Path), ".exe")
 		return nil
 	}
 	request.Handshake = func(identity supervisionProcessIdentity, resume func() error) error {

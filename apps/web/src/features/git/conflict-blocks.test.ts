@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { countConflictMarkers, parseConflictBlocks, resolveConflictBlock } from "./conflict-blocks.ts";
+import { countConflictMarkers, parseConflictBlocks, preserveLineEndings, resolveConflictBlock } from "./conflict-blocks.ts";
 
 const diff3Text = [
   "line0",
@@ -79,4 +79,30 @@ test("连续解决多个块后无残留标记", () => {
 test("统计未解决块", () => {
   assert.equal(countConflictMarkers(diff3Text), 1);
   assert.equal(countConflictMarkers("no markers here"), 0);
+});
+
+test("CRLF conflict resolution preserves source line endings", () => {
+  const text = "before\r\n<<<<<<< ours\r\nours\r\n=======\r\ntheirs\r\n>>>>>>> theirs\r\nafter\r\n";
+  assert.equal(resolveConflictBlock(text, 0, "ours"), "before\r\nours\r\nafter\r\n");
+  assert.equal(resolveConflictBlock(text, 0, "theirs"), "before\r\ntheirs\r\nafter\r\n");
+  assert.equal(resolveConflictBlock(text, 0, "both"), "before\r\nours\r\ntheirs\r\nafter\r\n");
+});
+
+test("mixed line endings survive conflict resolution", () => {
+  const text = "before\r\n<<<<<<< ours\nours\r\n=======\rtheirs\n>>>>>>> theirs\r\nafter\n";
+  assert.equal(resolveConflictBlock(text, 0, "ours"), "before\r\nours\r\nafter\n");
+  assert.equal(resolveConflictBlock(text, 0, "theirs"), "before\r\ntheirs\nafter\n");
+  assert.equal(resolveConflictBlock(text, 0, "both"), "before\r\nours\r\ntheirs\nafter\n");
+});
+
+test("AI 完整替换保留匹配行的混合行尾", () => {
+  const source = "before\r\n<<<<<<< ours\nours\r\n=======\rtheirs\n>>>>>>> theirs\r\nafter\n";
+  const suggestion = "before\nours\nnew line\nafter\n";
+  assert.equal(preserveLineEndings(source, suggestion), "before\r\nours\r\nnew line\nafter\n");
+  assert.equal(preserveLineEndings(source, "before\nresolved line\nafter\n"), "before\r\nresolved line\nafter\n");
+});
+
+test("CR-only 冲突和无文件尾换行在解决后保持原样", () => {
+  const text = "before\r<<<<<<< ours\rours\r=======\rtheirs\r>>>>>>> theirs";
+  assert.equal(resolveConflictBlock(text, 0, "theirs"), "before\rtheirs");
 });

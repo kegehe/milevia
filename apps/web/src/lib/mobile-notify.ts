@@ -127,6 +127,98 @@ export function mobileNotificationContent(event: { type?: unknown; taskId?: unkn
   };
 }
 
+export type MobileDigestEntry = {
+  id: string;
+  content: MobileNotificationContent;
+  eventType?: string;
+  createdAt: number;
+};
+
+type MobileResultClass = "completed" | "review" | "failed" | "stopped" | "other";
+
+const MOBILE_RESULT_LABELS: Record<MobileResultClass, string> = {
+  completed: "已完成",
+  review: "等待验收",
+  failed: "失败",
+  stopped: "已停止",
+  other: "有更新",
+};
+
+const MOBILE_RESULT_ORDER: MobileResultClass[] = ["completed", "review", "failed", "stopped", "other"];
+
+function mobileResultClass(type: string | undefined): MobileResultClass {
+  if (!type) return "other";
+  if (type.includes("awaiting_review")) return "review";
+  if (type.includes("failed") || type.includes("interrupted") || type.includes("action_required")) return "failed";
+  if (type.includes("stopped")) return "stopped";
+  if (type.includes("completed") || type.includes("succeeded") || type.includes("done") || type.includes("accepted")) return "completed";
+  return "other";
+}
+
+/**
+ * 批量的"补发"结果通知汇总成一条。
+ *
+ * 背景：手机端从持久断点重放断线/关 App 期间的事件时，逐条弹通知会把之前跑过的
+ * 任务一条条重新弹一遍。补发属于"回顾"，一条汇总就够；实时后台通知仍逐条投递。
+ *
+ * 同一个任务会同时产生 `run.completed` 与 `task.run_succeeded` 两条结果事件，
+ * 这里按 taskId 去重（后到的状态覆盖先到的），否则汇总数字会翻倍。只有一条结果时
+ * 原样返回它的文案，不做任何改写。
+ */
+export function mobileNotificationDigest(items: readonly MobileDigestEntry[]): MobileNotificationContent {
+  const ordered = [...items].sort((left, right) => left.createdAt - right.createdAt);
+  const latest = ordered[ordered.length - 1];
+  if (!latest) {
+    return { title: "任务结果提醒", body: "任务状态已更新", projectId: "", conversationId: "", taskId: "" };
+  }
+  const classes = new Map<string, MobileResultClass>();
+  // 编排批次会同时重放每个成员的 task.run_* 与服务端唯一的那条 project.batch_completed。
+  // 成员结果已经能说明"完成了几个任务"，批次事件再算一条会让单任务批次也显示成
+  // 「2 条任务结果」——正是这次改动要消除的重复，只是换了个粒度。
+  const hasTaskResult = ordered.some((item) => item.content.taskId !== "");
+  const counted: MobileDigestEntry[] = [];
+  for (const item of ordered) {
+    if (hasTaskResult && item.eventType === "project.batch_completed") continue;
+    counted.push(item);
+    classes.set(item.content.taskId || `event:${item.id}`, mobileResultClass(item.eventType));
+  }
+  if (classes.size <= 1) {
+    // 批次事件通常最新。只剩一条结果时要返回被计入的那条，不能拿被跳过的批次文案
+    // 覆盖掉唯一的任务结果（例如一个失败任务 + 一个无关批次的组合）。
+    return (counted[counted.length - 1] ?? latest).content;
+  }
+  const counts = new Map<MobileResultClass, number>();
+  for (const result of classes.values()) counts.set(result, (counts.get(result) || 0) + 1);
+  const summary = MOBILE_RESULT_ORDER
+    .filter((result) => counts.get(result))
+    .map((result) => `${counts.get(result)} 个${MOBILE_RESULT_LABELS[result]}`)
+    .join(" · ");
+  return {
+    title: `${classes.size} 条任务结果`,
+    body: `${summary}，点按查看最近结果`,
+    // 点汇总通知落到最近一条结果，避免只把用户丢回项目列表。
+    projectId: latest.content.projectId,
+    conversationId: latest.content.conversationId,
+    taskId: latest.content.taskId,
+  };
+}
+
+/** 处理时刻比事件发生时刻晚这么多，说明它是积压后重放而不是实时到达。 */
+export const MOBILE_NOTIFICATION_BACKLOG_MS = 15_000;
+
+/**
+ * 事件是否属于"积压重放"。
+ *
+ * 不能只看前后台状态：进程解冻/断线重连时，SSE 读循环可能先于
+ * `appStateChange` / `visibilitychange` 处理积压事件 —— 那一刻 `away` 仍为真、
+ * 离场区间也还没闭合（`missedWhileAway` 为假），只靠 recovered 会把整批积压
+ * 当成实时后台通知逐条弹出。用"事件已经放了多久"这条独立判据兜住这个时序。
+ * 实时事件通常在毫秒级被处理；15 秒的余量足够吸收网络抖动与 JS 调度。
+ */
+export function isBackloggedMobileEvent(createdAt: number, now = Date.now()): boolean {
+  return Number.isFinite(createdAt) && now - createdAt >= MOBILE_NOTIFICATION_BACKLOG_MS;
+}
+
 /**
  * 找出通知该跳到哪个项目。
  *

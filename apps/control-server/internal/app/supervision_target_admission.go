@@ -46,8 +46,29 @@ func (s *Server) prepareSharedSupervisionAdmission(ctx context.Context, id strin
 			return a, err
 		}
 		record := workspaceGuardRecord{ID: id, Kind: "supervision", Path: path, Identity: a.DirectoryIdentity}
+		unlock := s.lockSupervisionWorkspaceGuard(id)
+		defer unlock()
 		if _, err := changeWorkspaceGuard(ctx, s.config, "reserve", record); err != nil {
-			return a, err
+			if !errors.Is(err, targetexec.ErrAuthority) && !errors.Is(err, targetexec.ErrConflict) {
+				return a, err
+			}
+			// 只在本会话自己的记录确实失效时删除重试：它是墓碑，或路径/身份与新
+			// 准入不一致。日志里其它不合规记录造成的冲突删自己的记录解决不了，
+			// 也不能因此删掉仍然有效的记录。
+			prior, queryErr := changeWorkspaceGuard(ctx, s.config, "query", workspaceGuardRecord{ID: id, Kind: "supervision"})
+			if queryErr != nil && !errors.Is(queryErr, targetexec.ErrConflict) {
+				return a, errors.Join(err, queryErr)
+			}
+			stale := queryErr == nil && (prior.State == "released" || prior.Path != record.Path || prior.Identity != record.Identity)
+			if !stale {
+				return a, err
+			}
+			if discardErr := s.discardSupervisionGuardRecord(id); discardErr != nil {
+				return a, errors.Join(err, discardErr)
+			}
+			if _, err = changeWorkspaceGuard(ctx, s.config, "reserve", record); err != nil {
+				return a, err
+			}
 		}
 		s.retireIdleSessionsForSupervision(a)
 		_, err = changeWorkspaceGuard(ctx, s.config, "own", workspaceGuardRecord{ID: id, Kind: "supervision"})
@@ -245,6 +266,8 @@ func (s *Server) releaseSharedSupervisionAdmission(ctx context.Context, ss super
 		return errSupervisionState
 	}
 	if a.Domain == "" || a.Domain == "local" {
+		unlock := s.lockSupervisionWorkspaceGuard(ss.ID)
+		defer unlock()
 		_, err := changeWorkspaceGuard(ctx, s.config, "release", workspaceGuardRecord{ID: ss.ID, Kind: "supervision"})
 		return err
 	}

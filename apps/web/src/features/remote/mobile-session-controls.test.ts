@@ -28,14 +28,14 @@ test("工具确认带上 approvalId，手机可以允许或拒绝", () => {
   assert.match(notice?.detail || "", /pnpm test/);
 });
 
-test("配置档案只留下这个工具上、CLI 自己持有登录态的启用项", () => {
+test("配置档案只留下这个工具上启用且有效的项（含 API Key 档案）", () => {
   const choices = selectableProfiles([
     { id: "a", agentId: "codex", name: "工作", enabled: true, isDefault: true, authMode: "cli_managed", state: "active" },
     { id: "b", agentId: "codex", name: "密钥", enabled: true, isDefault: false, authMode: "api_key", state: "active" },
     { id: "c", agentId: "claude-code", name: "Claude", enabled: true, isDefault: false, authMode: "cli_managed", state: "active" },
     { id: "d", agentId: "codex", name: "停用", enabled: false, isDefault: false, authMode: "cli_managed", state: "active" },
   ], "codex");
-  assert.deepEqual(choices.map((item) => item.id), ["a"]);
+  assert.deepEqual(choices.map((item) => item.id), ["a", "b"]);
 });
 
 test("预约发送在这一轮结束后才放行", () => {

@@ -392,7 +392,6 @@ func (r *wslAgentRunner) runCodexOnce(ctx context.Context, request AgentRunReque
 	if err != nil {
 		return err
 	}
-	args := []string{"exec"}
 	var schemaPath string
 	if len(request.OutputSchema) > 0 {
 		path, cleanup, err := writeCodexOutputSchema(request.OutputSchema)
@@ -401,7 +400,6 @@ func (r *wslAgentRunner) runCodexOnce(ctx context.Context, request AgentRunReque
 		}
 		defer cleanup()
 		schemaPath = windowsToWSLMntPath(path)
-		args = append(args, "--output-schema", schemaPath)
 	}
 	profileArgs, environment, closeProfile, err := r.codex.profileLaunchWithSkills(ctx, request.Profile, r.codexSkillsRoot)
 	if err != nil {
@@ -409,37 +407,12 @@ func (r *wslAgentRunner) runCodexOnce(ctx context.Context, request AgentRunReque
 	}
 	defer closeProfile()
 	environment = wslCodexEnvironment(environment)
-	args = append(args, profileArgs...)
-	if request.Model != "" {
-		args = append(args, "-c", fmt.Sprintf("model=%q", request.Model))
-	}
-	if request.ReasoningEffort != "" {
-		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", request.ReasoningEffort))
-	}
-	// MCP 注入：与本地 Codex 一致走 -c；密钥只写变量名，真值需随 wsl.exe 进程环境并经
-	// WSLENV 透传（变量名是任意的，故显式列入转发名单，见 wslBuildEnv）。
-	args = append(args, request.CodexMCPArgs...)
-	if len(request.MCPEnv) > 0 {
-		environment = append(environment, request.MCPEnv...)
-	}
-	if request.Resume {
-		// 与本地/SSH 的 resume 分支一致：WSL 里的项目目录也可能还不是 git 仓库。
-		args = append(args, "resume", "-c", fmt.Sprintf("sandbox_mode=%q", policy), "--json", "--skip-git-repo-check", request.SessionID)
-		for _, attachment := range request.Attachments {
-			if nativeImageMediaType(attachment.MediaType) {
-				args = append(args, "--image", attachment.Path)
-			}
-		}
-		args = append(args, request.Prompt)
-	} else {
-		args = append(args, "-c", fmt.Sprintf("sandbox_mode=%q", policy), "--json", "--skip-git-repo-check", "--color", "never", "-C", linuxWorkDir, "--sandbox", policy)
-		for _, attachment := range request.Attachments {
-			if nativeImageMediaType(attachment.MediaType) {
-				args = append(args, "--image", attachment.Path)
-			}
-		}
-		args = append(args, request.Prompt)
-	}
+	environment = append(environment, request.MCPEnv...)
+	wslRequest := request
+	wslRequest.ProjectPath = linuxWorkDir
+	args := codexExecArgs(wslRequest, profileArgs, schemaPath, policy)
+	// WSL 通过命令参数传递提示词，本机 runner 的末尾参数是 stdin 标记。
+	args[len(args)-1] = request.Prompt
 
 	cmd, err := r.wslOrdinaryCLICommand(ctx, r.codex.codexBinary(), args, environment, linuxWorkDir, envNames(request.MCPEnv)...)
 	if err != nil {

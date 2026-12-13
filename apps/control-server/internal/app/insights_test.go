@@ -2871,6 +2871,15 @@ func TestVerifyInsightFindingsAllowedWhileScanRunning(t *testing.T) {
 	server.insightMu.Unlock()
 
 	server.runner = &insightScriptRunner{outputs: []string{`{"findings":[{"id":"` + f.ID + `","exists":true,"reason":"仍在"}]}`}}
+	// 只验证扫描与复核并行。就绪检查复用测试读数，避免探测宿主机上无关的 CLI。
+	server.agentReadingsMu.Lock()
+	if server.agentReadings == nil {
+		server.agentReadings = make(map[string]agentReading)
+	}
+	server.agentReadings[server.localRunnerID()] = agentReading{at: time.Now(), statuses: []AgentStatus{
+		{ID: "claude-code", Status: agentStatusReady},
+	}}
+	server.agentReadingsMu.Unlock()
 	rec := httptest.NewRecorder()
 	server.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/projects/"+projectID+"/insights/verify", strings.NewReader(`{"findingIds":["`+f.ID+`"]}`)))
 	if rec.Code != http.StatusAccepted {

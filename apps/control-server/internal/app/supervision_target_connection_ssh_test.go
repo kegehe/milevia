@@ -91,7 +91,7 @@ func TestSupervisionTargetSSHVerifiedDeploymentAndRealChecks(t *testing.T) {
 		if json.Unmarshal(response.Data, &capture) != nil || capture.Manifest.TargetOS != "linux" {
 			t.Fatal("invalid remote snapshot")
 		}
-		collected, err := collectSupervisionTargetWorkspace(ctx, link, control)
+		collected, err := collectSupervisionTargetWorkspace(ctx, link, control, nil, nil)
 		if err != nil || collected.RevisionID != capture.RevisionID || len(collected.Blobs) != 1 {
 			t.Fatal("real SSH source transfer failed", err)
 		}
@@ -138,7 +138,7 @@ func TestSupervisionTargetSSHVerifiedDeploymentAndRealChecks(t *testing.T) {
 		control.Version++
 		control.State = "paused"
 		call(targetexec.Request{Method: "control", SessionID: sessionID, Control: &control})
-		recovered, err := collectSupervisionTargetWorkspaceMode(ctx, link, control, true)
+		recovered, err := collectSupervisionTargetWorkspaceMode(ctx, link, control, true, nil, nil)
 		if err != nil || recovered.RevisionID != collected.RevisionID || len(recovered.Blobs) != 1 {
 			t.Fatal("real SSH paused source reconciliation failed", err)
 		}

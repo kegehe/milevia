@@ -22,7 +22,7 @@ export type RunStatusEvent = { projectId: string; status: RunStatus; sequence?: 
 export type ProjectFilter = "all" | "running" | "ready" | "offline";
 export type PermissionMode = "approval_required" | "full_control" | "read_only" | "workspace_write";
 export type AgentID = "claude-code" | "codex" | "codebuddy" | "qoder" | "opencode" | "cursor";
-export type Conversation = { id: string; status: string; agentId: AgentID; agentSessionId: string; agentRuntimeId: string; agentProfileRevisionId?: string; executionPolicy: PermissionMode; permissionMode: PermissionMode; modelOverride?: string; title: string; preview?: string; lastActivityAt: string; isCurrent: boolean; isOrchestration?: boolean };
+export type Conversation = { id: string; status: string; agentId: AgentID; imported?: boolean; agentSessionId: string; agentRuntimeId: string; agentProfileRevisionId?: string; executionPolicy: PermissionMode; permissionMode: PermissionMode; modelOverride?: string; title: string; preview?: string; lastActivityAt: string; isCurrent: boolean; isOrchestration?: boolean };
 // 托盘面板"最近会话"（GET /api/conversations/recent）：会话摘要 + 所属项目名。
 export type RecentConversation = Conversation & { projectId: string; projectName: string };
 // 底部模型选择器的候选项与当前生效信息（GET /api/conversations/{id}/models）。
@@ -340,13 +340,13 @@ export type RunUsage = { runId: string; conversationId: string; available: boole
 export type ConversationUsage = { taskCount: number; agentTurns: number; modelSteps: number; toolCalls: number; subagentCount: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; estimatedCostUsd: number };
 export type ConversationUsageResponse = { conversationId: string; available: boolean; reason?: string; context: RunUsage; currentRun?: RunUsage; latestRun?: RunUsage; session: ConversationUsage; models: ModelUsage[] | null };
 export type SystemVariant = "compact" | "compact_result" | "compact_boundary" | "api_retry" | "session" | "task";
-export type SystemItem = { id: string; createdAt: string; runId: string; variant: SystemVariant; title: string; detail?: string; metadata?: Record<string, unknown> };
+export type SystemItem = { id: string; createdAt: string; runId: string; variant: SystemVariant; title: string; detail?: string; rawOutput?: string; metadata?: Record<string, unknown> };
 export type TimelineItem =
   | { kind: "message"; id: string; createdAt: string; message: Message }
   | { kind: "tool"; id: string; createdAt: string; action: ToolAction }
   | { kind: "system"; id: string; createdAt: string; system: SystemItem }
   | { kind: "ask"; id: string; createdAt: string; runId: string; ask: Ask }
-  | { kind: "error"; id: string; createdAt: string; runId: string; title: string; detail: string; taskId?: string };
+  | { kind: "error"; id: string; createdAt: string; runId: string; title: string; detail: string; taskId?: string; rawOutput?: string };
 export type WorkspaceTab = "conversation" | "tasks" | "orchestration" | "supervision" | "files" | "git" | "run" | "terminal" | "insights";
 export type TerminalSessionInfo = { id: string; projectId: string; workspaceId?: string; environment: string; shell?: string; elevated?: boolean; cwdDisplay?: string; status: "starting" | "running" | "exited" | "failed" | "closed"; createdAt: string };
 // GET .../terminal/sessions 的响应：会话清单 + 服务端下发的并发上限（界面禁用
@@ -431,3 +431,25 @@ export type UpdateResult = {
   currentVersion?: string;
   error?: string;
 };
+
+// 终端原生会话（docs/59）。列表项只含扫描到的元数据；认领后 adoptedConversationId 指向
+// Milevia 里对应的会话。reason 为空表示可认领。
+export type ExternalSession = {
+  id: string;
+  runnerId: string;
+  agentId: string;
+  agentSessionId: string;
+  cwd: string;
+  title: string;
+  gitBranch?: string;
+  model?: string;
+  cliVersion?: string;
+  userTurns: number;
+  startedAt?: string;
+  endedAt?: string;
+  adoptedConversationId?: string;
+  adoptable: boolean;
+  reason?: string;
+};
+export type ExternalSessionList = { items: ExternalSession[]; supported: boolean; reason?: string };
+export type ExternalTranscriptPage = { messages: Message[]; events: Event[]; nextCursor: string; total?: number; supported: boolean; reason?: string; stale?: boolean; truncated?: boolean };

@@ -68,6 +68,20 @@ export function MobileApprovalCard({ detail, busy, onDecide }: {
   </section>;
 }
 
+// 模型家族品牌色：目录卡徽标的底色映射（沿用项目既有色板，非新增色）。
+// 纯函数收口：弹层与任何新渲染点都必须调它，不许各自再映射一份。
+export function modelBrandColor(id: string): string {
+  if (id.startsWith("claude")) return "#c2603f";
+  if (id.startsWith("gpt")) return "#1f7a68";
+  if (id.startsWith("gemini")) return "#35608a";
+  if (id.startsWith("deepseek")) return "#7b4b6d";
+  if (id.startsWith("qwen")) return "#8a5a22";
+  if (id.startsWith("kimi")) return "#2c6558";
+  if (id.startsWith("glm")) return "#a33b32";
+  if (id.startsWith("doubao")) return "#3d7fa8";
+  return "#748b81";
+}
+
 export function MobileModelSheet({ models, busy, onClose, onSelect, onReasoning }: {
   models: ConversationModels | null;
   busy: boolean;
@@ -79,24 +93,63 @@ export function MobileModelSheet({ models, busy, onClose, onSelect, onReasoning 
   const [variant, setVariant] = useState("");
   const options = models?.models || [];
   const current = models?.selected || models?.effective || "";
+  // 当前模型可能不在目录里（自定义模型名）：hero 始终展示真实生效的那个。
+  const currentOption = options.find((option) => option.id === current);
+  const heroLabel = currentOption?.label || current;
+  const heroDescription = currentOption?.description || "";
+  const reasoningChoices = models?.reasoningOptions || [];
+  const showReasoning = Boolean(onReasoning) && reasoningChoices.length > 0;
+  // 自定义 effort 不在标准档位里时，分段要多渲染一个选中项（旧 select 语义）。
+  const customEffort = models?.reasoningEffort && !reasoningChoices.includes(models.reasoningEffort) ? models.reasoningEffort : null;
   return <div className="mobile-sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="mobile-model-title" onClick={(event) => { if (event.target === event.currentTarget && !busy) onClose(); }}>
-    <section className="mobile-sheet">
+    <section className="mobile-sheet mobile-model-sheet">
+      <div className="mobile-sheet-grabber" aria-hidden="true"></div>
       <header><h2 id="mobile-model-title">切换模型</h2><button type="button" onClick={onClose} disabled={busy} aria-label="关闭">×</button></header>
-      <p className="mobile-sheet-note">{models?.note || "切换后下一条消息生效。会话正在运行时不能换。"}</p>
-      {current && <p className="mobile-sheet-current">当前模型：<b>{current}</b></p>}
-      {onReasoning && Boolean(models?.reasoningOptions?.length) && <label>推理强度<select disabled={busy} value={models?.reasoningEffort || ""} onChange={(event) => onReasoning(event.target.value)}><option value="">默认</option>{models?.reasoningEffort && !models.reasoningOptions?.includes(models.reasoningEffort) && <option value={models.reasoningEffort}>{models.reasoningEffort}</option>}{models?.reasoningOptions?.map((value) => <option value={value} key={value}>{value}</option>)}</select></label>}
-      {onReasoning && models?.reasoningCustomAllowed && <form className="mobile-sheet-custom" onSubmit={(event) => { event.preventDefault(); if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(variant)) onReasoning(variant); }}><label>自定义 variant（{models.reasoningEffort || "默认"}）<input value={variant} maxLength={64} disabled={busy} onChange={(event) => setVariant(event.target.value)} /></label><button type="submit" disabled={busy || !variant}>使用</button></form>}
-      <div className="mobile-sheet-list">
-        {options.map((option) => <button type="button" key={option.id} disabled={busy} className={current === option.id ? "selected" : ""} onClick={() => onSelect(option.id)}>
-          <b>{option.label || option.id}</b>
-          {option.description && <small>{option.description}</small>}
-        </button>)}
-        {options.length === 0 && <p className="mobile-sheet-empty">{models ? "这个工具没有内置模型目录，可以在下面填写模型名。" : "正在读取可用模型…"}</p>}
+      <p className="mobile-model-note">{models?.note || "切换后下一条消息生效。会话正在运行时不能换。"}</p>
+      <div className="mobile-model-scroll">
+        {current && (
+          <div className="mobile-model-hero">
+            <span className="mobile-model-mark" style={{ background: modelBrandColor(current) }} aria-hidden="true">{(heroLabel[0] || "?").toUpperCase()}</span>
+            <div className="mobile-model-hero-t">
+              <b>{heroLabel}</b>
+              {heroDescription && <small>{heroDescription}</small>}
+            </div>
+            <span className="mobile-model-now">✓ 当前</span>
+          </div>
+        )}
+        {showReasoning && <>
+          <p className="mobile-model-cap">推理强度</p>
+          <div className="mobile-priority-picker mobile-model-reasoning" role="radiogroup" aria-label="推理强度">
+            <button type="button" className="mobile-priority-option" aria-checked={!models?.reasoningEffort} disabled={busy} onClick={() => onReasoning?.("")}>默认</button>
+            {reasoningChoices.map((value) => (
+              <button type="button" key={value} className="mobile-priority-option" aria-checked={models?.reasoningEffort === value} disabled={busy} onClick={() => onReasoning?.(value)}>{value}</button>
+            ))}
+            {/* 旧 select 的语义：自定义 effort 不在标准档位里时，多渲染一个
+                选中项——否则分段上没有任何选中态，当前值读数丢失。 */}
+            {customEffort && (
+              <button type="button" className="mobile-priority-option" aria-checked={true} disabled={busy} onClick={() => onReasoning?.(customEffort)}>{customEffort}</button>
+            )}
+          </div>
+        </>}
+        {/* 旧实现的门控：自定义 variant 表单只看 reasoningCustomAllowed，
+            不要求标准档位存在——不许嵌进 showReasoning 里把它做没。 */}
+        {Boolean(onReasoning) && models?.reasoningCustomAllowed && <form className="mobile-sheet-custom" onSubmit={(event) => { event.preventDefault(); if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(variant)) onReasoning?.(variant); }}><label htmlFor="mobile-model-variant">自定义 variant（{models.reasoningEffort || "默认"}）</label><div><input id="mobile-model-variant" value={variant} maxLength={64} disabled={busy} placeholder="例如 thinking、low" onChange={(event) => setVariant(event.target.value)} /><button type="submit" disabled={busy || !variant}>使用</button></div></form>}
+        <p className="mobile-model-cap">{options.length > 0 ? `模型目录 · ${options.length} 个` : "模型目录"}</p>
+        {options.length > 0 ? <div className="mobile-model-grid">
+          {options.map((option) => {
+            const selected = current === option.id;
+            return <button type="button" key={option.id} disabled={busy} aria-pressed={selected} className={selected ? "mobile-model-card selected" : "mobile-model-card"} onClick={() => onSelect(option.id)}>
+              <span className="mobile-model-mark" style={{ background: modelBrandColor(option.id) }} aria-hidden="true">{(option.label || option.id)[0].toUpperCase()}</span>
+              <b>{option.label || option.id}</b>
+              <small>{option.description || "\u00A0"}</small>
+            </button>;
+          })}
+        </div> : <p className="mobile-sheet-empty">{models ? "这个工具没有内置模型目录，可以在下面填写模型名。" : "正在读取可用模型…"}</p>}
+        {models?.customAllowed !== false && <form className="mobile-sheet-custom" onSubmit={(event) => { event.preventDefault(); if (custom.trim()) onSelect(custom.trim()); }}>
+          <label htmlFor="mobile-model-custom">自定义模型名</label>
+          <div><input id="mobile-model-custom" value={custom} maxLength={128} disabled={busy} placeholder="例如 opus、gpt-5.4" onChange={(event) => setCustom(event.target.value)} /><button type="submit" disabled={busy || !custom.trim()}>使用</button></div>
+        </form>}
       </div>
-      {models?.customAllowed !== false && <form className="mobile-sheet-custom" onSubmit={(event) => { event.preventDefault(); if (custom.trim()) onSelect(custom.trim()); }}>
-        <label htmlFor="mobile-model-custom">自定义模型名</label>
-        <div><input id="mobile-model-custom" value={custom} maxLength={128} disabled={busy} placeholder="例如 opus、gpt-5.4" onChange={(event) => setCustom(event.target.value)} /><button type="submit" disabled={busy || !custom.trim()}>使用</button></div>
-      </form>}
     </section>
   </div>;
 }

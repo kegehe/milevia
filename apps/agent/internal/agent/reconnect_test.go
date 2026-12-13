@@ -167,8 +167,12 @@ func TestRunConnectionReportsEstablishedDuration(t *testing.T) {
 	if err == nil {
 		t.Fatal("runConnection returned no error after the peer closed the connection")
 	}
-	if established < hold {
-		t.Fatalf("established duration=%v, want >= %v", established, hold)
+	// 服务端的 hold 从 Upgrade 返回开始计时，客户端从 Dial 返回开始计时，
+	// 两者之间有毫秒级偏差（被占用的 runner 上更大），测量值可能略低于 hold。
+	// 留 50ms 容差仍远小于 handshake，足以证明拨号/握手时间没有混入。
+	const tolerance = 50 * time.Millisecond
+	if established < hold-tolerance {
+		t.Fatalf("established duration=%v, want >= %v", established, hold-tolerance)
 	}
 	if established >= handshake {
 		t.Fatalf("established duration=%v, want < %v: the dial/handshake time leaked into the connection lifetime", established, handshake)

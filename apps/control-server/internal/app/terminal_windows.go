@@ -49,6 +49,15 @@ func openPlatformTerminal(ctx context.Context, spec TerminalSpec) (TerminalSessi
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	// WSL 终端会直接执行 System32 的 wsl.exe；普通终端也会把 WorkDir 交给
+	// CreateProcess（对 UNC 工作目录来说是 stat）。两条路径都可能在未安装 WSL 的机器上
+	// 触发 9P 服务拉起安装提示，所以先统一过门禁（非 WSL UNC 路径直接放行）。
+	if err := guardWSLUncHostAccess(spec.WorkDir); err != nil {
+		return nil, err
+	}
+	if spec.RunnerID == "wsl-local" && !wslInstalled() {
+		return nil, errWSLUncHostAccess
+	}
 	elevated := processIsElevated()
 	// 未提权的控制服务无法用 CreateProcess 直接开管理员子进程；把会话交给
 	// 提权 bridge（UAC runas）承载。控制服务已提权时跳过：子进程天然继承提权。

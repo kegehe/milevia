@@ -15,7 +15,6 @@ import (
 )
 
 const supervisionCursorContract = "cursor-controlled-input-v1"
-const supervisionCursorVersion = "2026.10.22-27dcf5f"
 
 // Official Cursor installations bundle Node beside index.js. Never execute the
 // shell wrapper: freeze the native runtime and JS entry as separate identities.
@@ -83,8 +82,8 @@ func (r *cursorCLIRunner) supervisionCLIInfo(ctx context.Context, probe bool) (s
 			info.RuntimeVersion = strings.TrimSpace(string(raw))
 		} else if args[1] == "--version" {
 			info.Version = agentVersionFromOutput(string(raw))
-			if info.Version != supervisionCursorVersion {
-				return info, errors.New("该 Cursor 版本尚未核对受控协议（要求 2026.10.22-27dcf5f）")
+			if info.Version == "" {
+				return info, errors.New("无法读取 Cursor 受控协议版本")
 			}
 		} else {
 			for _, flag := range []string{"--mode", "--output-format", "--single-turn"} {

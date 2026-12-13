@@ -104,11 +104,14 @@ func TestSupervisionCodexRequiresBoundedAuthorizedExecution(t *testing.T) {
 	if _, err := runner.runSupervisionScheduler(context.Background(), request, &claudeOutputTestSink{}); err == nil {
 		t.Fatal("unbounded execution accepted")
 	}
-	args := strings.Join(supervisionCodexArgs(request, []string{"shell_tool", "hooks", "plugins"}), "\n")
+	args := strings.Join(supervisionCodexArgs(request, []string{"shell_tool", "hooks", "plugins", "multi_agent"}), "\n")
 	for _, forbidden := range []string{"--dangerously", "--resume", "--add-dir", "--enable"} {
 		if strings.Contains(args, forbidden) {
 			t.Fatalf("unexpected authority: %s", forbidden)
 		}
+	}
+	if !strings.Contains(args, "suppress_unstable_features_warning=true") {
+		t.Fatal("missing warning suppression for deliberately enabled isolation features")
 	}
 	if !strings.Contains(args, "--disable\nshell_tool") || !strings.HasSuffix(args, "\n-") {
 		t.Fatal("missing closed tool or stdin contract")

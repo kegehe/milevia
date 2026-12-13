@@ -38,7 +38,10 @@
 .project-config-field { display: grid; gap: 6px; }
 .project-config-field > span { color: #49665c; font-size: 12px; font-weight: 700; }
 .project-config-field input { width: 100%; min-height: 38px; box-sizing: border-box; border: 1px solid #c8dcd1; border-radius: 6px; padding: 0 11px; color: #19332c; background: #fff; font: 13px ui-sans-serif, system-ui, sans-serif; }
+.project-config-field select { width: 100%; min-height: 38px; box-sizing: border-box; border: 1px solid #c8dcd1; border-radius: 6px; padding: 0 11px; color: #19332c; background: #fff; font: 13px ui-sans-serif, system-ui, sans-serif; }
+.project-config-field select:disabled { color: #a3b8ac; }
 .project-config-field input:focus { border-color: #7fae9d; outline: 2px solid #d5ebe0; outline-offset: -1px; }
+.project-config-field select:focus { border-color: #7fae9d; outline: 2px solid #d5ebe0; outline-offset: -1px; }
 .project-config-field input::placeholder { color: #a3b8ac; }
 
 /* 认证方式：分段控件（两端贴合、无外间隙）。
@@ -54,6 +57,7 @@
 /* 低频动作：安静链接 + 可展开的凭据池一行。 */
 .project-config-links { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: baseline; }
 .project-config-links-failed { color: #8a6c5a; font-size: 12px; }
+.project-config-note { color: #809188; font-size: 11.5px; }
 .project-config-dialog .project-config-link { border: 0; border-radius: 0; min-height: 0; padding: 0; color: #4c6b60; background: none; font-size: 12px; cursor: pointer; }
 .project-config-dialog .project-config-link:hover:not(:disabled) { color: #1f6055; background: none; text-decoration: underline; }
 .project-config-pool-row { display: flex; align-items: center; gap: 8px; }

@@ -223,3 +223,13 @@ test("阶段判定：空/无通知如实返回 null", () => {
   assert.equal(latestActiveStageNotice(undefined), null);
   assert.equal(latestActiveStageNotice([]), null);
 });
+
+test("阶段判定：CLI 提示是通知，不是阶段读数", () => {
+  // stderr 聚合出的「CLI 提示」借用 session 变体只是为了卡片中性样式；
+  // 一旦把它当阶段，手机端状态条会在整个回合显示「CLI 提示」。
+  const stage = latestActiveStageNotice([
+    { variant: "compact", createdAt: "2026-10-13T10:00:00Z" },
+    { variant: "session", title: "CLI 提示", stderrLines: ["WARN approval required"], createdAt: "2026-10-13T10:00:05Z" },
+  ]);
+  assert.equal(stage, null);
+});

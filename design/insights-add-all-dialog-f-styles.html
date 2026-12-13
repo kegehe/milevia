@@ -1,0 +1,708 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>「全部添加为任务」· F 基础上的 4 个样式变体 · PC + 移动端</title>
+<style>
+  :root {
+    --accent: #2c7567;
+    --accent-hover: #245d52;
+    --accent-soft: #e5f4ea;
+    --ink: #19332c;
+    --ink-2: #4c6b60;
+    --ink-3: #748b81;
+    --bg: #f3f8f4;
+    --line: #e3ece7;
+    --panel: #f7fbf8;
+    --capsule: #f2f5f3;
+    --mint: #9fd8c4;
+    --lime: #c8e85a;
+    --danger: #d4523e;
+    --danger-soft: #fdeee9;
+    --amber: #b97f1f;
+    --amber-soft: #f6f1e4;
+    --chrome-bg: #101815;
+    --chrome-card: #182420;
+    --chrome-line: #26352f;
+    --chrome-text: #d8e6de;
+    --chrome-dim: #8ba398;
+    --cleanup: #93a89d;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Avenir Next", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+    background: var(--chrome-bg);
+    color: var(--chrome-text);
+    padding: 36px 28px 80px;
+  }
+  .page-head { max-width: 1120px; margin: 0 auto 8px; }
+  .page-head h1 { font-size: 22px; font-weight: 700; color: #eef6f1; letter-spacing: 0.4px; }
+  .page-head p { margin-top: 8px; font-size: 13px; line-height: 1.8; color: var(--chrome-dim); max-width: 900px; }
+  .page-head .hint { margin-top: 10px; font-size: 12.5px; color: #a9c2b5; }
+  .page-head .hint b { color: var(--lime); }
+
+  .col { max-width: 1120px; margin: 34px auto 0; display: flex; flex-direction: column; gap: 34px; }
+  .option {
+    background: var(--chrome-card);
+    border: 1px solid var(--chrome-line);
+    border-radius: 18px;
+    padding: 22px 24px 20px;
+  }
+  .option-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .option-head .tag {
+    font-size: 11px; font-weight: 700; letter-spacing: 1px;
+    color: var(--lime); background: #c8e85a14;
+    border: 1px solid #c8e85a33; border-radius: 99px; padding: 3px 10px;
+  }
+  .option-head h2 { font-size: 16.5px; font-weight: 700; color: #eef6f1; }
+  .option-notes { margin-top: 16px; font-size: 12.5px; line-height: 1.85; color: var(--chrome-dim); }
+  .option-notes li { margin-left: 18px; margin-top: 4px; }
+  .option-notes b.good { color: #8fd4b5; font-weight: 700; }
+  .option-notes b.cost { color: #e0a75c; font-weight: 700; }
+
+  .pair { margin-top: 18px; display: flex; gap: 22px; flex-wrap: wrap; align-items: flex-start; justify-content: center; }
+  .pair-label { font-size: 10.5px; font-weight: 700; letter-spacing: 1.2px; color: #7fa08f; text-align: center; margin-bottom: 8px; }
+
+  .desk {
+    width: 660px; max-width: 100%;
+    height: 470px;
+    background: var(--bg);
+    border-radius: 12px;
+    border: 1px solid #2a2a2e;
+    box-shadow: 0 16px 40px #00000055;
+    position: relative;
+    overflow: hidden;
+    color: var(--ink);
+    flex: none;
+  }
+  .desk-bar {
+    height: 34px; background: #1d2422; display: flex; align-items: center; gap: 8px;
+    padding: 0 14px; flex: none;
+  }
+  .desk-bar i { width: 10px; height: 10px; border-radius: 50%; background: #3a4640; }
+  .desk-bar i:nth-child(1) { background: #e2695c; }
+  .desk-bar i:nth-child(2) { background: #e2b95c; }
+  .desk-bar i:nth-child(3) { background: #6dbf77; }
+  .desk-bar .url {
+    margin-left: 10px; flex: 1; max-width: 320px; height: 20px; border-radius: 99px;
+    background: #121a17; color: #6f8a7d; font-size: 10px;
+    display: flex; align-items: center; padding: 0 12px;
+  }
+  .desk-page { height: calc(100% - 34px); overflow: hidden; display: flex; flex-direction: column; }
+
+  .phone {
+    width: 312px; height: 600px;
+    background: var(--bg);
+    border-radius: 26px;
+    border: 6px solid #2a2a2e;
+    box-shadow: 0 18px 44px #00000066;
+    position: relative;
+    overflow: hidden;
+    color: var(--ink);
+    flex: none;
+  }
+  .phone::after {
+    content: ""; position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
+    width: 84px; height: 5px; border-radius: 99px; background: #00000030; z-index: 60;
+  }
+
+  .mini-banner {
+    background: linear-gradient(120deg, #132e26 0%, #1d4a3e 55%, #2c7567 130%);
+    padding: 26px 18px 24px;
+    color: #f3f8f4;
+    flex: none;
+  }
+  .desk .mini-banner { padding: 22px 24px 20px; }
+  .mini-banner h3 { font-size: 16px; font-weight: 700; letter-spacing: 0.3px; }
+  .mini-banner p { margin-top: 4px; font-size: 10.5px; color: #ffffffa8; }
+  .mini-banner .brow { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .mini-start {
+    flex: none; border-radius: 8px; padding: 8px 14px; cursor: pointer;
+    background: #ffffff1f; color: #eef6f1; font-size: 11px; font-weight: 700;
+    border: 1px solid #ffffff38;
+  }
+  .mini-stats { display: flex; gap: 6px; margin-top: 12px; flex-wrap: wrap; }
+  .mini-chip {
+    border: 1px solid #ffffff2b; border-radius: 99px; padding: 3px 9px;
+    background: #ffffff14; font-size: 10px; font-weight: 700; color: #eaf4ee;
+  }
+  .mini-chip b { color: var(--mint); }
+  .mini-panel { padding: 14px 14px 0; flex: 1; min-height: 0; }
+  .desk .mini-panel { padding: 16px 24px 0; }
+  .mini-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .mini-summary .count { font-size: 11.5px; color: var(--ink-2); font-weight: 600; }
+  .mini-trigger {
+    border: none; border-radius: 7px; padding: 7px 11px; cursor: pointer;
+    background: var(--accent); color: #fff; font-size: 11px; font-weight: 700;
+    white-space: nowrap;
+  }
+  .mini-card {
+    margin-top: 12px; background: #fff; border: 1px solid var(--line); border-radius: 10px;
+    padding: 11px 12px; box-shadow: 0 1px 3px #19332c0d;
+  }
+  .mini-card .trow { display: flex; align-items: center; gap: 6px; }
+  .mini-card .type {
+    font-size: 9px; font-weight: 700; color: var(--accent);
+    background: var(--accent-soft); border-radius: 99px; padding: 2px 8px;
+  }
+  .mini-card .sev { font-size: 9px; font-weight: 700; color: var(--danger); }
+  .mini-card b { display: block; margin-top: 6px; font-size: 12px; color: var(--ink); }
+  .mini-card p { margin-top: 4px; font-size: 10.5px; line-height: 1.6; color: var(--ink-3); }
+
+  .veil {
+    position: absolute; inset: 0; background: #132e2666; backdrop-filter: blur(1.5px);
+    opacity: 0; pointer-events: none; transition: opacity 0.25s ease; z-index: 40; cursor: pointer;
+  }
+  .open > .veil { opacity: 1; pointer-events: auto; }
+
+  .btn-primary {
+    border: none; border-radius: 11px; padding: 11px 17px; cursor: pointer;
+    background: var(--accent); color: #fff; font-size: 13px; font-weight: 700;
+    white-space: nowrap;
+  }
+  .btn-primary:active { background: var(--accent-hover); }
+  .btn-secondary {
+    border: 1px solid #d5e2db; border-radius: 11px; padding: 11px 17px; cursor: pointer;
+    background: #fff; color: var(--ink-2); font-size: 13px; font-weight: 700;
+    white-space: nowrap;
+  }
+  .btn-ghost {
+    width: 100%; border: none; border-radius: 12px; padding: 12px; cursor: pointer;
+    background: transparent; color: var(--ink-3); font-size: 13px; font-weight: 600;
+  }
+  .dlg-head { display: flex; align-items: center; justify-content: space-between; }
+  .dlg-head h4 { font-size: 15.5px; font-weight: 700; color: var(--ink); }
+  .dlg-x {
+    border: none; background: transparent; color: var(--ink-3); cursor: pointer;
+    font-size: 15px; line-height: 1; padding: 4px;
+  }
+  .dlg-foot { margin-top: 16px; display: flex; justify-content: flex-end; gap: 9px; }
+  .dlg-foot .btn-secondary, .dlg-foot .btn-primary { padding: 10px 16px; font-size: 12.5px; }
+  .type-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; }
+  .type-dot.bug { background: var(--danger); }
+  .type-dot.style { background: var(--amber); }
+  .type-dot.optimization { background: var(--accent); }
+  .type-dot.cleanup { background: var(--cleanup); }
+
+  /* ══════════ F-1 · 彩底胶囊（居中排布） ══════════ */
+  .dlg-f1 {
+    position: absolute; left: 50%; top: 45%; z-index: 50;
+    width: 430px; max-width: calc(100% - 44px);
+    transform: translate(-50%, -50%) scale(0.95);
+    background: #fff; border-radius: 16px;
+    box-shadow: 0 20px 60px #132e2659;
+    padding: 20px 22px 18px; text-align: center;
+    opacity: 0; transition: opacity 0.22s ease, transform 0.24s cubic-bezier(0.32, 0.72, 0.24, 1);
+    pointer-events: none;
+  }
+  .desk.open .dlg-f1 { opacity: 1; transform: translate(-50%, -50%) scale(1); pointer-events: auto; }
+  .pill-row { margin-top: 17px; display: flex; gap: 9px; justify-content: center; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    border-radius: 99px; padding: 9px 15px; font-size: 12px; font-weight: 700;
+  }
+  .pill .n { font-size: 16px; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; }
+  .pill .sk { font-size: 9.5px; font-weight: 700; color: var(--amber); background: #ffffffb8; border-radius: 99px; padding: 2px 7px; }
+  .pill.bug { background: var(--danger-soft); color: var(--danger); }
+  .pill.style { background: var(--amber-soft); color: var(--amber); }
+  .pill.optimization { background: var(--accent-soft); color: var(--accent); }
+  .pill.cleanup { background: var(--capsule); color: var(--ink-2); }
+  .dlg-f1 .dlg-foot { justify-content: center; }
+  .dlg-f1 .dlg-foot .btn-primary { padding: 10px 22px; }
+
+  .sheet-f1 {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 50;
+    background: #fff; border-radius: 20px 20px 0 0;
+    box-shadow: 0 -12px 40px #132e2640;
+    transform: translateY(105%); transition: transform 0.32s cubic-bezier(0.32, 0.72, 0.24, 1);
+    padding: 10px 16px calc(18px + 10px); text-align: center;
+  }
+  .phone.open .sheet-f1 { transform: translateY(0); }
+  .sheet-f1 .grab { width: 40px; height: 4px; border-radius: 99px; background: #d5e2db; margin: 0 auto 14px; }
+  .sheet-f1 .kicker { font-size: 10px; font-weight: 700; letter-spacing: 1.5px; color: var(--accent); }
+  .sheet-f1 h4 { margin-top: 5px; font-size: 17px; font-weight: 700; color: var(--ink); }
+  .sheet-f1 .pill-row { margin-top: 15px; gap: 7px; }
+  .sheet-f1 .pill { padding: 8px 12px; font-size: 11px; }
+  .sheet-f1 .pill .n { font-size: 14px; }
+  .sheet-f1 .sheet-btns { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; text-align: center; }
+  .sheet-f1 .btn-primary { width: 100%; }
+
+  /* ══════════ F-2 · 句式读数（一句话 + 彩色数字） ══════════ */
+  .dlg-f2 {
+    position: absolute; left: 50%; top: 45%; z-index: 50;
+    width: 420px; max-width: calc(100% - 44px);
+    transform: translate(-50%, -50%) scale(0.95);
+    background: #fff; border-radius: 16px;
+    box-shadow: 0 20px 60px #132e2659;
+    padding: 22px 24px 18px;
+    opacity: 0; transition: opacity 0.22s ease, transform 0.24s cubic-bezier(0.32, 0.72, 0.24, 1);
+    pointer-events: none;
+  }
+  .desk.open .dlg-f2 { opacity: 1; transform: translate(-50%, -50%) scale(1); pointer-events: auto; }
+  .sentence { margin-top: 18px; font-size: 13px; line-height: 2.15; color: var(--ink-2); }
+  .sentence b {
+    font-size: 17px; font-weight: 800; font-variant-numeric: tabular-nums;
+    padding: 0 2px;
+  }
+  .sentence b.bug { color: var(--danger); }
+  .sentence b.style { color: var(--amber); }
+  .sentence b.optimization { color: var(--accent); }
+  .sentence b.cleanup { color: var(--ink-2); }
+  .sentence .sep { color: #b9ccc2; padding: 0 6px; }
+  .sentence .skip-clause { display: inline-flex; align-items: center; gap: 5px; color: var(--amber); font-weight: 600; font-size: 12px; }
+  .sentence .skip-clause::before { content: ""; width: 6px; height: 6px; border-radius: 50%; border: 2px solid var(--amber); }
+  .dlg-f2 .dlg-foot { margin-top: 18px; }
+
+  .sheet-f2 {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 50;
+    background: #fff; border-radius: 20px 20px 0 0;
+    box-shadow: 0 -12px 40px #132e2640;
+    transform: translateY(105%); transition: transform 0.32s cubic-bezier(0.32, 0.72, 0.24, 1);
+    padding: 10px 18px calc(18px + 10px);
+  }
+  .phone.open .sheet-f2 { transform: translateY(0); }
+  .sheet-f2 .grab { width: 40px; height: 4px; border-radius: 99px; background: #d5e2db; margin: 0 auto 14px; }
+  .sheet-f2 .kicker { font-size: 10px; font-weight: 700; letter-spacing: 1.5px; color: var(--accent); }
+  .sheet-f2 h4 { margin-top: 5px; font-size: 17px; font-weight: 700; color: var(--ink); }
+  .sheet-f2 .sentence { margin-top: 13px; font-size: 12.5px; line-height: 2.05; }
+  .sheet-f2 .sentence b { font-size: 16px; }
+  .sheet-f2 .sheet-btns { margin-top: 15px; display: flex; flex-direction: column; gap: 8px; }
+  .sheet-f2 .btn-primary { width: 100%; }
+
+  /* ══════════ F-3 · 收据行（色点 + 名称 + 右对齐计数） ══════════ */
+  .dlg-f3 {
+    position: absolute; left: 50%; top: 46%; z-index: 50;
+    width: 400px; max-width: calc(100% - 44px);
+    transform: translate(-50%, -50%) scale(0.95);
+    background: #fff; border-radius: 16px;
+    box-shadow: 0 20px 60px #132e2659;
+    padding: 20px 24px 16px;
+    opacity: 0; transition: opacity 0.22s ease, transform 0.24s cubic-bezier(0.32, 0.72, 0.24, 1);
+    pointer-events: none;
+  }
+  .desk.open .dlg-f3 { opacity: 1; transform: translate(-50%, -50%) scale(1); pointer-events: auto; }
+  .rlist { margin-top: 12px; }
+  .rrow { display: flex; align-items: center; gap: 10px; padding: 9px 2px; border-bottom: 1px solid var(--line); }
+  .rrow:last-child { border-bottom: none; }
+  .rrow .name { flex: 1; font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
+  .rrow .cnt { text-align: right; }
+  .rrow .cnt b { display: block; font-size: 15px; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; color: var(--ink); }
+  .rrow .cnt small { display: block; margin-top: 3px; font-size: 9px; font-weight: 600; color: var(--amber); }
+  .rrow .cnt small:empty { display: none; }
+  .rrow.r-bug .cnt b { color: var(--danger); }
+  .rrow.r-style .cnt b { color: var(--amber); }
+  .rrow.r-optimization .cnt b { color: var(--accent); }
+  .rrow.r-cleanup .cnt b { color: var(--ink-2); }
+  .dlg-f3 .dlg-foot { margin-top: 12px; }
+
+  .sheet-f3 {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 50;
+    background: #fff; border-radius: 20px 20px 0 0;
+    box-shadow: 0 -12px 40px #132e2640;
+    transform: translateY(105%); transition: transform 0.32s cubic-bezier(0.32, 0.72, 0.24, 1);
+    padding: 10px 18px calc(18px + 10px);
+  }
+  .phone.open .sheet-f3 { transform: translateY(0); }
+  .sheet-f3 .grab { width: 40px; height: 4px; border-radius: 99px; background: #d5e2db; margin: 0 auto 14px; }
+  .sheet-f3 .kicker { font-size: 10px; font-weight: 700; letter-spacing: 1.5px; color: var(--accent); }
+  .sheet-f3 h4 { margin-top: 5px; font-size: 17px; font-weight: 700; color: var(--ink); }
+  .sheet-f3 .rlist { margin-top: 10px; }
+  .sheet-f3 .rrow { padding: 8px 2px; }
+  .sheet-f3 .sheet-btns { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .sheet-f3 .btn-primary { width: 100%; }
+
+  /* ══════════ F-4 · 点阵构成图（实心 = 转换，空环 = 复核跳过） ══════════ */
+  .dlg-f4 {
+    position: absolute; left: 50%; top: 46%; z-index: 50;
+    width: 470px; max-width: calc(100% - 44px);
+    transform: translate(-50%, -50%) scale(0.95);
+    background: #fff; border-radius: 16px;
+    box-shadow: 0 20px 60px #132e2659;
+    padding: 20px 24px 16px;
+    opacity: 0; transition: opacity 0.22s ease, transform 0.24s cubic-bezier(0.32, 0.72, 0.24, 1);
+    pointer-events: none;
+  }
+  .desk.open .dlg-f4 { opacity: 1; transform: translate(-50%, -50%) scale(1); pointer-events: auto; }
+  .dotline { margin-top: 17px; display: flex; }
+  .dgroup { flex: 1; text-align: center; padding: 0 4px; }
+  .dgroup .dots { display: flex; justify-content: center; gap: 5px; min-height: 13px; }
+  .ddot { width: 13px; height: 13px; border-radius: 50%; }
+  .ddot.bug { background: var(--danger); }
+  .ddot.style { background: var(--amber); }
+  .ddot.optimization { background: var(--accent); }
+  .ddot.cleanup { background: var(--cleanup); }
+  .ddot.skipd { background: transparent; border: 2.5px solid var(--amber); }
+  .dgroup .gl { margin-top: 8px; font-size: 10.5px; font-weight: 700; color: var(--ink-2); }
+  .dgroup .gl small { color: var(--ink-3); font-weight: 600; }
+  .dgroup .gsk { margin-top: 3px; font-size: 9px; font-weight: 600; color: var(--amber); }
+  .dgroup .gsk:empty { display: none; }
+  .dlg-f4 .dlg-foot { margin-top: 16px; }
+
+  .sheet-f4 {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 50;
+    background: #fff; border-radius: 20px 20px 0 0;
+    box-shadow: 0 -12px 40px #132e2640;
+    transform: translateY(105%); transition: transform 0.32s cubic-bezier(0.32, 0.72, 0.24, 1);
+    padding: 10px 16px calc(18px + 10px);
+  }
+  .phone.open .sheet-f4 { transform: translateY(0); }
+  .sheet-f4 .grab { width: 40px; height: 4px; border-radius: 99px; background: #d5e2db; margin: 0 auto 14px; }
+  .sheet-f4 .kicker { font-size: 10px; font-weight: 700; letter-spacing: 1.5px; color: var(--accent); }
+  .sheet-f4 h4 { margin-top: 5px; font-size: 17px; font-weight: 700; color: var(--ink); }
+  .sheet-f4 .dotline { margin-top: 16px; }
+  .sheet-f4 .ddot { width: 11px; height: 11px; }
+  .sheet-f4 .dgroup .gl { font-size: 9.5px; }
+  .sheet-f4 .dgroup .gl small { display: none; }
+  .sheet-f4 .sheet-btns { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
+  .sheet-f4 .btn-primary { width: 100%; }
+
+  .foot { max-width: 1120px; margin: 44px auto 0; font-size: 12.5px; line-height: 1.9; color: var(--chrome-dim); border-top: 1px solid var(--chrome-line); padding-top: 20px; }
+  .foot b { color: #cfe4d8; }
+</style>
+</head>
+<body>
+
+<div class="page-head">
+  <h1>「全部添加为任务」· 在 F 基础上的 4 个样式变体</h1>
+  <p>内容口径与 F 一致：只有<b>标题 + 类型读数 + 按钮</b>，没有说明段；每处都带该类型的复核中跳过数；总条数只出现在主按钮上。四个变体只在<b>读数的视觉形态</b>上不同：彩底胶囊 / 句式读数 / 收据行 / 点阵构成图。</p>
+  <p class="hint">示例数据：转换 9 = 有 bug 3 · 样式问题 2 · 可优化项 3 · 可清理项 1；复核中跳过 3（bug 1 · 优化 1 · 清理 1）。弹层默认展开，点遮罩可收起。</p>
+</div>
+
+<div class="col">
+
+  <!-- ═══ F-1 ═══ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">F-1</span><h2>彩底胶囊 · 居中排布，软色底 + 彩色数字</h2></div>
+    <div class="pair">
+      <div>
+        <div class="pair-label">PC 端</div>
+        <div class="desk open">
+          <div class="desk-bar"><i></i><i></i><i></i><span class="url">milevia · 项目 · 优化建议</span></div>
+          <div class="desk-page" data-page="desk"></div>
+          <div class="veil" data-close></div>
+          <div class="dlg-f1">
+            <div class="dlg-head" style="text-align:left"><h4>全部添加为任务</h4><button class="dlg-x" data-close>✕</button></div>
+            <div class="pill-row">
+              <span class="pill bug"><span class="n">3</span>有 bug<span class="sk">跳 1</span></span>
+              <span class="pill style"><span class="n">2</span>样式问题</span>
+              <span class="pill optimization"><span class="n">3</span>可优化项<span class="sk">跳 1</span></span>
+              <span class="pill cleanup"><span class="n">1</span>可清理项<span class="sk">跳 1</span></span>
+            </div>
+            <div class="dlg-foot">
+              <button class="btn-secondary" data-close>取消</button>
+              <button class="btn-primary">全部添加（9 条）</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div>
+        <div class="pair-label">移动端</div>
+        <div class="phone open">
+          <div data-page="phone"></div>
+          <div class="veil" data-close></div>
+          <div class="sheet-f1">
+            <div class="grab"></div>
+            <div class="kicker">批量转换</div>
+            <h4>全部添加为任务</h4>
+            <div class="pill-row">
+              <span class="pill bug"><span class="n">3</span>有 bug<span class="sk">跳 1</span></span>
+              <span class="pill style"><span class="n">2</span>样式问题</span>
+              <span class="pill optimization"><span class="n">3</span>可优化项<span class="sk">跳 1</span></span>
+              <span class="pill cleanup"><span class="n">1</span>可清理项<span class="sk">跳 1</span></span>
+            </div>
+            <div class="sheet-btns">
+              <button class="btn-primary" data-close>全部添加（9 条任务）</button>
+              <button class="btn-ghost" data-close>取消</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>胶囊自带类型色底，色块感强、扫读最快；居中排布在两端都自然，数量多了自动换行不掉格。</li>
+      <li><b class="cost">代价：</b>低。上一轮统计条的替代形态，实现同样轻；跳过数压缩成「跳 1」小徽标贴在胶囊尾部。</li>
+    </ul>
+  </div>
+
+  <!-- ═══ F-2 ═══ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">F-2</span><h2>句式读数 · 一句话，数字放大着色</h2></div>
+    <div class="pair">
+      <div>
+        <div class="pair-label">PC 端</div>
+        <div class="desk open">
+          <div class="desk-bar"><i></i><i></i><i></i><span class="url">milevia · 项目 · 优化建议</span></div>
+          <div class="desk-page" data-page="desk"></div>
+          <div class="veil" data-close></div>
+          <div class="dlg-f2">
+            <div class="dlg-head"><h4>全部添加为任务</h4><button class="dlg-x" data-close>✕</button></div>
+            <p class="sentence">
+              将转换 <b class="bug">3</b> 条有 bug<span class="sep">·</span><b class="style">2</b> 条样式问题<span class="sep">·</span><b class="optimization">3</b> 条可优化项<span class="sep">·</span><b class="cleanup">1</b> 条可清理项，<span class="skip-clause">另有 3 条复核中跳过</span>。
+            </p>
+            <div class="dlg-foot">
+              <button class="btn-secondary" data-close>取消</button>
+              <button class="btn-primary">全部添加（9 条）</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div>
+        <div class="pair-label">移动端</div>
+        <div class="phone open">
+          <div data-page="phone"></div>
+          <div class="veil" data-close></div>
+          <div class="sheet-f2">
+            <div class="grab"></div>
+            <div class="kicker">批量转换</div>
+            <h4>全部添加为任务</h4>
+            <p class="sentence">
+              将转换 <b class="bug">3</b> 条有 bug<span class="sep">·</span><b class="style">2</b> 条样式问题<span class="sep">·</span><b class="optimization">3</b> 条可优化项<span class="sep">·</span><b class="cleanup">1</b> 条可清理项，<span class="skip-clause">另有 3 条复核中跳过</span>。
+            </p>
+            <div class="sheet-btns">
+              <button class="btn-primary" data-close>全部添加（9 条任务）</button>
+              <button class="btn-ghost" data-close>取消</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>最像「人在说话」——读起来是一句完整的话而不是表格，零边框零色块最安静；数字放大 + 类型色，信息层级靠排版而不是容器。</li>
+      <li><b class="cost">代价：</b>最低。纯文案 + 少量强调样式；类型多时句子会变长需要换行（line-height 已留好）；跳过数并入句尾琥珀短句。</li>
+    </ul>
+  </div>
+
+  <!-- ═══ F-3 ═══ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">F-3</span><h2>收据行 · 色点 + 名称在左，计数在右</h2></div>
+    <div class="pair">
+      <div>
+        <div class="pair-label">PC 端</div>
+        <div class="desk open">
+          <div class="desk-bar"><i></i><i></i><i></i><span class="url">milevia · 项目 · 优化建议</span></div>
+          <div class="desk-page" data-page="desk"></div>
+          <div class="veil" data-close></div>
+          <div class="dlg-f3">
+            <div class="dlg-head"><h4>全部添加为任务</h4><button class="dlg-x" data-close>✕</button></div>
+            <div class="rlist">
+              <div class="rrow r-bug"><span class="type-dot bug"></span><span class="name">有 bug</span><span class="cnt"><b>3</b><small>复核中 1</small></span></div>
+              <div class="rrow r-style"><span class="type-dot style"></span><span class="name">样式问题</span><span class="cnt"><b>2</b><small></small></span></div>
+              <div class="rrow r-optimization"><span class="type-dot optimization"></span><span class="name">可优化项</span><span class="cnt"><b>3</b><small>复核中 1</small></span></div>
+              <div class="rrow r-cleanup"><span class="type-dot cleanup"></span><span class="name">可清理项</span><span class="cnt"><b>1</b><small>复核中 1</small></span></div>
+            </div>
+            <div class="dlg-foot">
+              <button class="btn-secondary" data-close>取消</button>
+              <button class="btn-primary">全部添加（9 条）</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div>
+        <div class="pair-label">移动端</div>
+        <div class="phone open">
+          <div data-page="phone"></div>
+          <div class="veil" data-close></div>
+          <div class="sheet-f3">
+            <div class="grab"></div>
+            <div class="kicker">批量转换</div>
+            <h4>全部添加为任务</h4>
+            <div class="rlist">
+              <div class="rrow r-bug"><span class="type-dot bug"></span><span class="name">有 bug</span><span class="cnt"><b>3</b><small>复核中 1</small></span></div>
+              <div class="rrow r-style"><span class="type-dot style"></span><span class="name">样式问题</span><span class="cnt"><b>2</b><small></small></span></div>
+              <div class="rrow r-optimization"><span class="type-dot optimization"></span><span class="name">可优化项</span><span class="cnt"><b>3</b><small>复核中 1</small></span></div>
+              <div class="rrow r-cleanup"><span class="type-dot cleanup"></span><span class="name">可清理项</span><span class="cnt"><b>1</b><small>复核中 1</small></span></div>
+            </div>
+            <div class="sheet-btns">
+              <button class="btn-primary" data-close>全部添加（9 条任务）</button>
+              <button class="btn-ghost" data-close>取消</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>纵向对齐最好数——每行一个类型、计数右对齐成一列，跳过数贴在计数下方；像小票一样从上往下扫，类型再多也只加行不改版。</li>
+      <li><b class="cost">代价：</b>低。列表化结构最接近现有代码习惯；弹层高度随类型数增长（4 类 ≈ 200px，仍在舒适区）。</li>
+    </ul>
+  </div>
+
+  <!-- ═══ F-4 ═══ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">F-4</span><h2>点阵构成图 · 一点一条建议，实心转换 / 空环跳过</h2></div>
+    <div class="pair">
+      <div>
+        <div class="pair-label">PC 端</div>
+        <div class="desk open">
+          <div class="desk-bar"><i></i><i></i><i></i><span class="url">milevia · 项目 · 优化建议</span></div>
+          <div class="desk-page" data-page="desk"></div>
+          <div class="veil" data-close></div>
+          <div class="dlg-f4">
+            <div class="dlg-head"><h4>全部添加为任务</h4><button class="dlg-x" data-close>✕</button></div>
+            <div class="dotline">
+              <div class="dgroup">
+                <div class="dots"><span class="ddot bug"></span><span class="ddot bug"></span><span class="ddot bug"></span><span class="ddot skipd"></span></div>
+                <div class="gl">有 bug <small>3</small></div>
+                <div class="gsk">复核中 1</div>
+              </div>
+              <div class="dgroup">
+                <div class="dots"><span class="ddot style"></span><span class="ddot style"></span></div>
+                <div class="gl">样式问题 <small>2</small></div>
+                <div class="gsk"></div>
+              </div>
+              <div class="dgroup">
+                <div class="dots"><span class="ddot optimization"></span><span class="ddot optimization"></span><span class="ddot optimization"></span><span class="ddot skipd"></span></div>
+                <div class="gl">可优化项 <small>3</small></div>
+                <div class="gsk">复核中 1</div>
+              </div>
+              <div class="dgroup">
+                <div class="dots"><span class="ddot cleanup"></span><span class="ddot skipd"></span></div>
+                <div class="gl">可清理项 <small>1</small></div>
+                <div class="gsk">复核中 1</div>
+              </div>
+            </div>
+            <div class="dlg-foot">
+              <button class="btn-secondary" data-close>取消</button>
+              <button class="btn-primary">全部添加（9 条）</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div>
+        <div class="pair-label">移动端</div>
+        <div class="phone open">
+          <div data-page="phone"></div>
+          <div class="veil" data-close></div>
+          <div class="sheet-f4">
+            <div class="grab"></div>
+            <div class="kicker">批量转换</div>
+            <h4>全部添加为任务</h4>
+            <div class="dotline">
+              <div class="dgroup">
+                <div class="dots"><span class="ddot bug"></span><span class="ddot bug"></span><span class="ddot bug"></span><span class="ddot skipd"></span></div>
+                <div class="gl">有 bug 3</div>
+                <div class="gsk">复核中 1</div>
+              </div>
+              <div class="dgroup">
+                <div class="dots"><span class="ddot style"></span><span class="ddot style"></span></div>
+                <div class="gl">样式问题 2</div>
+                <div class="gsk"></div>
+              </div>
+              <div class="dgroup">
+                <div class="dots"><span class="ddot optimization"></span><span class="ddot optimization"></span><span class="ddot optimization"></span><span class="ddot skipd"></span></div>
+                <div class="gl">可优化项 3</div>
+                <div class="gsk">复核中 1</div>
+              </div>
+              <div class="dgroup">
+                <div class="dots"><span class="ddot cleanup"></span><span class="ddot skipd"></span></div>
+                <div class="gl">可清理项 1</div>
+                <div class="gsk">复核中 1</div>
+              </div>
+            </div>
+            <div class="sheet-btns">
+              <button class="btn-primary" data-close>全部添加（9 条任务）</button>
+              <button class="btn-ghost" data-close>取消</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>「一条建议一个点」——数量是画出来的不是写出来的，空环直接表示复核中跳过的那条；类型多少一目了然，数据感强又不占字。</li>
+      <li><b class="cost">代价：</b>中。点阵要按类型分组渲染（每组实心 n + 空环 m），数量大（>10/组）时点阵会太宽，需要封顶退化为数字（如超过 8 条只画 8 个 + 「+N」）；这是四个变体里唯一需要防溢出规则的。</li>
+    </ul>
+  </div>
+
+</div>
+
+<div class="foot">
+  <p><b>怎么选：</b>想要「色块最快扫读」选 <b>F-1</b>；想要「最安静、像一句话」选 <b>F-2</b>；想要「最好数、对齐最稳」选 <b>F-3</b>；想要「数据感、一条一点」选 <b>F-4</b>。四者内容口径完全一致，可随时互换。</p>
+  <p><b>实现备注（通用）：</b>① 类型计数与列表共用 insightTypeLabels / insightTypeOrder 收口的纯函数；② 跳过数按 verificationResult === "pending" 统计，取弹层打开瞬间的快照；③ 空类型不渲染对应读数单元；④ 总条数只在主按钮出现；⑤ F-4 需要每组点数封顶（>8 画 8 个 + 「+N」）。</p>
+</div>
+
+<template id="tpl-desk">
+  <div class="mini-banner">
+    <div class="brow">
+      <div>
+        <h3>优化建议</h3>
+        <p>使用 AI 分析项目并给出改进建议。</p>
+      </div>
+      <button class="mini-start">开始分析</button>
+    </div>
+    <div class="mini-stats">
+      <span class="mini-chip"><b>4</b> 有 bug</span>
+      <span class="mini-chip"><b>2</b> 样式问题</span>
+      <span class="mini-chip"><b>4</b> 可优化项</span>
+      <span class="mini-chip"><b>2</b> 可清理项</span>
+    </div>
+  </div>
+  <div class="mini-panel">
+    <div class="mini-summary">
+      <span class="count">共 12 条有效建议</span>
+      <button class="mini-trigger" data-open>全部添加为任务</button>
+    </div>
+    <div class="mini-card">
+      <div class="trow"><span class="type">有 bug</span><span class="sev">高</span></div>
+      <b>合并重复的轮询定时器</b>
+      <p>InsightsPanel 与 TaskQueue 各自维护 2s 轮询，请求互踩导致读数跳动…</p>
+    </div>
+    <div class="mini-card">
+      <div class="trow"><span class="type">有 bug</span><span class="sev">高</span></div>
+      <b>详情面板禁用态仍显实底</b>
+      <p>只写 :disabled { opacity }，实底按钮看着仍能点…</p>
+    </div>
+  </div>
+</template>
+
+<template id="tpl-phone">
+  <div class="mini-banner">
+    <h3>优化建议</h3>
+    <p>使用 AI 分析项目并给出改进建议。</p>
+    <div class="mini-stats">
+      <span class="mini-chip"><b>4</b> 有 bug</span>
+      <span class="mini-chip"><b>2</b> 样式问题</span>
+      <span class="mini-chip"><b>4</b> 可优化项</span>
+      <span class="mini-chip"><b>2</b> 可清理项</span>
+    </div>
+  </div>
+  <div class="mini-panel">
+    <div class="mini-summary">
+      <span class="count">共 12 条有效建议</span>
+      <button class="mini-trigger" data-open>全部添加为任务</button>
+    </div>
+    <div class="mini-card">
+      <div class="trow"><span class="type">有 bug</span><span class="sev">高</span></div>
+      <b>合并重复的轮询定时器</b>
+      <p>InsightsPanel 与 TaskQueue 各自维护 2s 轮询…</p>
+    </div>
+    <div class="mini-card">
+      <div class="trow"><span class="type">有 bug</span><span class="sev">高</span></div>
+      <b>详情面板禁用态仍显实底</b>
+      <p>只写 :disabled { opacity }，实底按钮看着仍能点…</p>
+    </div>
+  </div>
+</template>
+
+<script>
+  var deskTpl = document.getElementById("tpl-desk");
+  var phoneTpl = document.getElementById("tpl-phone");
+  document.querySelectorAll('[data-page="desk"]').forEach(function (host) {
+    host.appendChild(deskTpl.content.cloneNode(true));
+  });
+  document.querySelectorAll('[data-page="phone"]').forEach(function (host) {
+    host.appendChild(phoneTpl.content.cloneNode(true));
+  });
+  document.querySelectorAll(".desk, .phone").forEach(function (frame) {
+    frame.querySelectorAll("[data-open]").forEach(function (btn) {
+      btn.addEventListener("click", function (e) {
+        e.stopPropagation();
+        frame.classList.add("open");
+      });
+    });
+    frame.querySelectorAll("[data-close]").forEach(function (el) {
+      el.addEventListener("click", function () { frame.classList.remove("open"); });
+    });
+  });
+</script>
+</body>
+</html>

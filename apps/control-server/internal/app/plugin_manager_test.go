@@ -559,3 +559,15 @@ func TestPluginListWithRejectsCanceledRequestBeforeSpawn(t *testing.T) {
 		t.Fatalf("canceled request registered %d flights", len(s.pluginFlights))
 	}
 }
+
+// 插件启用/禁用的请求体是可选补充信息：格式错误可以忽略，但体积不能无上限。
+func TestPluginEnableRejectsOversizedBody(t *testing.T) {
+	server := newTestServer(t)
+	body := `{"scope":"` + strings.Repeat("x", maxJSONBodyBytes) + `"}`
+	response := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/api/runners/test-runner/plugins/test-plugin/enable", strings.NewReader(body))
+	server.routes().ServeHTTP(response, request)
+	if response.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized enable status=%d body=%s", response.Code, response.Body.String())
+	}
+}

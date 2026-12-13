@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"strings"
 	"time"
 
@@ -28,10 +29,13 @@ func (s *Server) releaseTerminalSupervision(ctx context.Context, ss supervisionS
 	if !supervisionTerminal(ss.State) || ss.AdmissionID == "" {
 		return nil
 	}
+	admissionReleased := false
 	err := s.withWorkspaceAdmissionTx(ctx, func(tx *sql.Tx, next map[string]WorkspaceAdmission) error {
 		a, ok := next[ss.AdmissionID]
 		if !ok {
-			return nil
+			// 工作区已在此前释放：没有准入可交还，但任务认领仍要归还。
+			admissionReleased = true
+			return releaseSupervisionTaskClaimsTx(ctx, tx, ss.ID)
 		}
 		if a.OwnerID != ss.ID || a.Epoch != ss.AdmissionEpoch {
 			return errWorkspaceAdmissionStale
@@ -53,12 +57,26 @@ func (s *Server) releaseTerminalSupervision(ctx context.Context, ss supervisionS
 	if err != nil {
 		return err
 	}
+	if admissionReleased {
+		// 终态兜底：释放工作区时没来得及删掉的目录保护记录在这里清理，
+		// 否则残留记录会永久挡住目录。放在事务之外，并在本进程内与同会话的
+		// 其它保护记录变更串行化（跨进程见 lockSupervisionWorkspaceGuard 的说明）。
+		unlock := s.lockSupervisionWorkspaceGuard(ss.ID)
+		defer unlock()
+		if guardErr := s.discardSupervisionGuardRecordIfPresent(ss.ID); guardErr != nil {
+			log.Printf("[supervision] terminal session %s still has a guard record: %s", ss.ID, redactAgentText(guardErr.Error()))
+		}
+		return nil
+	}
 	if err := s.releaseSupervisionTargetProtection(ctx, ss.ID); err != nil {
 		return err
 	}
 	if err := s.releaseSharedSupervisionAdmission(ctx, ss); err != nil {
 		return err
 	}
+	// 与释放、重新申请、准入串行：本机终态释放也会改同一条目录保护记录。
+	unlock := s.lockSupervisionWorkspaceGuard(ss.ID)
+	defer unlock()
 	return s.releaseWorkspaceAdmission(ctx, ss.AdmissionID, ss.ID, ss.AdmissionEpoch)
 }
 
@@ -124,8 +142,11 @@ func (s *Server) prepareRecoveredSupervisionControl(ctx context.Context, id stri
 		if _, err := tx.ExecContext(ctx, `update supervision_mutations set state='completed' where session_id=? and state='unknown';update supervision_role_jobs set state='interrupted',error='恢复后遵循用户控制，未核验成果保留待处理' where session_id=? and state in ('running','queued','unknown');update task_runs set status='failed',failure_reason='托管恢复后停止或暂停，结果未验收',finished_at=? where status='running' and run_id in (select run_id from supervision_run_links where session_id=? and process_state='quiescent')`, id, id, now, id); err != nil {
 			return err
 		}
-		a.RecoveryState, a.State, a.UpdatedAt = "ready", "owned", now
-		if _, err := tx.ExecContext(ctx, `update workspace_admissions set recovery_state='ready',state='owned',updated_at=? where id=?`, now, a.ID); err != nil {
+		// 只恢复核对状态，不改准入状态。pending 准入没有被目录保护登记为 owned
+		// （reserve/own 只在 worker 准入时做），在这里直接改成 owned 会让会话带着
+		// 没有保护记录的准入继续跑；保持 pending，交给 worker 在恢复时走正常准入。
+		a.RecoveryState, a.UpdatedAt = "ready", now
+		if _, err := tx.ExecContext(ctx, `update workspace_admissions set recovery_state='ready',updated_at=? where id=?`, now, a.ID); err != nil {
 			return err
 		}
 		next[a.ID] = a
@@ -224,6 +245,11 @@ func (s *Server) resumeSupervisionSession(ctx context.Context, id string, versio
 	if handled, err := s.resumeUnboundSupervisionAdmission(ctx, ss, automatic); handled || err != nil {
 		return err
 	}
+	// 已释放工作区的本机会话（采集失败且无基线）在这里重新申请准入，并交给
+	// worker 走正常的 pending → owned 流程。
+	if handled, err := s.rebindParkedSupervisionAdmission(ctx, ss, automatic); handled || err != nil {
+		return err
+	}
 	current, err := loadSupervisionProjectContext(ctx, s.db, id, "current")
 	missingBaseline := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !missingBaseline {
@@ -297,8 +323,14 @@ func (s *Server) resumeSupervisionSession(ctx context.Context, id string, versio
 				return err
 			}
 		}
-		a.State, a.RecoveryState, a.UpdatedAt = "owned", "ready", time.Now().UTC()
-		if _, err := tx.ExecContext(ctx, `update workspace_admissions set state='owned',recovery_state='ready',updated_at=? where id=?`, a.UpdatedAt, a.ID); err != nil {
+		// 仍处于 pending 的准入不能在这里直接改成 owned：那会绕过目录保护的登记
+		// （reserve/own 只在 worker 准入时做）。保持 pending，交给 worker 走正常准入。
+		awaitingAdmission := a.State == "pending"
+		a.RecoveryState, a.UpdatedAt = "ready", time.Now().UTC()
+		if !awaitingAdmission {
+			a.State = "owned"
+		}
+		if _, err := tx.ExecContext(ctx, `update workspace_admissions set state=?,recovery_state='ready',updated_at=? where id=?`, a.State, a.UpdatedAt, a.ID); err != nil {
 			return err
 		}
 		next[a.ID] = a
@@ -307,6 +339,9 @@ func (s *Server) resumeSupervisionSession(ctx context.Context, id string, versio
 			phase = "running"
 		}
 		latest.State, latest.Control, latest.Reason, latest.RecoveryState = phase, "", "", "ready"
+		if awaitingAdmission {
+			latest.Reason = "waiting_workspace"
+		}
 		latest.LeaseOwner = ""
 		latest.LeaseExpiresAt = nil
 		latest.LeaseEpoch++

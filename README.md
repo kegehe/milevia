@@ -245,7 +245,7 @@ node apps/desktop/scripts/build-sidecar.mjs --force
 3. Go 代码通过 `go vet` 检查
 4. TypeScript 代码通过 `tsc --noEmit` 类型检查
 
-所有 PR 都会自动运行「合并前回归检查」，包括前端测试、前端与 SDK 类型检查，以及 Linux / Windows 上的本地控制服务 `go test -race -count=1 -timeout 30m ./...` 和 `go vet ./...`。检查结果会显示在 PR 的 Checks 中，也可在 Actions 页面手动运行。
+所有 PR 都会自动运行「合并前回归检查」：前端测试与前端/SDK 类型检查；Linux / Windows 上的本地控制服务、Ubuntu 上的云端中继服务、Windows 上的手机中继代理分别执行 `go test -race -count=1 ./...` 与 `go vet ./...`；Windows 上还会执行桌面端 `cargo test`。检查结果会显示在 PR 的 Checks 中，也可在 Actions 页面手动运行。
 
 如需让检查失败时阻止合并，仓库管理员可在工作流首次成功运行后，将「回归检查结果」设为 `main` 的必需状态检查。
 

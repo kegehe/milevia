@@ -36,7 +36,15 @@ func supervisionTargetExecutionInputTx(ctx context.Context, tx *sql.Tx, permit s
 	if err := validateSupervisionCheck(action.Checks[0], in.Plan.Plan, in.ProjectContext.Manifest); err != nil {
 		return targetexec.Input{}, err
 	}
-	return targetexec.Input{Instructions: supervisionTargetVerificationContract, Observation: mustJSON(supervisionTargetCheckInput{RevisionID: job.InputRevision, RulesHash: in.ProjectContext.RulesHash, Plan: in.Plan.Plan, Check: action.Checks[0]})}, nil
+	// 验证扫描必须沿用该工作项绑定的基线范围，而不是读取项目当前设置：忽略配置
+	// 在基线之后变化时，执行结果仍要对得上原授权版本，由下一次采集显式产生漂移。
+	// 范围从该版本的完整清单读取：观察里的 ProjectContext 是按 1000 项分页的，
+	// 窗口之外的自动排除目录不能被漏掉。
+	ignores, overBudget, err := loadSupervisionRevisionScope(ctx, tx, permit.Decision.SessionID, job.InputRevision)
+	if err != nil {
+		return targetexec.Input{}, err
+	}
+	return targetexec.Input{Instructions: supervisionTargetVerificationContract, Observation: mustJSON(supervisionTargetCheckInput{RevisionID: job.InputRevision, RulesHash: in.ProjectContext.RulesHash, Plan: in.Plan.Plan, Check: action.Checks[0], Ignores: ignores, OverBudget: normalizeSupervisionSticky(overBudget)})}, nil
 }
 
 func (s *Server) supervisionTargetExecutionInput(ctx context.Context, permit supervisionExecutionPermit) (targetexec.Input, error) {

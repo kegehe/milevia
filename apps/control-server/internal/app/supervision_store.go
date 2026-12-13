@@ -73,7 +73,6 @@ type supervisionSession struct {
 	LeaseExpiresAt   *time.Time             `json:"-"`
 	CreatedAt        time.Time              `json:"createdAt"`
 	UpdatedAt        time.Time              `json:"updatedAt"`
-	ArchivedAt       *time.Time             `json:"archivedAt,omitempty"`
 }
 
 type supervisionTask struct {
@@ -176,9 +175,6 @@ func (s *Server) migrateSupervision(ctx context.Context) error {
 	if err := ensureColumn(ctx, s.db, "supervision_sessions", "role_config", "text not null default '{}'"); err != nil {
 		return err
 	}
-	if err := ensureColumn(ctx, s.db, "supervision_sessions", "archived_at", "datetime"); err != nil {
-		return err
-	}
 	if err := ensureColumn(ctx, s.db, "supervision_sessions", "run_phase", "text not null default '' check(run_phase in ('','running','finalizing'))"); err != nil {
 		return err
 	}
@@ -219,19 +215,25 @@ func (s *Server) migrateSupervision(ctx context.Context) error {
 	if err := s.migrateSupervisionTargetControls(ctx); err != nil {
 		return err
 	}
+	if err := migrateSupervisionProjectIgnores(ctx, s.db); err != nil {
+		return err
+	}
+	if err := migrateSupervisionDeletedSessions(ctx, s.db); err != nil {
+		return err
+	}
 	return s.migrateSupervisionContext(ctx)
 }
 
-const supervisionSessionColumns = `id,project_id,state,state_version,event_seq,scheduler_agent_id,route_snapshot,admission_id,admission_epoch,recovery_state,reason,control,budget,active_millis,used_turns,reserved_turns,clock_at,lease_owner,lease_epoch,lease_expires_at,created_at,updated_at,role_config,archived_at,run_phase`
+const supervisionSessionColumns = `id,project_id,state,state_version,event_seq,scheduler_agent_id,route_snapshot,admission_id,admission_epoch,recovery_state,reason,control,budget,active_millis,used_turns,reserved_turns,clock_at,lease_owner,lease_epoch,lease_expires_at,created_at,updated_at,role_config,run_phase`
 
 func loadSupervisionSession(ctx context.Context, q sqlQueryer, id string) (supervisionSession, error) {
 	var ss supervisionSession
 	var route, budget, roles string
-	var clock, lease, archived sql.NullTime
+	var clock, lease sql.NullTime
 	err := q.QueryRowContext(ctx, `select `+supervisionSessionColumns+` from supervision_sessions where id=?`, id).Scan(
 		&ss.ID, &ss.ProjectID, &ss.State, &ss.StateVersion, &ss.EventSeq, &ss.SchedulerAgentID, &route,
 		&ss.AdmissionID, &ss.AdmissionEpoch, &ss.RecoveryState, &ss.Reason, &ss.Control, &budget, &ss.ActiveMillis,
-		&ss.UsedTurns, &ss.ReservedTurns, &clock, &ss.LeaseOwner, &ss.LeaseEpoch, &lease, &ss.CreatedAt, &ss.UpdatedAt, &roles, &archived, &ss.RunPhase)
+		&ss.UsedTurns, &ss.ReservedTurns, &clock, &ss.LeaseOwner, &ss.LeaseEpoch, &lease, &ss.CreatedAt, &ss.UpdatedAt, &roles, &ss.RunPhase)
 	if err != nil {
 		return ss, err
 	}
@@ -254,9 +256,6 @@ func loadSupervisionSession(ctx context.Context, q sqlQueryer, id string) (super
 	if lease.Valid {
 		ss.LeaseExpiresAt = &lease.Time
 	}
-	if archived.Valid {
-		ss.ArchivedAt = &archived.Time
-	}
 	return ss, nil
 }
 
@@ -273,8 +272,8 @@ func saveSupervisionSessionTx(ctx context.Context, tx *sql.Tx, ss *supervisionSe
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `update supervision_sessions set state=?,state_version=?,event_seq=?,route_snapshot=?,admission_id=?,admission_epoch=?,recovery_state=?,reason=?,control=?,budget=?,active_millis=?,used_turns=?,reserved_turns=?,clock_at=?,lease_owner=?,lease_epoch=?,lease_expires_at=?,updated_at=?,scheduler_agent_id=?,role_config=?,archived_at=?,run_phase=? where id=?`,
-		ss.State, ss.StateVersion, ss.EventSeq, string(ss.RouteSnapshot), ss.AdmissionID, ss.AdmissionEpoch, ss.RecoveryState, ss.Reason, ss.Control, string(budget), ss.ActiveMillis, ss.UsedTurns, ss.ReservedTurns, ss.ClockAt, ss.LeaseOwner, ss.LeaseEpoch, ss.LeaseExpiresAt, ss.UpdatedAt, ss.SchedulerAgentID, string(mustJSON(ss.Roles)), ss.ArchivedAt, ss.RunPhase, ss.ID)
+	_, err = tx.ExecContext(ctx, `update supervision_sessions set state=?,state_version=?,event_seq=?,route_snapshot=?,admission_id=?,admission_epoch=?,recovery_state=?,reason=?,control=?,budget=?,active_millis=?,used_turns=?,reserved_turns=?,clock_at=?,lease_owner=?,lease_epoch=?,lease_expires_at=?,updated_at=?,scheduler_agent_id=?,role_config=?,run_phase=? where id=?`,
+		ss.State, ss.StateVersion, ss.EventSeq, string(ss.RouteSnapshot), ss.AdmissionID, ss.AdmissionEpoch, ss.RecoveryState, ss.Reason, ss.Control, string(budget), ss.ActiveMillis, ss.UsedTurns, ss.ReservedTurns, ss.ClockAt, ss.LeaseOwner, ss.LeaseEpoch, ss.LeaseExpiresAt, ss.UpdatedAt, ss.SchedulerAgentID, string(mustJSON(ss.Roles)), ss.RunPhase, ss.ID)
 	return err
 }
 

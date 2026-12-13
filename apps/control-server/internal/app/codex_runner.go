@@ -219,7 +219,11 @@ func rollbackInterruptedNpmCodexInstall(prefix, previous string) (string, error)
 	return rollbackInterruptedNpmInstall(prefix, previous, codexNpmCLIInstall)
 }
 
-// codexExecArgs 装配本地 `codex exec` 的参数（本机 Codex 是"能不能把模型传下去"唯一
+// Codex exec cannot receive an interactive approval. Explicitly override the
+// policy on resume as well, since Codex can restore it from the saved thread.
+const codexExecApprovalOverride = `approval_policy="never"`
+
+// codexExecArgs 装配本地与 WSL 的 `codex exec` 参数（本机 Codex 是"能不能把模型传下去"唯一
 // 没有被测试覆盖的路径，抽成纯函数后可直接断言，见 TestCodexExecArgsPassModel）。
 //
 // profileArgs 由 profileLaunch 产出（凭据/端点注入），schemaPath 非空时先落 --output-schema，
@@ -251,11 +255,11 @@ func codexExecArgs(request AgentRunRequest, profileArgs []string, schemaPath, po
 		}
 	}
 	if request.Resume {
-		args = append(args, "resume", "-c", fmt.Sprintf("sandbox_mode=%q", policy), "--json", "--skip-git-repo-check", request.SessionID)
+		args = append(args, "resume", "-c", fmt.Sprintf("sandbox_mode=%q", policy), "-c", codexExecApprovalOverride, "--json", "--skip-git-repo-check", request.SessionID)
 		args = append(args, imageArgs...)
 		args = append(args, "-")
 	} else {
-		args = append(args, "-c", fmt.Sprintf("sandbox_mode=%q", policy), "--json", "--skip-git-repo-check", "--color", "never", "-C", request.ProjectPath, "--sandbox", policy)
+		args = append(args, "-c", fmt.Sprintf("sandbox_mode=%q", policy), "-c", codexExecApprovalOverride, "--json", "--skip-git-repo-check", "--color", "never", "-C", request.ProjectPath, "--sandbox", policy)
 		args = append(args, imageArgs...)
 		args = append(args, "-")
 	}

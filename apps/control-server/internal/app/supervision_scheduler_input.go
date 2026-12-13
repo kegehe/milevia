@@ -53,6 +53,7 @@ func saveSupervisionSchedulerInputTx(ctx context.Context, tx *sql.Tx, ss *superv
 		Tasks: []supervisionTask{}, RecentEvents: []supervisionEvent{}}
 	projectContext, err := loadSupervisionProjectContext(ctx, tx, ss.ID, "current")
 	if err == nil {
+		projectContext.Excluded = supervisionExcludedPaths(projectContext.Manifest)
 		input.ProjectContext = &projectContext
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return err

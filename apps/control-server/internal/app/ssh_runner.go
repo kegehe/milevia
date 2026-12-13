@@ -1546,11 +1546,11 @@ func buildSSHCodexExecCommand(request AgentRunRequest, transportArgs, configArg,
 	if request.Resume {
 		// resume 同样要跳过 git 仓库检查：远端项目目录也可能还没有 .git，
 		// 缺这个开关时 CLI 会在恢复会话前就退出（与本地/WSL 的 resume 分支一致）。
-		return fmt.Sprintf("codex exec%s resume -c %s --json --skip-git-repo-check%s %s %s",
-			modelArg, shellQuote(configArg), schemaArg+imageArgs, shellQuote(request.SessionID), shellQuote(request.Prompt))
+		return fmt.Sprintf("codex exec%s resume -c %s -c %s --json --skip-git-repo-check%s %s %s",
+			modelArg, shellQuote(configArg), shellQuote(codexExecApprovalOverride), schemaArg+imageArgs, shellQuote(request.SessionID), shellQuote(request.Prompt))
 	}
-	return fmt.Sprintf("codex exec %s%s -c %s --json --skip-git-repo-check --color never -C %s --sandbox %s%s %s",
-		transportArgs, modelArg, shellQuote(configArg), shellQuote(request.ProjectPath), policy, schemaArg+imageArgs, shellQuote(request.Prompt))
+	return fmt.Sprintf("codex exec %s%s -c %s -c %s --json --skip-git-repo-check --color never -C %s --sandbox %s%s %s",
+		transportArgs, modelArg, shellQuote(configArg), shellQuote(codexExecApprovalOverride), shellQuote(request.ProjectPath), policy, schemaArg+imageArgs, shellQuote(request.Prompt))
 }
 
 // runCodex executes one non-interactive Codex turn on the remote host over SSH.

@@ -143,10 +143,13 @@ export function latestNotice<T extends { createdAt?: string }>(notices: T[] | un
 // 通知时，会短暂沿用上一轮的阶段词。这与改版前"永远取最新通知标题"的口径一致，
 // 没有变坏；桌面端有 runId，无此边界。
 // state 取值与桌面 system-card 同源（pending 算进行中 —— 「等待确认」是真实的当前状态）。
-export function latestActiveStageNotice<T extends { variant: string; createdAt?: string; state?: string }>(notices: T[] | undefined): T | null {
+export function latestActiveStageNotice<T extends { variant: string; createdAt?: string; state?: string; stderrLines?: readonly string[] }>(notices: T[] | undefined): T | null {
   let best = latestNotice(notices);
   if (!best) return null;
   if (best.variant === "compact_result" || best.variant === "compact_boundary" || best.variant === "error") return null;
+  // CLI 提示（stderr 聚合）是**通知**，不是阶段读数：它借用 session 变体只是为了卡片的中性样式。
+  // 把它当阶段会让状态条在整个回合里显示「CLI 提示」。没有阶段信号就如实回退兜底词。
+  if (best.stderrLines) return null;
   const state = best.state;
   if (state === "success" || state === "failed" || state === "info") return null;
   return best;

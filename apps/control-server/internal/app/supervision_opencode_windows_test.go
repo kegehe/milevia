@@ -24,7 +24,7 @@ import (
 func TestSupervisionOpenCodeInstalledNativeControlledProvider(t *testing.T) {
 	binary := os.Getenv("MILEVIA_SUPERVISION_OPENCODE_PROTOCOL_BINARY")
 	if binary == "" {
-		t.Skip("set MILEVIA_SUPERVISION_OPENCODE_PROTOCOL_BINARY to verified 1.19.5 native executable")
+		t.Skip("set MILEVIA_SUPERVISION_OPENCODE_PROTOCOL_BINARY to a native executable with the required managed CLI capabilities")
 	}
 	var mu sync.Mutex
 	var requests []map[string]any

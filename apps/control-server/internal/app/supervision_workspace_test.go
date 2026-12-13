@@ -270,16 +270,16 @@ func TestSupervisionWorkspaceEnvironmentUsesActualTargetDependencies(t *testing.
 	}
 	plan := supervisionTaskPlan{Goal: "Check target dependency environment", Scope: []string{"source.txt"}, Acceptance: []supervisionAcceptancePoint{{ID: "actual", Requirement: "Resolve target runtime", Kind: "command", Verification: "Run node", Critical: true}}, Environment: []string{"node"}, Review: []string{"Inspect the target environment"}}
 	check := supervisionCheck{ID: "actual", AcceptanceIDs: []string{"actual"}, Program: "node", Args: []string{"--version"}, Directory: ".", TimeoutMillis: 10000}
-	actual, err := source.environment(ctx, s, plan, check)
+	actual, err := source.environment(ctx, s, plan, check, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	expected, err := supervisionCheckEnvironment(ctx, source.Admission.CanonicalPath, check)
+	expected, err := supervisionCheckEnvironment(ctx, source.Admission.CanonicalPath, check, nil, nil)
 	if err != nil || actual != expected {
 		t.Fatal("target environment mismatch", actual, expected, err)
 	}
 	writeSupervisionSourceForTest(t, source.Admission.CanonicalPath, "node_modules/pkg/index.js", "module.exports=2;")
-	after, err := source.environment(ctx, s, plan, check)
+	after, err := source.environment(ctx, s, plan, check, nil)
 	if err != nil || after == actual {
 		t.Fatal("target dependency change was missed", after, err)
 	}

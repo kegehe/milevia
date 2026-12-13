@@ -145,14 +145,30 @@ func (s *Server) discoverLocalSkillRoots(target agentTargetEnv, projectPath stri
 		if homePath != "" && distro != "" {
 			home := wslToUncPath(homePath, distro)
 			roots = append(roots, skillRootsForPaths(home, projectPath, env, filepath.Join(home, ".codex", "skills"), "")...)
-			return roots
+			return filterHostAccessibleSkillRoots(roots)
 		}
 		roots = append(roots, skillRootsForPaths("", projectPath, env, "", "")...)
-		return roots
+		return filterHostAccessibleSkillRoots(roots)
 	}
 
 	roots = append(roots, skillRootsForPaths(homeDir(), projectPath, env, codexUserSkillsDir(), strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")))...)
-	return roots
+	return filterHostAccessibleSkillRoots(roots)
+}
+
+// filterHostAccessibleSkillRoots 丢弃本机无法安全访问的根目录。
+//
+// WSL UNC 根目录在本机未安装 WSL 时会被 os.ReadDir/Stat 触发 Windows 的 9P 重定向服务，
+// 进而拉起 wsl.exe 安装提示（见 errWSLUncHostAccess）；这类根直接跳过，扫描结果按
+// "该环境没有技能"处理，而不是让整个请求报错。
+func filterHostAccessibleSkillRoots(roots []skillScanRoot) []skillScanRoot {
+	accessible := roots[:0]
+	for _, root := range roots {
+		if guardWSLUncHostAccess(root.absPath) != nil {
+			continue
+		}
+		accessible = append(accessible, root)
+	}
+	return accessible
 }
 
 func homeDir() string {
@@ -504,6 +520,12 @@ func (s *Server) listSkills(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		project.Path = workspace.Workspace.Path
+	}
+	// 历史 WSL UNC 工作区在本机未安装 WSL 时不能扫描：os.ReadDir/Stat 会触发
+	// Windows 拉起 wsl.exe 安装提示（见 errWSLUncHostAccess）。
+	if err := guardWSLUncHostAccess(project.Path); err != nil {
+		writeError(w, http.StatusServiceUnavailable, err)
+		return
 	}
 	view := skillView(r.URL.Query().Get("view"))
 	if view != "" && view != skillViewBase && view != skillViewPlugins {

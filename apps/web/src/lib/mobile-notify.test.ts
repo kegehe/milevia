@@ -2,8 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   MOBILE_NOTIFICATION_CHANNEL,
+  MOBILE_NOTIFICATION_BACKLOG_MS,
+  isBackloggedMobileEvent,
   isInterruptingMobileEvent,
   mobileNotificationContent,
+  mobileNotificationDigest,
   notificationBackend,
   notificationIDFromEventID,
   pickNotificationProject,
@@ -86,6 +89,59 @@ test("通知文案使用中文，并等待项目批次完成事件", () => {
   assert.equal(mobileNotificationContent({ type: "run.completed", taskId: "", payload: { taskId: "t2" } })?.taskId, "t2");
   assert.equal(mobileNotificationContent({ type: "task.created", taskId: 42, payload: {} })?.taskId, "");
   assert.equal(mobileNotificationContent({ type: "task.created", payload: { taskId: 42 } })?.taskId, "");
+});
+
+test("补发结果汇总成一条，同一任务的两条事件只算一次", () => {
+  const task = (taskId: string, conversationId: string) => ({ title: "任务状态提醒", body: "任务已完成", projectId: "p1", conversationId, taskId });
+  const items = [
+    { id: "e1", eventType: "run.completed", createdAt: 1, content: task("t1", "c1") },
+    { id: "e2", eventType: "task.run_succeeded", createdAt: 2, content: task("t1", "c1") },
+    { id: "e3", eventType: "run.failed", createdAt: 3, content: { ...task("t2", "c2"), body: "任务执行失败" } },
+    { id: "e4", eventType: "task.awaiting_review", createdAt: 4, content: { ...task("t3", "c3"), body: "任务等待验收" } },
+  ];
+  assert.deepEqual(mobileNotificationDigest(items), {
+    title: "3 条任务结果",
+    body: "1 个已完成 · 1 个等待验收 · 1 个失败，点按查看最近结果",
+    // 点击落到最近一条结果，而不是被丢回项目列表。
+    projectId: "p1",
+    conversationId: "c3",
+    taskId: "t3",
+  });
+  // 只有一条时不改写文案（单条补发仍保持原来的具体信息）。
+  assert.deepEqual(mobileNotificationDigest([items[0]]), items[0].content);
+  // 同一任务的 run.completed + task.run_succeeded：后到的状态覆盖先到的。
+  assert.deepEqual(mobileNotificationDigest([items[0], items[1]]), items[1].content);
+  // 同一任务先失败后成功，只保留最新状态，不把两次结果都算进去。
+  const retried = { id: "e5", eventType: "task.run_succeeded", createdAt: 5, content: task("t2", "c2") };
+  assert.deepEqual(mobileNotificationDigest([items[2], retried]), retried.content);
+  // 编排批次：成员结果已在计数里，批次完成事件不能再算一条，否则单任务批次会显示 2 条。
+  const batch = { id: "e6", eventType: "project.batch_completed", createdAt: 6, content: { title: "项目任务完成", body: "项目「Alpha」的本次任务已全部完成", projectId: "p1", conversationId: "cb", taskId: "" } };
+  assert.deepEqual(mobileNotificationDigest([...items, batch]), {
+    title: "3 条任务结果",
+    body: "1 个已完成 · 1 个等待验收 · 1 个失败，点按查看最近结果",
+    projectId: "p1",
+    conversationId: "cb",
+    taskId: "",
+  });
+  // 没有成员结果时（例如批次事件单独补发），批次仍然要算一条。
+  assert.equal(mobileNotificationDigest([batch]).title, "项目任务完成");
+  // 批次与窗口内的失败任务无关时，批次通常最新，但不能用批次文案吞掉唯一的失败结果。
+  const failure = { id: "e7", eventType: "run.failed", createdAt: 7, content: { title: "任务状态提醒", body: "任务执行失败", projectId: "pa", conversationId: "ca", taskId: "ta" } };
+  assert.deepEqual(mobileNotificationDigest([failure, { ...batch, createdAt: 8 }]), failure.content);
+  assert.equal(mobileNotificationDigest([items[0], failure, { ...batch, createdAt: 8 }]).title, "2 条任务结果");
+  // 同类结果合并成一个计数，不逐条列。
+  assert.equal(mobileNotificationDigest([items[0], items[3]]).body, "1 个已完成 · 1 个等待验收，点按查看最近结果");
+  assert.equal(mobileNotificationDigest([]).body, "任务状态已更新");
+});
+
+test("积压重放按耗时判定，不依赖前后台回调的先后顺序", () => {
+  const now = 1_000_000;
+  assert.equal(isBackloggedMobileEvent(now, now), false);
+  assert.equal(isBackloggedMobileEvent(now - MOBILE_NOTIFICATION_BACKLOG_MS + 1, now), false);
+  assert.equal(isBackloggedMobileEvent(now - MOBILE_NOTIFICATION_BACKLOG_MS, now), true);
+  assert.equal(isBackloggedMobileEvent(now - 60_000, now), true);
+  // 时间戳缺失/非法时不能误判成积压。
+  assert.equal(isBackloggedMobileEvent(Number.NaN, now), false);
 });
 
 test("跳转目标优先 projectId，缺失时按 taskId 反查项目", () => {

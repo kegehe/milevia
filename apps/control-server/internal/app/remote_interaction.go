@@ -49,7 +49,7 @@ func (s *Server) remoteInteractionOperations() map[string]remoteOperation {
 }
 
 // mobileProfileChoice 是新建会话时可选的档案。只有名字、模型和状态，没有密钥、
-// Base URL 或 options。桌面端新建会话同样只展示 cli_managed 且启用的档案。
+// Base URL 或 options。手机端与桌面端展示同一批启用且有效的档案（含 API Key 档案）。
 type mobileProfileChoice struct {
 	ID        string `json:"id"`
 	AgentID   string `json:"agentId"`

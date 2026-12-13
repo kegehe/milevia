@@ -366,6 +366,14 @@ func (pr *projectRunner) start(parentCtx context.Context, projectPath string) er
 }
 
 func resolveProjectRunWorkDir(projectPath, configuredWorkDir string) (string, error) {
+	// 历史 WSL 项目的路径是 \\wsl$ UNC：本机未安装 WSL 时 EvalSymlinks 会 stat 它，
+	// 触发 Windows 的 9P 服务拉起 wsl.exe 安装提示（见 errWSLUncHostAccess）。
+	if err := guardWSLUncHostAccess(projectPath); err != nil {
+		return "", err
+	}
+	if err := guardWSLUncHostAccess(configuredWorkDir); err != nil {
+		return "", err
+	}
 	workDir := projectPath
 	if configuredWorkDir != "" {
 		// Absolute directories only reach this point after the API has resolved a

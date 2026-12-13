@@ -127,7 +127,7 @@ func (s *Server) beginAsk(ctx context.Context, conversationID, runID string, que
 		"questions": questions,
 	}
 	s.appendEvent(runID, conversationID, "ask.pending", mustJSON(pending))
-	s.notifyAskPending(conversationID, questions)
+	s.notifyAskPending(conversationID, waiter.askID, questions)
 
 	timeout := s.config.UserAskTimeout
 	if timeout <= 0 {
@@ -197,6 +197,7 @@ func (s *Server) appendAskTerminal(waiter *askWaiter, outcome askOutcome) {
 		payload["notes"] = outcome.notes
 	}
 	s.appendEvent(waiter.runID, waiter.conversationID, "ask."+outcome.status, mustJSON(payload))
+	s.dismissAskNotification(waiter.askID)
 }
 
 func (s *Server) askForConversationLocked(conversationID string) *askWaiter {
@@ -288,7 +289,7 @@ func (s *Server) answerAsk(w http.ResponseWriter, r *http.Request) {
 }
 
 // notifyAskPending 与提问解耦：通知失败绝不能让提问失败。
-func (s *Server) notifyAskPending(conversationID string, questions []askQuestion) {
+func (s *Server) notifyAskPending(conversationID, askID string, questions []askQuestion) {
 	if len(questions) == 0 {
 		return
 	}
@@ -312,7 +313,7 @@ func (s *Server) notifyAskPending(conversationID string, questions []askQuestion
 		Body:           truncateRunes(header+"："+questions[0].Question, 120),
 		Priority:       "high",
 		ActionURL:      "/projects/" + projectID + "/conversations/" + conversationID,
-		DedupeKey:      "ask:" + conversationID,
+		DedupeKey:      "ask:" + askID,
 	})
 }
 
@@ -705,6 +706,10 @@ func mcpError(id json.RawMessage, code int, message string) map[string]any {
 // waiter 全在内存里，控制服务重启后不会有人再作答；不清理的话，那张卡会永远显示
 // "等待你的回答"。审批靠 5 分钟超时自愈，提问的等待预算更长，所以启动时要补一刀。
 func (s *Server) reconcilePendingAsks(ctx context.Context) {
+	// 启动时所有提问 waiter 均已丢失，也要收起旧版按会话去重的通知。
+	if _, err := s.db.ExecContext(ctx, `update notifications set dismissed=1 where type='ask.pending' and dismissed=0`); err != nil {
+		log.Printf("reconcile ask notifications: %v", err)
+	}
 	cutoff := time.Now().UTC().Add(-7 * 24 * time.Hour)
 	rows, err := s.db.QueryContext(ctx,
 		"select id, conversation_id, run_id, payload from events where type='ask.pending' and created_at>?", cutoff)

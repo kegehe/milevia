@@ -134,7 +134,7 @@ func TestSupervisionWorkflowEnvironmentChangeAfterTestingInvalidatesAcceptance(t
 	s, p, taskID, ss, pc, execution := implementedWorkflowForTest(t)
 	writeSupervisionSourceForTest(t, p.Path, "node_modules/pkg/dist/main.js", "module.exports=1;\n")
 	check := supervisionCheck{ID: "tool-check", AcceptanceIDs: []string{"behavior"}, Program: "node", Args: []string{"--version"}, Directory: ".", TimeoutMillis: 30000}
-	environment, err := supervisionCheckEnvironment(context.Background(), p.Path, check)
+	environment, err := supervisionCheckEnvironment(context.Background(), p.Path, check, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,7 @@ func TestSupervisionWorkflowEnvironmentChangeAfterTestingInvalidatesAcceptance(t
 	if err != nil || duplicate {
 		t.Fatalf("stale environment prevented revalidation: %v %v", duplicate, err)
 	}
-	result.Environment, err = supervisionCheckEnvironment(context.Background(), p.Path, check)
+	result.Environment, err = supervisionCheckEnvironment(context.Background(), p.Path, check, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

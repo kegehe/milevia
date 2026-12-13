@@ -55,6 +55,11 @@ func canonicalWorkspacePath(path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", errors.New("workspace path is empty")
 	}
+	// 本机未安装 WSL 时，WSL UNC 路径连 filepath.Abs + EvalSymlinks 都不能做：
+	// EvalSymlinks 会 stat 路径，触发 Windows 的 WSL 安装提示（见 errWSLUncHostAccess）。
+	if err := guardWSLUncHostAccess(path); err != nil {
+		return "", err
+	}
 	absolute, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
@@ -441,7 +446,12 @@ func (s *Server) releaseWorkspaceAdmission(ctx context.Context, id, ownerID stri
 			}
 		}
 		if admission.Domain == "" || admission.Domain == "local" {
-			if _, err := changeWorkspaceGuard(ctx, s.config, "release", workspaceGuardRecord{ID: ownerID, Kind: "supervision"}); err != nil {
+			// 目录保护靠文件锁串行化：等待必须有上限，不能在持有唯一 SQLite 连接
+			// 时无限等。超时即回滚，由下一轮维护在事务外幂等清理。
+			guardCtx, cancel := context.WithTimeout(ctx, supervisionGuardReleaseTimeout)
+			_, err := changeWorkspaceGuard(guardCtx, s.config, "release", workspaceGuardRecord{ID: ownerID, Kind: "supervision"})
+			cancel()
+			if err != nil {
 				return err
 			}
 		}

@@ -22,14 +22,20 @@ type supervisionTargetRead struct {
 	RevisionID string   `json:"revisionId"`
 	RulesHash  string   `json:"rulesHash"`
 	Paths      []string `json:"paths"`
+	// 与 snapshot 同一范围；目标侧按请求参数统一解析，这里只是让结构体自描述。
+	Ignores []string `json:"ignores,omitempty"`
+	// 与 snapshot 同一范围；目标侧按请求参数统一解析。
+	OverBudget []string `json:"overBudget,omitempty"`
 }
 
 type supervisionTargetBlobRequest struct {
-	RevisionID string `json:"revisionId"`
-	RulesHash  string `json:"rulesHash"`
-	SHA256     string `json:"sha256"`
-	Offset     int64  `json:"offset"`
-	Limit      int    `json:"limit"`
+	RevisionID string   `json:"revisionId"`
+	RulesHash  string   `json:"rulesHash"`
+	SHA256     string   `json:"sha256"`
+	Offset     int64    `json:"offset"`
+	Limit      int      `json:"limit"`
+	Ignores    []string `json:"ignores,omitempty"`
+	OverBudget []string `json:"overBudget,omitempty"`
 }
 
 type supervisionTargetBlobPage struct {
@@ -41,9 +47,32 @@ type supervisionTargetBlobPage struct {
 	Data       []byte `json:"data"`
 }
 type supervisionTargetMutation struct {
-	Spec  targetexec.MutationSpec `json:"spec"`
-	Plan  supervisionTaskPlan     `json:"plan"`
-	Edits []supervisionEdit       `json:"edits"`
+	Spec    targetexec.MutationSpec `json:"spec"`
+	Plan    supervisionTaskPlan     `json:"plan"`
+	Edits   []supervisionEdit       `json:"edits"`
+	Ignores []string                `json:"ignores,omitempty"`
+	// 粘性排除范围：与 Ignores 一样随请求携带，变更后的采集必须沿用同一范围。
+	OverBudget []string `json:"overBudget,omitempty"`
+}
+
+// 目标侧不读取控制端数据库：忽略目录随每次请求携带，并在目标侧重新校验。
+// 旧辅助程序忽略该字段，仍按空列表采集；新控制端对旧目标的语义保持不变。
+func supervisionTargetRequestIgnores(request targetexec.Request) (ignores, overBudget []string, err error) {
+	if len(request.Parameters) == 0 {
+		return []string{}, []string{}, nil
+	}
+	var scope struct {
+		Ignores    []string `json:"ignores"`
+		OverBudget []string `json:"overBudget"`
+	}
+	if json.Unmarshal(request.Parameters, &scope) != nil {
+		return nil, nil, targetexec.ErrConflict
+	}
+	ignores, err = normalizeSupervisionIgnores(scope.Ignores)
+	if err != nil {
+		return nil, nil, targetexec.ErrConflict
+	}
+	return ignores, normalizeSupervisionSticky(scope.OverBudget), nil
 }
 
 func (r *supervisionTargetRuntime) authorizedWorkspace(request targetexec.Request) (WorkspaceAdmission, error) {
@@ -87,7 +116,11 @@ func (r *supervisionTargetRuntime) handleFiles(ctx context.Context, request targ
 	if err != nil {
 		return nil, err
 	}
-	collected, err := collectSupervisionWorkspace(ctx, admission, r.storage)
+	ignores, sticky, err := supervisionTargetRequestIgnores(request)
+	if err != nil {
+		return nil, err
+	}
+	collected, err := collectSupervisionWorkspaceSticky(ctx, admission, r.storage, ignores, sticky)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +157,7 @@ func (r *supervisionTargetRuntime) handleFiles(ctx context.Context, request targ
 				return nil, err
 			}
 		}
-		environments, err := collectSupervisionTargetEnvironments(ctx, admission.OriginalPath, payload.Checks)
+		environments, err := collectSupervisionTargetEnvironments(ctx, admission.OriginalPath, payload.Checks, ignores, supervisionOverBudgetPaths(collected.Manifest))
 		if err != nil {
 			return nil, err
 		}
@@ -217,7 +250,7 @@ func (r *supervisionTargetRuntime) handleFiles(ctx context.Context, request targ
 				return nil, err
 			}
 		}
-		after, err := collectSupervisionWorkspace(ctx, admission, r.storage)
+		after, err := collectSupervisionWorkspaceSticky(ctx, admission, r.storage, ignores, sticky)
 		if err != nil {
 			return nil, err
 		}

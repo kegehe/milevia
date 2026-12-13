@@ -62,7 +62,7 @@ func checkSupervisionCASBudgetTx(ctx context.Context, tx *sql.Tx, id string, blo
 const supervisionStorageControlReserve int64 = 8 << 20
 const supervisionDiskReserve int64 = 256 << 20
 
-var errSupervisionStorage = errors.New("托管存储预算不足，请增加预算或归档后重新托管")
+var errSupervisionStorage = errors.New("托管存储预算不足，请增加预算或清理产物后重新托管")
 var errSupervisionDisk = errors.New("托管数据磁盘余量不足，请释放空间后继续")
 
 func (b supervisionBudget) storageLimit() int64 {
@@ -89,7 +89,7 @@ func supervisionStoredBytes(ctx context.Context, q sqlQueryer, id string) (int64
 		{"supervision_target_usage", "counters", "session_id=?"},
 		{"supervision_target_resolutions", "resolution", "session_id=?"},
 		{"supervision_target_releases", "target_id,workspace_id,receipt", "session_id=?"},
-		{"supervision_target_finalizations", "spec,checks,receipt", "session_id=?"},
+		{"supervision_target_finalizations", "spec,checks,ignores,over_budget,receipt", "session_id=?"},
 		{"supervision_target_controls", "runner_id,connection_key,control_json,basis,wire_control,renewal_json", "session_id=?"},
 		{"supervision_scheduler_inputs", "input_json", "execution_id in (select execution_id from supervision_work_items where session_id=?)"},
 		{"supervision_role_jobs", "spec,result,error,completion_input_sha256", "session_id=?"},

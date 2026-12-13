@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   filterFindingsByType,
   insightFindingCounts,
+  insightTaskBreakdown,
   insightScanStage,
   insightScanStageLabels,
   insightSelectionSummary,
@@ -290,4 +291,79 @@ test("insightScanStage: 阶段只进不退，实时工具活动不改变阶段",
     event(4, "正在核实：导出报告的文件名含非法字符"),
   ];
   assert.equal(insightScanStage(events), 2);
+});
+
+// ── 「全部添加为任务」弹层的类型读数（AddAllTasksDialog 的唯一判据来源） ──
+
+test("insightTaskBreakdown: 按类型汇总可转换与复核中跳过的条数", () => {
+  const findings = [
+    makeFinding("1", { type: "bug" }),
+    makeFinding("2", { type: "bug", verificationResult: "pending" }),
+    makeFinding("3", { type: "style" }),
+    makeFinding("4", { type: "optimization", verificationResult: "valid" }),
+  ];
+  assert.deepEqual(insightTaskBreakdown(findings), [
+    { type: "bug", convert: 1, skipped: 1 },
+    { type: "style", convert: 1, skipped: 0 },
+    { type: "optimization", convert: 1, skipped: 0 },
+  ]);
+});
+
+test("insightTaskBreakdown: 顺序跟 insightTypeOrder，空类型不返回", () => {
+  const findings = [
+    makeFinding("1", { type: "cleanup" }),
+    makeFinding("2", { type: "feature" }),
+    makeFinding("3", { type: "bug" }),
+  ];
+  assert.equal(
+    insightTaskBreakdown(findings).map((stat) => stat.type).join(","),
+    "bug,feature,cleanup",
+  );
+});
+
+test("insightTaskBreakdown: 整类型复核中也返回（convert=0 保留），未验证不计跳过", () => {
+  const findings = [
+    makeFinding("1", { type: "style", verificationResult: "pending" }),
+    makeFinding("2", { type: "style", verificationResult: "pending" }),
+    makeFinding("3", { type: "bug" }),
+  ];
+  assert.deepEqual(insightTaskBreakdown(findings), [
+    { type: "bug", convert: 1, skipped: 0 },
+    { type: "style", convert: 0, skipped: 2 },
+  ]);
+});
+
+test("insightTaskBreakdown: 同指纹已有未完成任务按跳过计（终态不算），与服务端去重同语义", () => {
+  const findings = [
+    makeFinding("1", { type: "bug", linkedTaskStatus: "running" }),
+    makeFinding("2", { type: "bug", linkedTaskStatus: "done" }),
+    makeFinding("3", { type: "style", linkedTaskStatus: "cancelled" }),
+    makeFinding("4", { type: "style", linkedTaskStatus: "awaiting_review" }),
+    makeFinding("5", { type: "optimization", linkedTaskStatus: "某新状态" }),
+  ];
+  assert.deepEqual(insightTaskBreakdown(findings), [
+    { type: "bug", convert: 1, skipped: 1 },
+    { type: "style", convert: 1, skipped: 1 },
+    { type: "optimization", convert: 0, skipped: 1 },
+  ]);
+});
+
+test("insightTaskBreakdown: pending 且已有未完成任务只计一次跳过", () => {
+  const findings = [makeFinding("1", { type: "bug", verificationResult: "pending", linkedTaskStatus: "running" })];
+  assert.deepEqual(insightTaskBreakdown(findings), [{ type: "bug", convert: 0, skipped: 1 }]);
+});
+
+test("insightTaskBreakdown: 非法类型/验证状态按归一结果计入（不让脏数据掉出统计）", () => {
+  const findings = [
+    makeFinding("1", { type: "garbage" as InsightType }),
+    makeFinding("2", { type: "bug", verificationResult: "bogus" as never }),
+  ];
+  assert.deepEqual(insightTaskBreakdown(findings), [
+    { type: "bug", convert: 1, skipped: 0 },
+    { type: "optimization", convert: 1, skipped: 0 },
+  ]);
+});
+
+test("insightTaskBreakdown: 空列表返回空数组（弹层据此退化为纯文案）", () => {
+  assert.deepEqual(insightTaskBreakdown([]), []);
 });

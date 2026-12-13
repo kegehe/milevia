@@ -138,8 +138,9 @@ const server = await createServer({
 });
 
 function write(res, event) { res.write(`id: ${event.agentSequence}\ndata: ${JSON.stringify(event)}\n\n`); }
-function send(id, instanceId = "pc1", live = true, type = "run.completed") {
-  const event = { eventId: id, instanceId, agentSequence: ++sequence, type, createdAt: new Date().toISOString(), payload: { status: "completed", projectId: "project1", conversationId: "conversation1" } };
+function send(id, instanceId = "pc1", live = true, type = "run.completed", taskId = "") {
+  const event = { eventId: id, instanceId, agentSequence: ++sequence, type, createdAt: new Date().toISOString(),
+    ...(taskId ? { taskId } : {}), payload: { status: "completed", projectId: "project1", conversationId: "conversation1", ...(taskId ? { taskId } : {}) } };
   events.push(event);
   if (live) for (const stream of streams) if (stream.instanceId === instanceId) write(stream.res, event);
   return event;
@@ -236,6 +237,30 @@ try {
   await until(() => requests.length > beforeReconnect);
   assert.equal(requests.at(-1).cursor, String(sequence), "回扫旧事件后再次重连仍应携带最新断点");
   console.log("PASS: 从设置页冷启动恢复断点，只补发关闭期间的新结果。");
+
+  await page.goto("about:blank");
+  await until(() => streams.size === 0);
+  // 断线期间：同一任务同时产生 run.completed 与 task.run_succeeded，另一任务失败，
+  // 再加一条编排批次完成（成员结果已在窗口里，批次不能再算一条）。
+  send("offline-completed-a", "pc1", false, "run.completed", "task1");
+  send("offline-succeeded-b", "pc1", false, "task.run_succeeded", "task1");
+  send("offline-failed-c", "pc1", false, "run.failed", "task2");
+  send("offline-batch-d", "pc1", false, "project.batch_completed");
+  await page.goto(`${base}/mobile-notifications-probe?settings=1`, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  await page.locator("#settings-page").waitFor();
+  // 断线期间积累的多条结果只弹一条汇总，不再逐条重弹。
+  await page.waitForFunction(() => window.__mobileNative.sent.length >= 1);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const recovered = await page.evaluate(() => window.__mobileNative.sent);
+  assert.equal(recovered.length, 1, "多条补发结果必须汇总成一条");
+  // 同一任务的两条事件只算一次：两个任务 → 2 条结果。
+  assert.equal(recovered[0].title, "2 条任务结果");
+  assert.match(recovered[0].body, /1 个已完成/);
+  assert.match(recovered[0].body, /1 个失败/);
+  // 汇总窗口结束后不能再补出第二条。
+  await new Promise(resolve => setTimeout(resolve, 1600));
+  assert.equal(await page.evaluate(() => window.__mobileNative.sent.length), 1, "汇总通知不能重复投递");
+  console.log("PASS: 断线期间积累的多条结果只弹一条汇总通知，同一任务的两条事件只算一次。");
 
   await page.evaluate(() => window.switchDevice("other-token"));
   await until(() => streams.size === 1 && [...streams][0].instanceId === "pc2");

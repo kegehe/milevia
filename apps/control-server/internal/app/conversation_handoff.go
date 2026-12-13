@@ -54,6 +54,10 @@ func (s *Server) startConversationHandoff(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusConflict, errors.New("automatic orchestration conversations are read-only"))
 		return
 	}
+	if err := s.rejectImportedConversationCapability(r.Context(), conversationID); err != nil {
+		writeError(w, http.StatusConflict, err)
+		return
+	}
 
 	s.projectLifecycleMu.Lock()
 	if err := rejectActiveSupervisionConversation(r.Context(), s.db, conversationID); err != nil {

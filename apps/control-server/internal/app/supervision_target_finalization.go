@@ -10,8 +10,11 @@ import (
 )
 
 type supervisionTargetFinalization struct {
-	Spec   targetexec.FinalizationSpec `json:"spec"`
-	Checks []supervisionCheck          `json:"checks"`
+	Spec    targetexec.FinalizationSpec `json:"spec"`
+	Checks  []supervisionCheck          `json:"checks"`
+	Ignores []string                    `json:"ignores,omitempty"`
+	// 已接受基线里自动排除的目录：最终核对的前后两次采集必须按同一范围。
+	OverBudget []string `json:"overBudget,omitempty"`
 }
 
 type supervisionTargetEnvironments struct {
@@ -21,7 +24,7 @@ type supervisionTargetEnvironments struct {
 
 const supervisionTargetEnvironmentCheckLimit = 4096
 
-func collectSupervisionTargetEnvironments(ctx context.Context, root string, checks []supervisionCheck) (supervisionTargetEnvironments, error) {
+func collectSupervisionTargetEnvironments(ctx context.Context, root string, checks []supervisionCheck, ignores, overBudget []string) (supervisionTargetEnvironments, error) {
 	if len(checks) > supervisionTargetEnvironmentCheckLimit {
 		return supervisionTargetEnvironments{}, targetexec.ErrLimit
 	}
@@ -40,7 +43,7 @@ func collectSupervisionTargetEnvironments(ctx context.Context, root string, chec
 		observationKey := supervisionSHA256(mustJSON(spec))
 		hash, exists := observations[observationKey]
 		if !exists {
-			hash, err = spec.collect(ctx, root)
+			hash, err = spec.collect(ctx, root, ignores, overBudget)
 			if err != nil {
 				return supervisionTargetEnvironments{}, err
 			}
@@ -51,7 +54,7 @@ func collectSupervisionTargetEnvironments(ctx context.Context, root string, chec
 	// Reobserve each distinct runtime once. A binary/dependency change while
 	// processing a large batch cannot hide behind an early cached observation.
 	for key, spec := range specs {
-		hash, err := spec.collect(ctx, root)
+		hash, err := spec.collect(ctx, root, ignores, overBudget)
 		if err != nil {
 			return supervisionTargetEnvironments{}, err
 		}
@@ -109,15 +112,20 @@ func (r *supervisionTargetRuntime) handleFinalization(ctx context.Context, reque
 	if err != nil {
 		return nil, err
 	}
-	before, err := collectSupervisionWorkspace(ctx, admission, r.storage)
+	ignores, err := normalizeSupervisionIgnores(payload.Ignores)
+	if err != nil {
+		return nil, targetexec.ErrConflict
+	}
+	sticky := normalizeSupervisionSticky(payload.OverBudget)
+	before, err := collectSupervisionWorkspaceSticky(ctx, admission, r.storage, ignores, sticky)
 	if err != nil {
 		return nil, err
 	}
-	environments, err := collectSupervisionTargetEnvironments(ctx, admission.OriginalPath, payload.Checks)
+	environments, err := collectSupervisionTargetEnvironments(ctx, admission.OriginalPath, payload.Checks, ignores, supervisionOverBudgetPaths(before.Manifest))
 	if err != nil {
 		return nil, err
 	}
-	after, err := collectSupervisionWorkspace(ctx, admission, r.storage)
+	after, err := collectSupervisionWorkspaceSticky(ctx, admission, r.storage, ignores, sticky)
 	if err != nil {
 		return nil, err
 	}

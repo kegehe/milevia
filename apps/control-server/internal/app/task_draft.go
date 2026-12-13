@@ -21,8 +21,9 @@ const (
 	taskDescriptionRuneMax = 12000
 )
 
-// errTaskDraftNoAgent 是项目没有可用来读代码的运行档案。标题润色同样跳过这种项目。
-var errTaskDraftNoAgent = errors.New("当前项目没有可用的 AI 配置，无法起草任务。")
+// errTaskDraftNoAgent 是项目既没有可用来读代码的运行档案，也没有可运行的 CLI。
+// 标题润色只认档案，CLI-only 项目仍然跳过。
+var errTaskDraftNoAgent = errors.New("当前项目没有可用的 AI 配置，也没有可用的 CLI，无法起草任务。")
 
 var taskDraftOutputSchema = json.RawMessage(`{"type":"object","properties":{"understood":{"type":"string"},"mode":{"type":"string"},"assumptions":{"type":"array","items":{"type":"string"}},"questions":{"type":"array","items":{"type":"string"}},"tasks":{"type":"array","items":{"type":"object","properties":{"key":{"type":"string"},"description":{"type":"string"},"priority":{"type":"string"},"dependsOn":{"type":"array","items":{"type":"string"}}},"required":["key","description","priority","dependsOn"],"additionalProperties":false}}},"required":["understood","mode","assumptions","questions","tasks"],"additionalProperties":false}`)
 
@@ -52,22 +53,55 @@ func taskDraftPrompt(text string) string {
 }
 
 func (s *Server) taskDraftAgent(ctx context.Context, project Project) (string, error) {
+	candidates := []string{"codex", "claude-code"}
 	var failure error
-	for _, agentID := range []string{"codex", "claude-code"} {
+	for _, agentID := range candidates {
 		profile, err := s.projectRuntimeProfile(ctx, project, agentID)
 		if err != nil {
 			failure = err
 			continue
 		}
-		if profile == nil {
-			continue
+		if profile != nil {
+			return agentID, nil
 		}
-		return agentID, nil
+	}
+	// 项目没有解析出档案（没配路由，或明确选了「CLI 原有配置」）：与洞察扫描一致，
+	// 直接使用 CLI 自己的登录与配置。路由本身坏掉时失败要如实上屏，不能悄悄降级。
+	if failure == nil {
+		claudeReady, codexReady := s.taskDraftCLIReady(ctx, project)
+		for _, agentID := range candidates {
+			ready := agentID == "codex" && codexReady || agentID == "claude-code" && claudeReady
+			if ready {
+				return agentID, nil
+			}
+		}
 	}
 	if failure != nil {
 		return "", failure
 	}
 	return "", errTaskDraftNoAgent
+}
+
+// taskDraftCLIReady 报告项目所在环境能否用 CLI 自带配置跑一次只读分析。
+// 远端 SSH 无法从本机探测登录状态，只确认 CLI 可执行；真正的失败由运行时如实报错。
+// 本机 / WSL / Windows 目标沿用项目就绪度的同一套探测。
+// 一次调用最多探测两个工具，总预算按两次可用性探测计；选择阶段还没有起草自己的
+// 超时预算，SSH/WSL runner 假死时不能把请求挂住。
+func (s *Server) taskDraftCLIReady(ctx context.Context, project Project) (claudeReady, codexReady bool) {
+	probeCtx, cancel := context.WithTimeout(ctx, 2*projectAvailabilityProbeTimeout)
+	defer cancel()
+	if strings.HasPrefix(project.Runner, "ssh-") {
+		runner, ok := s.runnerRegistry.get(project.Runner)
+		if !ok || runner == nil {
+			return false, false
+		}
+		claudeReady = runner.Ready(probeCtx)
+		if capable, ok := runner.(CodexCapableRunner); ok {
+			codexReady = capable.CodexReady(probeCtx)
+		}
+		return claudeReady, codexReady
+	}
+	return s.agentCLIReady(probeCtx, s.resolveAgentTargetEnv(project.Runner, project.Path))
 }
 
 func (s *Server) draftTask(w http.ResponseWriter, r *http.Request) {

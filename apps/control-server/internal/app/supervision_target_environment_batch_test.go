@@ -26,7 +26,7 @@ func TestSupervisionTargetEnvironmentsCoverFiveHundredChecksAndDistinctStartupFi
 	for _, name := range []string{"first.cjs", "second.cjs"} {
 		checks = append(checks, supervisionCheck{ID: name, Program: "node", Args: []string{filepath.Join(root, name)}})
 	}
-	base, err := supervisionCheckEnvironment(ctx, root, checks[0])
+	base, err := supervisionCheckEnvironment(ctx, root, checks[0], nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,14 +34,14 @@ func TestSupervisionTargetEnvironmentsCoverFiveHundredChecksAndDistinctStartupFi
 	for i, check := range checks {
 		value := base
 		if i >= 500 {
-			value, err = supervisionCheckEnvironment(ctx, root, check)
+			value, err = supervisionCheckEnvironment(ctx, root, check, nil, nil)
 			if err != nil || value == base {
 				t.Fatal("absolute startup file was not independently observed", i, err)
 			}
 		}
 		expected[supervisionCheckSemanticHash(check)] = value
 	}
-	actual, err := collectSupervisionTargetEnvironments(ctx, root, checks)
+	actual, err := collectSupervisionTargetEnvironments(ctx, root, checks, nil, nil)
 	if err != nil || len(actual.Checks) != len(checks) || actual.SHA256 != supervisionSHA256(mustJSON(actual.Checks)) {
 		t.Fatal("selected batch lost check coverage", len(actual.Checks), err)
 	}
@@ -77,7 +77,7 @@ func TestSupervisionTargetEnvironmentSpecPreservesExistingCommandAndBrowserHashe
 		if browser {
 			expected = supervisionSHA256([]byte(expected + "\x00" + supervisionBrowserDriver))
 		}
-		actual, err := supervisionCheckEnvironment(ctx, root, check)
+		actual, err := supervisionCheckEnvironment(ctx, root, check, nil, nil)
 		if err != nil || actual != expected {
 			t.Fatal("existing evidence environment hash changed", browser, err)
 		}
@@ -86,7 +86,7 @@ func TestSupervisionTargetEnvironmentSpecPreservesExistingCommandAndBrowserHashe
 
 func TestSupervisionTargetEnvironmentBatchCapacityIsBoundedBeforeReading(t *testing.T) {
 	checks := make([]supervisionCheck, supervisionTargetEnvironmentCheckLimit+1)
-	if _, err := collectSupervisionTargetEnvironments(context.Background(), "nonexistent", checks); !errors.Is(err, targetexec.ErrLimit) {
+	if _, err := collectSupervisionTargetEnvironments(context.Background(), "nonexistent", checks, nil, nil); !errors.Is(err, targetexec.ErrLimit) {
 		t.Fatal("oversized batch was not rejected before I/O", err)
 	}
 }

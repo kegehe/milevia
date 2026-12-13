@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
+import { AddAllTasksDialog } from "./AddAllTasksDialog";
 import { AgentLogo } from "../../components/AgentLogo";
 import { agentLogoKey } from "../../lib/cli-tools-view";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
@@ -132,8 +133,8 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
   const [startDrawerOpen, setStartDrawerOpen] = useState(false);
   const [drawerEngineOpen, setDrawerEngineOpen] = useState(false);
   const [drawerTypesOpen, setDrawerTypesOpen] = useState(false);
-  // 手机端日志默认折叠，桌面端直接显示实时日志。
-  const [showScanLog, setShowScanLog] = useState(false);
+  // 日志开关两端共用：桌面端默认展开（沿用旧 PC 行为：日志直接显示），手机端默认折叠。
+  const [showScanLog, setShowScanLog] = useState(!isMobile);
   // 已耗时走秒读数：仅运行中每秒刷新；startedAt 读不到时不渲染耗时。
   const [elapsedNow, setElapsedNow] = useState(() => Date.now());
   const [isSubmittingVerification, setIsSubmittingVerification] = useState(false);
@@ -349,18 +350,19 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
 
   // 新进度事件到达时把日志滚到底部，始终展示最新一条分析信息。
   useEffect(() => {
-    if (scan?.status !== "running" || (isMobile && !showScanLog)) return;
+    if (scan?.status !== "running" || !showScanLog) return;
     const el = logRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [events.length, isMobile, scan?.status, showScanLog]);
+  }, [events.length, scan?.status, showScanLog]);
 
-  // 已耗时走秒：仅运行中每秒刷新一次；停止/完成后定时器随之拆除。
+  // 已耗时走秒：仅运行中每秒刷新一次（两端同源，PC 的环形计时同样消费）；
+  // 停止/完成后定时器随之拆除。
   useEffect(() => {
-    if (!isMobile || scan?.status !== "running") return;
+    if (scan?.status !== "running") return;
     setElapsedNow(Date.now());
     const timer = window.setInterval(() => setElapsedNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [isMobile, scan?.status]);
+  }, [scan?.status]);
 
   // 抽屉打开时 Esc 可关（busy 中不关，避免把"正在启动"的请求关成无反馈）。
   useEffect(() => {
@@ -633,7 +635,8 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
 
   // ── P1 进度视图的派生读数 ──
   // 阶段：按事件字面量推断（过渡方案，见 insights-model.ts 注释）；环填充 = (阶段+1)/4。
-  const scanStage = isMobile && running ? insightScanStage(events) : 0;
+  // 两端同源消费（PC 的环形计时与阶段流水线与手机共用同一读数）。
+  const scanStage = running ? insightScanStage(events) : 0;
   const insightStageCount = insightScanStageLabels.length;
   const ringFill = Math.round(((scanStage + 1) / insightStageCount) * 100);
   const latestEvent = events.length > 0 ? events[events.length - 1] : null;
@@ -719,7 +722,7 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
       ))}
     </div>
   );
-  const progressLog = running && (!isMobile || showScanLog) ? (
+  const progressLog = running && showScanLog ? (
     <div className="insights-progress-log" ref={logRef} aria-label="分析进度">
       {events.length === 0 ? (
         <span className="insights-progress-idle">正在准备分析器…</span>
@@ -834,24 +837,12 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
         </section>
       )}
 
-      {!isMobile && running && (
-        <section className="insights-progress" role="status">
-          <div className="insights-progress-head">
-            <span className="insights-spinner" aria-hidden="true" />
-            <div className="insights-progress-copy">
-              <b>正在分析项目（含逐项核实），项目较大时可能需要十几分钟或更久…</b>
-              <small>已开始：{scan?.startedAt ? new Date(scan.startedAt).toLocaleString() : ""}</small>
-            </div>
-          </div>
-          {progressLog}
-        </section>
-      )}
-
-      {isMobile && running && (
+      {running && (
         <section className="insights-scan-prog" role="status">
           <div className="insights-scan-prog-top">
             {/* 环形计时（摆位 A）：填充比例 = 阶段进度，中心走秒 = now − startedAt。
-                环只是装饰性读数（aria-hidden），阶段与耗时都有可读文本兜底。 */}
+                环只是装饰性读数（aria-hidden），阶段与耗时都有可读文本兜底。
+                startedAt 读不到时显示 "--:--"，不猜 0。两端同源（方案 C：环形+流水线上 PC）。 */}
             <div className="insights-ring-host" aria-hidden="true">
               <div className="insights-ring" style={{ "--insights-ring-fill": `${ringFill}%` } as CSSProperties} />
               <div className="insights-ring-center">
@@ -962,7 +953,7 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
                 className="insight-add-all"
                 onClick={() => setConfirmAddAll(true)}
                 disabled={running || busy || addAllBusy || openCount === 0}
-                title="把当前全部有效建议一键添加为任务（复核中/已失效/已忽略的自动跳过）"
+                title="把当前全部有效建议一键添加为任务（复核中的、已有未完成任务的自动跳过）"
               >
                 {addAllBusy ? "正在添加…" : "全部添加为任务"}
               </button>
@@ -1206,16 +1197,15 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
         document.body,
       )}
 
-      {confirmAddAll && createPortal(
-        <ConfirmDialog
-          title="全部添加为任务"
-          message={<>确定把当前全部 <b>{openCount}</b> 条有效建议一次性添加为任务？添加后这些建议会从列表消失（可在任务板查看），复核中的会自动跳过。</>}
-          confirmLabel="全部添加"
+      {confirmAddAll && (
+        <AddAllTasksDialog
+          mobile={isMobile}
+          findings={findings}
+          openCount={openCount}
           busy={addAllBusy}
           onConfirm={addAllToTasks}
           onCancel={() => setConfirmAddAll(false)}
-        />,
-        document.body,
+        />
       )}
 
       {/* S3：开始分析的底部抽屉。配置与启动合一——主题是主决策面，引擎/类型默认

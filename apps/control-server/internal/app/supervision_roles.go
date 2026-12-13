@@ -345,7 +345,7 @@ func buildSupervisionRoleInputTx(ctx context.Context, tx *sql.Tx, ss *supervisio
 	filtered := []supervisionSnapshotEntry{}
 	included := map[string]bool{}
 	for _, entry := range pc.Manifest.Entries {
-		relevant := supervisionScopeContains(in.Plan.Plan.Scope, entry.Path) || supervisionIsRule(entry.Path)
+		relevant := supervisionScopeContains(pc.Manifest, in.Plan.Plan.Scope, entry.Path) || supervisionIsRule(entry.Path)
 		for _, name := range paths {
 			relevant = relevant || entry.Path == name
 		}

@@ -73,8 +73,8 @@ func (r *opencodeCLIRunner) supervisionCLIInfo(ctx context.Context, probe bool) 
 		}
 		if len(args) == 1 {
 			info.Version = agentVersionFromOutput(string(raw))
-			if info.Version != "1.19.5" {
-				return info, errors.New("该 OpenCode 版本尚未通过托管权限验证（要求 1.19.5）")
+			if info.Version == "" {
+				return info, errors.New("无法读取 OpenCode 托管协议版本")
 			}
 		} else {
 			// yargs emits help on stderr in a redirected, noninteractive run.

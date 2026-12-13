@@ -78,6 +78,18 @@ func (w *supervisionWorker) loop(ctx context.Context) {
 		case id := <-w.wake:
 			w.start(ctx, id)
 		case <-ticker.C:
+			// 删除留下的墓碑（产物被占用、目录保护记录删不掉）在这里重试：文件被占用
+			// 是暂时的，不能等到下次启动才收尾。只在置位时才查库、碰目录保护日志，
+			// 平时这一轮没有任何额外开销。
+			if w.server.supervisionCleanupPending.Load() {
+				cleanupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				if err := w.server.sweepSupervisionDeletedSessions(cleanupCtx); err != nil {
+					w.report(ctx, err)
+				} else {
+					w.server.supervisionCleanupPending.Store(false)
+				}
+				cancel()
+			}
 			w.sweep(ctx)
 		case <-gcTicker.C:
 			w.report(ctx, w.server.pruneSupervisionCAS(ctx))
@@ -176,6 +188,15 @@ func (w *supervisionWorker) maintain(ctx context.Context, id string) (supervisio
 	ss, err := loadSupervisionSession(ctx, s.db, id)
 	if err != nil {
 		return ss, err
+	}
+	// 采集失败且尚未建立基线的会话没有需要保护的工作区事实：先释放目录独占，
+	// 免得它长期挡住优化建议、Git 等工作区操作。
+	if parked, err := s.parkUnboundSupervisionAdmission(ctx, ss); err != nil {
+		return ss, err
+	} else if parked {
+		if ss, err = loadSupervisionSession(ctx, s.db, id); err != nil {
+			return ss, err
+		}
 	}
 	if supervisionTerminal(ss.State) && ss.AdmissionID != "" {
 		err := s.releaseTerminalSupervision(ctx, ss)

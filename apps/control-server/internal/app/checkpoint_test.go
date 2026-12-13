@@ -263,6 +263,18 @@ func TestRewindRejectsInvalidMode(t *testing.T) {
 	}
 }
 
+func TestRewindRejectsOversizedBody(t *testing.T) {
+	server := newTestServer(t)
+	seedCheckpointConversation(t, server)
+	body := `{"checkpointId":"` + strings.Repeat("x", maxJSONBodyBytes) + `"}`
+	response := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/api/conversations/checkpoint-conversation/rewind", strings.NewReader(body))
+	server.routes().ServeHTTP(response, request)
+	if response.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized rewind status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
 // 可见性边界存在会话行上，**不能**由"最新 active 节点"推导：回退之后再成功跑一轮就会多出
 // 一个新节点，那个推导出来的边界会立刻越过被丢掉的区间，让被回退掉的内容重新出现。
 func TestCheckpointVisibilityUsesTheStoredLandingPoint(t *testing.T) {

@@ -1,0 +1,834 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>「全部添加为任务」弹窗重设计 · V3 · 按类型分类 · PC + 移动端</title>
+<style>
+  :root {
+    --accent: #2c7567;
+    --accent-hover: #245d52;
+    --accent-soft: #e5f4ea;
+    --ink: #19332c;
+    --ink-2: #4c6b60;
+    --ink-3: #748b81;
+    --bg: #f3f8f4;
+    --line: #e3ece7;
+    --panel: #f7fbf8;
+    --capsule: #f2f5f3;
+    --mint: #9fd8c4;
+    --lime: #c8e85a;
+    --danger: #d4523e;
+    --danger-soft: #fdeee9;
+    --amber: #b97f1f;
+    --amber-soft: #f6f1e4;
+    --chrome-bg: #101815;
+    --chrome-card: #182420;
+    --chrome-line: #26352f;
+    --chrome-text: #d8e6de;
+    --chrome-dim: #8ba398;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Avenir Next", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+    background: var(--chrome-bg);
+    color: var(--chrome-text);
+    padding: 36px 28px 80px;
+  }
+  .page-head { max-width: 1120px; margin: 0 auto 8px; }
+  .page-head h1 { font-size: 22px; font-weight: 700; color: #eef6f1; letter-spacing: 0.4px; }
+  .page-head p { margin-top: 8px; font-size: 13px; line-height: 1.8; color: var(--chrome-dim); max-width: 900px; }
+  .page-head .hint { margin-top: 10px; font-size: 12.5px; color: #a9c2b5; }
+  .page-head .hint b { color: var(--lime); }
+
+  .col { max-width: 1120px; margin: 34px auto 0; display: flex; flex-direction: column; gap: 34px; }
+  .option {
+    background: var(--chrome-card);
+    border: 1px solid var(--chrome-line);
+    border-radius: 18px;
+    padding: 22px 24px 20px;
+  }
+  .option-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .option-head .tag {
+    font-size: 11px; font-weight: 700; letter-spacing: 1px;
+    color: var(--lime); background: #c8e85a14;
+    border: 1px solid #c8e85a33; border-radius: 99px; padding: 3px 10px;
+  }
+  .option-head h2 { font-size: 16.5px; font-weight: 700; color: #eef6f1; }
+  .option-notes { margin-top: 16px; font-size: 12.5px; line-height: 1.85; color: var(--chrome-dim); }
+  .option-notes li { margin-left: 18px; margin-top: 4px; }
+  .option-notes b.good { color: #8fd4b5; font-weight: 700; }
+  .option-notes b.cost { color: #e0a75c; font-weight: 700; }
+
+  .pair { margin-top: 18px; display: flex; gap: 22px; flex-wrap: wrap; align-items: flex-start; justify-content: center; }
+  .pair-label { font-size: 10.5px; font-weight: 700; letter-spacing: 1.2px; color: #7fa08f; text-align: center; margin-bottom: 8px; }
+
+  /* ══ PC 浏览器框 ══ */
+  .desk {
+    width: 660px; max-width: 100%;
+    height: 490px;
+    background: var(--bg);
+    border-radius: 12px;
+    border: 1px solid #2a2a2e;
+    box-shadow: 0 16px 40px #00000055;
+    position: relative;
+    overflow: hidden;
+    color: var(--ink);
+    flex: none;
+  }
+  .desk-bar {
+    height: 34px; background: #1d2422; display: flex; align-items: center; gap: 8px;
+    padding: 0 14px; flex: none;
+  }
+  .desk-bar i { width: 10px; height: 10px; border-radius: 50%; background: #3a4640; }
+  .desk-bar i:nth-child(1) { background: #e2695c; }
+  .desk-bar i:nth-child(2) { background: #e2b95c; }
+  .desk-bar i:nth-child(3) { background: #6dbf77; }
+  .desk-bar .url {
+    margin-left: 10px; flex: 1; max-width: 320px; height: 20px; border-radius: 99px;
+    background: #121a17; color: #6f8a7d; font-size: 10px;
+    display: flex; align-items: center; padding: 0 12px;
+  }
+  .desk-page { height: calc(100% - 34px); overflow: hidden; display: flex; flex-direction: column; }
+
+  /* ══ 手机壳 ══ */
+  .phone {
+    width: 312px; height: 620px;
+    background: var(--bg);
+    border-radius: 26px;
+    border: 6px solid #2a2a2e;
+    box-shadow: 0 18px 44px #00000066;
+    position: relative;
+    overflow: hidden;
+    color: var(--ink);
+    flex: none;
+  }
+  .phone::after {
+    content: ""; position: absolute; top: 8px; left: 50%; transform: translateX(-50%);
+    width: 84px; height: 5px; border-radius: 99px; background: #00000030; z-index: 60;
+  }
+
+  .mini-banner {
+    background: linear-gradient(120deg, #132e26 0%, #1d4a3e 55%, #2c7567 130%);
+    padding: 26px 18px 24px;
+    color: #f3f8f4;
+    flex: none;
+  }
+  .desk .mini-banner { padding: 22px 24px 20px; }
+  .mini-banner h3 { font-size: 16px; font-weight: 700; letter-spacing: 0.3px; }
+  .mini-banner p { margin-top: 4px; font-size: 10.5px; color: #ffffffa8; }
+  .mini-banner .brow { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .mini-start {
+    flex: none; border-radius: 8px; padding: 8px 14px; cursor: pointer;
+    background: #ffffff1f; color: #eef6f1; font-size: 11px; font-weight: 700;
+    border: 1px solid #ffffff38;
+  }
+  .mini-stats { display: flex; gap: 6px; margin-top: 12px; flex-wrap: wrap; }
+  .mini-chip {
+    border: 1px solid #ffffff2b; border-radius: 99px; padding: 3px 9px;
+    background: #ffffff14; font-size: 10px; font-weight: 700; color: #eaf4ee;
+  }
+  .mini-chip b { color: var(--mint); }
+  .mini-panel { padding: 14px 14px 0; flex: 1; min-height: 0; }
+  .desk .mini-panel { padding: 16px 24px 0; }
+  .mini-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .mini-summary .count { font-size: 11.5px; color: var(--ink-2); font-weight: 600; }
+  .mini-trigger {
+    border: none; border-radius: 7px; padding: 7px 11px; cursor: pointer;
+    background: var(--accent); color: #fff; font-size: 11px; font-weight: 700;
+    white-space: nowrap;
+  }
+  .mini-card {
+    margin-top: 12px; background: #fff; border: 1px solid var(--line); border-radius: 10px;
+    padding: 11px 12px; box-shadow: 0 1px 3px #19332c0d;
+  }
+  .mini-card .trow { display: flex; align-items: center; gap: 6px; }
+  .mini-card .type {
+    font-size: 9px; font-weight: 700; color: var(--accent);
+    background: var(--accent-soft); border-radius: 99px; padding: 2px 8px;
+  }
+  .mini-card .sev { font-size: 9px; font-weight: 700; color: var(--danger); }
+  .mini-card b { display: block; margin-top: 6px; font-size: 12px; color: var(--ink); }
+  .mini-card p { margin-top: 4px; font-size: 10.5px; line-height: 1.6; color: var(--ink-3); }
+
+  .veil {
+    position: absolute; inset: 0; background: #132e2666; backdrop-filter: blur(1.5px);
+    opacity: 0; pointer-events: none; transition: opacity 0.25s ease; z-index: 40; cursor: pointer;
+  }
+  .open > .veil { opacity: 1; pointer-events: auto; }
+
+  .btn-primary {
+    border: none; border-radius: 11px; padding: 11px 17px; cursor: pointer;
+    background: var(--accent); color: #fff; font-size: 13px; font-weight: 700;
+    white-space: nowrap;
+  }
+  .btn-primary:active { background: var(--accent-hover); }
+  .btn-secondary {
+    border: 1px solid #d5e2db; border-radius: 11px; padding: 11px 17px; cursor: pointer;
+    background: #fff; color: var(--ink-2); font-size: 13px; font-weight: 700;
+    white-space: nowrap;
+  }
+  .btn-ghost {
+    width: 100%; border: none; border-radius: 12px; padding: 12px; cursor: pointer;
+    background: transparent; color: var(--ink-3); font-size: 13px; font-weight: 600;
+  }
+  .dlg-head { display: flex; align-items: center; justify-content: space-between; }
+  .dlg-head h4 { font-size: 15.5px; font-weight: 700; color: var(--ink); }
+  .dlg-x {
+    border: none; background: transparent; color: var(--ink-3); cursor: pointer;
+    font-size: 15px; line-height: 1; padding: 4px;
+  }
+  .dlg-foot { margin-top: 14px; display: flex; justify-content: flex-end; gap: 9px; }
+  .dlg-foot .btn-secondary, .dlg-foot .btn-primary { padding: 10px 16px; font-size: 12.5px; }
+
+  /* ── 类型色板（分组主色：bug 红 / style 琥珀 / optimization 绿 / cleanup 灰绿） ── */
+  .type-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; }
+  .type-dot.bug { background: var(--danger); }
+  .type-dot.style { background: var(--amber); }
+  .type-dot.optimization { background: var(--accent); }
+  .type-dot.cleanup { background: #93a89d; }
+  .tchip {
+    display: inline-flex; align-items: center; gap: 5px;
+    border-radius: 99px; padding: 4px 11px; font-size: 11px; font-weight: 700;
+    border: 1px solid transparent;
+  }
+  .tchip .n { font-size: 13px; font-variant-numeric: tabular-nums; }
+  .tchip.bug { background: var(--danger-soft); color: var(--danger); border-color: #f3cdc2; }
+  .tchip.style { background: var(--amber-soft); color: var(--amber); border-color: #e8d9b8; }
+  .tchip.optimization { background: var(--accent-soft); color: var(--accent); border-color: #cfe6d6; }
+  .tchip.cleanup { background: var(--capsule); color: var(--ink-2); border-color: var(--line); }
+  .tchip .sk { font-weight: 600; opacity: 0.75; font-size: 10px; }
+
+  /* ══════════ 方案 F · 类型统计条（精修版） ══════════ */
+  .dlg-f {
+    position: absolute; left: 50%; top: 46%; z-index: 50;
+    width: 480px; max-width: calc(100% - 44px);
+    transform: translate(-50%, -50%) scale(0.95);
+    background: #fff; border-radius: 16px;
+    box-shadow: 0 20px 60px #132e2659;
+    padding: 20px 22px 18px;
+    opacity: 0; transition: opacity 0.22s ease, transform 0.24s cubic-bezier(0.32, 0.72, 0.24, 1);
+    pointer-events: none;
+  }
+  .desk.open .dlg-f { opacity: 1; transform: translate(-50%, -50%) scale(1); pointer-events: auto; }
+  .stat-strip {
+    margin-top: 16px; display: grid; grid-template-columns: repeat(4, 1fr);
+    gap: 1px; background: var(--line); border: 1px solid var(--line);
+    border-radius: 12px; overflow: hidden;
+  }
+  .scell { background: #fff; padding: 13px 4px 11px; text-align: center; position: relative; }
+  .scell::before {
+    content: ""; position: absolute; top: 0; left: 50%; transform: translateX(-50%);
+    width: 28px; height: 3px; border-radius: 0 0 3px 3px;
+  }
+  .scell.bug::before { background: var(--danger); }
+  .scell.style::before { background: var(--amber); }
+  .scell.optimization::before { background: var(--accent); }
+  .scell.cleanup::before { background: #93a89d; }
+  .scell .n { font-size: 23px; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; }
+  .scell.bug .n { color: var(--danger); }
+  .scell.style .n { color: var(--amber); }
+  .scell.optimization .n { color: var(--accent); }
+  .scell.cleanup .n { color: var(--ink-2); }
+  .scell .l { display: block; margin-top: 7px; font-size: 10.5px; font-weight: 600; color: var(--ink-2); }
+  .scell .sk { display: block; margin-top: 4px; font-size: 9px; font-weight: 600; color: var(--amber); }
+  .scell .sk:empty { display: none; }
+  .dlg-f .dlg-foot { margin-top: 17px; }
+
+  .sheet-f {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 50;
+    background: #fff; border-radius: 20px 20px 0 0;
+    box-shadow: 0 -12px 40px #132e2640;
+    transform: translateY(105%); transition: transform 0.32s cubic-bezier(0.32, 0.72, 0.24, 1);
+    padding: 10px 16px calc(18px + 10px);
+  }
+  .phone.open .sheet-f { transform: translateY(0); }
+  .sheet-f .grab { width: 40px; height: 4px; border-radius: 99px; background: #d5e2db; margin: 0 auto 14px; }
+  .sheet-f .kicker { font-size: 10px; font-weight: 700; letter-spacing: 1.5px; color: var(--accent); }
+  .sheet-f h4 { margin-top: 5px; font-size: 17px; font-weight: 700; color: var(--ink); }
+  .sheet-f .stat-strip { margin-top: 14px; }
+  .sheet-f .scell { padding: 12px 2px 10px; }
+  .sheet-f .scell .n { font-size: 20px; }
+  .sheet-f .scell .l { font-size: 9.5px; }
+  .sheet-f .scell .sk { font-size: 8.5px; }
+  .sheet-f .sheet-btns { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
+  .sheet-f .btn-primary { width: 100%; }
+
+  /* ══════════ 方案 G · 按类型分组的核对单 ══════════ */
+  .dlg-g {
+    position: absolute; left: 50%; top: 47%; z-index: 50;
+    width: 600px; max-width: calc(100% - 40px);
+    transform: translate(-50%, -50%) scale(0.95);
+    background: #fff; border-radius: 16px;
+    box-shadow: 0 20px 60px #132e2659;
+    padding: 16px 20px 14px;
+    opacity: 0; transition: opacity 0.22s ease, transform 0.24s cubic-bezier(0.32, 0.72, 0.24, 1);
+    pointer-events: none;
+  }
+  .desk.open .dlg-g { opacity: 1; transform: translate(-50%, -50%) scale(1); pointer-events: auto; }
+  .dlg-g .head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+  .dlg-g .head small { font-size: 11px; color: var(--ink-3); font-weight: 600; }
+  .gwrap { margin-top: 10px; display: grid; grid-template-columns: 1fr 1fr; gap: 9px; align-items: start; }
+  .gsec { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .gsec-head {
+    display: flex; align-items: center; gap: 7px;
+    padding: 6px 11px; background: var(--panel); border-bottom: 1px solid var(--line);
+    font-size: 11px; font-weight: 700; color: var(--ink-2);
+  }
+  .gsec-head .n { font-variant-numeric: tabular-nums; }
+  .gsec-head .sk { margin-left: auto; font-size: 9.5px; font-weight: 600; color: var(--amber); background: var(--amber-soft); border-radius: 99px; padding: 2px 7px; }
+  .gitems { display: grid; grid-template-columns: 1fr; gap: 5px; padding: 6px 8px; }
+  .gitem {
+    display: flex; align-items: center; gap: 7px;
+    background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 5px 8px;
+  }
+  .gitem .stamp {
+    flex: none; width: 20px; height: 20px; border-radius: 6px;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--capsule); color: var(--ink-2); font-size: 10px; font-weight: 700;
+  }
+  .gitem.hot .stamp { background: var(--danger-soft); color: var(--danger); }
+  .gitem.hot .gt b::after { content: "高"; margin-left: 6px; font-size: 9px; font-weight: 700; color: var(--danger); }
+  .gitem .gt { min-width: 0; }
+  .gitem .gt b { display: block; font-size: 11px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .gitem .gt small { font-size: 9px; color: var(--ink-3); }
+  .gitem.skip-i { background: transparent; border-style: dashed; }
+  .gitem.skip-i .gt b { color: var(--ink-3); font-weight: 600; }
+  .gsec.g-bug .gsec-head .n { color: var(--danger); }
+  .gsec.g-style .gsec-head .n { color: var(--amber); }
+  .gsec.g-optimization .gsec-head .n { color: var(--accent); }
+  .dlg-g .foot-note { margin-top: 8px; font-size: 10px; line-height: 1.55; color: var(--ink-3); }
+
+  .sheet-g {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 50;
+    background: #fff; border-radius: 20px 20px 0 0;
+    box-shadow: 0 -12px 40px #132e2640;
+    transform: translateY(105%); transition: transform 0.32s cubic-bezier(0.32, 0.72, 0.24, 1);
+    padding: 10px 16px calc(16px + 10px);
+    display: flex; flex-direction: column; max-height: 90%;
+  }
+  .phone.open .sheet-g { transform: translateY(0); }
+  .sheet-g .grab { flex: none; width: 40px; height: 4px; border-radius: 99px; background: #d5e2db; margin: 0 auto 12px; }
+  .sheet-g .head { flex: none; display: flex; align-items: baseline; justify-content: space-between; }
+  .sheet-g h4 { font-size: 15px; font-weight: 700; color: var(--ink); }
+  .sheet-g .head small { font-size: 10.5px; color: var(--ink-3); font-weight: 600; }
+  .sheet-g .gwrap { flex: 1; min-height: 0; margin-top: 11px; grid-template-columns: 1fr; }
+  .sheet-g .gitems { grid-template-columns: 1fr; }
+  .sheet-g .btns { flex: none; margin-top: 12px; display: flex; gap: 9px; }
+  .sheet-g .btn-secondary { flex: none; }
+  .sheet-g .btn-primary { flex: 1; }
+
+  /* ══════════ 方案 H · 类型分布条 ══════════ */
+  .dlg-h {
+    position: absolute; left: 50%; top: 45%; z-index: 50;
+    width: 480px; max-width: calc(100% - 44px);
+    transform: translate(-50%, -50%) scale(0.95);
+    background: #fff; border-radius: 16px;
+    box-shadow: 0 20px 60px #132e2659;
+    padding: 20px 22px 18px;
+    opacity: 0; transition: opacity 0.22s ease, transform 0.24s cubic-bezier(0.32, 0.72, 0.24, 1);
+    pointer-events: none;
+  }
+  .desk.open .dlg-h { opacity: 1; transform: translate(-50%, -50%) scale(1); pointer-events: auto; }
+  .dist-bar {
+    margin-top: 15px; height: 14px; border-radius: 99px; overflow: hidden;
+    display: flex; background: var(--capsule);
+  }
+  .dist-bar i { height: 100%; }
+  .dist-bar .b-bug { background: var(--danger); }
+  .dist-bar .b-style { background: var(--amber); }
+  .dist-bar .b-optimization { background: var(--accent); }
+  .dist-bar .b-cleanup { background: #93a89d; }
+  .dist-legend { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .drow { display: flex; align-items: center; gap: 9px; font-size: 12px; color: var(--ink-2); }
+  .drow .type-dot { width: 9px; height: 9px; }
+  .drow b { color: var(--ink); font-variant-numeric: tabular-nums; }
+  .drow .name { flex: 1; }
+  .drow .sk { font-size: 10px; font-weight: 600; color: var(--amber); }
+  .drow .ex { font-size: 10.5px; color: var(--ink-3); max-width: 200px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dlg-h .facts { margin-top: 13px; list-style: none; display: flex; flex-direction: column; gap: 7px; }
+  .dlg-h .facts .fact { display: flex; align-items: flex-start; gap: 8px; font-size: 11.5px; color: var(--ink-2); line-height: 1.55; }
+  .dlg-h .facts .fact .dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); margin-top: 6px; }
+  .dlg-h .facts .fact b { color: var(--ink); }
+
+  .sheet-h {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 50;
+    background: #fff; border-radius: 20px 20px 0 0;
+    box-shadow: 0 -12px 40px #132e2640;
+    transform: translateY(105%); transition: transform 0.32s cubic-bezier(0.32, 0.72, 0.24, 1);
+    padding: 10px 18px calc(18px + 10px);
+  }
+  .phone.open .sheet-h { transform: translateY(0); }
+  .sheet-h .grab { width: 40px; height: 4px; border-radius: 99px; background: #d5e2db; margin: 0 auto 14px; }
+  .sheet-h .kicker { font-size: 10px; font-weight: 700; letter-spacing: 1.5px; color: var(--accent); }
+  .sheet-h h4 { margin-top: 5px; font-size: 17px; font-weight: 700; color: var(--ink); }
+  .sheet-h .dist-bar { margin-top: 14px; height: 16px; }
+  .sheet-h .dist-legend { margin-top: 12px; }
+  .sheet-h .drow .ex { display: none; }
+  .sheet-h .sheet-btns { margin-top: 15px; display: flex; flex-direction: column; gap: 8px; }
+  .sheet-h .btn-primary { width: 100%; }
+
+  /* ══════════ 方案 I · 每类型一卡 ══════════ */
+  .dlg-i {
+    position: absolute; left: 50%; top: 47%; z-index: 50;
+    width: 540px; max-width: calc(100% - 40px);
+    transform: translate(-50%, -50%) scale(0.95);
+    background: #fff; border-radius: 16px;
+    box-shadow: 0 20px 60px #132e2659;
+    padding: 18px 22px 16px;
+    opacity: 0; transition: opacity 0.22s ease, transform 0.24s cubic-bezier(0.32, 0.72, 0.24, 1);
+    pointer-events: none;
+  }
+  .desk.open .dlg-i { opacity: 1; transform: translate(-50%, -50%) scale(1); pointer-events: auto; }
+  .type-grid { margin-top: 13px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .tcard {
+    border: 1px solid var(--line); border-radius: 12px; padding: 11px 13px 10px;
+    background: var(--panel); border-left-width: 3px;
+  }
+  .tcard.t-bug { border-left-color: var(--danger); }
+  .tcard.t-style { border-left-color: var(--amber); }
+  .tcard.t-optimization { border-left-color: var(--accent); }
+  .tcard.t-cleanup { border-left-color: #93a89d; }
+  .tcard .tc-top { display: flex; align-items: center; gap: 7px; font-size: 11px; font-weight: 700; color: var(--ink-2); }
+  .tcard .tc-top .n { margin-left: auto; font-size: 17px; font-weight: 800; font-variant-numeric: tabular-nums; color: var(--ink); }
+  .tcard.t-bug .tc-top .n { color: var(--danger); }
+  .tcard.t-style .tc-top .n { color: var(--amber); }
+  .tcard.t-optimization .tc-top .n { color: var(--accent); }
+  .tcard .tc-ex { margin-top: 6px; font-size: 11px; color: var(--ink); line-height: 1.5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tcard .tc-sk { margin-top: 5px; font-size: 10px; font-weight: 600; color: var(--amber); }
+  .dlg-i .foot-note { margin-top: 11px; font-size: 10.5px; line-height: 1.6; color: var(--ink-3); }
+
+  .sheet-i {
+    position: absolute; left: 0; right: 0; bottom: 0; z-index: 50;
+    background: #fff; border-radius: 20px 20px 0 0;
+    box-shadow: 0 -12px 40px #132e2640;
+    transform: translateY(105%); transition: transform 0.32s cubic-bezier(0.32, 0.72, 0.24, 1);
+    padding: 10px 16px calc(16px + 10px);
+    display: flex; flex-direction: column; max-height: 90%;
+  }
+  .phone.open .sheet-i { transform: translateY(0); }
+  .sheet-i .grab { flex: none; width: 40px; height: 4px; border-radius: 99px; background: #d5e2db; margin: 0 auto 12px; }
+  .sheet-i .head { flex: none; display: flex; align-items: baseline; justify-content: space-between; }
+  .sheet-i h4 { font-size: 15px; font-weight: 700; color: var(--ink); }
+  .sheet-i .head small { font-size: 10.5px; color: var(--ink-3); font-weight: 600; }
+  .sheet-i .type-grid { grid-template-columns: 1fr; }
+  .sheet-i .btns { flex: none; margin-top: 12px; display: flex; gap: 9px; }
+  .sheet-i .btn-secondary { flex: none; }
+  .sheet-i .btn-primary { flex: 1; }
+
+  .foot { max-width: 1120px; margin: 44px auto 0; font-size: 12.5px; line-height: 1.9; color: var(--chrome-dim); border-top: 1px solid var(--chrome-line); padding-top: 20px; }
+  .foot b { color: #cfe4d8; }
+</style>
+</head>
+<body>
+
+<div class="page-head">
+  <h1>「全部添加为任务」弹窗重设计 · V3 · 按类型分类</h1>
+  <p>按你的要求，这一版的分组与读数维度改为<b>建议类型</b>（与列表同一口径：<b>有 bug / 样式问题 / 可优化项 / 可清理项</b>，即 insightTypeOrder），不再按严重度/优先级分类。<b>严重度只保留为条目小角标与组内排序依据</b>，弹层层面不再出现「高严重度 N 条」这类按优先级的分组读数。</p>
+  <p class="hint">弹层默认展开便于对照；点遮罩或取消可收起。示例数据（单一口径）：12 条有效 = 转换 9（有 bug 3 · 样式问题 2 · 可优化项 3 · 可清理项 1）+ 复核中跳过 3（bug 1 · 优化 1 · 清理 1）。</p>
+</div>
+
+<div class="col">
+
+  <!-- ══════════ 方案 F ══════════ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">方案 F</span><h2>类型统计条 · 大数字 + 类型名 + 跳过数，一眼看完</h2></div>
+    <div class="pair">
+      <div>
+        <div class="pair-label">PC 端</div>
+        <div class="desk open">
+          <div class="desk-bar"><i></i><i></i><i></i><span class="url">milevia · 项目 · 优化建议</span></div>
+          <div class="desk-page" data-page="desk"></div>
+          <div class="veil" data-close></div>
+          <div class="dlg-f">
+            <div class="dlg-head"><h4>全部添加为任务</h4><button class="dlg-x" data-close>✕</button></div>
+            <div class="stat-strip">
+              <div class="scell bug"><span class="n">3</span><span class="l">有 bug</span><span class="sk">复核中 1</span></div>
+              <div class="scell style"><span class="n">2</span><span class="l">样式问题</span><span class="sk"></span></div>
+              <div class="scell optimization"><span class="n">3</span><span class="l">可优化项</span><span class="sk">复核中 1</span></div>
+              <div class="scell cleanup"><span class="n">1</span><span class="l">可清理项</span><span class="sk">复核中 1</span></div>
+            </div>
+            <div class="dlg-foot">
+              <button class="btn-secondary" data-close>取消</button>
+              <button class="btn-primary">全部添加（9 条）</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div>
+        <div class="pair-label">移动端</div>
+        <div class="phone open">
+          <div data-page="phone"></div>
+          <div class="veil" data-close></div>
+          <div class="sheet-f">
+            <div class="grab"></div>
+            <div class="kicker">批量转换</div>
+            <h4>全部添加为任务</h4>
+            <div class="stat-strip">
+              <div class="scell bug"><span class="n">3</span><span class="l">有 bug</span><span class="sk">复核中 1</span></div>
+              <div class="scell style"><span class="n">2</span><span class="l">样式问题</span><span class="sk"></span></div>
+              <div class="scell optimization"><span class="n">3</span><span class="l">可优化项</span><span class="sk">复核中 1</span></div>
+              <div class="scell cleanup"><span class="n">1</span><span class="l">可清理项</span><span class="sk">复核中 1</span></div>
+            </div>
+            <div class="sheet-btns">
+              <button class="btn-primary" data-close>全部添加（9 条任务）</button>
+              <button class="btn-ghost" data-close>取消</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>弹层只剩「标题 + 类型统计条 + 按钮」三层，一眼看完；每格 = 大数字 + 类型名 + 该类型复核中跳过几条（琥珀小字，无则不占位），取消说明段后信息零损失；顶部 3px 色条标出各类型主色，与列表的类型筛选同源。</li>
+      <li><b class="cost">代价：</b>低。类型计数用现有 insightTypeLabels / insightTypeOrder 收口成一个纯函数即可；跳过数仍按 verificationResult === "pending" 统计；总条数只出现在主按钮上（「全部添加（9 条）」）。</li>
+    </ul>
+  </div>
+
+  <!-- ══════════ 方案 G ══════════ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">方案 G</span><h2>按类型分组的核对单 · 每个类型一小节</h2></div>
+    <div class="pair">
+      <div>
+        <div class="pair-label">PC 端</div>
+        <div class="desk open">
+          <div class="desk-bar"><i></i><i></i><i></i><span class="url">milevia · 项目 · 优化建议</span></div>
+          <div class="desk-page" data-page="desk"></div>
+          <div class="veil" data-close></div>
+          <div class="dlg-g">
+            <div class="head"><h4>将转换为任务 · 按类型分组</h4><small>转换 9 · 跳过 3</small></div>
+            <div class="gwrap">
+              <div class="gsec g-bug">
+                <div class="gsec-head"><span class="type-dot bug"></span>有 bug <span class="n">3</span><span class="sk">复核中 1 跳过</span></div>
+                <div class="gitems">
+                  <div class="gitem hot"><span class="stamp">⚡</span><span class="gt"><b>合并重复的轮询定时器</b></span></div>
+                  <div class="gitem hot"><span class="stamp">⚡</span><span class="gt"><b>详情面板禁用态仍显实底</b></span></div>
+                  <div class="gitem"><span class="stamp">✚</span><span class="gt"><b>导出报告文件名含非法字符</b></span></div>
+                </div>
+              </div>
+              <div class="gsec g-style">
+                <div class="gsec-head"><span class="type-dot style"></span>样式问题 <span class="n">2</span></div>
+                <div class="gitems">
+                  <div class="gitem"><span class="stamp">✚</span><span class="gt"><b>空态卡片仍用一行灰字</b></span></div>
+                  <div class="gitem"><span class="stamp">✚</span><span class="gt"><b>按钮禁用态配色未重申</b></span></div>
+                </div>
+              </div>
+              <div class="gsec g-optimization">
+                <div class="gsec-head"><span class="type-dot optimization"></span>可优化项 <span class="n">3</span><span class="sk">复核中 1 跳过</span></div>
+                <div class="gitems">
+                  <div class="gitem"><span class="stamp">✚</span><span class="gt"><b>文件页空态缺少重试入口</b></span></div>
+                  <div class="gitem"><span class="stamp">✚</span><span class="gt"><b>操作条内宽不足时未换行</b></span></div>
+                  <div class="gitem"><span class="stamp">✚</span><span class="gt"><b>轮询读数未随页面可见性暂停</b></span></div>
+                </div>
+              </div>
+              <div class="gsec g-cleanup">
+                <div class="gsec-head"><span class="type-dot cleanup"></span>可清理项 <span class="n">1</span><span class="sk">复核中 1 跳过</span></div>
+                <div class="gitems">
+                  <div class="gitem"><span class="stamp">✚</span><span class="gt"><b>清理已弃用的 CLI 兼容分支</b></span></div>
+                  <div class="gitem skip-i"><span class="stamp">⏳</span><span class="gt"><b>抽屉遮罩关闭缺少按下位置判定</b><small>复核中</small></span></div>
+                </div>
+              </div>
+            </div>
+            <p class="foot-note">组头即类型（与列表的类型筛选同一口径）；组内按严重度排序，只作条目角标。「全部添加」只作用于非复核中的条目。</p>
+            <div class="dlg-foot">
+              <button class="btn-secondary" data-close>取消</button>
+              <button class="btn-primary">全部添加（9 条）</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div>
+        <div class="pair-label">移动端</div>
+        <div class="phone open">
+          <div data-page="phone"></div>
+          <div class="veil" data-close></div>
+          <div class="sheet-g">
+            <div class="grab"></div>
+            <div class="head"><h4>将转换为任务</h4><small>转 9 · 跳 3</small></div>
+            <div class="gwrap">
+              <div class="gsec g-bug">
+                <div class="gsec-head"><span class="type-dot bug"></span>有 bug <span class="n">3</span><span class="sk">跳 1</span></div>
+                <div class="gitems">
+                  <div class="gitem hot"><span class="stamp">⚡</span><span class="gt"><b>合并重复的轮询定时器</b></span></div>
+                  <div class="gitem"><span class="stamp">✚</span><span class="gt"><b>导出报告文件名含非法字符</b></span></div>
+                </div>
+              </div>
+              <div class="gsec g-style">
+                <div class="gsec-head"><span class="type-dot style"></span>样式问题 <span class="n">2</span></div>
+                <div class="gitems">
+                  <div class="gitem"><span class="stamp">✚</span><span class="gt"><b>空态卡片仍用一行灰字</b></span></div>
+                </div>
+              </div>
+              <div class="gsec g-optimization">
+                <div class="gsec-head"><span class="type-dot optimization"></span>可优化项 <span class="n">3</span><span class="sk">跳 1</span></div>
+                <div class="gitems">
+                  <div class="gitem"><span class="stamp">✚</span><span class="gt"><b>文件页空态缺少重试入口</b></span></div>
+                </div>
+              </div>
+              <div class="gsec g-cleanup">
+                <div class="gsec-head"><span class="type-dot cleanup"></span>可清理项 <span class="n">1</span><span class="sk">跳 1</span></div>
+                <div class="gitems">
+                  <div class="gitem"><span class="stamp">✚</span><span class="gt"><b>清理已弃用的 CLI 兼容分支</b></span></div>
+                </div>
+              </div>
+            </div>
+            <div class="btns">
+              <button class="btn-secondary" data-close>取消</button>
+              <button class="btn-primary" data-close>全部添加（9）</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>类型分组最彻底——组头是类型名 + 数量 + 该类型跳过几条，组内才按严重度排序；核对单与列表的类型筛选心智一致。</li>
+      <li><b class="cost">代价：</b>较高。需要把 findings 标题传入弹层并按类型分组渲染；移动端滚动容器要限高（gwrap flex + max-height）。</li>
+    </ul>
+  </div>
+
+  <!-- ══════════ 方案 H ══════════ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">方案 H</span><h2>类型分布条 · 一条堆叠图看构成 + 图例带首条示例</h2></div>
+    <div class="pair">
+      <div>
+        <div class="pair-label">PC 端</div>
+        <div class="desk open">
+          <div class="desk-bar"><i></i><i></i><i></i><span class="url">milevia · 项目 · 优化建议</span></div>
+          <div class="desk-page" data-page="desk"></div>
+          <div class="veil" data-close></div>
+          <div class="dlg-h">
+            <div class="dlg-head"><h4>全部添加为任务</h4><button class="dlg-x" data-close>✕</button></div>
+            <div class="dist-bar">
+              <i class="b-bug" style="width: 33.3%"></i>
+              <i class="b-style" style="width: 22.2%"></i>
+              <i class="b-optimization" style="width: 33.3%"></i>
+              <i class="b-cleanup" style="width: 11.1%"></i>
+            </div>
+            <div class="dist-legend">
+              <div class="drow"><span class="type-dot bug"></span><b>3</b><span class="name">有 bug</span><span class="ex">合并重复的轮询定时器…</span></div>
+              <div class="drow"><span class="type-dot style"></span><b>2</b><span class="name">样式问题</span><span class="ex">空态卡片仍用一行灰字…</span></div>
+              <div class="drow"><span class="type-dot optimization"></span><b>3</b><span class="name">可优化项</span><span class="ex">文件页空态缺少重试入口…</span></div>
+              <div class="drow"><span class="type-dot cleanup"></span><b>1</b><span class="name">可清理项</span><span class="ex">清理已弃用的 CLI 兼容分支</span></div>
+            </div>
+            <ul class="facts">
+              <li class="fact"><span class="dot"></span><span>共 <b>9 条</b>将转为任务；复核中 <b>3 条</b>自动跳过（bug 1 · 优化 1 · 清理 1）</span></li>
+              <li class="fact"><span class="dot"></span><span>添加后建议从列表消失，任务板可查看执行情况</span></li>
+            </ul>
+            <div class="dlg-foot">
+              <button class="btn-secondary" data-close>取消</button>
+              <button class="btn-primary">全部添加（9 条）</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div>
+        <div class="pair-label">移动端</div>
+        <div class="phone open">
+          <div data-page="phone"></div>
+          <div class="veil" data-close></div>
+          <div class="sheet-h">
+            <div class="grab"></div>
+            <div class="kicker">批量转换</div>
+            <h4>全部添加为任务</h4>
+            <div class="dist-bar">
+              <i class="b-bug" style="width: 33.3%"></i>
+              <i class="b-style" style="width: 22.2%"></i>
+              <i class="b-optimization" style="width: 33.3%"></i>
+              <i class="b-cleanup" style="width: 11.1%"></i>
+            </div>
+            <div class="dist-legend">
+              <div class="drow"><span class="type-dot bug"></span><b>3</b><span class="name">有 bug</span><span class="sk">跳 1</span></div>
+              <div class="drow"><span class="type-dot style"></span><b>2</b><span class="name">样式问题</span></div>
+              <div class="drow"><span class="type-dot optimization"></span><b>3</b><span class="name">可优化项</span><span class="sk">跳 1</span></div>
+              <div class="drow"><span class="type-dot cleanup"></span><b>1</b><span class="name">可清理项</span><span class="sk">跳 1</span></div>
+            </div>
+            <div class="sheet-btns">
+              <button class="btn-primary" data-close>全部添加（9 条任务）</button>
+              <button class="btn-ghost" data-close>取消</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>数据感最强——堆叠条一眼看出「这批建议的构成」，图例每行带数量与首条示例标题；信息密度高但仍然轻，两端同构。</li>
+      <li><b class="cost">代价：</b>低中。条宽按类型计数百分比渲染（宽度用 inline style 由计数算出，不手写死）；类型色需要一组不依赖语义红绿的映射（bug 红 / 样式琥珀 / 优化绿 / 清理灰绿）。</li>
+    </ul>
+  </div>
+
+  <!-- ══════════ 方案 I ══════════ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">方案 I</span><h2>每类型一卡 · 卡片矩阵（卡上带首条预览与跳过数）</h2></div>
+    <div class="pair">
+      <div>
+        <div class="pair-label">PC 端</div>
+        <div class="desk open">
+          <div class="desk-bar"><i></i><i></i><i></i><span class="url">milevia · 项目 · 优化建议</span></div>
+          <div class="desk-page" data-page="desk"></div>
+          <div class="veil" data-close></div>
+          <div class="dlg-i">
+            <div class="dlg-head"><h4>全部添加为任务</h4><button class="dlg-x" data-close>✕</button></div>
+            <div class="type-grid">
+              <div class="tcard t-bug">
+                <div class="tc-top"><span class="type-dot bug"></span>有 bug<span class="n">3</span></div>
+                <div class="tc-ex">合并重复的轮询定时器</div>
+                <div class="tc-sk">复核中 1 条跳过</div>
+              </div>
+              <div class="tcard t-style">
+                <div class="tc-top"><span class="type-dot style"></span>样式问题<span class="n">2</span></div>
+                <div class="tc-ex">空态卡片仍用一行灰字</div>
+              </div>
+              <div class="tcard t-optimization">
+                <div class="tc-top"><span class="type-dot optimization"></span>可优化项<span class="n">3</span></div>
+                <div class="tc-ex">文件页空态缺少重试入口</div>
+                <div class="tc-sk">复核中 1 条跳过</div>
+              </div>
+              <div class="tcard t-cleanup">
+                <div class="tc-top"><span class="type-dot cleanup"></span>可清理项<span class="n">1</span></div>
+                <div class="tc-ex">清理已弃用的 CLI 兼容分支</div>
+                <div class="tc-sk">复核中 1 条跳过</div>
+              </div>
+            </div>
+            <p class="foot-note">每卡 = 一个类型：数量为主读数，首条标题作示例，该类型复核中跳过几条直接写在卡上。共 9 条将转为任务，添加后从列表消失（任务板可查看）。</p>
+            <div class="dlg-foot">
+              <button class="btn-secondary" data-close>取消</button>
+              <button class="btn-primary">全部添加（9 条）</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div>
+        <div class="pair-label">移动端</div>
+        <div class="phone open">
+          <div data-page="phone"></div>
+          <div class="veil" data-close></div>
+          <div class="sheet-i">
+            <div class="grab"></div>
+            <div class="head"><h4>将转换为任务</h4><small>转 9 · 跳 3</small></div>
+            <div class="type-grid">
+              <div class="tcard t-bug">
+                <div class="tc-top"><span class="type-dot bug"></span>有 bug<span class="n">3</span></div>
+                <div class="tc-ex">合并重复的轮询定时器</div>
+                <div class="tc-sk">复核中 1 条跳过</div>
+              </div>
+              <div class="tcard t-style">
+                <div class="tc-top"><span class="type-dot style"></span>样式问题<span class="n">2</span></div>
+                <div class="tc-ex">空态卡片仍用一行灰字</div>
+              </div>
+              <div class="tcard t-optimization">
+                <div class="tc-top"><span class="type-dot optimization"></span>可优化项<span class="n">3</span></div>
+                <div class="tc-ex">文件页空态缺少重试入口</div>
+                <div class="tc-sk">复核中 1 条跳过</div>
+              </div>
+              <div class="tcard t-cleanup">
+                <div class="tc-top"><span class="type-dot cleanup"></span>可清理项<span class="n">1</span></div>
+                <div class="tc-ex">清理已弃用的 CLI 兼容分支</div>
+                <div class="tc-sk">复核中 1 条跳过</div>
+              </div>
+            </div>
+            <div class="btns">
+              <button class="btn-secondary" data-close>取消</button>
+              <button class="btn-primary" data-close>全部添加（9）</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>「一类型一卡」的矩阵最整齐——卡上同时给出数量、首条示例与该类型的跳过数，回答「每类转多少 / 跳多少」；空类型的卡自动不渲染，类型增减不用改弹层。</li>
+      <li><b class="cost">代价：</b>中。卡片网格在两端都要处理空类型与类型较多的情形（超过 4 类时改为纵向堆叠）；首条示例的选取规则要固定（组内按严重度排序取第一条）。</li>
+    </ul>
+  </div>
+
+</div>
+
+<div class="foot">
+  <p><b>怎么选：</b>要「最轻的类型读数」选 <b>F</b>；要「逐条可核对且按类型归组」选 <b>G</b>；要「一眼看清构成」选 <b>H</b>；要「整齐的矩阵 + 每类跳过数」选 <b>I</b>。F 是读数层、G 是清单层，两者也可以组合：F 的胶囊做 G 的头部摘要。</p>
+  <p><b>实现备注（通用）：</b>① 类型分组与计数必须与列表共用同一判据来源（insightTypeLabels / insightTypeOrder 收口成纯函数，弹层不另判）；② 跳过数仍按 verificationResult === "pending" 统计，且用弹层打开瞬间的快照，防读数漂移；③ 类型色映射建议：bug 红 #d4523e / 样式琥珀 #b97f1f / 优化绿 #2c7567 / 清理灰绿 #93a89d（与中性色板同族）；④ 严重度只在条目角标与组内排序出现，弹层层面不再有按优先级的分组读数；⑤ 空类型不渲染对应分组/卡片，避免「0 条」空壳。</p>
+</div>
+
+<template id="tpl-desk">
+  <div class="mini-banner">
+    <div class="brow">
+      <div>
+        <h3>优化建议</h3>
+        <p>使用 AI 分析项目并给出改进建议。</p>
+      </div>
+      <button class="mini-start">开始分析</button>
+    </div>
+    <div class="mini-stats">
+      <span class="mini-chip"><b>4</b> 有 bug</span>
+      <span class="mini-chip"><b>2</b> 样式问题</span>
+      <span class="mini-chip"><b>4</b> 可优化项</span>
+      <span class="mini-chip"><b>2</b> 可清理项</span>
+    </div>
+  </div>
+  <div class="mini-panel">
+    <div class="mini-summary">
+      <span class="count">共 12 条有效建议</span>
+      <button class="mini-trigger" data-open>全部添加为任务</button>
+    </div>
+    <div class="mini-card">
+      <div class="trow"><span class="type">有 bug</span><span class="sev">高</span></div>
+      <b>合并重复的轮询定时器</b>
+      <p>InsightsPanel 与 TaskQueue 各自维护 2s 轮询，请求互踩导致读数跳动…</p>
+    </div>
+    <div class="mini-card">
+      <div class="trow"><span class="type">有 bug</span><span class="sev">高</span></div>
+      <b>详情面板禁用态仍显实底</b>
+      <p>只写 :disabled { opacity }，实底按钮看着仍能点…</p>
+    </div>
+  </div>
+</template>
+
+<template id="tpl-phone">
+  <div class="mini-banner">
+    <h3>优化建议</h3>
+    <p>使用 AI 分析项目并给出改进建议。</p>
+    <div class="mini-stats">
+      <span class="mini-chip"><b>4</b> 有 bug</span>
+      <span class="mini-chip"><b>2</b> 样式问题</span>
+      <span class="mini-chip"><b>4</b> 可优化项</span>
+      <span class="mini-chip"><b>2</b> 可清理项</span>
+    </div>
+  </div>
+  <div class="mini-panel">
+    <div class="mini-summary">
+      <span class="count">共 12 条有效建议</span>
+      <button class="mini-trigger" data-open>全部添加为任务</button>
+    </div>
+    <div class="mini-card">
+      <div class="trow"><span class="type">有 bug</span><span class="sev">高</span></div>
+      <b>合并重复的轮询定时器</b>
+      <p>InsightsPanel 与 TaskQueue 各自维护 2s 轮询…</p>
+    </div>
+    <div class="mini-card">
+      <div class="trow"><span class="type">有 bug</span><span class="sev">高</span></div>
+      <b>详情面板禁用态仍显实底</b>
+      <p>只写 :disabled { opacity }，实底按钮看着仍能点…</p>
+    </div>
+  </div>
+</template>
+
+<script>
+  var deskTpl = document.getElementById("tpl-desk");
+  var phoneTpl = document.getElementById("tpl-phone");
+  document.querySelectorAll('[data-page="desk"]').forEach(function (host) {
+    host.appendChild(deskTpl.content.cloneNode(true));
+  });
+  document.querySelectorAll('[data-page="phone"]').forEach(function (host) {
+    host.appendChild(phoneTpl.content.cloneNode(true));
+  });
+  document.querySelectorAll(".desk, .phone").forEach(function (frame) {
+    frame.querySelectorAll("[data-open]").forEach(function (btn) {
+      btn.addEventListener("click", function (e) {
+        e.stopPropagation();
+        frame.classList.add("open");
+      });
+    });
+    frame.querySelectorAll("[data-close]").forEach(function (el) {
+      el.addEventListener("click", function () { frame.classList.remove("open"); });
+    });
+  });
+</script>
+</body>
+</html>

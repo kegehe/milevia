@@ -56,7 +56,6 @@ type supervisionWorkflowAction struct {
 	Disposition          string             `json:"disposition,omitempty"`
 	Condition            string             `json:"condition,omitempty"`
 	Question             string             `json:"question,omitempty"`
-	WorkItemID           string             `json:"workItemId,omitempty"`
 	ManifestOffset       int                `json:"manifestOffset,omitempty"`
 }
 

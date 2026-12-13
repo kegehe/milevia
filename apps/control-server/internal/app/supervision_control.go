@@ -10,7 +10,22 @@ import (
 func (s *Server) admitSupervisionWorkspace(ctx context.Context, id string, version int64, now time.Time) error {
 	prepared, err := s.prepareSharedSupervisionAdmission(ctx, id, version)
 	if err != nil {
-		return err
+		if !errors.Is(err, errWorkspaceSupervised) {
+			return err
+		}
+		// 目录保护记录属于另一个托管会话（另一个实例，或崩溃后残留）。这不是等待
+		// 能解决的问题：停在“需要处理”并说明占用方，而不是每轮重试到预算耗尽。
+		return s.withSupervisionTx(ctx, id, now, func(tx *sql.Tx, _ map[string]WorkspaceAdmission, ss *supervisionSession) error {
+			if err := requireSupervisionVersion(ss, version); err != nil {
+				return err
+			}
+			if ss.State != "running" || ss.Control != "" || ss.RecoveryState != "ready" {
+				return errSupervisionState
+			}
+			ss.State, ss.Reason, ss.ClockAt = "needs_input", "workspace_protection_conflict", nil
+			ss.StateVersion++
+			return appendSupervisionEventTx(ctx, tx, ss, "workspace.protection_conflict", map[string]string{"reason": redactAgentText(err.Error())}, now)
+		})
 	}
 	return s.withSupervisionTx(ctx, id, now, func(tx *sql.Tx, next map[string]WorkspaceAdmission, ss *supervisionSession) error {
 		if err := requireSupervisionVersion(ss, version); err != nil {
@@ -165,7 +180,30 @@ func (s *Server) settleSupervisionControl(ctx context.Context, id string, now ti
 			return errSupervisionState
 		}
 		a, exists := next[ss.AdmissionID]
-		if !exists || a.OwnerID != id || a.Epoch != ss.AdmissionEpoch {
+		if !exists {
+			// 工作区已在此前释放。没有任何需要保护的事实时没有准入可交还，
+			// 直接收口；否则按缺失准入处理，不替它猜测。
+			unbound, err := supervisionSessionUnboundTx(ctx, tx, ss.ID)
+			if err != nil {
+				return err
+			}
+			if !unbound {
+				return errWorkspaceAdmissionStale
+			}
+			ss.ClockAt = nil
+			ss.LeaseOwner, ss.LeaseExpiresAt = "", nil
+			ss.LeaseEpoch++
+			if ss.Control == "pause" {
+				ss.State = "paused"
+			} else if ss.Control == "stop" {
+				ss.State = "stopped"
+			} else {
+				return errSupervisionState
+			}
+			ss.StateVersion++
+			return appendSupervisionEventTx(ctx, tx, ss, "session."+ss.State, map[string]string{"reason": ss.Reason}, now)
+		}
+		if a.OwnerID != id || a.Epoch != ss.AdmissionEpoch {
 			return errWorkspaceAdmissionStale
 		}
 		if ss.RecoveryState != "ready" || a.RecoveryState != "ready" || s.admissionHasOperationsLocked(a) {
@@ -438,6 +476,15 @@ func (s *Server) recoverSupervisionSessions(ctx context.Context, now time.Time) 
 			}
 			a, exists := next[ss.AdmissionID]
 			if !exists || a.OwnerID != id {
+				// 工作区已释放、没有任何需要核对的事实的会话保持原状，等待用户
+				// 恢复（重新申请准入）或停止。
+				unbound, err := supervisionSessionUnboundTx(ctx, tx, id)
+				if err != nil {
+					return err
+				}
+				if unbound && (ss.State == "needs_input" || ss.State == "paused" || ss.State == "pausing" || ss.State == "stopping") {
+					return nil
+				}
 				return errors.New("活动托管缺少目录准入，不能恢复派发")
 			}
 			// 采集只执行本进程的文件读取；重启不重放，旧内存结果由 epoch 拒绝。

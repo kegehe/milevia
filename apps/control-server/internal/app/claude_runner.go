@@ -952,6 +952,9 @@ func (r *claudeCLIRunner) args(request AgentRunRequest) ([]string, error) {
 	args = appendMCPConfigArgs(args, request.MCPConfigPath, request.StrictMCP)
 	if request.SkipSessionID {
 		// 会话无关的一次性只读分析：不带 --session-id/--resume，避免 plan 模式走"待命"分支。
+		// 也必须显式关闭会话持久化：否则 CLI 会在 ~/.claude/projects 下留下一份 cwd 等于
+		// 项目根的 transcript，被「来自终端」当成可认领的会话（docs/59 §4.1）。
+		args = append(args, "--no-session-persistence")
 	} else if request.Resume {
 		args = append(args, "--resume", request.SessionID)
 	} else {

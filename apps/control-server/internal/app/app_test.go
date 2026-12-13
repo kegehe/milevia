@@ -555,6 +555,40 @@ func TestDecodeJSONRejectsOversizedBody(t *testing.T) {
 	}
 }
 
+func TestDecodeLimitedRejectsOversizedBody(t *testing.T) {
+	body := `{"value":"` + strings.Repeat("x", maxJSONBodyBytes) + `"}`
+	request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+	response := httptest.NewRecorder()
+	var target map[string]string
+	if decodeLimited(response, request, &target, "invalid") {
+		t.Fatal("oversized JSON body was accepted")
+	}
+	if response.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status: got %d want %d", response.Code, http.StatusRequestEntityTooLarge)
+	}
+}
+
+func TestDecodeOptionalLenientLimitsBodySizeButIgnoresMalformedJSON(t *testing.T) {
+	// 格式错误仍按原语义忽略，请求体作为可选补充信息继续处理。
+	malformed := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("not-json"))
+	malformedResponse := httptest.NewRecorder()
+	var target map[string]string
+	if !decodeOptionalLenient(malformedResponse, malformed, &target) {
+		t.Fatal("malformed optional body should be ignored")
+	}
+
+	// 超限仍必须拒绝，否则等于没有任何体积上限。
+	oversizedBody := `{"value":"` + strings.Repeat("x", maxJSONBodyBytes) + `"}`
+	oversized := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(oversizedBody))
+	oversizedResponse := httptest.NewRecorder()
+	if decodeOptionalLenient(oversizedResponse, oversized, &target) {
+		t.Fatal("oversized JSON body was accepted")
+	}
+	if oversizedResponse.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status: got %d want %d", oversizedResponse.Code, http.StatusRequestEntityTooLarge)
+	}
+}
+
 func TestHTTPServerUsesBoundedRequestSettings(t *testing.T) {
 	server := newTestServer(t)
 	httpServer := server.newHTTPServer()

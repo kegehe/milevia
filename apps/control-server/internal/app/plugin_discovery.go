@@ -131,6 +131,12 @@ func (s *Server) listPlugins(w http.ResponseWriter, r *http.Request) {
 		project.Path = workspace.Workspace.Path
 	}
 	agentID := r.URL.Query().Get("agentId")
+	// 会话工作区可能是历史 WSL UNC 路径。本机未安装 WSL 时，下面的清单/配置扫描会
+	// stat 该路径并触发 Windows 拉起 wsl.exe 安装提示（见 errWSLUncHostAccess）。
+	if err := guardWSLUncHostAccess(project.Path); err != nil {
+		writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
 	plugins := []DiscoveredPlugin{}
 	target := s.resolveAgentTargetEnv(project.Runner, project.Path)
 	seen := map[string]bool{}

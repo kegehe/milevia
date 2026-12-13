@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>PC 端分析进行中 · 总耗时显示 · 4 方案对比台</title>
+<style>
+  :root {
+    --accent: #2c7567;
+    --accent-hover: #245d52;
+    --accent-soft: #e5f4ea;
+    --ink: #19332c;
+    --ink-2: #4c6b60;
+    --ink-3: #748b81;
+    --bg: #f3f8f4;
+    --line: #e3ece7;
+    --panel: #f7fbf8;
+    --capsule: #f2f5f3;
+    --mint: #9fd8c4;
+    --lime: #c8e85a;
+    --danger: #d4523e;
+    --amber: #b97f1f;
+    --mono: ui-monospace, "Cascadia Mono", SFMono-Regular, Menlo, monospace;
+    --chrome-bg: #101815;
+    --chrome-card: #182420;
+    --chrome-line: #26352f;
+    --chrome-text: #d8e6de;
+    --chrome-dim: #8ba398;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Avenir Next", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+    background: var(--chrome-bg);
+    color: var(--chrome-text);
+    padding: 36px 28px 80px;
+  }
+  .page-head { max-width: 1180px; margin: 0 auto 8px; }
+  .page-head h1 { font-size: 22px; font-weight: 700; color: #eef6f1; letter-spacing: 0.4px; }
+  .page-head p { margin-top: 8px; font-size: 13px; line-height: 1.8; color: var(--chrome-dim); max-width: 920px; }
+  .page-head .hint { margin-top: 10px; font-size: 12.5px; color: #a9c2b5; }
+  .page-head .hint b { color: var(--lime); }
+
+  .col { max-width: 1180px; margin: 34px auto 0; display: flex; flex-direction: column; gap: 34px; }
+  .option {
+    background: var(--chrome-card);
+    border: 1px solid var(--chrome-line);
+    border-radius: 18px;
+    padding: 22px 24px 20px;
+  }
+  .option-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .option-head .tag {
+    font-size: 11px; font-weight: 700; letter-spacing: 1px;
+    color: var(--lime); background: #c8e85a14;
+    border: 1px solid #c8e85a33; border-radius: 99px; padding: 3px 10px;
+  }
+  .option-head h2 { font-size: 16.5px; font-weight: 700; color: #eef6f1; }
+  .option-notes { margin-top: 16px; font-size: 12.5px; line-height: 1.85; color: var(--chrome-dim); }
+  .option-notes li { margin-left: 18px; margin-top: 4px; }
+  .option-notes b.good { color: #8fd4b5; font-weight: 700; }
+  .option-notes b.cost { color: #e0a75c; font-weight: 700; }
+
+  /* ══ PC 浏览器框 ══ */
+  .desk {
+    width: 900px; max-width: 100%;
+    height: 470px;
+    background: var(--bg);
+    border-radius: 12px;
+    border: 1px solid #2a2a2e;
+    box-shadow: 0 16px 40px #00000055;
+    position: relative;
+    overflow: hidden;
+    color: var(--ink);
+    margin: 18px auto 0;
+  }
+  .desk-bar {
+    height: 34px; background: #1d2422; display: flex; align-items: center; gap: 8px;
+    padding: 0 14px; flex: none;
+  }
+  .desk-bar i { width: 10px; height: 10px; border-radius: 50%; background: #3a4640; }
+  .desk-bar i:nth-child(1) { background: #e2695c; }
+  .desk-bar i:nth-child(2) { background: #e2b95c; }
+  .desk-bar i:nth-child(3) { background: #6dbf77; }
+  .desk-bar .url {
+    margin-left: 10px; flex: 1; max-width: 320px; height: 20px; border-radius: 99px;
+    background: #121a17; color: #6f8a7d; font-size: 10px;
+    display: flex; align-items: center; padding: 0 12px;
+  }
+  .desk-page { height: calc(100% - 34px); overflow: hidden; display: flex; flex-direction: column; }
+
+  /* ── 迷你页面（running 态共用骨架，模板注入） ── */
+  .mini-banner {
+    background: linear-gradient(120deg, #132e26 0%, #1d4a3e 55%, #2c7567 130%);
+    padding: 20px 24px 18px;
+    color: #f3f8f4;
+    flex: none;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  }
+  .mini-banner h3 { font-size: 16px; font-weight: 700; letter-spacing: 0.3px; }
+  .mini-banner p { margin-top: 4px; font-size: 10.5px; color: #ffffffa8; }
+  .mini-chips { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+  .mini-chip {
+    border: 1px solid #ffffff2b; border-radius: 99px; padding: 3px 9px;
+    background: #ffffff14; font-size: 10px; font-weight: 700; color: #eaf4ee;
+  }
+  .mini-chip b { color: var(--mint); }
+  .mini-stop {
+    flex: none; border-radius: 8px; padding: 8px 16px; cursor: pointer;
+    border: 1px solid #ffffff40; color: #ffe1d6; background: transparent;
+    font-size: 11px; font-weight: 700; min-width: 110px;
+  }
+  .mini-panel { padding: 16px 24px 0; flex: 1; min-height: 0; }
+
+  /* ── 现状复刻（对照） ── */
+  .cur {
+    display: flex; align-items: center; gap: 14px;
+    background: #fff; border: 1px solid var(--line); border-radius: 12px;
+    padding: 14px 18px; box-shadow: 0 1px 3px #19332c0d;
+  }
+  .spinner {
+    flex: none; width: 22px; height: 22px; border-radius: 50%;
+    border: 3px solid var(--accent-soft); border-top-color: var(--accent);
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .cur-copy b { display: block; font-size: 13.5px; color: #264a40; }
+  .cur-copy small { display: block; margin-top: 4px; font-size: 11px; color: #6f887e; }
+  .cur-tag {
+    margin-left: auto; flex: none; font-size: 9.5px; font-weight: 700; color: #a73c2a;
+    background: #fff3ef; border: 1px solid #f0d3cb; border-radius: 99px; padding: 3px 10px;
+  }
+
+  /* ── 共用小件 ── */
+  .elapsed-chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid #ffffff2b; border-radius: 99px; padding: 3px 9px;
+    background: #ffffff14; font-size: 10px; font-weight: 700; color: #eaf4ee;
+  }
+  .elapsed-chip b { color: #9fd8c4; font-family: var(--mono); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .mono-time {
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+    color: var(--accent); font-weight: 800;
+  }
+
+  /* ══════════ 方案 A · 走秒小字 ══════════ */
+  .a-copy b { display: block; font-size: 13.5px; color: #264a40; }
+  .a-copy small { display: block; margin-top: 4px; font-size: 11px; color: #6f887e; }
+  .a-copy small b { display: inline; font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--accent); font-size: 12px; font-weight: 800; }
+
+  /* ══════════ 方案 B · 大数字计时牌 ══════════ */
+  .big-timer {
+    flex: none; min-width: 118px; display: flex; flex-direction: column; align-items: center;
+    border-right: 1px solid var(--line); padding-right: 18px;
+  }
+  .big-timer .t { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 30px; font-weight: 800; line-height: 1; color: var(--accent); }
+  .big-timer .l { margin-top: 5px; font-size: 9.5px; font-weight: 700; letter-spacing: 1px; color: var(--ink-3); }
+  .b-copy b { display: block; font-size: 13.5px; color: #264a40; }
+  .b-copy small { display: block; margin-top: 5px; font-size: 11px; color: #6f887e; line-height: 1.6; }
+
+  /* ══════════ 方案 C · 与手机同源（环形 + 阶段流水线上 PC） ══════════ */
+  .c-top { display: flex; align-items: center; gap: 18px; }
+  .ring-host {
+    flex: none; position: relative; width: 74px; height: 74px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .ring {
+    position: absolute; inset: 0; border-radius: 50%;
+    background: conic-gradient(var(--accent) calc(var(--fill) * 1%), var(--accent-soft) 0);
+    -webkit-mask: radial-gradient(circle, transparent 55%, #000 56%);
+            mask: radial-gradient(circle, transparent 55%, #000 56%);
+  }
+  .ring-center { position: relative; text-align: center; }
+  .ring-center b { display: block; font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 15px; font-weight: 800; color: var(--ink); line-height: 1; }
+  .ring-center small { display: block; margin-top: 3px; font-size: 8px; font-weight: 700; letter-spacing: 1px; color: var(--ink-3); }
+  .c-copy { min-width: 0; flex: 1; }
+  .c-copy b { display: block; font-size: 13.5px; color: #264a40; }
+  .c-copy small { display: block; margin-top: 5px; font-size: 11px; color: #6f887e; line-height: 1.6; }
+  .stages { display: flex; align-items: flex-start; margin-top: 16px; }
+  .stage { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 5px; position: relative; }
+  .stage i {
+    width: 22px; height: 22px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    background: #fff; border: 1.5px solid var(--line); color: #9ab0a6;
+    font-size: 10px; font-weight: 700; font-style: normal;
+  }
+  .stage span { font-size: 9.5px; font-weight: 700; color: #9ab0a6; white-space: nowrap; }
+  .stage::before {
+    content: ""; position: absolute; top: 11px; right: calc(50% + 16px);
+    width: calc(100% - 32px); height: 2px; background: var(--line);
+  }
+  .stage:first-child::before { display: none; }
+  .stage.done i { background: var(--accent-soft); border-color: var(--accent-soft); color: var(--accent); }
+  .stage.done span { color: var(--ink-2); }
+  .stage.done::before { background: var(--accent); }
+  .stage.now i { border-color: var(--accent); color: var(--accent); box-shadow: 0 0 0 3px #d3ede0; }
+  .stage.now span { color: var(--accent); }
+
+  /* ══════════ 方案 D · 横幅计时 chip ══════════ */
+  .d-progress { margin-top: 0; }
+  .d-note {
+    margin-top: 10px; font-size: 10.5px; color: var(--ink-3); line-height: 1.6;
+    background: var(--panel); border: 1px dashed var(--line); border-radius: 10px; padding: 9px 12px;
+  }
+
+  .foot { max-width: 1180px; margin: 44px auto 0; font-size: 12.5px; line-height: 1.9; color: var(--chrome-dim); border-top: 1px solid var(--chrome-line); padding-top: 20px; }
+  .foot b { color: #cfe4d8; }
+</style>
+</head>
+<body>
+
+<div class="page-head">
+  <h1>PC 端「分析进行中」· 总耗时显示 · 4 方案对比台</h1>
+  <p>现状：手机端 running 时有环形计时（中心走秒）＋ 4 段阶段流水线，PC 端只有 spinner＋一句静态文案＋「已开始：绝对时间」——<b>总耗时读数两端都在算（scanElapsedMs 每秒走针），只是 PC 没渲染</b>；更深一层，阶段推断（scanStage）被 <b>isMobile 门槛</b>挡住，PC 连阶段信息也没有。四个方案只动 PC，形态从一行小字到与手机完全同源。</p>
+  <p class="hint">示例读数：已耗时 <b>12:34</b> · 14:05:22 开始 · 阶段 2/4 逐项核实 · 当前事件「正在核实：导出报告的文件名含非法字符」。</p>
+</div>
+
+<div class="col">
+
+  <!-- ═══ 现状对照 ═══ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">现状</span><h2>对照：PC 端 running 块（无任何耗时读数）</h2></div>
+    <div class="desk">
+      <div class="desk-bar"><i></i><i></i><i></i><span class="url">milevia · 项目 · 优化建议</span></div>
+      <div class="desk-page">
+        <div class="mini-banner" data-page="banner"></div>
+        <div class="mini-panel">
+          <div class="cur">
+            <span class="spinner" aria-hidden="true"></span>
+            <div class="cur-copy">
+              <b>正在分析项目（含逐项核实），项目较大时可能需要十几分钟或更久…</b>
+              <small>已开始：14:05:22</small>
+            </div>
+            <span class="cur-tag">总耗时：自己心算</span>
+          </div>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li>缺口：走秒读数（scanElapsedMs）手机在用、PC 没渲染；阶段流水线同理被 isMobile 门槛挡住。</li>
+    </ul>
+  </div>
+
+  <!-- ═══ 方案 A ═══ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">方案 A</span><h2>走秒小字 · 一行升级，零新结构</h2></div>
+    <div class="desk">
+      <div class="desk-bar"><i></i><i></i><i></i><span class="url">milevia · 项目 · 优化建议</span></div>
+      <div class="desk-page">
+        <div class="mini-banner" data-page="banner"></div>
+        <div class="mini-panel">
+          <div class="cur">
+            <span class="spinner" aria-hidden="true"></span>
+            <div class="a-copy">
+              <b>正在分析项目（含逐项核实），项目较大时可能需要十几分钟或更久…</b>
+              <small>已耗时 <b>12:34</b> · 14:05:22 开始</small>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>改动最小——「已开始」一行升级为「已耗时走秒 + 开始时刻」，scanElapsedMs 与走针机制都是现成的，无新定时器、无新结构。</li>
+      <li><b class="cost">代价：</b>几乎为零，但耗时只是小字，视觉存在感弱；「项目要跑多久」仍靠那句静态文案。</li>
+    </ul>
+  </div>
+
+  <!-- ═══ 方案 B ═══ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">方案 B</span><h2>大数字计时牌 · 走秒当块的视觉锚点</h2></div>
+    <div class="desk">
+      <div class="desk-bar"><i></i><i></i><i></i><span class="url">milevia · 项目 · 优化建议</span></div>
+      <div class="desk-page">
+        <div class="mini-banner" data-page="banner"></div>
+        <div class="mini-panel">
+          <div class="cur">
+            <div class="big-timer">
+              <span class="t">12:34</span>
+              <span class="l">已耗时</span>
+            </div>
+            <div class="b-copy">
+              <b>正在分析项目（含逐项核实）…</b>
+              <small>14:05:22 开始 · 项目较大时可能需要十几分钟或更久<br>超 1 小时自动进位为 1:05:00 格式（与手机同源）</small>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>走秒成为整块的视觉锚点——「还在跑、跑了多久」一眼可读，等长字体（tabular-nums）走秒不抖动；手机环形中心是同一个读数，两端数字同源。</li>
+      <li><b class="cost">代价：</b>低。一个计时牌容器 + mono 排版；spinner 保留在文案旁（本方案放右列前）或与计时牌合并由设计定。</li>
+    </ul>
+  </div>
+
+  <!-- ═══ 方案 C ═══ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">方案 C</span><h2>与手机同源 · 环形计时 + 阶段流水线上 PC</h2></div>
+    <div class="desk">
+      <div class="desk-bar"><i></i><i></i><i></i><span class="url">milevia · 项目 · 优化建议</span></div>
+      <div class="desk-page">
+        <div class="mini-banner" data-page="banner"></div>
+        <div class="mini-panel">
+          <div class="c-top">
+            <div class="ring-host" aria-hidden="true">
+              <div class="ring" style="--fill: 50"></div>
+              <div class="ring-center">
+                <b>12:34</b>
+                <small>已耗时</small>
+              </div>
+            </div>
+            <div class="c-copy">
+              <b>正在核实：导出报告的文件名含非法字符</b>
+              <small>阶段 2/4 逐项核实 · 14:05:22 开始 · 项目较大时可能需要十几分钟或更久</small>
+            </div>
+          </div>
+          <div class="stages" aria-hidden="true">
+            <div class="stage done"><i>✓</i><span>准备</span></div>
+            <div class="stage done"><i>✓</i><span>通读分析</span></div>
+            <div class="stage now"><i>3</i><span>逐项核实</span></div>
+            <div class="stage"><i>4</i><span>汇总落库</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>两端完全一致——总耗时（环形中心走秒）、当前事件、阶段流水线全部上 PC；顺带拆掉 scanStage 的 isMobile 门槛（事件增量轮询本来就存在，无新请求）；环形填充 = 阶段进度，装饰性读数有可读文本兜底。</li>
+      <li><b class="cost">代价：</b>中。去掉 isMobile 门槛 + 复用 insights-scan-prog 结构；PC 布局要为宽屏重排（环形左、文案右）；阶段推断依赖事件字面量（已有注释标明是过渡方案）。</li>
+    </ul>
+  </div>
+
+  <!-- ═══ 方案 D ═══ -->
+  <div class="option">
+    <div class="option-head"><span class="tag">方案 D</span><h2>横幅计时 chip · 滚动到列表时也看得见</h2></div>
+    <div class="desk">
+      <div class="desk-bar"><i></i><i></i><i></i><span class="url">milevia · 项目 · 优化建议</span></div>
+      <div class="desk-page">
+        <div class="mini-banner" data-page="banner-d"></div>
+        <div class="mini-panel">
+          <div class="cur d-progress">
+            <span class="spinner" aria-hidden="true"></span>
+            <div class="a-copy">
+              <b>正在分析项目（含逐项核实），项目较大时可能需要十几分钟或更久…</b>
+              <small>已耗时 <b>12:34</b> · 14:05:22 开始</small>
+            </div>
+          </div>
+          <div class="d-note">横幅常驻在页面顶部：进度块被日志/列表顶出视口时，走秒 chip 仍在视野内——长扫描（十几分钟）边浏览边等的关键反馈。</div>
+        </div>
+      </div>
+    </div>
+    <ul class="option-notes">
+      <li><b class="good">优点：</b>解决「进度块在视口外」的场景——十几分钟的扫描里用户会往下翻列表/日志，横幅 chip 让总耗时全程可见；与 A/B/C 任一叠加都成立。</li>
+      <li><b class="cost">代价：</b>极低。一枚走秒 chip 挂横幅 stats 区（running 时才渲染）；不解决「进度块本身信息贫瘠」，适合当叠加项。</li>
+    </ul>
+  </div>
+
+</div>
+
+<div class="foot">
+  <p><b>怎么选：</b>只想最快补上选 <b>A</b>；想要「一眼可读的走秒锚点」选 <b>B</b>；想两端体验对齐、顺带把阶段信息带上 PC 选 <b>C</b>；长扫描边浏览边等则叠加 <b>D</b>。推荐组合：<b>C + D</b>（两端同源 + 横幅常驻），或 <b>B + D</b>（不动阶段门槛的最优解）。</p>
+  <p><b>实现备注（通用）：</b>① scanElapsedMs / 每秒走针（elapsedNow，仅 running 时）都是现成的，四个方案都无新定时器；② startedAt 读不到时不渲染耗时、不猜 0（现有约定）；③ 方案 C 需去掉 scanStage 的 isMobile 门槛（PC 共享同一份增量事件）；④ 走秒格式沿用 formatElapsed（mm:ss，超 1 小时进位 h:mm:ss）；⑤ 横幅 chip 仅 running 时渲染，结束后消失，不留「最后一次耗时」的旧读数。</p>
+</div>
+
+<template id="tpl-banner">
+  <div>
+    <h3>优化建议</h3>
+    <p>使用 AI 分析项目并给出改进建议。</p>
+    <div class="mini-chips">
+      <span class="mini-chip"><b>12</b> 条有效</span>
+      <span class="mini-chip"><b>4</b> 有 bug</span>
+    </div>
+  </div>
+  <button class="mini-stop">■ 停止分析</button>
+</template>
+
+<template id="tpl-banner-d">
+  <div>
+    <h3>优化建议</h3>
+    <p>使用 AI 分析项目并给出改进建议。</p>
+    <div class="mini-chips">
+      <span class="mini-chip"><b>12</b> 条有效</span>
+      <span class="mini-chip"><b>4</b> 有 bug</span>
+      <span class="elapsed-chip"><b>12:34</b> 已耗时</span>
+    </div>
+  </div>
+  <button class="mini-stop">■ 停止分析</button>
+</template>
+
+<script>
+  var bannerTpl = document.getElementById("tpl-banner");
+  var bannerDTpl = document.getElementById("tpl-banner-d");
+  document.querySelectorAll('[data-page="banner"]').forEach(function (host) {
+    host.appendChild(bannerTpl.content.cloneNode(true));
+  });
+  document.querySelectorAll('[data-page="banner-d"]').forEach(function (host) {
+    host.appendChild(bannerDTpl.content.cloneNode(true));
+  });
+</script>
+</body>
+</html>

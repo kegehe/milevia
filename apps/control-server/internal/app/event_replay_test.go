@@ -137,8 +137,12 @@ func TestReplayPredicatesKeepWhatTheClientRenders(t *testing.T) {
 		{"执行失败", "run.failed", `{"message":"boom"}`, true, true},
 		{"执行错误", "error", `{"message":"boom"}`, true, true},
 		{"工具确认", "approval.pending", `{"approvalId":"a","toolInput":{}}`, true, true},
-		// stderr 刻意不在运行记录的类型表里（逐行产生会把配额挤爆），但仍属于会话历史。
+		// 普通 stderr 只保留在会话历史，可操作的 Codex 提示也进入手机快照。
 		{"CLI 输出", "stderr", `{"message":"boom"}`, true, false},
+		{"Codex 人工审批", "stderr", `{"message":"WARNING: This thread is configured to ask a human for approval. More details."}`, true, true},
+		{"Notion 启动", "stderr", `{"message":"WARN codex_mcp_startup: MCP server unavailable server_name=\"notion\" reason=\"startup still pending; omitted from this turn\""}`, true, true},
+		{"Notion 授权", "stderr", `{"message":"ERROR rmcp::transport::worker: when AuthRequired(AuthRequiredError { resource_metadata=https://mcp.notion.com/.well-known/oauth-protected-resource/mcp })"}`, true, true},
+		{"其他 MCP 授权", "stderr", `{"message":"ERROR rmcp::transport::worker: when AuthRequired(AuthRequiredError { resource_metadata=https://example.com/.well-known/oauth-protected-resource/mcp })"}`, true, false},
 	}
 	for _, testCase := range cases {
 		row := func(predicate string) int {

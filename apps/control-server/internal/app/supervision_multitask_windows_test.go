@@ -117,7 +117,7 @@ func TestSupervisionWorkflowIndependentFailureAndDependentFinalSnapshot(t *testi
 				if taskID == ids[1] {
 					folder = "b"
 				}
-				a := supervisionWorkflowAction{SessionID: ss.ID, TaskID: taskID, RequirementsRevision: 1, PlanRevision: 1, ContextID: pc.ID, Instruction: "按本任务内容与实际证据推进"}
+				a := supervisionWorkflowAction{SessionID: ss.ID, TaskID: taskID, RequirementsRevision: 1, PlanRevision: 1, ContextID: pc.ID}
 				var action any
 				switch chosen.phase {
 				case "pending":
@@ -129,6 +129,7 @@ func TestSupervisionWorkflowIndependentFailureAndDependentFinalSnapshot(t *testi
 					action = plan
 				case "ready", "blocked":
 					a.Type = "dispatch_implementation"
+					a.Instruction = "按本任务内容与实际证据推进"
 					action = a
 				case "needs_repair":
 					a.Type = "record_task_disposition"
@@ -141,6 +142,7 @@ func TestSupervisionWorkflowIndependentFailureAndDependentFinalSnapshot(t *testi
 					action = a
 				case "verified":
 					a.Type = "request_review"
+					a.Instruction = "按本任务内容与实际证据推进"
 					action = a
 				case "reviewed":
 					a.Type = "record_acceptance"

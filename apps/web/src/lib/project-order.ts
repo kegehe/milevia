@@ -7,14 +7,14 @@ export const PROJECT_ORDER_STORAGE_KEY = "milevia:project-order";
 // 共用一把键会让「在手机上排好的顺序」把桌面端的顺序冲掉。真机上虽不同源，但分开更不容易出错。
 export const MOBILE_PROJECT_ORDER_STORAGE_KEY = "milevia:mobile-project-order";
 
-function readRaw(key: string = PROJECT_ORDER_STORAGE_KEY): string[] {
+function readRaw(key: string = PROJECT_ORDER_STORAGE_KEY): string[] | null {
   try {
     const raw = localStorage.getItem(key);
-    if (!raw) return [];
+    if (!raw) return null;
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === "string") : [];
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === "string") : null;
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -33,7 +33,23 @@ function writeRaw(ids: string[], key: string = PROJECT_ORDER_STORAGE_KEY): void 
  * 已删除但仍残留在存储中的 id 会被自然丢弃（不在返回值里）。
  */
 export function sortProjectIds(ids: string[], key: string = PROJECT_ORDER_STORAGE_KEY): string[] {
-  const order = readRaw(key);
+  return applyProjectOrder(ids, readRaw(key) ?? []);
+}
+
+function mobileProjectOrderKey(instanceID: string): string {
+  return `${MOBILE_PROJECT_ORDER_STORAGE_KEY}:${instanceID}`;
+}
+
+export function readMobileProjectOrder(instanceID: string): string[] {
+  // 旧版本共用一个键。已有的顺序作为各电脑首次读取时的默认值。
+  return readRaw(mobileProjectOrderKey(instanceID)) ?? readRaw(MOBILE_PROJECT_ORDER_STORAGE_KEY) ?? [];
+}
+
+export function persistMobileProjectOrder(instanceID: string, ids: string[]): void {
+  persistOrder(ids, mobileProjectOrderKey(instanceID));
+}
+
+export function applyProjectOrder(ids: string[], order: string[]): string[] {
   const indexById = new Map<string, number>();
   order.forEach((id, index) => indexById.set(id, index));
 
@@ -52,7 +68,7 @@ export function sortProjectIds(ids: string[], key: string = PROJECT_ORDER_STORAG
  * 仅在顺序确实变化时写入。应在副作用（useEffect）中调用，不要在渲染期调用。
  */
 export function persistOrder(ids: string[], key: string = PROJECT_ORDER_STORAGE_KEY): void {
-  const current = readRaw(key);
+  const current = readRaw(key) ?? [];
   const same = current.length === ids.length && current.every((id, i) => id === ids[i]);
   if (!same) writeRaw(ids, key);
 }

@@ -14,9 +14,21 @@ import (
 	"github.com/google/uuid"
 )
 
-func supervisionScopeContains(scopes []string, name string) bool {
+// supervisionPathKey 按清单记录的大小写语义折叠路径：大小写不敏感的文件系统上
+// src/App.go 与 src/app.go 是同一个文件，范围包含、原始版本查找和结果比对都必须
+// 按同一事实比较，否则 Agent 只能改写路径大小写才能恢复。
+func supervisionPathKey(manifest supervisionWorkspaceManifest, name string) string {
+	if supervisionManifestWindows(manifest) {
+		return strings.ToLower(name)
+	}
+	return name
+}
+
+func supervisionScopeContains(manifest supervisionWorkspaceManifest, scopes []string, name string) bool {
+	key := supervisionPathKey(manifest, name)
 	for _, scope := range scopes {
-		if name == scope || strings.HasPrefix(name, scope+"/") {
+		scopeKey := supervisionPathKey(manifest, scope)
+		if key == scopeKey || strings.HasPrefix(key, scopeKey+"/") {
 			return true
 		}
 	}
@@ -30,14 +42,11 @@ func validateSupervisionEdits(edits []supervisionEdit, plan supervisionTaskPlan,
 	seen := map[string]bool{}
 	entries := map[string]supervisionSnapshotEntry{}
 	for _, entry := range pc.Manifest.Entries {
-		entries[entry.Path] = entry
+		entries[supervisionPathKey(pc.Manifest, entry.Path)] = entry
 	}
 	for _, e := range edits {
-		key := e.Path
-		if supervisionManifestWindows(pc.Manifest) {
-			key = strings.ToLower(key)
-		}
-		if !supervisionScopeContains(plan.Scope, e.Path) || seen[key] || supervisionIsRule(e.Path) {
+		key := supervisionPathKey(pc.Manifest, e.Path)
+		if !supervisionScopeContains(pc.Manifest, plan.Scope, e.Path) || seen[key] || supervisionIsRule(e.Path) {
 			return errors.New("文件变更越出范围、重复或尝试修改项目规则")
 		}
 		seen[key] = true
@@ -46,7 +55,7 @@ func validateSupervisionEdits(edits []supervisionEdit, plan supervisionTaskPlan,
 		if err := validateSupervisionPlan(&probe, pc.Manifest); err != nil {
 			return err
 		}
-		previous, exists := entries[e.Path]
+		previous, exists := entries[key]
 		if exists && (previous.Kind != "file" || previous.Gap != "" || previous.SHA256 != e.BaseSHA256) {
 			return errors.New("文件原始版本不匹配或不可安全修改")
 		}
@@ -120,6 +129,10 @@ func (s *Server) applySupervisionEdits(ctx context.Context, permit supervisionEx
 	if err != nil {
 		return "", err
 	}
+	// 编辑与前后对比都绑定在已接受的基线上：忽略配置在之后变化时，本次
+	// 变更仍按原范围应用与核对，漂移由下一次采集显式要求接受。
+	source.Ignores = supervisionBaselineIgnores(pc.Manifest.Ignored)
+	source.Sticky = normalizeSupervisionSticky(supervisionOverBudgetPaths(pc.Manifest))
 	observed, err := source.collect(ctx, s)
 	if err != nil {
 		return "", err
@@ -212,7 +225,7 @@ func (s *Server) applySupervisionEdits(ctx context.Context, permit supervisionEx
 			return "", err
 		}
 	}
-	after, err := collectSupervisionWorkspace(ctx, admission, s.checkpointStorageRoot())
+	after, err := collectSupervisionWorkspaceSticky(ctx, admission, s.checkpointStorageRoot(), source.Ignores, source.Sticky)
 	if err != nil {
 		return "", err
 	}
@@ -226,21 +239,25 @@ func validateSupervisionMutationResult(observed, after supervisionCollectedConte
 	if after.RulesHash != observed.RulesHash {
 		return errSupervisionSnapshotChanged
 	}
+	// 大小写不敏感的文件系统上，写入后的清单保留磁盘上的大小写，可能与编辑路径
+	// 只差大小写；按清单语义折叠后比对。
+	manifest := after.Manifest
 	allowed := map[string]supervisionEdit{}
 	for _, e := range edits {
-		allowed[e.Path] = e
+		allowed[supervisionPathKey(manifest, e.Path)] = e
 	}
 	beforeEntries := map[string]supervisionSnapshotEntry{}
 	for _, e := range observed.Manifest.Entries {
-		beforeEntries[e.Path] = e
+		beforeEntries[supervisionPathKey(manifest, e.Path)] = e
 	}
 	for _, entry := range after.Manifest.Entries {
-		previous, existed := beforeEntries[entry.Path]
-		delete(beforeEntries, entry.Path)
+		entryKey := supervisionPathKey(manifest, entry.Path)
+		previous, existed := beforeEntries[entryKey]
+		delete(beforeEntries, entryKey)
 		if previous == entry {
 			continue
 		}
-		if edit, ok := allowed[entry.Path]; ok {
+		if edit, ok := allowed[entryKey]; ok {
 			if edit.Delete || entry.Kind != "file" || entry.Gap != "" || entry.SHA256 != supervisionSHA256([]byte(edit.Content)) {
 				return errSupervisionSnapshotChanged
 			}
@@ -248,8 +265,9 @@ func validateSupervisionMutationResult(observed, after supervisionCollectedConte
 		}
 		if !existed && entry.Kind == "directory" {
 			parentOfEdit := false
+			entryKey := supervisionPathKey(manifest, entry.Path)
 			for _, edit := range edits {
-				if strings.HasPrefix(edit.Path, entry.Path+"/") {
+				if strings.HasPrefix(supervisionPathKey(manifest, edit.Path), entryKey+"/") {
 					parentOfEdit = true
 				}
 			}

@@ -2435,9 +2435,10 @@ test("mobile timeline carries run status notices alongside messages", () => {
   // 重试/失败贴到用户正在看的 B 会话里。
   assert.match(page, /const conversationId = typeof record\.conversationId === "string" \? record\.conversationId : "";/);
   assert.match(page, /if \(!conversationId\) return null;/);
-  // 只有退出码、没有原因的那条（deferFallback）不展示：桌面端会等更详细的诊断，
-  // 手机端没有那套归并，直接跳过，免得盖住真正的错误原因。
-  assert.match(page, /if \(diagnostic && !diagnostic\.deferFallback\)/);
+  // 仅当同一轮有更具体的错误时才隐藏退出码。普通 CLI 提示不能覆盖执行失败。
+  assert.match(page, /deferFallback: diagnostic\.deferFallback/);
+  assert.match(page, /!notice\.deferFallback\s+&& !notice\.stderrLines/);
+  assert.match(page, /if \(notice\.deferFallback && detailedRuns\.has\(notice\.runId\)\) continue;/);
 });
 
 test("desktop and mobile parse run status events with the same implementation", async () => {
@@ -2529,7 +2530,8 @@ test("mobile aggregates CLI stderr into one notice and keeps the newest tool con
   assert.match(page, /if \(type === "stderr"\) \{/);
   assert.match(page, /const output = cliOutputDiagnostic\(\[message\]\);/);
   assert.match(page, /id: `stderr:\$\{runId \|\| createdAt\}`/);
-  assert.match(page, /variant: "error", title: output\.title, detail: output\.detail, merge: "append"/);
+  assert.match(page, /variant: output\.noticeOnly \? "session" : "error", title: output\.title, detail: output\.detail, rawOutput: output\.rawOutput, stderrLines: \[message\], merge: "append"/);
+  assert.match(page, /<summary>查看 CLI 原始输出<\/summary>/u);
   // 工具确认与提问的解析 2026-11 起收口在 mobile-session-controls，页面只调用 interactiveNotice。
   // 语义不变：同一个 approvalId 只留一条（replace），id 仍带 approval: 前缀便于定位与回填。
   assert.match(mobileSessionControls, /id: `approval:\$\{approval\.approvalId\}`/);
@@ -2538,8 +2540,9 @@ test("mobile aggregates CLI stderr into one notice and keeps the newest tool con
   const appendBody = page.match(/function appendNotice\(notices: RemoteNotice\[\] \| undefined, notice: RemoteNotice\): RemoteNotice\[\] \{[\s\S]*?\n\}/)?.[0] ?? "";
   assert.ok(appendBody, "找不到 appendNotice");
   assert.match(appendBody, /if \(notice\.merge === "replace"\) \{/);
-  assert.match(appendBody, /if \(notice\.merge === "append" && notice\.detail\) \{/);
-  assert.match(appendBody, /lines\.includes\(notice\.detail\)/);
+  assert.match(appendBody, /if \(notice\.merge === "append" && notice\.stderrLines\) \{/);
+  assert.match(appendBody, /new Set\(\[\.\.\.previous, \.\.\.notice\.stderrLines\]\)/);
+  assert.match(appendBody, /cliOutputDiagnostic\(stderrLines\)/);
   // 合并两份记录时不能退回"按 id 覆盖"，否则已经收到的 stderr 行会被丢掉。
   assert.match(page, /for \(const notice of incoming\) merged = appendNotice\(merged, notice\);/);
   const snapshotBody = page.match(/function noticesFromSnapshot\(raw: unknown\): RemoteNotice\[\] \{[\s\S]*?\n\}/)?.[0] ?? "";
@@ -2561,7 +2564,7 @@ test("the snapshot replays tool confirmations so a stuck run is visible after re
   // 用户重进页面就只看到"运行中"却不知道卡在等确认。这条断言锁住后端的取数条件。
   const remote = await readFile(new URL("../../../apps/control-server/internal/app/remote_control.go", import.meta.url), "utf8");
   // 提问事件必须一起回放：否则重进页面时卡片消失，而电脑端还在等答案。
-  assert.match(remote, /const remoteNoticeTypesSQL = `type in \('system','run\.failed','run\.interrupted','error','turn\.failed','stream\.error'\) or type like 'approval\.%' or type like 'ask\.%'`/);
+  assert.match(remote, /const remoteNoticeTypesSQL = `type in \('system','run\.failed','run\.interrupted','error','turn\.failed','stream\.error'\) or type like 'approval\.%' or type like 'ask\.%'/);
   // 取数条件从"只有类型表"变成了类型表 + 排除空转子类型：快照的窗口是定长的，而 CLI 每几秒
   // 一条 {"status":"requesting","subtype":"status"} 会把 24 格占满（实测只剩 4~10 格是真卡片），
   // 一张"后台任务启动"卡片几分钟就被挤出去。所以这里必须锁到**新**的谓词上。

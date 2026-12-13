@@ -205,6 +205,9 @@ func moveParentPaths(name string) []string {
 }
 
 func (f *LocalFilesystem) moveEntry(move fileMove, newPath string, openPaths []string) (string, error) {
+	if err := f.ensureHostAccessible(); err != nil {
+		return "", err
+	}
 	if filepath.Separator == '\\' {
 		if _, err := filepath.Localize(newPath); err != nil {
 			return "", errors.New("移动目标包含无效的 Windows 路径")

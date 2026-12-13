@@ -1,6 +1,6 @@
 name: 合并前回归检查
 
-# 所有 PR 都运行完整检查，覆盖前端、SDK、控制服务及共享配置的变更。
+# 所有 PR 都运行完整检查：前端/SDK、本地控制服务、云端中继、手机代理与桌面端。
 on:
   pull_request:
   workflow_dispatch:
@@ -79,20 +79,124 @@ jobs:
         if: ${{ !cancelled() && steps.go.outcome == 'success' }}
         run: go vet ./...
 
+  cloud-control:
+    name: 云端中继服务
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: '1'
+    defaults:
+      run:
+        working-directory: apps/cloud-control
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 准备 Go 工具链
+        id: go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: apps/cloud-control/go.mod
+          cache-dependency-path: apps/cloud-control/go.sum
+
+      - name: 云端中继服务回归测试（含 race 检查）
+        run: go test -race -count=1 ./...
+
+      - name: 云端中继服务静态检查
+        if: ${{ !cancelled() && steps.go.outcome == 'success' }}
+        run: go vet ./...
+
+  agent:
+    # Agent 内有 Windows 专属实现（如 WatchParentProcess），当前只在 Windows 上可编译。
+    name: 手机中继代理
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      # -race 需要 CGO；显式开启，避免依赖 runner 上的隐式默认值。
+      CGO_ENABLED: '1'
+    defaults:
+      run:
+        working-directory: apps/agent
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 准备 Go 工具链
+        id: go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: apps/agent/go.mod
+          cache-dependency-path: apps/agent/go.sum
+
+      - name: 手机中继代理回归测试（含 race 检查）
+        run: go test -race -count=1 ./...
+
+      - name: 手机中继代理静态检查
+        if: ${{ !cancelled() && steps.go.outcome == 'success' }}
+        run: go vet ./...
+
+  desktop:
+    name: 桌面端 Rust 测试
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: apps/desktop/src-tauri
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 准备 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # icons/ 未入库，图标由仓库内的纯 Node 脚本按需生成。
+      - name: 生成打包图标
+        working-directory: apps/desktop
+        run: node scripts/generate-icon.mjs
+
+      # tauri::generate_context! 会把 frontendDist 嵌入二进制，但 Rust 单元测试
+      # 并不依赖真实前端产物；用占位页避免在这里重复跑一遍前端构建。
+      - name: 准备前端资源占位
+        working-directory: apps/web
+        shell: bash
+        run: |
+          mkdir -p dist
+          printf '<!doctype html><html><body></body></html>\n' > dist/index.html
+
+      - name: 准备 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Rust 构建
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      # 侧车二进制与监督目标是安装包资源，编译期会由 tauri-build 复制；跑单元测试
+      # 时把资源列表清空，避免为此构建一整套 Go 侧车。
+      - name: 桌面端回归测试
+        env:
+          TAURI_CONFIG: '{"bundle":{"resources":[]}}'
+        run: cargo test
+
   regression-result:
     name: 回归检查结果
-    needs: [frontend, control-server]
+    needs: [frontend, control-server, cloud-control, agent, desktop]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
       FRONTEND_RESULT: ${{ needs.frontend.result }}
       CONTROL_SERVER_RESULT: ${{ needs.control-server.result }}
+      CLOUD_CONTROL_RESULT: ${{ needs.cloud-control.result }}
+      AGENT_RESULT: ${{ needs.agent.result }}
+      DESKTOP_RESULT: ${{ needs.desktop.result }}
     steps:
       - name: 汇总检查结果
         run: |
-          printf '前端与 SDK: %s\n本地控制服务: %s\n' "$FRONTEND_RESULT" "$CONTROL_SERVER_RESULT"
-          if [[ "$FRONTEND_RESULT" != success || "$CONTROL_SERVER_RESULT" != success ]]; then
-            echo "::error::前端、SDK 和所有平台的控制服务检查必须通过"
+          printf '前端与 SDK: %s\n本地控制服务: %s\n云端中继服务: %s\n手机中继代理: %s\n桌面端: %s\n' \
+            "$FRONTEND_RESULT" "$CONTROL_SERVER_RESULT" "$CLOUD_CONTROL_RESULT" "$AGENT_RESULT" "$DESKTOP_RESULT"
+          if [[ "$FRONTEND_RESULT" != success || "$CONTROL_SERVER_RESULT" != success \
+                || "$CLOUD_CONTROL_RESULT" != success || "$AGENT_RESULT" != success \
+                || "$DESKTOP_RESULT" != success ]]; then
+            echo "::error::前端、SDK、控制服务、云端中继、手机代理和桌面端检查必须全部通过"
             exit 1
           fi

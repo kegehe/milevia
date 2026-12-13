@@ -25,8 +25,68 @@ import (
 // 且进程存活期内不重试。这里放宽到 30s；探测仍以 ctx 自带截止时间为准（更早时提前返回）。
 const wslDiscoveryProbeTimeout = 30 * time.Second
 
-// wslExePath 返回 wsl.exe 的绝对路径；找不到时返回错误。
+// errWSLNotInstalled 表示本机确实没有安装 WSL。
+//
+// 现代 Windows 的 C:\Windows\System32\wsl.exe 是一个常驻存根——即使 WSL 完全没装它也存在，
+// 一旦被执行就会弹出交互式“按任意键安装适用于 Linux 的 Windows 子系统…（60s 超时）”提示。
+// 因此不能只凭 wsl.exe 存在就认为 WSL 可用。
+var errWSLNotInstalled = errors.New("WSL 未安装（wsl.exe 仅为系统存根），跳过探测")
+
+// errWSLUncHostAccess 表示本机没有安装 WSL，因此拒绝访问 \\wsl$ / \\wsl.localhost 路径。
+//
+// 这不是普通的存在性错误：Windows 的 9P 重定向服务（P9RdrService）会在**任何进程**
+// stat WSL UNC 路径时拉起 `wsl.exe --update --confirm --prompt-before-exit`，也就弹出
+// 交互式安装提示。历史数据（已删除的 WSL 项目、旧会话的工作区路径）会长期留在数据库里，
+// 任何一次按需的 stat 都会复现这个骚扰。所有会对 WSL UNC 下发文件系统调用的入口都必须
+// 先过 wslUncHostAccessible / guardWSLUncHostAccess，未安装时直接失败，绝不 stat。
+var errWSLUncHostAccess = errors.New("WSL 未安装：本机不访问 WSL UNC 路径（避免触发 WSL 安装提示）")
+
+// wslUncHostAccessible 报告路径能否安全地下发文件系统调用。
+// 非 WSL UNC 路径恒为 true；WSL UNC 路径要求本机确实安装了 WSL。
+func wslUncHostAccessible(path string) bool {
+	if isWSLUncPath(path) || isExtendedWSLUncPath(path) {
+		return wslInstalled()
+	}
+	return true
+}
+
+// isExtendedWSLUncPath 识别扩展长度形式的 WSL UNC（\\?\UNC\wsl$\... 或
+// \\?\UNC\wsl.localhost\...，含只到主机名的根形式）。
+//
+// isWSLUncPath/wslUncNormalize 只认普通 UNC；扩展前缀会绕过它们。虽然当前应用
+// 不会生成这种路径，但它是客户端可控的入参，若放任它进入 EvalSymlinks/Stat，
+// 同样会让 Windows 的 9P 服务拉起 wsl.exe 安装提示。门禁必须按名字先拦住。
+func isExtendedWSLUncPath(p string) bool {
+	lower := strings.ToLower(strings.ReplaceAll(p, `/`, `\`))
+	rest, ok := strings.CutPrefix(lower, `\\?\unc\`)
+	if !ok {
+		return false
+	}
+	for _, host := range []string{`wsl$`, `wsl.localhost`} {
+		if rest == host || strings.HasPrefix(rest, host+`\`) {
+			return true
+		}
+	}
+	return false
+}
+
+// guardWSLUncHostAccess 在路径是 WSL UNC 且本机未安装 WSL 时返回错误，
+// 调用方据此在**任何** os.Stat / os.Open / EvalSymlinks 之前退出。
+func guardWSLUncHostAccess(path string) error {
+	if wslUncHostAccessible(path) {
+		return nil
+	}
+	return errWSLUncHostAccess
+}
+
+// wslExePath 返回 wsl.exe 的绝对路径；找不到或本机并未安装 WSL 时返回错误。
+//
+// 先经 wslInstalled() 做一次“真装了才继续”的门禁：这台机器上 wsl.exe 只是存根时，
+// 直接返回错误而**不执行**它，避免任何探测路径（启动注册 / 请求期补注册 / 保活）弹出安装提示。
 func wslExePath() (string, error) {
+	if !wslInstalled() {
+		return "", errWSLNotInstalled
+	}
 	return exec.LookPath("wsl.exe")
 }
 
@@ -36,7 +96,9 @@ func wslExePath() (string, error) {
 func detectDefaultWSLDistro(ctx context.Context) (string, error) {
 	wslPath, err := wslExePath()
 	if err != nil {
-		return "", errors.New("未找到 wsl.exe（可能未安装 WSL）")
+		// 原样返回：wslExePath 会区分“本机未安装 WSL（存根）”与“找不到 wsl.exe”，
+		// 保留原因便于日志定位。
+		return "", err
 	}
 	probeCtx := ctx
 	if _, hasDeadline := probeCtx.Deadline(); !hasDeadline {

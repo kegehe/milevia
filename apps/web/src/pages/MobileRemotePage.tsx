@@ -9,7 +9,7 @@ import { copyToClipboard } from "../lib/clipboard";
 import { rewindConfirmBody, rewindConfirmTitle, rewindHint, rewindPrimaryMode } from "../lib/conversation-rewind";
 import { checkpointVisibilityFilter, dropAfterCutoff, latestCheckpointVisibility, type CheckpointVisibility } from "../lib/conversation-cutoff";
 import { DEVICE_ALIAS_MAX_LENGTH, activeDevice, deviceDisplayName, deviceLabel, devicePlatform, markDeviceRevoked, normalizeAlias, readActiveToken, readDevices, type MobileDevice } from "../lib/mobile-devices";
-import { MOBILE_PROJECT_ORDER_STORAGE_KEY, dismissMobileDragHint, persistOrder, readMobileDragHint, sortProjectIds } from "../lib/project-order";
+import { applyProjectOrder, dismissMobileDragHint, persistMobileProjectOrder, readMobileDragHint, readMobileProjectOrder } from "../lib/project-order";
 import { useCardDragReorder } from "../lib/use-card-drag";
 import { systemItemFromEvent, eventDiagnostic, cliOutputDiagnostic } from "../lib/timeline";
 import { NON_GIT_BRANCH } from "../lib/types";
@@ -117,6 +117,9 @@ type RemoteNotice = {
   variant: SystemVariant | "error";
   title: string;
   detail?: string;
+  rawOutput?: string;
+  stderrLines?: string[];
+  deferFallback?: boolean;
   // task 卡片按成功/失败/中性着色，与桌面端 system-card 的 state 后缀同源。
   state?: string;
   // 同 id 再次到达时怎么处理：
@@ -582,7 +585,7 @@ function noticeFromEventFields(type: string, payload: unknown, id: string, runId
     const message = typeof source.payload.message === "string" ? String(source.payload.message) : "";
     const output = cliOutputDiagnostic([message]);
     if (!output) return null; // 心跳行等噪声（过滤规则见 isIgnoredCLIStderr）
-    return { id: `stderr:${runId || createdAt}`, runId, createdAt, variant: "error", title: output.title, detail: output.detail, merge: "append" };
+    return { id: `stderr:${runId || createdAt}`, runId, createdAt, variant: output.noticeOnly ? "session" : "error", title: output.title, detail: output.detail, rawOutput: output.rawOutput, stderrLines: [message], merge: "append" };
   }
   // 提问和工具确认要能在手机上作答，不能只留一张「请在电脑上确认」的说明。
   const interactive = interactiveNotice(type, payload, id, runId, createdAt);
@@ -597,11 +600,8 @@ function noticeFromEventFields(type: string, payload: unknown, id: string, runId
     return { id: system.id, runId: system.runId, createdAt: system.createdAt, variant: system.variant, title: system.title, detail: system.detail, state };
   }
   const diagnostic = eventDiagnostic(source);
-  // deferFallback 指的是"只有退出码、没有原因"的那条（Codex exited: exit status N）。
-  // 桌面端会等同一次运行有没有更详细的诊断再决定展示它，手机端没有那套归并，
-  // 直接跳过，免得用一句没有信息量的话盖住真正的错误。
-  if (diagnostic && !diagnostic.deferFallback) {
-    return { id: source.id || `${type}:${createdAt}`, runId, createdAt, variant: "error", title: diagnostic.title, detail: diagnostic.detail };
+  if (diagnostic) {
+    return { id: source.id || `${type}:${createdAt}`, runId, createdAt, variant: "error", title: diagnostic.title, detail: diagnostic.detail, deferFallback: diagnostic.deferFallback };
   }
   return null;
 }
@@ -663,13 +663,16 @@ function appendNotice(notices: RemoteNotice[] | undefined, notice: RemoteNotice)
     const kept = retainAskQuestions(incomingWins ? notice : existing, incomingWins ? existing : notice);
     return current.map((item, at) => (at === index ? kept : item));
   }
-  if (notice.merge === "append" && notice.detail) {
+  if (notice.merge === "append" && notice.stderrLines) {
     const existing = current[index];
-    // 同一行可能因 SSE 重连被重复投递；按行去重，免得"CLI 输出"里同一句出现两遍。
-    const lines = (existing.detail || "").split("\n");
-    if (lines.includes(notice.detail)) return current;
-    const detail = existing.detail ? `${existing.detail}\n${notice.detail}` : notice.detail;
-    return current.map((item, at) => (at === index ? { ...existing, detail } : item));
+    // 对原文去重并重新诊断，OAuth 错误晚到时可替代先前的启动提示。
+    const previous = existing.stderrLines ?? [];
+    const stderrLines = [...new Set([...previous, ...notice.stderrLines])];
+    if (stderrLines.length === previous.length) return current;
+    const output = cliOutputDiagnostic(stderrLines);
+    if (!output) return current;
+    const merged: RemoteNotice = { ...existing, variant: output.noticeOnly ? "session" : "error", title: output.title, detail: output.detail, rawOutput: output.rawOutput, stderrLines };
+    return current.map((item, at) => (at === index ? merged : item));
   }
   return current;
 }
@@ -2247,25 +2250,34 @@ export default function MobileRemotePage() {
 
   // ---- 项目卡片排序（按住浮起 → 跟着手指走 → 邻居让位）----
   // 顺序只存本机：快照的权威顺序在服务端，这里只是"这台手机上我想先看到哪个"。
-  const [orderVersion, setOrderVersion] = useState(0);
+  const dragScope = `${deviceEpoch}:${instanceID}`;
+  const [savedProjectOrders, setSavedProjectOrders] = useState(() => new Map<string, string[]>());
+  const [projectOrderPreview, setProjectOrderPreview] = useState<{ scope: string; ids: string[] } | null>(null);
   const [dragHint, setDragHint] = useState(() => readMobileDragHint());
   const orderedProjects = useMemo(() => {
     const byId = new Map(projects.map((project) => [project.id, project]));
-    return sortProjectIds(projects.map((project) => project.id), MOBILE_PROJECT_ORDER_STORAGE_KEY)
+    const ids = [...byId.keys()];
+    const order = projectOrderPreview?.scope === dragScope
+      ? projectOrderPreview.ids
+      : savedProjectOrders.get(instanceID) ?? readMobileProjectOrder(instanceID);
+    return applyProjectOrder(ids, order)
       .map((id) => byId.get(id))
       .filter((project): project is Project => Boolean(project));
-    // orderVersion 是拖拽落库后的人工触发器：localStorage 变了本身不会重渲染。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projects, orderVersion]);
+  }, [projects, projectOrderPreview, savedProjectOrders, dragScope, instanceID]);
+  const previewProjectOrder = useCallback((ids: string[] | null) => {
+    setProjectOrderPreview(ids ? { scope: dragScope, ids } : null);
+  }, [dragScope]);
   const commitProjectOrder = useCallback((ids: string[]) => {
-    persistOrder(ids, MOBILE_PROJECT_ORDER_STORAGE_KEY);
-    setOrderVersion((version) => version + 1);
-  }, []);
+    persistMobileProjectOrder(instanceID, ids);
+    setSavedProjectOrders((orders) => new Map(orders).set(instanceID, ids));
+  }, [instanceID]);
   const noteReordered = useCallback(() => { setDragHint(false); dismissMobileDragHint(); }, []);
+  const canSortProjects = mobileApp && mobileView === "projects" && Boolean(instanceID && token.trim()) && !busy && orderedProjects.length > 1;
   const { gridRef: projectPickerRef, ghostRef: projectDragGhostRef, draggingId: draggingProjectId, lifted: projectLifted, onPointerDown: onProjectPointerDown } = useCardDragReorder({
-    // busy 时不给拖：那一刻卡片本身是禁用的，抓住一张禁用卡会让人以为列表卡死了。
-    enabled: mobileApp && mobileView === "projects" && !busy && orderedProjects.length > 1,
+    enabled: canSortProjects,
+    scopeKey: dragScope,
     orderKey: orderedProjects.map((project) => project.id).join("|"),
+    preview: previewProjectOrder,
     commit: commitProjectOrder,
     onReordered: noteReordered,
   });
@@ -2478,7 +2490,11 @@ export default function MobileRemotePage() {
     for (const message of conversation?.messages || []) {
       entries.push({ kind: "message", key: message.id, at: Date.parse(message.createdAt) || 0, message });
     }
-    for (const notice of conversation?.notices || []) {
+    const notices = conversation?.notices ?? [];
+    const detailedRuns = new Set(notices.filter((notice) => notice.runId && notice.variant === "error" && !notice.deferFallback
+      && !notice.stderrLines).map((notice) => notice.runId));
+    for (const notice of notices) {
+      if (notice.deferFallback && detailedRuns.has(notice.runId)) continue;
       entries.push({ kind: "notice", key: notice.id, at: Date.parse(notice.createdAt) || 0, notice });
     }
     return entries.sort((left, right) => left.at - right.at);
@@ -5708,7 +5724,11 @@ export default function MobileRemotePage() {
     {/* `!showPairingStart`：首启（还没有任何电脑）时这一段整块不渲染 —— 那时 projects 必然为空，
         留在屏上就是"「选择项目」+ 一行『暂无项目或电脑尚未同步』"的空标题，而上面那张空态卡
         已经把"接下来该干什么"说清楚了。拖拽排序也要它（没有卡片就没有顺序可排）。 */}
-    {mobileApp && mobileView === "projects" && !showPairingStart && <><section className="mobile-project-picker" ref={projectPickerRef} onPointerDown={onProjectPointerDown}><div className="mobile-section-heading"><h2>选择项目</h2><span>{snapshot ? `${projects.length} 个项目` : "加载中"}</span></div>{dragHint && orderedProjects.length > 1 && <p className="mobile-project-drag-hint">长按磁贴可拖动换位</p>}{projects.length === 0 ? <p className="mobile-empty">暂无项目或电脑尚未同步。</p> : <div className="mobile-project-grid">{orderedProjects.map((item) => <MobileProjectChoice key={item.id} item={item} busy={busy} isDragSlot={draggingProjectId === item.id} open={openMobileProject} />)}</div>}</section>{draggingProject && <div className={`card-drag-ghost${projectLifted ? " is-lifted" : ""}`} ref={projectDragGhostRef} aria-hidden="true"><div className="card-drag-ghost-inner"><MobileProjectChoice item={draggingProject} busy={false} open={openMobileProject} ghost /></div></div>}</>}
+    {mobileApp && mobileView === "projects" && !showPairingStart && <><section className="mobile-project-picker" ref={projectPickerRef} onPointerDown={onProjectPointerDown}>
+      <div className="mobile-section-heading"><h2>选择项目</h2><span>{snapshot ? `${projects.length} 个项目` : "加载中"}</span></div>
+      {dragHint && canSortProjects && <p className="mobile-project-drag-hint">长按卡片调整顺序</p>}
+      {projects.length === 0 ? <p className="mobile-empty">暂无项目或电脑尚未同步。</p> : <div className="mobile-project-grid">{orderedProjects.map((item) => <MobileProjectChoice key={item.id} item={item} busy={busy} isDragSlot={draggingProjectId === item.id} open={openMobileProject} />)}</div>}
+    </section>{draggingProject && <div className={`card-drag-ghost${projectLifted ? " is-lifted" : ""}`} ref={projectDragGhostRef} aria-hidden="true"><div className="card-drag-ghost-inner"><MobileProjectChoice item={draggingProject} busy={false} open={openMobileProject} ghost /></div></div>}</>}
     {/* 解绑是不可逆动作（云端吊销这台手机的令牌），复用任务弹层那一套视觉，不另造一套。 */}
     {confirmUnbind && <div className="mobile-task-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="mobile-unbind-title"><section className="mobile-task-modal mobile-task-delete-modal"><header><h2 id="mobile-unbind-title">解除绑定</h2><button type="button" onClick={() => setConfirmUnbind("")} disabled={busy} aria-label="关闭">×</button></header><p>这台手机将失去对「{deviceDisplayName({ alias: confirmUnbindRecord?.alias || "", name: confirmUnbindRecord?.name || instance?.name || "当前电脑" })}」的访问权限，需要重新扫码配对才能恢复。</p><footer><button type="button" onClick={() => setConfirmUnbind("")} disabled={busy}>取消</button><button type="button" className="mobile-task-delete-confirm" onClick={() => void confirmUnbindDevice()} disabled={busy}>确认解除</button></footer></section></div>}
     {/* 强制停止确认。出现的条件是电脑端回了一句"这条对话还有排队中或执行中的请求"
@@ -5807,7 +5827,7 @@ export default function MobileRemotePage() {
       initialPath={filesInitialPath}
       onInitialPathConsumed={() => setFilesInitialPath(null)}
     /></section>}
-    {mobileApp && mobileView === "conversation" && project && !subHeaderActive && <section className="mobile-conversation"><div className="mobile-message-list" ref={messageListRef} data-empty={showConversationEmpty ? "true" : undefined}>{conversationTimeline.length ? conversationTimeline.map((entry, index) => entry.kind === "message" ? <article className={`mobile-message ${entry.message.role}`} key={entry.key} data-group={messageGroups.get(entry.key)} data-transient={isTransientMessage(entry.message) ? "true" : undefined} data-arrive={arrivingKeys.includes(entry.key) ? "true" : undefined} data-actions={messageActionId === entry.message.id ? "open" : undefined} onAnimationEnd={(event) => { if (event.target === event.currentTarget) clearArriving(entry.key); }}><div className="mobile-message-head"><small>{entry.message.role === "user" ? "我" : "Agent"} · {messageTime(entry.message.createdAt)}{isStreamingMessage(entry.message) && <span className="mobile-message-writing" role="img" aria-label="正在写入"><i aria-hidden="true" /><i aria-hidden="true" /><i aria-hidden="true" /></span>}</small><div className="mobile-message-head-actions">{messageActionId === entry.message.id && <div className="mobile-message-actions" id={`mobile-message-actions-${index}`} ref={messageActionsRef} role="group" aria-label={`${entry.message.role === "user" ? "我" : "Agent"}这条消息的操作${isTransientMessage(entry.message) ? `（${transientReason(entry.message, "row")}）` : ""}`}><button type="button" className="mobile-message-action-icon" data-copy-state={messageCopyState} aria-label={messageCopyState === "copied" ? "已复制到剪贴板" : messageCopyState === "failed" ? "复制失败，请重试" : "复制这条消息"} title="复制 Markdown 原文" onClick={() => void copyMessageBody(mobileMessageBody(entry.message))}><MessageActionIcon kind={messageCopyState === "idle" ? "copy" : messageCopyState} /></button><span className="mobile-message-action-status" role="status" aria-live="polite">{messageCopyState === "copied" ? "已复制到剪贴板" : messageCopyState === "failed" ? "复制失败，请检查剪贴板权限" : ""}</span><button type="button" className="mobile-message-action-icon" disabled={isTransientMessage(entry.message)} aria-label={`引用${entry.message.role === "user" ? "我" : "Agent"}这条消息到输入框`} title={isTransientMessage(entry.message) ? transientReason(entry.message, "quote") : "引用到输入框"} onClick={() => quoteMessage({ id: entry.message.id, role: entry.message.role, content: mobileMessageBody(entry.message) })}><MessageActionIcon kind="quote" /></button>{entry.message.role === "user" && <button type="button" className="mobile-message-action-icon" disabled={isTransientMessage(entry.message)} aria-label="把这条消息的原文填回输入框" title={isTransientMessage(entry.message) ? transientReason(entry.message, "resend") : "填回输入框，改完再发"} onClick={() => resendAttachedMessage(entry.message)}><MessageActionIcon kind="resend" /></button>}{entry.message.role === "user" && checkpointByRun.has(entry.message.runId || "") && <button type="button" className="mobile-message-action-icon" disabled={conversationProcessing || rewinding} aria-label="回退到这一轮结束时" title={conversationProcessing ? "这条会话正在跑，等这一轮结束后再回退" : rewindHint(checkpointByRun.get(entry.message.runId || "")!, rewindDiscardedTurns(checkpointByRun.get(entry.message.runId || "")!)) || "回退到这一轮结束时（代码与对话都回到这一刻）"} onClick={() => { const target = checkpointByRun.get(entry.message.runId || ""); closeMessageActions(); if (target) setRewindTarget(target); }}><MessageActionIcon kind="rewind" /></button>}</div>}<button type="button" className="mobile-message-more" aria-expanded={messageActionId === entry.message.id} aria-controls={messageActionId === entry.message.id ? `mobile-message-actions-${index}` : undefined} aria-label={`${entry.message.role === "user" ? "我" : "Agent"}这条消息的操作`} title="更多操作" onClick={(event) => { if (messageActionId === entry.message.id) { closeMessageActions(); return; } openMessageActions(event.currentTarget, entry.message.id); }}>⋯</button></div></div><div className="mobile-message-markdown markdown"><MobileMessageMarkdown message={entry.message} onOpenFile={openMessageFile} /></div></article> : <article className={`mobile-notice mobile-notice-${entry.notice.variant}${entry.notice.state ? ` mobile-notice-${entry.notice.state}` : ""}`} key={entry.key} data-arrive={arrivingKeys.includes(entry.key) ? "true" : undefined} onAnimationEnd={(event) => { if (event.target === event.currentTarget) clearArriving(entry.key); }}><span className="mobile-notice-icon" aria-hidden="true">{noticeIcons[entry.notice.variant]}</span><div className="mobile-notice-text"><strong>{entry.notice.title}</strong>{entry.notice.detail && <small>{entry.notice.detail}</small>}</div>{noticeTime(entry.notice.createdAt) && <time className="mobile-notice-time">{noticeTime(entry.notice.createdAt)}</time>}</article>) : conversationEmpty}{conversationProcessing && runIndicatorVariant && <div className="mobile-agent-processing">{/* 裸行三格（2026-10-13 定稿）：动画图形位 / 阶段词 / 阶段计时，判据分别在
+    {mobileApp && mobileView === "conversation" && project && !subHeaderActive && <section className="mobile-conversation"><div className="mobile-message-list" ref={messageListRef} data-empty={showConversationEmpty ? "true" : undefined}>{conversationTimeline.length ? conversationTimeline.map((entry, index) => entry.kind === "message" ? <article className={`mobile-message ${entry.message.role}`} key={entry.key} data-group={messageGroups.get(entry.key)} data-transient={isTransientMessage(entry.message) ? "true" : undefined} data-arrive={arrivingKeys.includes(entry.key) ? "true" : undefined} data-actions={messageActionId === entry.message.id ? "open" : undefined} onAnimationEnd={(event) => { if (event.target === event.currentTarget) clearArriving(entry.key); }}><div className="mobile-message-head"><small>{entry.message.role === "user" ? "我" : "Agent"} · {messageTime(entry.message.createdAt)}{isStreamingMessage(entry.message) && <span className="mobile-message-writing" role="img" aria-label="正在写入"><i aria-hidden="true" /><i aria-hidden="true" /><i aria-hidden="true" /></span>}</small><div className="mobile-message-head-actions">{messageActionId === entry.message.id && <div className="mobile-message-actions" id={`mobile-message-actions-${index}`} ref={messageActionsRef} role="group" aria-label={`${entry.message.role === "user" ? "我" : "Agent"}这条消息的操作${isTransientMessage(entry.message) ? `（${transientReason(entry.message, "row")}）` : ""}`}><button type="button" className="mobile-message-action-icon" data-copy-state={messageCopyState} aria-label={messageCopyState === "copied" ? "已复制到剪贴板" : messageCopyState === "failed" ? "复制失败，请重试" : "复制这条消息"} title="复制 Markdown 原文" onClick={() => void copyMessageBody(mobileMessageBody(entry.message))}><MessageActionIcon kind={messageCopyState === "idle" ? "copy" : messageCopyState} /></button><span className="mobile-message-action-status" role="status" aria-live="polite">{messageCopyState === "copied" ? "已复制到剪贴板" : messageCopyState === "failed" ? "复制失败，请检查剪贴板权限" : ""}</span><button type="button" className="mobile-message-action-icon" disabled={isTransientMessage(entry.message)} aria-label={`引用${entry.message.role === "user" ? "我" : "Agent"}这条消息到输入框`} title={isTransientMessage(entry.message) ? transientReason(entry.message, "quote") : "引用到输入框"} onClick={() => quoteMessage({ id: entry.message.id, role: entry.message.role, content: mobileMessageBody(entry.message) })}><MessageActionIcon kind="quote" /></button>{entry.message.role === "user" && <button type="button" className="mobile-message-action-icon" disabled={isTransientMessage(entry.message)} aria-label="把这条消息的原文填回输入框" title={isTransientMessage(entry.message) ? transientReason(entry.message, "resend") : "填回输入框，改完再发"} onClick={() => resendAttachedMessage(entry.message)}><MessageActionIcon kind="resend" /></button>}{entry.message.role === "user" && checkpointByRun.has(entry.message.runId || "") && <button type="button" className="mobile-message-action-icon" disabled={conversationProcessing || rewinding} aria-label="回退到这一轮结束时" title={conversationProcessing ? "这条会话正在跑，等这一轮结束后再回退" : rewindHint(checkpointByRun.get(entry.message.runId || "")!, rewindDiscardedTurns(checkpointByRun.get(entry.message.runId || "")!)) || "回退到这一轮结束时（代码与对话都回到这一刻）"} onClick={() => { const target = checkpointByRun.get(entry.message.runId || ""); closeMessageActions(); if (target) setRewindTarget(target); }}><MessageActionIcon kind="rewind" /></button>}</div>}<button type="button" className="mobile-message-more" aria-expanded={messageActionId === entry.message.id} aria-controls={messageActionId === entry.message.id ? `mobile-message-actions-${index}` : undefined} aria-label={`${entry.message.role === "user" ? "我" : "Agent"}这条消息的操作`} title="更多操作" onClick={(event) => { if (messageActionId === entry.message.id) { closeMessageActions(); return; } openMessageActions(event.currentTarget, entry.message.id); }}>⋯</button></div></div><div className="mobile-message-markdown markdown"><MobileMessageMarkdown message={entry.message} onOpenFile={openMessageFile} /></div></article> : <article className={`mobile-notice mobile-notice-${entry.notice.variant}${entry.notice.state ? ` mobile-notice-${entry.notice.state}` : ""}`} key={entry.key} data-arrive={arrivingKeys.includes(entry.key) ? "true" : undefined} onAnimationEnd={(event) => { if (event.target === event.currentTarget) clearArriving(entry.key); }}><span className="mobile-notice-icon" aria-hidden="true">{noticeIcons[entry.notice.variant]}</span><div className="mobile-notice-text"><strong>{entry.notice.title}</strong>{entry.notice.detail && <small>{entry.notice.detail}</small>}{entry.notice.rawOutput && <details className="cli-output-details"><summary>查看 CLI 原始输出</summary><small>{entry.notice.rawOutput}</small></details>}</div>{noticeTime(entry.notice.createdAt) && <time className="mobile-notice-time">{noticeTime(entry.notice.createdAt)}</time>}</article>) : conversationEmpty}{conversationProcessing && runIndicatorVariant && <div className="mobile-agent-processing">{/* 裸行三格（2026-10-13 定稿）：动画图形位 / 阶段词 / 阶段计时，判据分别在
       lib/run-indicator.ts 与 lib/processing-indicator.ts —— 这一格里**不许再出现任何
       条件判断**，否则就是"服务端算了一套、界面又另判一套"。不加 role="status"：
       计时每秒在变，播报读屏反而成骚扰（图形本就 aria-hidden）。 */}

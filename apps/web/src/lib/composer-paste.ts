@@ -68,6 +68,12 @@ export function serializeComposer(root: ComposerLikeNode): string {
       if (afterBlock && !out.endsWith("\n")) out += "\n";
       out += full;
       afterBlock = false;
+    } else if (node.classList?.contains("att-pill")) {
+      // 附件引用胶囊：胶囊只是 attachments state 在输入框里的投影，附件数据
+      // 随消息的 attachments 字段发送 —— 序列化必须贡献空串，否则文本草稿里
+      // 会混进文件名，出现「界面上有、发出去没有」的镜像事故（显示与发送分家）。
+      // 注意**不重置 afterBlock**：块级元素后面的胶囊不算行内内容，
+      // 它后面的游离文本仍要补换行（否则 `<div>a</div><胶囊>tail` 发出去是 "atail"）。
     } else if (node.tagName === "BR") {
       out += "\n";
       afterBlock = false;

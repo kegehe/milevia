@@ -449,6 +449,23 @@ func (s *Server) dismissApprovalNotification(approvalID string) {
 	})
 }
 
+func (s *Server) dismissAskNotification(askID string) {
+	var notificationID string
+	err := s.db.QueryRowContext(s.runtimeCtx, `update notifications set dismissed=1
+where dedupe_key=? and type='ask.pending' and dismissed=0 returning id`, "ask:"+askID).Scan(&notificationID)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("dismiss ask notification %s: %v", askID, err)
+		}
+		return
+	}
+	s.deliverNotification(NotificationEvent{
+		ID:        notificationID,
+		Type:      "notification.dismissed",
+		CreatedAt: time.Now().UTC(),
+	})
+}
+
 // --- REST API ---
 
 func (s *Server) listNotifications(w http.ResponseWriter, r *http.Request) {

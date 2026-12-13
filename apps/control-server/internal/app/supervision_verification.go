@@ -130,6 +130,12 @@ func validateSupervisionCheckDirectory(name string, manifest supervisionWorkspac
 		}
 		if key == entryPath || strings.HasPrefix(key, entryPath+"/") {
 			if entry.Kind != "directory" || entry.Gap != "" {
+				switch entry.Gap {
+				case "project_ignored":
+					return fmt.Errorf("检查目录位于托管忽略目录内：%s", entry.Path)
+				case "over_budget_directory":
+					return fmt.Errorf("检查目录位于自动排除的超预算目录内：%s", entry.Path)
+				}
 				return errors.New("检查目录及祖先必须是已覆盖的真实目录")
 			}
 			found = found || key == entryPath
@@ -274,6 +280,22 @@ func (w *supervisionVerificationWriter) Write(p []byte) (int, error) {
 }
 
 func supervisionEnvironmentFingerprint(ctx context.Context, rootPath, binary string, extraPaths ...string) (string, error) {
+	return supervisionEnvironmentFingerprintIgnores(ctx, rootPath, binary, nil, nil, extraPaths...)
+}
+
+// supervisionEnvironmentFingerprintIgnores 跳过项目级忽略目录：运行时数据不属于
+// 可重现的依赖环境，否则几万个缩略图目录会直接撞上扫描项上限，让任何真实检查
+// 都无法核对环境。
+func supervisionEnvironmentFingerprintIgnores(ctx context.Context, rootPath, binary string, ignores, overBudget []string, extraPaths ...string) (string, error) {
+	normalized, err := normalizeSupervisionIgnores(ignores)
+	if err != nil {
+		return "", err
+	}
+	caseInsensitive := supervisionPathCaseInsensitive(rootPath)
+	ignorePath := func(name string) bool {
+		slash := filepath.ToSlash(name)
+		return supervisionSnapshotIgnored(slash, normalized, caseInsensitive) || supervisionSnapshotIgnored(slash, overBudget, caseInsensitive)
+	}
 	h := sha256.New()
 	file, err := os.Open(binary)
 	if err != nil {
@@ -314,10 +336,15 @@ func supervisionEnvironmentFingerprint(ctx context.Context, rootPath, binary str
 	var total int64
 	entries := 0
 	visited := map[string]bool{}
-	var walk func(string) error
-	walk = func(name string) error {
+	// force 用于“位于忽略目录下、但仍必须参与环境指纹”的文件（依赖锁文件）：
+	// 它们不再套用忽略判断。
+	var walk func(string, bool) error
+	walk = func(name string, force bool) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if !force && ignorePath(name) {
+			return nil
 		}
 		info, err := root.Lstat(name)
 		if errors.Is(err, os.ErrNotExist) {
@@ -363,7 +390,7 @@ func supervisionEnvironmentFingerprint(ctx context.Context, rootPath, binary str
 			if _, err := root.Stat(resolved); err != nil {
 				return fmt.Errorf("验证依赖链接不可在项目内核对：%s: %w", name, err)
 			}
-			return walk(resolved)
+			return walk(resolved, force)
 		}
 		if info.IsDir() {
 			dir, err := root.Open(name)
@@ -377,7 +404,7 @@ func supervisionEnvironmentFingerprint(ctx context.Context, rootPath, binary str
 			}
 			sort.Slice(children, func(i, j int) bool { return children[i].Name() < children[j].Name() })
 			for _, child := range children {
-				if err := walk(filepath.Join(name, child.Name())); err != nil {
+				if err := walk(filepath.Join(name, child.Name()), force); err != nil {
 					return err
 				}
 			}
@@ -406,6 +433,36 @@ func supervisionEnvironmentFingerprint(ctx context.Context, rootPath, binary str
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if name != "." && supervisionSnapshotIgnored(name, overBudget, caseInsensitive) {
+			// 自身超出基线预算而被自动排除的目录不属于可核对的环境；但直接子级的
+			// 依赖锁文件与环境配置仍必须纳入（与显式忽略同一规则），否则依赖或
+			// 配置被替换后旧证据仍然有效。
+			if entry.IsDir() {
+				if err := fingerprintIgnoredDirectoryChildren(root, walk, name); err != nil {
+					return err
+				}
+				return fs.SkipDir
+			}
+			if supervisionEnvironmentHashedFile(name) {
+				return walk(filepath.FromSlash(name), true)
+			}
+			return nil
+		}
+		if name != "." && supervisionSnapshotIgnored(name, normalized, caseInsensitive) {
+			if entry.IsDir() {
+				// 依赖锁文件与环境配置即使直接位于忽略目录下也必须参与环境指纹，
+				// 否则依赖或配置被替换后旧证据仍然有效。只读直接子级的名字（不读
+				// 内容），数量超限时退回按固定锁文件名探测。
+				if err := fingerprintIgnoredDirectoryChildren(root, walk, name); err != nil {
+					return err
+				}
+				return fs.SkipDir
+			}
+			if supervisionEnvironmentHashedFile(name) {
+				return walk(filepath.FromSlash(name), true)
+			}
+			return nil
+		}
 		scanned++
 		if scanned > 20000 {
 			return errors.New("验证源码环境扫描目录项超过上限")
@@ -416,7 +473,7 @@ func supervisionEnvironmentFingerprint(ctx context.Context, rootPath, binary str
 		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			switch base {
 			case "node_modules", ".venv", "venv", "vendor":
-				if err := walk(name); err != nil {
+				if err := walk(name, false); err != nil {
 					return err
 				}
 				if entry.IsDir() {
@@ -434,11 +491,11 @@ func supervisionEnvironmentFingerprint(ctx context.Context, rootPath, binary str
 			// but its content can affect real checks. Hash it without retaining
 			// or displaying the value so old evidence cannot survive a change.
 			if supervisionSnapshotExclusion(name, false) != "" {
-				return walk(name)
+				return walk(name, false)
 			}
 			switch base {
 			case "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "go.sum", "Cargo.lock", "requirements.txt", "pyproject.toml":
-				return walk(name)
+				return walk(name, false)
 			}
 		}
 		return nil
@@ -447,6 +504,88 @@ func supervisionEnvironmentFingerprint(ctx context.Context, rootPath, binary str
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+const supervisionIgnoredDirectoryProbeLimit = 20000
+
+// supervisionIgnoredDirectoryLateLimit / NameLimit：直接子级超过即时处理上限后，
+// 继续只读名字（不读内容），命中依赖锁文件/敏感配置名的最多记这么多条，循环结束后
+// 统一纳入；名字扫描本身超过 NameLimit 才退回按固定锁文件名探测。
+const supervisionIgnoredDirectoryLateLimit = 256
+const supervisionIgnoredDirectoryNameLimit = 200000
+
+// fingerprintIgnoredDirectoryChildren 把忽略目录直接子级中的依赖锁文件与环境配置
+// 强制纳入环境指纹。
+func fingerprintIgnoredDirectoryChildren(root *os.Root, walk func(string, bool) error, name string) error {
+	dir, err := root.Open(filepath.FromSlash(name))
+	if err != nil {
+		return err
+	}
+	seen, exhausted := 0, false
+	var late []string
+	for {
+		batch, readErr := dir.ReadDir(1024)
+		for _, item := range batch {
+			// 只强制纳入文件：名字像锁文件或敏感配置的目录不是锁文件，带着 force
+			// 走进去会把忽略目录下的一整棵子树都算进环境指纹，运行时数据一变就会
+			// 把已有证据判成“环境变化”。
+			if item.IsDir() || !supervisionEnvironmentHashedFile(item.Name()) {
+				continue
+			}
+			child := path.Join(name, item.Name())
+			if seen < supervisionIgnoredDirectoryProbeLimit {
+				if err := walk(filepath.FromSlash(child), true); err != nil {
+					dir.Close()
+					return err
+				}
+				continue
+			}
+			// 超出即时处理上限后只记名字：否则排在后面的敏感配置（.env、密钥、凭据
+			// 文件）会被漏掉，它被替换后旧证据仍然有效。
+			if len(late) < supervisionIgnoredDirectoryLateLimit {
+				late = append(late, child)
+			}
+		}
+		seen += len(batch)
+		if errors.Is(readErr, io.EOF) {
+			exhausted = true
+			break
+		}
+		if readErr != nil {
+			dir.Close()
+			return readErr
+		}
+		if seen >= supervisionIgnoredDirectoryNameLimit {
+			break
+		}
+	}
+	dir.Close()
+	for _, child := range late {
+		if err := walk(filepath.FromSlash(child), true); err != nil {
+			return err
+		}
+	}
+	if exhausted {
+		return nil
+	}
+	// 名字扫描自身超限（极少见）：退回按固定锁文件名探测。
+	for _, lock := range supervisionLockFileNames {
+		child := filepath.FromSlash(path.Join(name, lock))
+		info, err := root.Lstat(child)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, fs.ErrInvalid) {
+				continue
+			}
+			return err
+		}
+		if info.IsDir() {
+			continue // 同上：目录不是锁文件。
+		}
+		if err := walk(child, true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func supervisionEnvironmentCache(name string) bool {
@@ -459,12 +598,12 @@ func supervisionEnvironmentCache(name string) bool {
 }
 
 // 用可重建的真实启动规格核对环境，不把已清理的浏览器临时驱动路径纳入指纹。
-func supervisionCheckEnvironment(ctx context.Context, rootPath string, check supervisionCheck) (string, error) {
+func supervisionCheckEnvironment(ctx context.Context, rootPath string, check supervisionCheck, ignores, overBudget []string) (string, error) {
 	spec, err := resolveSupervisionCheckEnvironment(check)
 	if err != nil {
 		return "", err
 	}
-	return spec.collect(ctx, rootPath)
+	return spec.collect(ctx, rootPath, ignores, overBudget)
 }
 
 type supervisionCheckEnvironmentSpec struct {
@@ -506,8 +645,8 @@ func resolveSupervisionCheckEnvironment(check supervisionCheck) (supervisionChec
 	return spec, nil
 }
 
-func (spec supervisionCheckEnvironmentSpec) collect(ctx context.Context, rootPath string) (string, error) {
-	value, err := supervisionEnvironmentFingerprint(ctx, rootPath, spec.Executable, spec.Paths...)
+func (spec supervisionCheckEnvironmentSpec) collect(ctx context.Context, rootPath string, ignores, overBudget []string) (string, error) {
+	value, err := supervisionEnvironmentFingerprintIgnores(ctx, rootPath, spec.Executable, ignores, overBudget, spec.Paths...)
 	if err != nil {
 		return "", err
 	}
@@ -550,6 +689,13 @@ func (s *Server) executeSupervisionVerification(ctx context.Context, permit supe
 	if err != nil {
 		return err
 	}
+	// 真实检查的环境指纹必须与该工作项被授权的基线同范围：按工作项的输入版本
+	// 读取清单里的忽略目录，既不用项目设置里的最新值，也不用会话当前上下文
+	// （期间接受过漂移时两者不同）。
+	ignores, overBudget, err := loadSupervisionRevisionScope(ctx, s.db, ss.ID, j.InputRevision)
+	if err != nil {
+		return err
+	}
 	var rootPath string
 	if err := s.db.QueryRowContext(ctx, `select original_path from workspace_admissions where id=?`, ss.AdmissionID).Scan(&rootPath); err != nil {
 		return err
@@ -585,7 +731,7 @@ func (s *Server) executeSupervisionVerification(ctx context.Context, permit supe
 	}
 	result.Executable = binary
 	if runErr == nil {
-		result.Environment, runErr = supervisionCheckEnvironment(runCtx, rootPath, check)
+		result.Environment, runErr = supervisionCheckEnvironment(runCtx, rootPath, check, ignores, overBudget)
 	}
 	stdout, stderr := &supervisionVerificationWriter{sink: sink, stream: "stdout", cancel: cancel}, &supervisionVerificationWriter{sink: sink, stream: "stderr", cancel: cancel}
 	monitorDone, monitorStopped := make(chan struct{}), make(chan struct{})
@@ -658,7 +804,7 @@ func (s *Server) executeSupervisionVerification(ctx context.Context, permit supe
 		}
 	}
 	if runErr == nil {
-		after, e := supervisionCheckEnvironment(runCtx, rootPath, check)
+		after, e := supervisionCheckEnvironment(runCtx, rootPath, check, ignores, overBudget)
 		if e != nil {
 			runErr = e
 		} else if after != result.Environment {

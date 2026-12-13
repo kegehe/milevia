@@ -328,7 +328,7 @@ test("the new-conversation tool icon defers to the shared official-logo criteria
   // 官方图标判据只有一份（lib/cli-tools-view.ts 的 agentLogoKey，与 Cli管理页同源）——
   // 弹窗里不再按工具 ID 逐个手绘图形；手绘 SVG 只剩"没有官方图标"那一档的中性兜底。
   assert.match(conversationPage, /function AgentToolIcon\(\{ agent \}: \{ agent: AgentID \}\) \{\s*\n\s*const logo = agentLogoKey\(agent\);/);
-  assert.match(conversationPage, /import \{ agentLogoKey \} from "\.\.\/lib\/cli-tools-view";/);
+  assert.match(conversationPage, /import \{[^}]*\bagentLogoKey\b[^}]*\} from "\.\.\/lib\/cli-tools-view";/);
   // 反面：弹窗组件里不许再出现按工具 ID 分支画图标的老写法（它会把新增工具画成
   // 兜底图形之外的东西，或把某个已知工具的图标盖到别的工具头上）。
   assert.doesNotMatch(conversationPage, /if \(agent === "claude-code"\) return <svg className="new-conversation-agent-icon"/);

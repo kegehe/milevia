@@ -92,6 +92,9 @@ func TestNormalizeTaskDraftRejectsEmptyOutput(t *testing.T) {
 
 func TestDraftTaskWithoutAgent(t *testing.T) {
 	server, projectID, _ := seedTaskConversation(t)
+	// CLI 也不可用时才该 409；否则这条用例会随开发机装没装 CLI 漂移。
+	server.runner = unavailableRunner{}
+	server.codexRunner = unavailableRunner{}
 	response := httptest.NewRecorder()
 	server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/projects/"+projectID+"/tasks/draft", strings.NewReader(`{"text":"做一个登录"}`)))
 	if response.Code != http.StatusConflict {
@@ -250,6 +253,9 @@ func TestTaskDraftRequestStaysOnTheDraftPost(t *testing.T) {
 
 func TestDraftTaskRejectsOverlongTextAndUnknownProject(t *testing.T) {
 	server, projectID, _ := seedTaskConversation(t)
+	// 文本到上限时应走到"选 Agent"这一步；CLI 判为不可用，让结论固定为 409 而不是依赖本机 CLI。
+	server.runner = unavailableRunner{}
+	server.codexRunner = unavailableRunner{}
 	handler := server.routes()
 	limit := httptest.NewRecorder()
 	handler.ServeHTTP(limit, httptest.NewRequest(http.MethodPost, "/api/projects/"+projectID+"/tasks/draft", strings.NewReader(`{"text":"`+strings.Repeat("字", taskDescriptionRuneMax)+`"}`)))
@@ -276,6 +282,10 @@ func TestDraftTaskRejectsOverlongTextAndUnknownProject(t *testing.T) {
 func TestTaskDraftAgentPrefersCodexThenClaude(t *testing.T) {
 	server := newTestServer(t)
 	projectID := insightTestProject(t, server)
+	// 没有任何档案时是否回退 CLI 由下面的用例覆盖；这里把 CLI 判成不可用，
+	// 保证"无配置"断言不随开发机装没装 CLI 漂移。
+	server.runner = unavailableRunner{}
+	server.codexRunner = unavailableRunner{}
 	load := func() Project {
 		t.Helper()
 		project, err := server.getProjectByID(context.Background(), projectID)
@@ -285,7 +295,7 @@ func TestTaskDraftAgentPrefersCodexThenClaude(t *testing.T) {
 		return project
 	}
 	if _, err := server.taskDraftAgent(context.Background(), load()); !errors.Is(err, errTaskDraftNoAgent) {
-		t.Fatalf("project without a profile: %v", err)
+		t.Fatalf("project without a profile or CLI: %v", err)
 	}
 	pinDraftProfile(t, server, projectID, "claude-code")
 	if agent, err := server.taskDraftAgent(context.Background(), load()); err != nil || agent != "claude-code" {
@@ -294,6 +304,35 @@ func TestTaskDraftAgentPrefersCodexThenClaude(t *testing.T) {
 	pinDraftProfile(t, server, projectID, "codex")
 	if agent, err := server.taskDraftAgent(context.Background(), load()); err != nil || agent != "codex" {
 		t.Fatalf("codex should win when both profiles exist: agent=%s err=%v", agent, err)
+	}
+}
+
+// 项目没有配置任何档案（或明确选了「CLI 原有配置」）时，起草任务应直接使用 CLI
+// 自己的登录与配置（与洞察扫描一致），而不是 409。profile 为空是这条路径的关键
+// 证据：不能悄悄套上某个档案的凭据。
+func TestDraftTaskFallsBackToCLIConfigWithoutProfile(t *testing.T) {
+	server := newTestServer(t)
+	projectID := insightTestProject(t, server)
+	codex := &insightScriptRunner{outputs: []string{`{"understood":"补一页","mode":"single","assumptions":[],"questions":[],"tasks":[{"key":"t1","description":"补上注册页的校验。","priority":"normal","dependsOn":[]}]}`}}
+	server.codexRunner = codex
+	server.runner = &insightScriptRunner{}
+	// 先把 codex 路由显式设成 cli_managed（等价于项目弹窗里的「改用 CLI 原有配置」），
+	// 这种项目在改动前起草必然 409。
+	set := httptest.NewRecorder()
+	server.routes().ServeHTTP(set, httptest.NewRequest(http.MethodPatch, "/api/projects/"+projectID+"/agent-profile", strings.NewReader(`{"agentId":"codex","profileId":""}`)))
+	if set.Code != http.StatusOK {
+		t.Fatalf("set cli_managed route: status=%d body=%s", set.Code, set.Body.String())
+	}
+	response := postDraftForTest(t, server, projectID, "注册页")
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	requests := codex.capturedRequests()
+	if len(requests) != 1 || requests[0].AgentID != "codex" || requests[0].PermissionMode != "read_only" {
+		t.Fatalf("cli request: %+v", requests)
+	}
+	if requests[0].Profile != nil {
+		t.Fatalf("cli fallback carried a profile: %+v", requests[0].Profile)
 	}
 }
 

@@ -52,7 +52,7 @@ const (
 // startWSLKeepAlive 启动 WSL 保活循环。由 StartBackgroundMaintenance 调用（HTTP 监听
 // 可用之后），因此不会拖慢服务就绪。非 Windows 平台直接返回。
 func (s *Server) startWSLKeepAlive() {
-	if runtime.GOOS != "windows" {
+	if runtime.GOOS != "windows" || s.config.DisableWSLProbe {
 		return
 	}
 	if os.Getenv(wslKeepAliveEnvVar) == "0" {
@@ -90,7 +90,12 @@ func (s *Server) startWSLKeepAlive() {
 // 后台线程上，同步阻塞无害；这正是旧实现缺的那一环：`ensureWSLRunner` 只在请求期被调用，
 // 一旦启动期注册失败且用户没碰 wsl-local 请求，进程存活期内就一直缺 wsl-local。
 func (s *Server) wakeWSL(ctx context.Context) bool {
-	if ctx.Err() != nil {
+	if s.config.DisableWSLProbe || ctx.Err() != nil {
+		return false
+	}
+	// 本机没装 WSL 时直接返回：连补注册都不尝试，绝不执行 System32 的 wsl.exe 存根（否则
+	// 会弹安装提示）。wslInstalled 是廉价的文件 / 注册表检查，每轮保活做一次无妨。
+	if !wslInstalled() {
 		return false
 	}
 	distro := s.wslDistroName()

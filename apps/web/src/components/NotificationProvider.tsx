@@ -29,6 +29,33 @@ import { NotificationToastBody } from "./NotificationToastBody";
 /** 通知 toast 的自动收起时长。唯一的时长来源：
  * sonner 的 duration、倒计时文字与进度条都从它推导（见 NotificationToastBody）。 */
 const NOTIFICATION_TOAST_DURATION_MS = 8000;
+const ASK_SYSTEM_TOASTS_STORAGE_KEY = "milevia:ask-system-toasts";
+
+type AskSystemToast = { shown: Promise<unknown>; dismissing?: boolean };
+
+function restoreAskSystemToasts() {
+  const toasts = new Map<string, AskSystemToast>();
+  if (!isDesktop()) return toasts;
+  try {
+    const ids: unknown = JSON.parse(localStorage.getItem(ASK_SYSTEM_TOASTS_STORAGE_KEY) ?? "[]");
+    if (Array.isArray(ids)) {
+      for (const id of ids) {
+        if (typeof id === "string" && id) toasts.set(id, { shown: Promise.resolve() });
+      }
+    }
+  } catch {
+    /* 本地存储不可用时仍能跟踪本次运行的弹窗。 */
+  }
+  return toasts;
+}
+
+function rememberAskSystemToasts(toasts: Map<string, AskSystemToast>) {
+  try {
+    localStorage.setItem(ASK_SYSTEM_TOASTS_STORAGE_KEY, JSON.stringify([...toasts.keys()]));
+  } catch {
+    /* 本地存储不可用时保留内存记录。 */
+  }
+}
 
 const UnreadNotificationContext = createContext(0);
 const NotificationRefreshContext = createContext<() => void>(() => {});
@@ -55,6 +82,9 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   const shownRef = useRef(new Set<string>()); // 跟踪 WebSocket 已展示的通知 ID（防止重连重复）
   const broadcastShownRef = useRef(new Set<string>()); // 跟踪 BroadcastChannel 已处理的通知 ID（防止重复 inc）
   const activeToastIdsRef = useRef(new Set<string>());
+  const askSystemToastsRef = useRef<Map<string, AskSystemToast> | null>(null);
+  const askSystemToasts = (askSystemToastsRef.current ??= restoreAskSystemToasts());
+  const hasUnreadSnapshotRef = useRef(false);
   const decidingApprovalsRef = useRef(new Set<string>());
   const initializedRef = useRef(false); // 初始加载完成标志，防止 WebSocket 历史通知与初始加载竞态
   const unreadRequestSeq = useRef(0); // 首拉、重连与后台失效刷新共用序号，拒绝旧快照。
@@ -73,8 +103,22 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         activeToastIdsRef.current.delete(id);
       }
     }
+    for (const [id, systemToast] of askSystemToasts) {
+      if (systemToast.dismissing || unreadNotificationsRef.current.has(id)) continue;
+      // 启动时等到服务端未读列表，避免把仍在等待的旧弹窗当成已读。
+      if (!hasUnreadSnapshotRef.current && !dismissedRef.current.has(id)) continue;
+      systemToast.dismissing = true;
+      // 等显示命令完成再撤下。撤下命令完成后移除记录，以便重启时能继续处理。
+      void systemToast.shown
+        .then(() => invoke("dismiss_system_notification", { notificationId: id }))
+        .then(() => {
+          askSystemToasts.delete(id);
+          rememberAskSystemToasts(askSystemToasts);
+        })
+        .catch(() => { systemToast.dismissing = false; });
+    }
     setUnreadCount(unreadNotificationsRef.current.size);
-  }, []);
+  }, [askSystemToasts]);
 
   const unreadCreatedAt = useCallback((event: Pick<NotificationEvent, "id" | "createdAt">): bigint | null => {
     if (dismissedRef.current.has(event.id)) return null;
@@ -125,6 +169,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         if (createdAt !== null) serverUnread.set(notification.id, createdAt);
       }
       reconcileUnreadNotifications(unreadNotificationsRef.current, beforeFetch, serverUnread);
+      hasUnreadSnapshotRef.current = true;
       syncUnreadCount();
     } catch {
       /* 拉取失败就保留现有角标，下次事件或重连再校正 */
@@ -180,12 +225,12 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   // 处理收到的通知
   const handleNotification = useCallback(
     (event: NotificationEvent, fromBroadcast = false) => {
-      // 审批已经有了结果。这条和当初那条用同一个 id，必须在去重之前处理，否则会被当成重复通知丢掉。
+      // 提问或审批结束时，撤下事件与原通知使用同一个 id，要在去重之前处理。
       if (event.type === "notification.dismissed") {
         if (event.id) {
+          const trackedSystemToast = askSystemToasts.has(event.id);
           markDismissed(event.id, true);
-          // 审批可能已经在会话里处理完，或已经超时。屏幕上那条带按钮的弹窗要一起收掉。
-          if (isDesktop()) {
+          if (isDesktop() && !trackedSystemToast) {
             invoke("dismiss_system_notification", { notificationId: event.id }).catch(() => {});
           }
         }
@@ -283,13 +328,11 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         });
       }
 
-      markUnread(event);
-
       // 窗口不在前台（缩到托盘、或切到别的程序）才弹系统通知。
       // 完成类是短时提示；审批、提问、需要处理和编排卡住会留着，审批带允许 / 拒绝。
       if (isDesktop() && preferences.windowsToastsEnabled && isWindowsNotifyType(event.type) && windowAway) {
         const toastLines = windowsToastLines(event);
-        invoke("show_system_notification", {
+        const shown = invoke("show_system_notification", {
           path: notificationTargetURL(event),
           title: toastLines.title,
           line1: toastLines.line1,
@@ -301,7 +344,13 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         }).catch(() => {
           /* 系统通知失败不影响应用内提醒 */
         });
+        if (event.type === "ask.pending") {
+          askSystemToasts.set(event.id, { shown });
+          rememberAskSystemToasts(askSystemToasts);
+        }
       }
+
+      markUnread(event);
 
       // 页面不可见时，显示浏览器桌面通知
       if (preferences.systemNotificationsEnabled && preferences.notifyWhenHidden && document.visibilityState === "hidden" && typeof Notification !== "undefined" && Notification.permission === "granted") {
@@ -311,7 +360,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         });
       }
     },
-    [navigate, isViewingConversation, dismissNotification, markDismissed, markUnread, unreadCreatedAt],
+    [navigate, isViewingConversation, dismissNotification, markDismissed, markUnread, unreadCreatedAt, askSystemToasts],
   );
 
   // 系统弹窗上的「允许 / 拒绝」。窗口可以仍缩在托盘里，这条请求不把窗口拉到前台。
@@ -365,7 +414,9 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         // 重连后重新加载未读通知 ID，更新 shownRef 防止历史通知重复弹 toast
         // 重置 initializedRef，让重连后的历史通知被拦截（不弹 toast、不 inc）
         initializedRef.current = false;
-        void refreshUnread(true);
+        void refreshUnread(true).finally(() => {
+          window.dispatchEvent(new Event("notification:invalidated"));
+        });
       };
 
       ws.onmessage = (raw: MessageEvent) => {

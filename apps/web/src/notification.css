@@ -1,5 +1,8 @@
 /* 通知中心 — 铃铛图标 + 下拉列表 */
 
+/* 【约定 · 字号】沿用 conversation.css 顶部的可读性约定：角标 / 计数 / 时间 / 提示
+   属辅助文字，下限 11px（通知中心会出现在对话页的项目头部，不能靠 9–10px 省空间）。 */
+
 /* Sonner Toaster 容器 z-index 覆盖（默认 999999999 太高） */
 [data-sonner-toaster] {
   z-index: 35 !important;
@@ -56,7 +59,7 @@
   color: #fff;
   background: #c95742;
   box-shadow: 0 1px 3px #6e251b42;
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 700;
   display: flex;
   align-items: center;
@@ -111,7 +114,7 @@
 .notification-header-title-group > div { display: grid; gap: 1px; }
 
 .notification-header-title { color: #19332c; font-size: 13px; font-weight: 700; }
-.notification-header-title-group small { color: #71887e; font-size: 10px; }
+.notification-header-title-group small { color: #71887e; font-size: 11px; }
 
 .notification-dismiss-all {
   display: grid;
@@ -533,7 +536,7 @@
   position: absolute;
   right: 14px;
   bottom: 9px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   color: #809188;
   font-variant-numeric: tabular-nums;

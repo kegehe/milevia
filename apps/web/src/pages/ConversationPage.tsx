@@ -14,13 +14,14 @@ import "../run-indicator.css";
 import "../tasks.css";
 import "../git.css";
 import "../run.css";
-import { MessageAttachmentPicker, uploadMessageFiles } from "../features/files/MessageAttachments";
-import { attachmentMessageBody, mergeMessageAttachments, readAttachmentDraft } from "../features/files/message-attachment-model";
+import { uploadMessageFiles } from "../features/files/MessageAttachments";
+import { attachmentMessageBody, looksLikeAttachmentPath, mergeMessageAttachments, normalizeAttachmentPath, readAttachmentDraft } from "../features/files/message-attachment-model";
 import { TaskQueue } from "../features/tasks/TaskQueue";
 import { ProjectAiConfigDialog } from "../features/run/ProjectAiConfigDialog";
+import { ExternalSessionsDialog } from "../features/external-sessions/ExternalSessionsDialog";
 import { ConfirmDialog, type ConfirmImpactItem } from "../components/ConfirmDialog";
 import { AgentLogo } from "../components/AgentLogo";
-import { agentLogoKey } from "../lib/cli-tools-view";
+import { agentLogoKey, formatToolVersion } from "../lib/cli-tools-view";
 import { useProjectContext } from "../stores/useProjectStore";
 import { useUIPreferences, type AppPreferences } from "../stores/useUIPreferences";
 import type {
@@ -33,7 +34,7 @@ import type {
   Skill, AgentCommandOption, ProjectCommands, MCPInjectionStatus, MCPTransport, Ask, AskQuestion,
 } from "../lib/types";
 import { NON_GIT_BRANCH } from "../lib/types";
-import { api, apiWithTimeout, asRecord } from "../lib/api";
+import { api, apiWithTimeout, asRecord, checkpointRewindTimeoutMs } from "../lib/api";
 import {
   agentDisplayName, agentEntry, agentPermissionModes, agentSupportsSlashCommands, agentSupportsSteering, catalogAgentID,
   permissionCopy, runnerAgentStatus, runnerAgentReady, useAgentCatalogState,
@@ -41,6 +42,7 @@ import {
 } from "../lib/agent-registry";
 import { createWebSocket } from "../lib/runtime";
 import { caretTextBefore, hidePastePop, hidePastePopIfDetached, insertPasteCardAtSelection, isComposerBlankResidue, serializeComposer, shouldFoldPaste } from "../lib/composer-paste";
+import { attachmentPillName, hideAttPop, syncAttachmentPills, attachmentPillPaths } from "../lib/attachment-pills";
 import {
   formatTime, formatHistoryTime, formatTokens, formatDuration,
   formatCost, runDuration, contextLevel, contextStateText, requiredShortcutVariables,
@@ -1382,7 +1384,7 @@ type ConversationActivityPosition = { createdAt: string; id: string };
 type ConversationActivityItem = { conversationId: string; events: Event[]; latestPosition?: ConversationActivityPosition | null; truncated: boolean };
 type ConversationActivityResponse = { conversations: ConversationActivityItem[]; missingConversationIds: string[] };
 
-function ConversationHistoryDialog({ conversations, historyQuery, loading, error, activeID, busyID, deletingID, deleteAllBusy, close, activate, view, search, deleteOne, deleteAll, hasMore, loadingMore, loadMore }: {
+function ConversationHistoryDialog({ conversations, historyQuery, loading, error, activeID, busyID, deletingID, deleteAllBusy, close, activate, view, search, deleteOne, deleteAll, hasMore, loadingMore, loadMore, openExternalSessions }: {
   conversations: Conversation[];
   /** 父组件当前的查询词。用来判断"打开弹窗"要不要再搜一次（打开时两者相等 ⇒ 不搜）。 */
   historyQuery: string;
@@ -1403,6 +1405,7 @@ function ConversationHistoryDialog({ conversations, historyQuery, loading, error
   hasMore: boolean;
   loadingMore: boolean;
   loadMore: () => void;
+  openExternalSessions: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
@@ -1440,20 +1443,10 @@ function ConversationHistoryDialog({ conversations, historyQuery, loading, error
     const isDeleting = deletingID === item.id;
     const rowDisabled = Boolean(busyID) || isDeleting || Boolean(deleteAllBusy);
     return <div key={item.id} className={`history-item ${busyID === item.id ? "activating" : ""} ${item.id === activeID ? "active" : ""} ${index === selected ? "selected" : ""} ${runningElsewhere ? "running" : ""}`} onMouseEnter={() => setSelected(index)}><button type="button" className="history-item-select" disabled={rowDisabled} onClick={() => runningElsewhere || orchestration ? view(item) : select(item)}><span className="history-item-main"><span className="history-item-title"><b>{item.title || "新会话"}</b><span className={`history-item-agent ${item.agentId}`}>{agentDisplayName(item.agentId)}</span>{orchestration && <span className="history-item-orchestration">自动编排</span>}</span><small>{item.preview || "尚未发送消息"}</small></span><span className="history-item-meta">{state && <em>{state}</em>}<time>{formatHistoryTime(item.lastActivityAt)}</time></span></button>{!orchestration && <button type="button" className="history-item-delete" title="删除此会话" aria-label={`删除会话 ${item.title || "新会话"}`} disabled={rowDisabled} onClick={() => deleteOne(item)}><ConversationDeleteIcon /></button>}</div>;
-  })}</div>{hasMore && <button className="secondary load-earlier-history" type="button" disabled={loadingMore} onClick={loadMore}>{loadingMore ? "加载中" : "加载更多会话"}</button>}<footer><span>{busyID ? "正在切换会话" : statusText || `${conversations.length} 条记录`}</span><div className="history-footer-actions"><button className="secondary history-delete-all" type="button" title="清除全部历史对话" disabled={Boolean(busyID) || deletingID !== "" || deleteAllBusy} onClick={deleteAll}>清除全部</button><button className="secondary" type="button" onClick={close}>关闭</button></div></footer></section></div>;
+  })}</div>{hasMore && <button className="secondary load-earlier-history" type="button" disabled={loadingMore} onClick={loadMore}>{loadingMore ? "加载中" : "加载更多会话"}</button>}<footer><span>{busyID ? "正在切换会话" : statusText || `${conversations.length} 条记录`}</span><div className="history-footer-actions"><button className="secondary" type="button" onClick={openExternalSessions}>来自终端</button><button className="secondary history-delete-all" type="button" title="清除全部历史对话" disabled={Boolean(busyID) || deletingID !== "" || deleteAllBusy} onClick={deleteAll}>清除全部</button><button className="secondary" type="button" onClick={close}>关闭</button></div></footer></section></div>;
 }
 
-// formatToolVersion 把 CLI 上报的版本号归一化为展示文本：跨端 runner 的裸输出可能带
-// "codex-cli " 前缀 / " (Claude Code)" 后缀 / 前导 "v"，统一剥除后补回 "v" 前缀；
-// 空串返回空，由调用方回退到其它文案。
-function formatToolVersion(version: string | undefined): string {
-  const trimmed = (version ?? "")
-    .replace(/^codex-cli\s+/i, "")
-    .replace(/\s+\(Claude Code\)$/i, "")
-    .replace(/^v/i, "")
-    .trim();
-  return trimmed ? `v${trimmed}` : "";
-}
+// 版本号展示口径见 lib/cli-tools-view.ts 的 formatToolVersion（与任务托管的工具卡共用）。
 
 function NewConversationDialog({ runnerID, defaults, defaultsLoading, defaultsError, close, create }: { runnerID: string; defaults: AppPreferences; defaultsLoading: boolean; defaultsError: string; close: () => void; create: (agentId: AgentID, permissionMode: PermissionMode, profileID?: string) => Promise<void> }) {
   // 每个工具的默认权限模式由服务端偏好给出（agentPermissionModes 按工具目录索引）。
@@ -1488,7 +1481,9 @@ function NewConversationDialog({ runnerID, defaults, defaultsLoading, defaultsEr
     return () => { cancelled = true; };
   }, [runnerID]);
   useEffect(() => { api<AgentProfile[]>(`/api/runners/${runnerID}/agent-profiles`).then((items) => setProfiles(items)).catch(() => setProfiles([])); }, [runnerID]);
-  const availableProfiles = useMemo(() => profiles.filter((profile) => profile.agentId === agentId && profile.enabled && profile.state === "active" && profile.authMode === "cli_managed"), [agentId, profiles]);
+  // 会话级选择：CLI 登录档案和 API Key 档案都可选（后端按档案 revision 记账配额，
+  // 与管理视图一致）；不选 = 按项目路由走。
+  const availableProfiles = useMemo(() => profiles.filter((profile) => profile.agentId === agentId && profile.enabled && profile.state === "active"), [agentId, profiles]);
   useEffect(() => {
     if (availableProfiles.some((profile) => profile.id === profileID)) return;
     setProfileID("");
@@ -1662,11 +1657,11 @@ const SystemCard = memo(function SystemCard({ system }: { system: SystemItem }) 
   // task 卡片按 metadata.state 追加成功/失败/中性后缀，失败换成警告图标。
   const state = system.metadata?.state;
   const taskState = system.variant === "task" ? (state === "failed" || state === "success" ? state : "info") : null;
-  return <article className={taskState ? `system-card task ${taskState}` : `system-card ${variantClass}`}><header><span className="system-card-icon" aria-hidden="true">{taskState === "failed" ? "!" : icon[system.variant]}</span><div><b>{system.title}</b>{system.detail && <small>{system.detail}</small>}</div></header><time className="system-card-time">{formatTime(system.createdAt)}</time></article>;
+  return <article className={taskState ? `system-card task ${taskState}` : `system-card ${variantClass}`}><header><span className="system-card-icon" aria-hidden="true">{taskState === "failed" ? "!" : icon[system.variant]}</span><div className={system.rawOutput ? "cli-output-summary" : undefined}><b>{system.title}</b>{system.detail && <small>{system.detail}</small>}{system.rawOutput && <details className="cli-output-details"><summary>查看 CLI 原始输出</summary><small>{system.rawOutput}</small></details>}</div></header><time className="system-card-time">{formatTime(system.createdAt)}</time></article>;
 });
 
 const ErrorCard = memo(function ErrorCard({ item, projectId, onViewTask }: { item: TimelineItem & { kind: "error" }; projectId: string; onViewTask: (taskId: string) => void }) {
-  return <article className="error-card"><div className="error-card__header"><span className="error-card__icon" aria-hidden="true">!</span><div className="error-card__heading"><b>{item.title}</b><time>{formatTime(item.createdAt)}</time></div></div><div className="error-card__body"><pre aria-label={`${item.title}详情`}>{item.detail}</pre></div>{item.taskId && <footer className="error-card__footer"><button type="button" className="secondary" onClick={() => onViewTask(item.taskId!)}>查看任务详情</button></footer>}</article>;
+  return <article className="error-card"><div className="error-card__header"><span className="error-card__icon" aria-hidden="true">!</span><div className="error-card__heading"><b>{item.title}</b><time>{formatTime(item.createdAt)}</time></div></div><div className="error-card__body"><pre aria-label={`${item.title}详情`}>{item.detail}</pre>{item.rawOutput && <details className="cli-output-details"><summary>查看 CLI 原始输出</summary><pre>{item.rawOutput}</pre></details>}</div>{item.taskId && <footer className="error-card__footer"><button type="button" className="secondary" onClick={() => onViewTask(item.taskId!)}>查看任务详情</button></footer>}</article>;
 });
 
 function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
@@ -2356,10 +2351,11 @@ export default function ConversationPage() {
     if (conversationRef.current?.id !== conversationID) return;
     setCheckpointBusy(true);
     try {
-      // 回退可能要把整棵工作区写回去（秒级到分钟级）。用默认的 15 秒超时会让桌面对
-      // 一次**其实成功**的回退报"失败"；服务端那侧已经不跟请求上下文走（见 checkpoint.go），
-      // 所以这里只要给足预算。
-      const result = await apiWithTimeout<{ conversation?: Conversation; checkpoint: ConversationCheckpoint; forked: boolean }>(`/api/conversations/${conversationID}/rewind`, { method: "POST", body: JSON.stringify({ checkpointId: checkpoint.id, mode: request.mode, fork: request.fork }) }, 180_000);
+      // 回退可能要把整棵工作区写回去（服务端预算 checkpointRewindTimeout = 10 分钟）。
+      // 这是**破坏性写操作**：第三个实参是重试次数，必须显式传 0 —— 它会改写/删除工作区
+      // 文件，5xx 时重发等于把同一次回退再执行一遍。超时预算单独走第四个实参，比服务端
+      // 宽 1 分钟，让服务端的超时文案先回来。
+      const result = await apiWithTimeout<{ conversation?: Conversation; checkpoint: ConversationCheckpoint; forked: boolean }>(`/api/conversations/${conversationID}/rewind`, { method: "POST", body: JSON.stringify({ checkpointId: checkpoint.id, mode: request.mode, fork: request.fork }) }, 0, checkpointRewindTimeoutMs);
       if (conversationRef.current?.id !== conversationID) return; // 往返期间用户可能已经切走
       if (result.forked && result.conversation) {
         navigate(conversationURL(result.conversation.id));
@@ -2407,6 +2403,10 @@ export default function ConversationPage() {
   const [changingModel, setChangingModel] = useState(false);
   // 弹窗状态 — 通过 URL search params 驱动
   const showHistory = searchParams.get("history") === "true";
+  // 终端原生会话面板（docs/59）：从会话历史弹窗打开，独立于 URL 的 history 参数。
+  const [showExternalSessions, setShowExternalSessions] = useState(false);
+  const [importRebuildBusy, setImportRebuildBusy] = useState(false);
+  const [importRebuildNotice, setImportRebuildNotice] = useState("");
 	const readOnlyConversation = searchParams.get("readonly") === "true" || conversation?.isOrchestration === true;
   const panes = useConversationLayout(!readOnlyConversation);
   // 回退的禁用条件：跑着、清空中、正在停止、正在交接、只读会话时都不能回退。头部入口与
@@ -2523,6 +2523,13 @@ export default function ConversationPage() {
   attachmentsRef.current = attachments;
   const [attachmentBusy, setAttachmentBusy] = useState(false);
   const pasteUploadRef = useRef<AbortController | null>(null);
+  // 粘贴路径识别的 fs/stat 往返控制器：会话切换/卸载时一并掐断。
+  const pathStatRef = useRef<AbortController | null>(null);
+  // 附件引用的操作提示（绿色细条，自动消失）：添加/撤回引用给一句明确反馈。
+  const [attNotice, setAttNotice] = useState("");
+  // 拖文件悬停输入卡的浮层开关：dragenter/leave 用深度计数（子元素会连环触发 leave）。
+  const [composerDrag, setComposerDrag] = useState(false);
+  const composerDragDepth = useRef(0);
   const attachmentConversationRef = useRef("");
   const pendingSendAttachmentsRef = useRef<MessageAttachment[]>([]);
   const attachmentRequest = useCallback(<T,>(path: string, init?: RequestInit): Promise<T> => {
@@ -2536,7 +2543,7 @@ export default function ConversationPage() {
     if (!projectId || !id) { setAttachments([]); return; }
     try { setAttachments(readAttachmentDraft(localStorage.getItem(`milevia-attachments:${projectId}:${id}`))); }
     catch { setAttachments([]); }
-    return () => { pasteUploadRef.current?.abort(); pasteUploadRef.current = null; setAttachmentBusy(false); };
+    return () => { pasteUploadRef.current?.abort(); pasteUploadRef.current = null; pathStatRef.current?.abort(); pathStatRef.current = null; setAttachmentBusy(false); };
   }, [projectId, conversation?.id]);
   const updateAttachments = (next: MessageAttachment[]) => {
     if (attachmentConversationRef.current === conversation?.id) {
@@ -2714,6 +2721,9 @@ export default function ConversationPage() {
     composerSyncedConversationRef.current = conversation?.id;
     hidePastePop();
     el.textContent = textRef.current;
+    // 正文重写会洗掉胶囊投影：补挂当前会话的附件胶囊（外部回填路径的收尾）。
+    // scope 供悬浮缩略图拼 /fs/raw 地址（判据在 features/files/fs-resource.ts）。
+    syncAttachmentPills(el, attachmentsRef.current, { projectId: project.id, conversationId: conversation?.id });
     // 光标在编辑器里且内容被外部覆盖时，把光标送到末尾，避免停留在越界位置。
     if (document.activeElement === el) {
       const sel = window.getSelection();
@@ -2724,6 +2734,56 @@ export default function ConversationPage() {
       sel?.addRange(range);
     }
   }, [text, conversation?.id]);
+
+  // 附件 → 胶囊投影：attachments 是唯一真相（上传/路径引用/撤回恢复/工作区清空/
+  // 预约取消都汇聚到 updateAttachments），这一个 effect 把投影收敛到 DOM。
+  // 声明位置在 text→DOM 单向同步之后：会话切换时先重写正文，再补挂胶囊。
+  useEffect(() => {
+    const el = composerEditRef.current;
+    if (el) syncAttachmentPills(el, attachments, { projectId: project.id, conversationId: conversation?.id });
+  }, [attachments, conversation?.id]);
+
+  // 胶囊 × 移除走 DOM 事件（contenteditable=false 区域不产生 React input 事件），
+  // 与 composer-paste-changed 同一接线纪律：ref 转发最新处理器，监听只挂一次。
+  const attPillClickRef = useRef<(event: MouseEvent) => void>(() => {});
+  attPillClickRef.current = (event) => {
+    const target = event.target as HTMLElement | null;
+    const button = target?.closest?.(".att-pill-x") as HTMLElement | null;
+    if (!button) return;
+    const pill = button.closest(".att-pill") as HTMLElement | null;
+    const path = pill?.dataset.attPath;
+    if (!path) return;
+    // 只读/禁用态不许撤引用（与 paste-card-x 的 data-disabled 守卫同一格）。
+    if (pill.closest("[data-disabled]")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    updateAttachments(attachmentsRef.current.filter((att) => normalizeAttachmentPath(att.path) !== path));
+    setAttNotice(`已撤掉 ${attachmentPillName(path)} 的引用，文件仍保留在工作区`);
+  };
+  useEffect(() => {
+    const el = composerEditRef.current;
+    if (!el) return;
+    const onClick = (event: MouseEvent) => attPillClickRef.current(event);
+    el.addEventListener("click", onClick);
+    // 浮层挂在 body 上（fixed 定位单例）：卸载必须收掉，否则跨页面残留（与 hidePastePop 同一格）。
+    return () => { el.removeEventListener("click", onClick); hideAttPop(); };
+  }, []);
+
+  // 附件操作提示自动消失。
+  useEffect(() => {
+    if (!attNotice) return;
+    const timer = window.setTimeout(() => setAttNotice(""), 4200);
+    return () => window.clearTimeout(timer);
+  }, [attNotice]);
+
+  // 拖拽在卡片外松手（dragend/全局 drop）时把浮层收掉，不能让绿框一直悬着。
+  useEffect(() => {
+    if (!composerDrag) return;
+    const reset = () => { composerDragDepth.current = 0; setComposerDrag(false); };
+    window.addEventListener("dragend", reset, { once: true });
+    window.addEventListener("drop", reset, { once: true });
+    return () => { window.removeEventListener("dragend", reset); window.removeEventListener("drop", reset); };
+  }, [composerDrag]);
 
   // 卡片上的 ✕ 移除走的是 DOM 事件（contenteditable=false 区域不产生 React input 事件）：
   // 监听后把草稿重算一遍，否则删了卡片发送的还是旧草稿。
@@ -2749,6 +2809,8 @@ export default function ConversationPage() {
   // 技能引用属于当前会话。resetConversationView 负责主路径，这里也覆盖关闭最后一个
   // Tab 等直接清空会话的入口，避免引用在会话之间残留。
   useEffect(() => { setSkillRefs([]); }, [conversation?.id]);
+  // 附件提示属于当前会话，切换时一并收掉（与技能引用同一条纪律）。
+  useEffect(() => { setAttNotice(""); }, [conversation?.id]);
 
   // Route changes must invalidate a pending clear before promise callbacks can
   // write the previous conversation back into the page.
@@ -4653,6 +4715,28 @@ export default function ConversationPage() {
     }
   };
 
+  const rebuildImportedConversation = useCallback(async () => {
+    const targetID = conversation?.id;
+    if (!targetID) return;
+    setImportRebuildBusy(true);
+    try {
+      await projectApi(`/api/conversations/${targetID}/rebuild-imported`, { method: "POST" });
+      // 请求期间可能已经切到别的会话：提示只能落在发起它的那一个上。
+      if (conversationRef.current?.id !== targetID) return;
+      setImportRebuildNotice("已切换：下一条消息会把此前的对话历史一并带上。");
+    } catch (cause) {
+      if (conversationRef.current?.id === targetID) fail(cause instanceof Error ? cause.message : "无法重建会话");
+    } finally {
+      if (conversationRef.current?.id === targetID) setImportRebuildBusy(false);
+    }
+  }, [conversation?.id, fail, projectApi]);
+
+  // 提示与忙碌态属于单个会话：切换后必须复位，否则会把上一个会话的「已重建」带到下一个。
+  useEffect(() => {
+    setImportRebuildNotice("");
+    setImportRebuildBusy(false);
+  }, [conversation?.id]);
+
   const activateConversation = async (item: Conversation) => {
     // The workspace may be intentionally empty after its last tab was closed;
     // opening a history item must still be allowed in that state.
@@ -4998,6 +5082,25 @@ export default function ConversationPage() {
     setComposerText(value);
   };
 
+  // 共享上传入口：粘贴文件与拖放文件走同一条链路（同样的闸门、同样的失败文案）。
+  const startAttachmentUpload = (files: File[]) => {
+    if (!files.length) return;
+    if (attachmentBusy || workspaceBusy || !conversation || readOnlyConversation || sending || clearing || stopping || handingOff || run) return;
+    if (files.length + attachmentsRef.current.length > 8) { fail("每条消息最多添加 8 个附件"); return; }
+    if (files.reduce((sum, file) => sum + file.size, 0) + attachmentsRef.current.reduce((sum, file) => sum + (file.size || 0), 0) > 20 * 1024 * 1024) { fail("附件总计不能超过 20 MiB"); return; }
+    const originID = conversation?.id;
+    const controller = new AbortController();
+    pasteUploadRef.current = controller;
+    setAttachmentBusy(true);
+    void uploadMessageFiles(files, project.id, attachmentRequest, false, controller.signal, fail).then((added) => {
+      if (attachmentConversationRef.current === originID && !controller.signal.aborted) {
+        addAttachments(added);
+        setAttNotice(added.length > 1 ? `已添加 ${added.length} 个附件引用（× 撤引用）` : `已添加引用 ${attachmentPillName(added[0]?.path || "")}`);
+      }
+    }).catch((cause) => { if (!controller.signal.aborted) fail(cause instanceof Error ? cause.message : "附件上传失败"); })
+      .finally(() => { if (!controller.signal.aborted) setAttachmentBusy(false); });
+  };
+
   // contenteditable 输入路径：每次按键/输入把 DOM 序列化回草稿。
   // 序列化规则唯一来源是 lib/composer-paste.ts —— 卡片在这里还原成完整原文，
   // 所以草稿、发送、历史记录拿到的都是完整文本。
@@ -5005,6 +5108,25 @@ export default function ConversationPage() {
     const el = event.currentTarget;
     // 卡片失联（键盘 Backspace/拖拽删除，而非 ✕ 路径）时浮层会残留：锚卡片已不在 DOM。
     hidePastePopIfDetached();
+    // 胶囊投影与 state 的双向收敛（IME 组合期间不动）：
+    // - 删除类输入：键盘把胶囊节点删掉了 → state 跟着回收，胶囊不能「复活」；
+    // - 其余输入（打字/粘贴/外部 fill/undo）：state 是真相 → 补挂被洗掉的胶囊。
+    const nativeInput = event.nativeEvent as InputEvent;
+    if (!nativeInput.isComposing) {
+      const inputType = nativeInput.inputType || "";
+      if (inputType.startsWith("delete")) {
+        const domPaths = attachmentPillPaths(el);
+        const kept = attachmentsRef.current.filter((att) => domPaths.includes(normalizeAttachmentPath(att.path)));
+        if (kept.length !== attachmentsRef.current.length) {
+          const removed = attachmentsRef.current.filter((att) => !domPaths.includes(normalizeAttachmentPath(att.path)));
+          updateAttachments(kept);
+          setAttNotice(`已撤掉 ${removed.map((att) => attachmentPillName(att.path)).join("、")} 的引用，文件仍保留在工作区`);
+        }
+      } else {
+        // scope 必须带上：这里补挂的胶囊也要能弹悬浮缩略图。
+        syncAttachmentPills(el, attachmentsRef.current, { projectId: project.id, conversationId: conversation?.id });
+      }
+    }
     // IME 组合期间不做 DOM 归一化（会打断选字）。
     // 归一化只针对「清空后的残留」：Chromium 可能留下孤立 <br> 或只含 <br> 的空 <div>。
     // 文本节点一律算内容 —— 空编辑器里敲一个空格也是内容，不许吞（textarea 允许以空格开头）。
@@ -5016,29 +5138,59 @@ export default function ConversationPage() {
     handleTextChange(serializeComposer(el));
   };
 
-  // 粘贴分流：超过阈值收成内联卡片（发送时还原为全文），以内走纯文本插入。
+  // 粘贴分流：文件 → 上传成附件引用；像工作区路径的单行文本 → fs/stat 校验后收引用
+  //（stat 不到就回落为普通文本粘贴，不吞用户的粘贴）；超长文本收成内联卡片
+  //（发送时还原为全文），以内走纯文本插入。
   // 一律 preventDefault：富文本/图片粘贴不许直接进 DOM —— 标签看不见但 serialize 口径外，
   // 「界面上有、发出去没有」正是本项目最忌的显示与发送分家。
   const handleComposerPaste = (event: React.ClipboardEvent<HTMLDivElement>) => {
     event.preventDefault();
     const pastedFiles = Array.from(event.clipboardData.files);
     if (pastedFiles.length > 0) {
-      if (attachmentBusy || workspaceBusy || !conversation || readOnlyConversation || sending || clearing || stopping || handingOff || run) return;
-      if (pastedFiles.length + attachmentsRef.current.length > 8) { fail("每条消息最多添加 8 个附件"); return; }
-      if (pastedFiles.reduce((sum, file) => sum + file.size, 0) + attachmentsRef.current.reduce((sum, file) => sum + (file.size || 0), 0) > 20 * 1024 * 1024) { fail("附件总计不能超过 20 MiB"); return; }
-      const originID = conversation?.id;
-      const controller = new AbortController();
-      pasteUploadRef.current = controller;
-      setAttachmentBusy(true);
-      void uploadMessageFiles(pastedFiles, project.id, attachmentRequest, false, controller.signal, fail).then((added) => {
-        if (attachmentConversationRef.current === originID && !controller.signal.aborted) addAttachments(added);
-      }).catch((cause) => { if (!controller.signal.aborted) fail(cause instanceof Error ? cause.message : "附件上传失败"); })
-        .finally(() => { if (!controller.signal.aborted) setAttachmentBusy(false); });
+      startAttachmentUpload(pastedFiles);
       return;
     }
     const pasted = event.clipboardData.getData("text/plain");
     if (!pasted) return;
     const el = event.currentTarget;
+    // 粘贴的像工作区路径（从文件树「复制相对路径」或消息里的 @path 引用复制）：
+    // 纯函数初筛 → fs/stat 问存在性 → 合规才收引用；目录/超限给出明确失败，
+    // stat 不到（不存在或读失败）回落为普通文本粘贴 —— 「查无此文件」不是静默丢弃的理由。
+    const token = pasted.trim();
+    const idle = !(attachmentBusy || workspaceBusy || !conversation || readOnlyConversation || sending || clearing || stopping || handingOff || run);
+    if (!pasted.includes("\n") && idle && looksLikeAttachmentPath(token)) {
+      const normalized = normalizeAttachmentPath(token.startsWith("@") ? token.slice(1) : token);
+      const originID = conversation?.id;
+      const totalAfter = attachmentsRef.current.reduce((sum, att) => sum + (att.size || 0), 0);
+      const controller = new AbortController();
+      // 不掐掉上一次仍在飞的 stat：掐了它，先粘的路径在回落分支里被 abort 吞掉，
+      // 违背「不吞用户的粘贴」。两个 stat 并发最多多一个请求，合并/去重在 addAttachments 里。
+      pathStatRef.current = controller;
+      void attachmentRequest<{ isDir: boolean; mimeType: string; size: number }>(`/api/projects/${project.id}/fs/stat?path=${encodeURIComponent(normalized)}`, { signal: controller.signal })
+        .then((info) => {
+          // stat 是异步往返：回调必须确认还站在发起时的那个会话上（editor 也还是同一棵 DOM），
+          // 否则提示/引用/回落文本会打到切走后的会话输入框上 —— 与 startAttachmentUpload 的
+          // originID 守卫同一格。
+          const stillHere = () => attachmentConversationRef.current === originID && !controller.signal.aborted;
+          if (!stillHere()) return;
+          if (info.isDir) { fail("请引用单个文件，不能引用目录"); return; }
+          if (info.size > 10 * 1024 * 1024 || info.size + totalAfter > 20 * 1024 * 1024) { fail("单个附件最多 10 MiB，总计最多 20 MiB"); return; }
+          addAttachments([{ path: normalized, mediaType: info.mimeType, size: info.size }]);
+          setAttNotice(`已添加引用 ${attachmentPillName(normalized)}（× 撤引用，文件保留在工作区）`);
+        })
+        .catch(() => {
+          // stat 不到 ≠ 没有这个文件（可能只是读失败或路径其实不存在）：
+          // 回落为普通文本粘贴，输入框不能凭空吃掉用户贴的内容。
+          // 会话已切走时不回落：旧会话的编辑器已不可达，插进新会话就是串台。
+          if (controller.signal.aborted || attachmentConversationRef.current !== originID) return;
+          el.focus();
+          if (!document.execCommand("insertText", false, pasted)) {
+            el.appendChild(document.createTextNode(pasted));
+            handleTextChange(serializeComposer(el));
+          }
+        });
+      return;
+    }
     if (shouldFoldPaste(pasted)) {
       el.focus();
       insertPasteCardAtSelection(el, pasted);
@@ -5410,6 +5562,7 @@ export default function ConversationPage() {
             复用 /milevia-mark.svg 与顶部品牌栏同一份资源，避免图形漂移（同 AppVersionTag）。
             删掉了旧版「新会话」kicker——会话页签已经说明了这一层语义。 */}
         {isEmptyConversation && <section className="conversation-starter" aria-label="新会话建议"><img className="conversation-starter-mark" src="/milevia-mark.svg" alt="" width="52" height="52" /><h2>有什么可以帮你？</h2><p>描述一个任务，或从下面挑一个常用的开始</p><div className="conversation-starter-options">{starterSuggestions.map((suggestion) => <button key={suggestion.label} type="button" onClick={() => startFromSuggestion(suggestion.prompt)}>{suggestion.icon}<span>{suggestion.label}</span></button>)}</div></section>}
+        {conversation?.imported && <div className="import-source-banner"><span>该会话由终端导入，历史来自原生 transcript。</span>{importRebuildNotice ? <em>{importRebuildNotice}</em> : <button type="button" className="secondary" disabled={importRebuildBusy || Boolean(run) || readOnlyConversation} onClick={() => void rebuildImportedConversation()}>{importRebuildBusy ? "切换中…" : "原生会话不可用？改用历史重建"}</button>}</div>}
         <MessageList timeline={timeline} agentID={conversation?.agentId || "claude-code"} fail={fail} resolving={resolving} decide={decide} answer={answerAsk} projectId={project.id} onViewTask={onViewTask} executionByRun={executionByRun} onOpenExecution={openExecutionParam} registerUserMessageElement={registerUserMessageElement} checkpointByRun={checkpointByRun} checkpointBusy={checkpointBusy} rewindDisabled={rewindDisabled} discardedTurnsAfter={discardedTurnsAfter} rewindToCheckpoint={rewindFromTimeline} />
         {run && runIndicatorVariant && runTextVariant && <RunIndicatorView variant={runIndicatorVariant} textVariant={runTextVariant} label={stageLabel} stageStartMs={clock.stageStartMs} totalStartMs={clock.totalStartMs} />}
         <div ref={bottom} />
@@ -5425,10 +5578,9 @@ export default function ConversationPage() {
         <fieldset className="composer-model-switch-lock" disabled={changingModel}>
         {pendingApproval && <ApprovalBanner action={pendingApproval} resolving={resolving} decide={decide} scrollToCard={() => { const el = timelineRef.current?.querySelector(".timeline-entry.tool .tool-card.waiting"); if (el) el.scrollIntoView({ behavior: "smooth", block: "center" }); }} />}
         {pendingAsk && <AskBanner ask={pendingAsk.ask} resolving={resolving} answer={answerAsk} scrollToCard={() => { const el = timelineRef.current?.querySelector(".timeline-entry.ask .ask-card.waiting"); if (el) el.scrollIntoView({ behavior: "smooth", block: "center" }); }} />}
-        {attachments.length > 0 && <div className="composer-skill-refs" role="group" aria-label="已添加的附件">
-          {attachments.map((attachment) => <span className="composer-skill-ref" key={attachment.path} title={attachment.path}>{attachment.path.split("/").pop()}<button type="button" aria-label={`移除附件 ${attachment.path}`} onClick={() => updateAttachments(attachments.filter((a) => a.path !== attachment.path))}>×</button></span>)}
-          {(conversation?.agentId === "qoder" || conversation?.agentId === "cursor") && <small>此 CLI 当前通过工作区路径引用附件，读取受会话权限限制。</small>}
-        </div>}
+        {/* 附件引用以内联胶囊长在编辑器里（lib/attachment-pills.ts），这里只剩
+            qoder/cursor 的读取限制说明——胶囊样式承载不下这半句限定语。 */}
+        {(conversation?.agentId === "qoder" || conversation?.agentId === "cursor") && attachments.length > 0 && <small className="composer-att-cli-note">此 CLI 当前通过工作区路径引用附件，读取受会话权限限制。</small>}
         {skillRefs.length > 0 && <div className="composer-skill-refs" role="group" aria-label="已引用的技能">
           {skillRefs.map((skill) => <span className="composer-skill-ref" key={`${skill.source}-${skill.name}`}>
             <span className="composer-skill-ref-name" title={truncateSkillDescription(skill.description, skill.name) || skill.name}><SkillTagIcon /><span>{skill.name}</span></span>
@@ -5439,7 +5591,21 @@ export default function ConversationPage() {
           <span>当前 CLI 的命令目录里没有 <code>/{composerSlashHint.commandName}</code>{composerSlashHint.suggestion ? "，" : "，发送后只会得到一句 Unknown command。"}</span>
           {composerSlashHint.suggestion && <button type="button" onClick={() => setComposerText(`/${composerSlashHint.suggestion} `, conversation?.id)}>你是想用 <code>/{composerSlashHint.suggestion}</code> 吗？</button>}
         </div>}
-        <div className="composer-card">
+        <div
+          className={`composer-card${composerDrag ? " dragging" : ""}`}
+          onDragEnter={(event) => { if (!Array.from(event.dataTransfer.types).includes("Files")) return; event.preventDefault(); composerDragDepth.current += 1; setComposerDrag(true); }}
+          onDragOver={(event) => { if (!Array.from(event.dataTransfer.types).includes("Files")) return; event.preventDefault(); event.dataTransfer.dropEffect = "copy"; }}
+          onDragLeave={() => { composerDragDepth.current = Math.max(0, composerDragDepth.current - 1); if (composerDragDepth.current === 0) setComposerDrag(false); }}
+          onDrop={(event) => {
+            if (!Array.from(event.dataTransfer.types).includes("Files")) return;
+            event.preventDefault();
+            composerDragDepth.current = 0;
+            setComposerDrag(false);
+            startAttachmentUpload(Array.from(event.dataTransfer.files));
+          }}
+        >
+        {/* 拖拽浮层只做视觉提示；pointer-events:none 让 drop 仍由卡片本体接住。 */}
+        <div className="composer-att-overlay" aria-hidden="true"><b>松手添加到本条消息</b><small>最多 8 个 · 总计 20 MiB · 图片 ≤ 5 MiB 直接作为图片输入</small></div>
         <div className="composer-input-area">
           {inputHistoryPosition !== null && inputHistory.length > 0 && <span className="composer-history-position" role="status" aria-label={`输入历史第 ${inputHistoryPosition} 条，共 ${inputHistory.length} 条`}>{inputHistoryPosition}/{inputHistory.length}</span>}
       <div ref={composerEditRef}
@@ -5462,10 +5628,10 @@ export default function ConversationPage() {
           {renderSkillGroup()}
         </section>}
           {stopNotice && <div className="composer-stop-note" role="alert"><span>{stopNotice}</span><button type="button" title="关闭" aria-label="关闭" onClick={() => setStopNotice("")}>×</button></div>}
+          {attNotice && <div className="composer-att-note" role="status"><span>{attNotice}</span><button type="button" title="关闭" aria-label="关闭附件提示" onClick={() => setAttNotice("")}>×</button></div>}
           <div className="composer-dock">
             <ComposerMcpTray projectID={project.id} agentID={conversation?.agentId || "claude-code"} runKey={run} />
             <ContextRing usage={usage} />
-            <MessageAttachmentPicker key={`${conversation?.id}:${conversationWorkspaces.find((item) => item.active)?.id}`} projectID={project.id} attachments={attachments} request={attachmentRequest} onAdd={addAttachments} onBusy={setAttachmentBusy} onFail={fail} disabled={!conversation || readOnlyConversation || sending || clearing || stopping || handingOff || Boolean(run) || attachmentBusy || workspaceBusy} />
             <span className="composer-dock-push" aria-hidden="true"></span>
             {conversation?.id ? <ComposerModelPicker key={conversation.id} conversationID={conversation.id} agentID={conversation?.agentId || "claude-code"} selected={conversation?.modelOverride || ""} displayed={displayedModel} disabled={readOnlyConversation || Boolean(run) || stopping || changingModel} runActive={Boolean(run)} busy={changingModel} onSelect={selectConversationModel} onFail={fail} /> : <span className="composer-usage-model" title={displayedModel}>{displayedModel}</span>}
             <button className="composer-icon-btn danger composer-clear" type="button" title="清空内容并新建对话" aria-label="清空内容并新建对话" disabled={readOnlyConversation || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={clearConversationContext}><ComposerActionIcon action="clear" /></button>
@@ -5486,7 +5652,8 @@ export default function ConversationPage() {
       </aside>}
     </section>
     {showNewConversation && <NewConversationDialog runnerID={project.runner} defaults={appPreferences} defaultsLoading={appPreferencesLoading} defaultsError={appPreferencesError} close={closeNewConversation} create={newConversation} />}
-    {showHistory && <ConversationHistoryDialog conversations={conversationHistory} historyQuery={historyQuery} loading={historyLoading} error={historyError} activeID={conversation?.id || ""} busyID={activatingConversation} deletingID={deletingConversation} deleteAllBusy={deleteAllConversationsBusy} close={closeHistory} activate={activateConversation} view={viewConversation} search={searchConversationHistory} deleteOne={deleteHistoryConversation} deleteAll={deleteAllHistoryConversations} hasMore={Boolean(conversationHistoryCursor)} loadingMore={loadingMoreConversationHistory} loadMore={loadMoreConversationHistory} />}
+    {showHistory && <ConversationHistoryDialog conversations={conversationHistory} historyQuery={historyQuery} loading={historyLoading} error={historyError} activeID={conversation?.id || ""} busyID={activatingConversation} deletingID={deletingConversation} deleteAllBusy={deleteAllConversationsBusy} close={closeHistory} activate={activateConversation} view={viewConversation} search={searchConversationHistory} deleteOne={deleteHistoryConversation} deleteAll={deleteAllHistoryConversations} hasMore={Boolean(conversationHistoryCursor)} loadingMore={loadingMoreConversationHistory} loadMore={loadMoreConversationHistory} openExternalSessions={() => { closeHistory(); setShowExternalSessions(true); }} />}
+    {showExternalSessions && <ExternalSessionsDialog projectId={project.id} close={() => setShowExternalSessions(false)} onAdopted={(conversationID) => { setShowExternalSessions(false); void selectConversationTab(conversationID); }} />}
     {showFullControlConfirmation && <FullControlConfirmationDialog close={() => setShowFullControlConfirmation(false)} confirm={confirmFullControl} changing={changingPermission} agentID={conversation?.agentId || ""} />}
     {showAgentExecution && agentExecutions.find((execution) => execution.runId === showAgentExecution) && <AgentExecutionDialog execution={agentExecutions.find((execution) => execution.runId === showAgentExecution)!} close={closeAgentExecution} />}
     {showUsage && <UsageDialog agentID={conversation?.agentId || "claude-code"} usage={usageIsDetailed ? usage : null} close={closeUsage} />}

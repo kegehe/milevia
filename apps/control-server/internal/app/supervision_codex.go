@@ -16,8 +16,8 @@ import (
 
 const supervisionCodexContract = "codex-controlled-input-v1"
 
-// 权限协议按实测版本开放。升级后须重新核对实际 provider 工具及输入，不能
-// 仅凭同名开关推断新版本仍然没有文件、命令、MCP 或插件执行能力。
+// 托管权限按探测到的参数、功能清单和实际输出协议开放，不绑定 CLI 版本号。
+// 升级后若权限开关或事件结构变化，能力探测或运行时校验会拒绝不兼容行为。
 func supervisionProbeCodex(ctx context.Context, binary, dir string) (supervisionCLIInfo, []string, error) {
 	info := supervisionCLIInfo{AgentID: "codex", Path: binary, Contract: supervisionCodexContract}
 	probe := func(args ...string) ([]byte, error) {
@@ -32,8 +32,8 @@ func supervisionProbeCodex(ctx context.Context, binary, dir string) (supervision
 		return info, nil, errors.New("无法核对 Codex 托管协议版本")
 	}
 	info.Version = agentVersionFromOutput(string(raw))
-	if info.Version != "0.166.0" {
-		return info, nil, errors.New("该 Codex 版本尚未通过托管权限协议验证（当前协议要求 0.166.0）")
+	if info.Version == "" {
+		return info, nil, errors.New("无法读取 Codex 托管协议版本")
 	}
 	raw, err = probe("exec", "--help")
 	if err != nil {
@@ -59,9 +59,9 @@ func supervisionProbeCodex(ctx context.Context, binary, dir string) (supervision
 			return info, nil, errors.New("Codex 功能清单与已验证协议不符")
 		}
 		seen[name] = true
-		// 已移除开关没有执行能力；旧 web_search 开关由显式 web_search=disabled
-		// 替代。传递这些开关会产生伪装成 item/error 的弃用通知。
-		if fields[1] != "removed" && fields[1] != "deprecated" {
+		// 已移除或当前关闭的开关不需要参数。仍开启的开关一律关闭，
+		// 包括标记为 deprecated 但仍可能暴露工具的功能。
+		if fields[1] != "removed" && fields[len(fields)-1] == "true" {
 			features = append(features, name)
 		}
 	}
@@ -93,8 +93,8 @@ func supervisionNativeCodexBinary(binary string) (string, error) {
 			Name, Version string
 			Bin           map[string]string
 		}
-		if err != nil || len(raw) > 256<<10 || json.Unmarshal(raw, &pkg) != nil || pkg.Name != "@openai/codex" || pkg.Version != "0.166.0" || strings.TrimPrefix(pkg.Bin["codex"], "./") != "bin/codex.js" || entry != filepath.Join(root, "bin", "codex.js") {
-			return "", errors.New("Linux 托管 Codex 仅接受原生程序或已识别的 0.166.0 标准 npm 安装")
+		if err != nil || len(raw) > 256<<10 || json.Unmarshal(raw, &pkg) != nil || pkg.Name != "@openai/codex" || pkg.Version == "" || strings.TrimPrefix(pkg.Bin["codex"], "./") != "bin/codex.js" || entry != filepath.Join(root, "bin", "codex.js") {
+			return "", errors.New("Linux 托管 Codex 仅接受原生程序或可识别的标准 npm 安装")
 		}
 		arch, triple := "x64", "x86_64-unknown-linux-musl"
 		if runtime.GOARCH == "arm64" {
@@ -187,7 +187,7 @@ func supervisionCodexArgs(request supervisionSchedulerCLIRequest, features []str
 	}
 	for _, value := range []string{
 		"features.skip_host_skill_discovery=true", "features.omit_skill_descriptions=true",
-		"project_doc_max_bytes=0", `web_search="disabled"`, `approval_policy="never"`,
+		"project_doc_max_bytes=0", "suppress_unstable_features_warning=true", `web_search="disabled"`, `approval_policy="never"`,
 		`history.persistence="none"`, "check_for_update_on_startup=false",
 		"developer_instructions=" + supervisionTOMLString(prompt),
 	} {

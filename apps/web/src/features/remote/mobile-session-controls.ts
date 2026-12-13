@@ -35,9 +35,10 @@ const askStatusTitle: Record<Ask["status"], string> = {
   cancelled: "提问已取消",
 };
 
-/** 新建会话里能选的档案，与桌面端同一条过滤：启用、有效、且由 CLI 自己持有登录态。 */
+/** 新建会话里能选的档案，与桌面端同一条过滤：启用且有效（CLI 登录与受管 API Key 都可用，
+    配额按档案 revision 记账）。 */
 export function selectableProfiles(choices: MobileProfileChoice[], agentId: string): MobileProfileChoice[] {
-  return choices.filter((choice) => choice.agentId === agentId && choice.enabled && choice.state === "active" && choice.authMode === "cli_managed");
+  return choices.filter((choice) => choice.agentId === agentId && choice.enabled && choice.state === "active");
 }
 
 /** 预约发送只在这一轮还在跑时有意义。空闲了就该真的发出去。 */

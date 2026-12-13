@@ -167,7 +167,7 @@ func TestDesktopSupervisionWritePreflight(t *testing.T) {
 	requestedHeaders := []string{"content-type", "idempotency-key", "x-milevia-session"}
 	for _, operation := range []struct{ method, path string }{
 		{http.MethodPost, "/api/projects/test-project/supervision"},
-		{http.MethodPut, "/api/supervision/test-session/archive"},
+		{http.MethodPut, "/api/supervision/test-session/budget"},
 	} {
 		t.Run(operation.method, func(t *testing.T) {
 			request := httptest.NewRequest(http.MethodOptions, operation.path, nil)

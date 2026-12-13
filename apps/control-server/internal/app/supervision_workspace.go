@@ -22,7 +22,14 @@ type supervisionWorkspaceSource struct {
 	Control       *targetexec.Control
 	TargetOS      string
 	TargetArch    string
-	Reconcile     bool
+	// 忽略范围随请求/采集传递，不属于被序列化的授权事实：唯一会序列化本结构体的
+	// 是最终交接 binding，基线范围已由 pc.RevisionID（清单含 ignored）绑定。
+	// json:"-" 保证绑定哈希与本功能引入之前逐字节一致，升级不会作废进行中的交接。
+	Ignores []string `json:"-"`
+	// Sticky 是已接受基线里因超出预算被自动排除的目录：同一会话后续采集沿用，
+	// 避免目录规模在阈值附近波动时反复产生漂移。与 Ignores 一样不属于授权事实。
+	Sticky    []string `json:"-"`
+	Reconcile bool
 }
 
 func (s *Server) supervisionWorkspaceSourceTx(ctx context.Context, q sqlQueryer, ss *supervisionSession, admission WorkspaceAdmission) (supervisionWorkspaceSource, error) {
@@ -38,6 +45,18 @@ func (s *Server) supervisionWorkspaceSourceModeTx(ctx context.Context, q sqlQuer
 	if err := q.QueryRowContext(ctx, `select id,path,coalesce(nullif(runner_id,''),runner) from projects where id=?`, ss.ProjectID).Scan(&project.ID, &project.Path, &project.Runner); err != nil {
 		return out, err
 	}
+	// 忽略目录按项目读取，并随每次采集冻结进清单；改变配置本身会产生新版本，
+	// 进行中的会话必须显式接受漂移。旧采集没有该字段时按空处理。
+	ignores, err := loadSupervisionProjectIgnores(ctx, q, project.ID)
+	if err != nil {
+		return out, err
+	}
+	out.Ignores = ignores
+	sticky, err := loadSupervisionStickyOverBudget(ctx, q, ss.ID)
+	if err != nil {
+		return out, err
+	}
+	out.Sticky = sticky
 	out.RunnerID = project.Runner
 	if out.RunnerID == "" {
 		out.RunnerID = s.localRunnerID()
@@ -133,7 +152,7 @@ func (source supervisionWorkspaceSource) connect(ctx context.Context, s *Server)
 
 func (source supervisionWorkspaceSource) collect(ctx context.Context, s *Server) (supervisionCollectedContext, error) {
 	if source.Control == nil {
-		return collectSupervisionWorkspace(ctx, source.Admission, s.checkpointStorageRoot())
+		return collectSupervisionWorkspaceSticky(ctx, source.Admission, s.checkpointStorageRoot(), source.Ignores, source.Sticky)
 	}
 	link, err := source.connect(ctx, s)
 	if err != nil {
@@ -141,16 +160,16 @@ func (source supervisionWorkspaceSource) collect(ctx context.Context, s *Server)
 	}
 	defer link.Close()
 	if source.Reconcile {
-		return collectSupervisionTargetWorkspaceMode(ctx, link, *source.Control, true)
+		return collectSupervisionTargetWorkspaceMode(ctx, link, *source.Control, true, source.Ignores, source.Sticky)
 	}
-	return collectSupervisionTargetWorkspace(ctx, link, *source.Control, func(ctx context.Context) error {
+	return collectSupervisionTargetWorkspace(ctx, link, *source.Control, source.Ignores, source.Sticky, func(ctx context.Context) error {
 		return s.renewSupervisionTargetControl(ctx, link, source.Control.SessionID, "")
 	})
 }
 
-func (source supervisionWorkspaceSource) environment(ctx context.Context, s *Server, plan supervisionTaskPlan, check supervisionCheck) (string, error) {
+func (source supervisionWorkspaceSource) environment(ctx context.Context, s *Server, plan supervisionTaskPlan, check supervisionCheck, overBudget []string) (string, error) {
 	if source.Control == nil {
-		return supervisionCheckEnvironment(ctx, source.Admission.OriginalPath, check)
+		return supervisionCheckEnvironment(ctx, source.Admission.OriginalPath, check, source.Ignores, overBudget)
 	}
 	link, err := source.connect(ctx, s)
 	if err != nil {
@@ -158,7 +177,7 @@ func (source supervisionWorkspaceSource) environment(ctx context.Context, s *Ser
 	}
 	defer link.Close()
 	c := source.Control
-	response, err := link.Call(ctx, targetexec.Request{ID: uuid.NewString(), Method: "environment", SessionID: c.SessionID, WorkspaceID: c.WorkspaceID, OwnerEpoch: c.OwnerEpoch, AuthorizationVersion: c.Version, Parameters: mustJSON(map[string]any{"plan": plan, "checks": []supervisionCheck{check}})})
+	response, err := link.Call(ctx, targetexec.Request{ID: uuid.NewString(), Method: "environment", SessionID: c.SessionID, WorkspaceID: c.WorkspaceID, OwnerEpoch: c.OwnerEpoch, AuthorizationVersion: c.Version, Parameters: mustJSON(map[string]any{"plan": plan, "checks": []supervisionCheck{check}, "ignores": source.Ignores, "overBudget": overBudget})})
 	if err != nil {
 		return "", err
 	}

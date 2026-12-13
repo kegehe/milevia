@@ -69,7 +69,7 @@ func (s *Server) applySupervisionTargetEdits(ctx context.Context, source supervi
 		return "", err
 	}
 	defer link.Close()
-	request := targetexec.Request{ID: uuid.NewString(), Method: "mutate", SessionID: c.SessionID, ExecutionID: job.ExecutionID, WorkspaceID: c.WorkspaceID, OwnerEpoch: c.OwnerEpoch, AuthorizationVersion: c.Version, Parameters: mustJSON(supervisionTargetMutation{Spec: spec, Plan: plan, Edits: edits})}
+	request := targetexec.Request{ID: uuid.NewString(), Method: "mutate", SessionID: c.SessionID, ExecutionID: job.ExecutionID, WorkspaceID: c.WorkspaceID, OwnerEpoch: c.OwnerEpoch, AuthorizationVersion: c.Version, Parameters: mustJSON(supervisionTargetMutation{Spec: spec, Plan: plan, Edits: edits, Ignores: source.Ignores, OverBudget: source.Sticky})}
 	response, err := link.Call(ctx, request)
 	if err != nil {
 		return "", err

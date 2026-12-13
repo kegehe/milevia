@@ -1147,8 +1147,19 @@ func TestConversationProfileRequestUsesInheritedConfigurationUnlessExplicitlySel
 	if err := json.NewDecoder(listResponse.Body).Decode(&listed); err != nil {
 		t.Fatalf("decode conversation list: %v", err)
 	}
-	if len(listed.Items) == 0 || listed.Items[0].AgentProfileRevisionID != profile.CurrentRevisionID {
-		t.Fatalf("listed profile revision=%q want=%q", listed.Items[0].AgentProfileRevisionID, profile.CurrentRevisionID)
+	listedProfileFound := false
+	for _, item := range listed.Items {
+		if item.ID != profileConversation.ID {
+			continue
+		}
+		listedProfileFound = true
+		if item.AgentProfileRevisionID != profile.CurrentRevisionID {
+			t.Fatalf("listed profile revision=%q want=%q", item.AgentProfileRevisionID, profile.CurrentRevisionID)
+		}
+		break
+	}
+	if !listedProfileFound {
+		t.Fatalf("profile conversation %q missing from list", profileConversation.ID)
 	}
 	detailResponse := httptest.NewRecorder()
 	server.routes().ServeHTTP(detailResponse, httptest.NewRequest(http.MethodGet, "/api/conversations/"+profileConversation.ID, nil))

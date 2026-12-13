@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,6 +17,32 @@ type supervisionProjectContext struct {
 	RulesHash  string                       `json:"rulesHash"`
 	Rules      []supervisionSourceRule      `json:"rules"`
 	Manifest   supervisionWorkspaceManifest `json:"manifest"`
+	// 基线不覆盖的路径及原因。只在交给模型的观察里填充：清单按 1000 项分页，
+	// 分页窗口可能看不到这些条目，但调度不能因此把它们当成已覆盖输入。不参与
+	// 任何哈希与持久化（上下文身份只由 revisionId / rulesHash 决定）。
+	Excluded []supervisionExcludedPath `json:"excluded,omitempty"`
+}
+
+// supervisionExcludedPath 是一条不进基线的路径及原因。
+type supervisionExcludedPath struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"` // project_ignored | over_budget_directory
+}
+
+const supervisionExcludedPathLimit = 512
+
+func supervisionExcludedPaths(manifest supervisionWorkspaceManifest) []supervisionExcludedPath {
+	out := []supervisionExcludedPath{}
+	seen := map[string]bool{}
+	for _, entry := range manifest.Entries {
+		if entry.Kind != "excluded" || (entry.Gap != "project_ignored" && entry.Gap != "over_budget_directory") || seen[entry.Path] || len(out) >= supervisionExcludedPathLimit {
+			continue
+		}
+		seen[entry.Path] = true
+		out = append(out, supervisionExcludedPath{Path: entry.Path, Reason: entry.Gap})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out
 }
 
 func (s *Server) migrateSupervisionContext(ctx context.Context) error {
@@ -187,7 +214,10 @@ func (s *Server) captureSupervisionProjectContext(ctx context.Context, sessionID
 			return err
 		}
 		drift = err == nil
-		authorized := len(authorizedChange) > 0 && authorizedChange[0] == collected.RevisionID && current.RulesHash == collected.RulesHash
+		// 两种自动接纳：角色观察已按该版本核对过；或差异只是用户新增了忽略目录
+		// （基线只收窄、没有覆盖变多，也没有源码变化）。
+		narrowed := drift && current.RulesHash == collected.RulesHash && supervisionIgnoreNarrowingOnly(current.Manifest, collected.Manifest)
+		authorized := len(authorizedChange) > 0 && authorizedChange[0] == collected.RevisionID && current.RulesHash == collected.RulesHash || narrowed
 		manifest, _ := json.Marshal(collected.Manifest)
 		rules, _ := json.Marshal(collected.Rules)
 		if err := checkSupervisionCASBudgetTx(ctx, tx, sessionID, collected.Blobs); err != nil {
@@ -226,7 +256,11 @@ func (s *Server) captureSupervisionProjectContext(ctx context.Context, sessionID
 		if authorized {
 			drift = false
 		}
-		return appendSupervisionEventTx(ctx, tx, ss, "context.captured", map[string]any{"contextId": contextID, "revisionId": out.RevisionID, "rulesHash": out.RulesHash, "drift": drift}, time.Now().UTC())
+		captured := map[string]any{"contextId": contextID, "revisionId": out.RevisionID, "rulesHash": out.RulesHash, "drift": drift}
+		if narrowed {
+			captured["autoAccepted"] = "ignore_narrowed"
+		}
+		return appendSupervisionEventTx(ctx, tx, ss, "context.captured", captured, time.Now().UTC())
 	})
 	if err == nil && drift {
 		return out, errSupervisionSnapshotChanged // 漂移事实已保存，拒绝自动接纳为新授权。

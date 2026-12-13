@@ -51,14 +51,18 @@ test("桌面端贴边自动滚动：dragover 只记坐标，位移交给每帧�
 test("手机端「选择项目」接线：容器挂 ref 与指针入口，卡片挂 data-card-id", () => {
   assert.match(mobile, /<section className="mobile-project-picker" ref=\{projectPickerRef\} onPointerDown=\{onProjectPointerDown\}>/);
   assert.match(mobile, /<MobileProjectChoice key=\{item\.id\} item=\{item\} busy=\{busy\} isDragSlot=\{draggingProjectId === item\.id\} open=\{openMobileProject\} \/>/);
+  // 卡片上不再画拖拽手柄：整张卡片就是抓手（触摸长按 260ms、鼠标直接拖），
+  // 手柄会占掉右上角并挡住运行环点，还会在点按时留出一块不进项目的死区。
+  assert.doesNotMatch(mobileCode, /mobile-project-drag-handle|data-card-drag-handle/);
+  assert.match(mobile, /长按卡片调整顺序/);
   assert.match(mobile, /data-card-id=\{ghost \? undefined : item\.id\}/);
 });
 
 test("列表真的按本机顺序渲染，而且用的是手机端那把钥匙", () => {
   // 顺序必须在渲染处生效，只写个 memo 不接上去等于没做。
   assert.match(mobile, /orderedProjects\.map\(\(item\) =>/);
-  assert.match(mobile, /sortProjectIds\(projects\.map\(\(project\) => project\.id\), MOBILE_PROJECT_ORDER_STORAGE_KEY\)/);
-  assert.match(mobile, /persistOrder\(ids, MOBILE_PROJECT_ORDER_STORAGE_KEY\)/);
+  assert.match(mobile, /readMobileProjectOrder\(instanceID\)/);
+  assert.match(mobile, /persistMobileProjectOrder\(instanceID, ids\)/);
   // 桌面端那把钥匙是 moveProject 写的，手机端不许碰它。
   assert.doesNotMatch(mobileCode, /persistOrder\(ids\)/);
 });
@@ -127,12 +131,12 @@ test("FLIP：被拖走的那张不参与，邻居才从旧位置滑过去", () =
 test("松手后要吃掉紧随其后的 click：卡片的主操作是进项目", () => {
   assert.match(hook, /document\.addEventListener\("click", onClick, true\)/);
   assert.match(hook, /event\.stopPropagation\(\);\s*event\.preventDefault\(\);/);
-  assert.match(hook, /suppressRef\.current = \{ el: session\.cardEl, until: performance\.now\(\) \+ CLICK_SUPPRESS_MS \}/);
+  assert.match(hook, /suppressClickRef\.current = session\.cardEl/);
 });
 
 test("Esc 取消要把顺序退回抓起前那一刻", () => {
   assert.match(hook, /event\.key !== "Escape"/);
-  assert.match(hook, /commit\(session\.orderAtLift\)/);
+  assert.match(hook, /if \(mode === "cancel"\) \{[^}]*optionsRef\.current\.preview\(null\)/s);
 });
 
 test("手机端卡片本身就是 <button>：不能因为「卡片可交互」就拒绝抓起", () => {
@@ -200,7 +204,8 @@ test("自动滚动滚的是**探到的那个滚动容器**，不是想当然的 
   assert.match(hook, /function resolveScroller\(element: HTMLElement \| null\): HTMLElement \| null \{/);
   assert.match(hook, /session\.scroller = resolveScroller\(gridRef\.current\)/);
   assert.match(hook, /else scroller\.scrollTop \+= delta;/);
-  assert.match(hook, /const delta = autoscrollDelta\(session\.lastY, windowScroller \? window\.innerHeight : scroller\.clientHeight\);/);
+  assert.match(hook, /session\.lastY - scroller\.getBoundingClientRect\(\)\.top - scroller\.clientTop/);
+  assert.match(hook, /const delta = autoscrollDelta\(relativeY, windowScroller \? window\.innerHeight : scroller\.clientHeight\);/);
 });
 
 test("减弱动效偏好下不播浮起过渡", () => {

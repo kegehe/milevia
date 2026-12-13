@@ -104,6 +104,90 @@ func TestAskAnswerFlow(t *testing.T) {
 	if actionURL != "/projects/project/conversations/conversation" {
 		t.Fatalf("ask notification url = %q", actionURL)
 	}
+	assertAskNotificationDismissed(t, server, askID)
+}
+
+func assertAskNotificationDismissed(t *testing.T, server *Server, askID string) {
+	t.Helper()
+	var dismissed int
+	if err := server.db.QueryRow(`select dismissed from notifications where dedupe_key=?`, "ask:"+askID).Scan(&dismissed); err != nil {
+		t.Fatalf("read ask notification state: %v", err)
+	}
+	if dismissed != 1 {
+		t.Fatalf("ask notification dismissed = %d, want 1", dismissed)
+	}
+}
+
+func TestNotifyAskPendingAllowsMultipleAsksInConversation(t *testing.T) {
+	server := newTestServer(t)
+	seedConversation(t, server, "project", "conversation")
+	subscriber := &notificationSubscriber{send: make(chan []byte, 5)}
+	server.notificationSubMu.Lock()
+	server.notificationSubs[nil] = subscriber
+	server.notificationSubMu.Unlock()
+	defer func() {
+		server.notificationSubMu.Lock()
+		delete(server.notificationSubs, nil)
+		server.notificationSubMu.Unlock()
+	}()
+
+	server.notifyAskPending("conversation", "ask-1", askFixtureQuestions())
+	server.notifyAskPending("conversation", "ask-2", askFixtureQuestions())
+	server.notifyAskPending("conversation", "ask-2", askFixtureQuestions())
+
+	var notificationIDs []string
+	for range 2 {
+		var payload []byte
+		select {
+		case payload = <-subscriber.send:
+		default:
+			t.Fatalf("broadcast notification count = %d, want 2", len(notificationIDs))
+		}
+		var event NotificationEvent
+		if err := json.Unmarshal(payload, &event); err != nil {
+			t.Fatalf("decode broadcast notification: %v", err)
+		}
+		notificationIDs = append(notificationIDs, event.ID)
+	}
+	if notificationIDs[0] == notificationIDs[1] {
+		t.Fatalf("broadcast notification IDs = %v, want distinct IDs", notificationIDs)
+	}
+
+	var count int
+	if err := server.db.QueryRow(`select count(*) from notifications
+where type='ask.pending' and conversation_id=? and dismissed=0`, "conversation").Scan(&count); err != nil {
+		t.Fatalf("count pending ask notifications: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("pending ask notifications = %d, want 2", count)
+	}
+	server.dismissAskNotification("ask-1")
+	var dismissedPayload []byte
+	select {
+	case dismissedPayload = <-subscriber.send:
+	default:
+		t.Fatal("dismissed notification event was not broadcast")
+	}
+	var dismissedEvent NotificationEvent
+	if err := json.Unmarshal(dismissedPayload, &dismissedEvent); err != nil {
+		t.Fatalf("decode dismissed notification: %v", err)
+	}
+	if dismissedEvent.Type != "notification.dismissed" || dismissedEvent.ID != notificationIDs[0] {
+		t.Fatalf("dismissed event = (%q, %q), want notification.dismissed for %q", dismissedEvent.Type, dismissedEvent.ID, notificationIDs[0])
+	}
+	server.dismissAskNotification("ask-1")
+	select {
+	case extra := <-subscriber.send:
+		t.Fatalf("unexpected duplicate event: %s", extra)
+	default:
+	}
+	assertAskNotificationDismissed(t, server, "ask-1")
+	if err := server.db.QueryRow(`select dismissed from notifications where dedupe_key='ask:ask-2'`).Scan(&count); err != nil {
+		t.Fatalf("read second ask notification state: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("second ask dismissed = %d, want 0", count)
+	}
 }
 
 func TestAskTimeoutProducesExpired(t *testing.T) {
@@ -129,6 +213,13 @@ func TestAskTimeoutProducesExpired(t *testing.T) {
 	if pending != 0 {
 		t.Fatalf("pending asks = %d, want 0", pending)
 	}
+	var dismissed int
+	if err := server.db.QueryRow(`select dismissed from notifications where type='ask.pending'`).Scan(&dismissed); err != nil {
+		t.Fatalf("read expired ask notification: %v", err)
+	}
+	if dismissed != 1 {
+		t.Fatalf("expired ask notification dismissed = %d, want 1", dismissed)
+	}
 }
 
 func TestAskCancelledWhenRunResolves(t *testing.T) {
@@ -144,7 +235,7 @@ func TestAskCancelledWhenRunResolves(t *testing.T) {
 		outcomes <- outcome
 	}()
 
-	waitForAskID(t, server, "conversation")
+	askID := waitForAskID(t, server, "conversation")
 	// 走与 run 收尾完全相同的那条路径：审批结算时提问必须一起被取消。
 	server.resolveRunApprovals(runID, "deny")
 
@@ -156,6 +247,7 @@ func TestAskCancelledWhenRunResolves(t *testing.T) {
 	if len(types) != 2 || types[1] != "ask.cancelled" {
 		t.Fatalf("event sequence = %v", types)
 	}
+	assertAskNotificationDismissed(t, server, askID)
 }
 
 func TestAskRejectsSecondPendingQuestion(t *testing.T) {
@@ -176,6 +268,7 @@ func TestAskRejectsSecondPendingQuestion(t *testing.T) {
 	askID := waitForAskID(t, server, "conversation")
 	answer(t, server, askID, `{"action":"skip"}`)
 	<-first
+	assertAskNotificationDismissed(t, server, askID)
 }
 
 func TestAskPerRunBudget(t *testing.T) {
@@ -331,6 +424,13 @@ func TestReconcilePendingAsksCancelsOrphans(t *testing.T) {
 		`{"askId":"orphan-ask","status":"pending"}`, time.Now().UTC()); err != nil {
 		t.Fatalf("seed pending ask: %v", err)
 	}
+	server.notifyAskPending("conversation", "orphan-ask", askFixtureQuestions())
+	if _, err := server.db.Exec(`insert into notifications (id,type,project_id,conversation_id,title,body,action_url,created_at,dedupe_key)
+values ('legacy-ask','ask.pending','project','conversation','','','',?,'ask:conversation'),
+       ('other-notification','task.done','project','conversation','','','',?,'')`,
+		time.Now().UTC().Add(-10*24*time.Hour), time.Now().UTC()); err != nil {
+		t.Fatalf("seed startup notifications: %v", err)
+	}
 
 	server.reconcilePendingAsks(context.Background())
 
@@ -343,6 +443,12 @@ func TestReconcilePendingAsksCancelsOrphans(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("孤儿 pending 没有被取消，事件 = %v", types)
+	}
+	assertAskNotificationDismissed(t, server, "orphan-ask")
+	assertAskNotificationDismissed(t, server, "conversation")
+	var dismissed int
+	if err := server.db.QueryRow(`select dismissed from notifications where id='other-notification'`).Scan(&dismissed); err != nil || dismissed != 0 {
+		t.Fatalf("unrelated notification dismissed = %d, err = %v", dismissed, err)
 	}
 }
 

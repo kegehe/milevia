@@ -207,7 +207,8 @@ func (s *Server) prepareSupervisionRoleObservationTarget(ctx context.Context, ss
 			if err := supervisionRunsQuiescentTx(ctx, tx, ss.ID); err != nil {
 				return err
 			}
-			current.RecoveryState, current.Reason = "reconciling", "workspace_capture_failed"
+			// 独立的原因值：这不是基线采集失败，页面与占用提示都不能按“尚未开始执行”说明。
+			current.RecoveryState, current.Reason = "reconciling", "target_observation_recovery"
 			current.StateVersion++
 			return appendSupervisionEventTx(ctx, tx, current, "work_item.observation_recovery", map[string]string{"reason": "目标观察授权已到期或撤销，先只读核对再补齐结果归属"}, time.Now().UTC())
 		})

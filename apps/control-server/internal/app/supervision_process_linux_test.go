@@ -115,7 +115,7 @@ func TestSupervisionLinuxCodexResolvesHoistedAndNestedNativePackages(t *testing.
 			if err := os.WriteFile(entry, []byte("#!/usr/bin/env node\nthrow Error('never execute npm wrapper')"), 0700); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(root, "package.json"), []byte(`{"name":"@openai/codex","version":"0.166.0","bin":{"codex":"bin/codex.js"}}`), 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(root, "package.json"), []byte(`{"name":"@openai/codex","version":"99.0.0","bin":{"codex":"bin/codex.js"}}`), 0600); err != nil {
 				t.Fatal(err)
 			}
 			var native string

@@ -20,9 +20,9 @@ type supervisionTargetHandoff struct {
 
 func loadSupervisionTargetHandoff(ctx context.Context, q sqlQueryer, sessionID string) (supervisionTargetHandoff, error) {
 	var h supervisionTargetHandoff
-	var spec, checks string
-	err := q.QueryRowContext(ctx, `select id,state,state_version,admission_epoch,spec,checks from supervision_target_finalizations where session_id=? and state='pending'`, sessionID).Scan(&h.ID, &h.State, &h.StateVersion, &h.AdmissionEpoch, &spec, &checks)
-	if err == nil && (json.Unmarshal([]byte(spec), &h.Payload.Spec) != nil || json.Unmarshal([]byte(checks), &h.Payload.Checks) != nil || h.Payload.Spec.ID != h.ID || h.Payload.Spec.SessionID != sessionID) {
+	var spec, checks, ignores, overBudget string
+	err := q.QueryRowContext(ctx, `select id,state,state_version,admission_epoch,spec,checks,ignores,over_budget from supervision_target_finalizations where session_id=? and state='pending'`, sessionID).Scan(&h.ID, &h.State, &h.StateVersion, &h.AdmissionEpoch, &spec, &checks, &ignores, &overBudget)
+	if err == nil && (json.Unmarshal([]byte(spec), &h.Payload.Spec) != nil || json.Unmarshal([]byte(checks), &h.Payload.Checks) != nil || json.Unmarshal([]byte(ignores), &h.Payload.Ignores) != nil || json.Unmarshal([]byte(overBudget), &h.Payload.OverBudget) != nil || h.Payload.Spec.ID != h.ID || h.Payload.Spec.SessionID != sessionID) {
 		err = targetexec.ErrProtocol
 	}
 	return h, err
@@ -83,6 +83,8 @@ func supervisionTargetHandoffBinding(ctx context.Context, tx *sql.Tx, ss *superv
 		}
 		facts = append(facts, group)
 	}
+	// 忽略配置是可变的项目设置，不属于授权事实：基线范围由 pc.RevisionID（清单
+	// 含 ignored）绑定，source.Ignores 也不会被序列化进本哈希（见字段标签）。
 	return supervisionSHA256(mustJSON(struct {
 		Version, AdmissionEpoch, LeaseEpoch int64
 		Owner, AdmissionID, Revision, Rules string
@@ -323,11 +325,11 @@ func (s *Server) advanceSupervisionTargetHandoff(ctx context.Context, id, owner 
 			}
 			c := source.Control
 			prior = supervisionTargetHandoff{ID: uuid.NewString(), State: "pending", StateVersion: current.StateVersion, AdmissionEpoch: current.AdmissionEpoch}
-			prior.Payload = supervisionTargetFinalization{Spec: targetexec.FinalizationSpec{ID: prior.ID, SessionID: id, WorkspaceID: c.WorkspaceID, OwnerEpoch: c.OwnerEpoch, AuthorizationVersion: c.Version, BindingSHA256: binding, RevisionID: pc.RevisionID, RulesHash: pc.RulesHash, EnvironmentHash: environment}, Checks: checks}
+			prior.Payload = supervisionTargetFinalization{Spec: targetexec.FinalizationSpec{ID: prior.ID, SessionID: id, WorkspaceID: c.WorkspaceID, OwnerEpoch: c.OwnerEpoch, AuthorizationVersion: c.Version, BindingSHA256: binding, RevisionID: pc.RevisionID, RulesHash: pc.RulesHash, EnvironmentHash: environment}, Checks: checks, Ignores: supervisionBaselineIgnores(pc.Manifest.Ignored), OverBudget: normalizeSupervisionSticky(supervisionOverBudgetPaths(pc.Manifest))}
 			if len(mustJSON(prior.Payload)) > 1536<<10 {
 				return targetexec.ErrLimit // Leave room for the authenticated RPC envelope.
 			}
-			_, err = tx.ExecContext(ctx, `insert into supervision_target_finalizations(id,session_id,state,state_version,admission_epoch,spec,checks) values (?,?,'pending',?,?,?,?)`, prior.ID, id, prior.StateVersion, prior.AdmissionEpoch, string(mustJSON(prior.Payload.Spec)), string(mustJSON(checks)))
+			_, err = tx.ExecContext(ctx, `insert into supervision_target_finalizations(id,session_id,state,state_version,admission_epoch,spec,checks,ignores,over_budget) values (?,?,'pending',?,?,?,?,?,?)`, prior.ID, id, prior.StateVersion, prior.AdmissionEpoch, string(mustJSON(prior.Payload.Spec)), string(mustJSON(checks)), string(mustJSON(prior.Payload.Ignores)), string(mustJSON(prior.Payload.OverBudget)))
 			return err
 		})
 		if err != nil {
@@ -363,7 +365,21 @@ func (s *Server) advanceSupervisionTargetHandoff(ctx context.Context, id, owner 
 			// A transport/target restart revokes grants even with no active
 			// execution. Reconcile through the existing read-only recovery path;
 			// retrying the saved acknowledgement cannot revive that authority.
-			return true, errors.Join(err, s.recoverSupervisionTargetHandoffGrant(ctx, link, source, prior))
+			recoverErr := s.recoverSupervisionTargetHandoffGrant(ctx, link, source, prior)
+			if errors.Is(recoverErr, targetexec.ErrAuthority) {
+				// 目标不再承认授权：只读核对也无法恢复，待封存的交接不能完成也
+				// 不能在目标侧作废。转成用户可见的“需要处理”，而不是每轮重复
+				// 同一次失败。
+				return true, s.blockSupervisionTargetHandoff(ctx, id, prior, "目标不再承认本次交接授权")
+			}
+			return true, errors.Join(err, recoverErr)
+		}
+		if errors.Is(err, targetexec.ErrConflict) {
+			// 目标侧保留着另一份封存记录时，新交接永远被拒。回执丢失也会表现为
+			// 冲突，所以先查询目标再判断。
+			if response, queryErr := link.Call(ctx, targetexec.Request{ID: uuid.NewString(), Method: "query", SessionID: id}); queryErr == nil && response.Session != nil && response.Session.Finalization != nil && response.Session.Finalization.Spec.ID != prior.Payload.Spec.ID {
+				return true, s.blockSupervisionTargetHandoff(ctx, id, prior, "目标侧保留着另一份封存记录")
+			}
 		}
 		return true, err // Keep the exact intent through lost ACK or disconnect.
 	}
@@ -416,13 +432,29 @@ func (s *Server) recoverSupervisionTargetHandoffGrant(ctx context.Context, link 
 	})
 }
 
-func (s *Server) commitSupervisionTargetHandoff(ctx context.Context, source supervisionWorkspaceSource, h supervisionTargetHandoff, receipt targetexec.Finalization, lease supervisionLease) error {
-	return s.withSupervisionTx(ctx, h.Payload.Spec.SessionID, time.Now().UTC(), func(tx *sql.Tx, admissions map[string]WorkspaceAdmission, ss *supervisionSession) error {
-		var state, saved, spec, checks string
-		if err := tx.QueryRowContext(ctx, `select state,receipt,spec,checks from supervision_target_finalizations where id=? and session_id=?`, h.ID, ss.ID).Scan(&state, &saved, &spec, &checks); err != nil {
+// blockSupervisionTargetHandoff 把无法完成也无法在目标侧作废的交接转成用户可见的
+// “需要处理”：作废待封存的意图并记录原因。不提交任何任务完成，也不改变保护状态。
+func (s *Server) blockSupervisionTargetHandoff(ctx context.Context, id string, h supervisionTargetHandoff, reason string) error {
+	return s.withSupervisionTx(ctx, id, time.Now().UTC(), func(tx *sql.Tx, _ map[string]WorkspaceAdmission, ss *supervisionSession) error {
+		if _, err := tx.ExecContext(ctx, `update supervision_target_finalizations set state='abandoned' where id=? and session_id=? and state='pending'`, h.ID, ss.ID); err != nil {
 			return err
 		}
-		if spec != string(mustJSON(h.Payload.Spec)) || checks != string(mustJSON(h.Payload.Checks)) {
+		if ss.Control != "" || supervisionTerminal(ss.State) || ss.State != "finalizing" {
+			return nil
+		}
+		ss.State, ss.Reason, ss.ClockAt = "needs_input", "target_finalization_blocked", nil
+		ss.StateVersion++
+		return appendSupervisionEventTx(ctx, tx, ss, "target.finalization_blocked", map[string]string{"id": h.ID, "reason": reason}, time.Now().UTC())
+	})
+}
+
+func (s *Server) commitSupervisionTargetHandoff(ctx context.Context, source supervisionWorkspaceSource, h supervisionTargetHandoff, receipt targetexec.Finalization, lease supervisionLease) error {
+	return s.withSupervisionTx(ctx, h.Payload.Spec.SessionID, time.Now().UTC(), func(tx *sql.Tx, admissions map[string]WorkspaceAdmission, ss *supervisionSession) error {
+		var state, saved, spec, checks, ignores, overBudget string
+		if err := tx.QueryRowContext(ctx, `select state,receipt,spec,checks,ignores,over_budget from supervision_target_finalizations where id=? and session_id=?`, h.ID, ss.ID).Scan(&state, &saved, &spec, &checks, &ignores, &overBudget); err != nil {
+			return err
+		}
+		if spec != string(mustJSON(h.Payload.Spec)) || checks != string(mustJSON(h.Payload.Checks)) || ignores != string(mustJSON(h.Payload.Ignores)) || overBudget != string(mustJSON(normalizeSupervisionSticky(h.Payload.OverBudget))) {
 			return targetexec.ErrConflict
 		}
 		if state == "committed" && saved == string(mustJSON(receipt)) {
@@ -497,11 +529,13 @@ func (s *Server) supersedeSupervisionTargetHandoff(ctx context.Context, link *su
 	}
 	actual := response.Session
 	if actual == nil || !sameSupervisionTargetAuthority(actual.Control, *c) || !actual.Claimed || actual.Released || actual.RecoveryRequired {
-		return targetexec.ErrAuthority
+		// 目标不再承认授权：既不能作废待封存的交接，也不能靠重试恢复。原先直接
+		// 返回错误，状态完全不变，每一轮都会重复同一次失败。
+		return s.blockSupervisionTargetHandoff(ctx, c.SessionID, h, "目标不再承认本次交接授权，无法作废待封存的交接")
 	}
 	if active := actual.Finalization; active != nil {
 		if active.Spec != h.Payload.Spec {
-			return targetexec.ErrConflict
+			return s.blockSupervisionTargetHandoff(ctx, c.SessionID, h, "目标侧保留着另一份封存记录")
 		}
 		if _, err := link.Call(ctx, targetexec.Request{ID: uuid.NewString(), Method: "finalize.clear", SessionID: c.SessionID, WorkspaceID: c.WorkspaceID, OwnerEpoch: c.OwnerEpoch, AuthorizationVersion: c.Version, Parameters: mustJSON(h.Payload)}); err != nil {
 			return err

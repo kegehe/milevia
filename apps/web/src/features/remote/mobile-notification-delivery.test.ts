@@ -212,6 +212,155 @@ test("前台去重记录持久化失败时回滚，事件仍可重新处理", as
   assert.equal(sends, 1);
 });
 
+test("补发结果合批发送，实时通知仍逐条", async (t) => {
+  let clock = 100_000;
+  const singles: string[] = [];
+  const digests: string[][] = [];
+  const delivery = new MobileNotificationDelivery({ scope: "a", store: memoryStore(), enabled: () => true, now: () => clock,
+    send: async (item) => { singles.push(item.id); },
+    sendDigest: async (items) => { digests.push(items.map((item) => item.id)); },
+    digestQuietMs: 1000, digestMaxWaitMs: 5000 });
+  t.after(() => delivery.stop());
+  delivery.enqueue("live", content);
+  await delivery.flush();
+  assert.deepEqual(singles, ["live"]);
+  delivery.enqueue("r1", content, clock, "run.completed", { digest: true });
+  await delivery.flush();
+  assert.equal(digests.length, 0, "汇总窗口内先不发");
+  delivery.enqueue("r2", content, clock, "task.run_succeeded", { digest: true });
+  await delivery.flush();
+  assert.equal(digests.length, 0);
+  clock += 1001;
+  await delivery.flush();
+  assert.deepEqual(digests, [["r1", "r2"]]);
+  assert.equal(delivery.pendingCount, 0);
+});
+
+test("补发持续涌入时，最迟窗口到点仍然发送", async (t) => {
+  let clock = 100_000;
+  const digests: string[][] = [];
+  const delivery = new MobileNotificationDelivery({ scope: "a", store: memoryStore(), enabled: () => true, now: () => clock,
+    send: async () => {}, sendDigest: async (items) => { digests.push(items.map((item) => item.id)); },
+    digestQuietMs: 1000, digestMaxWaitMs: 3000 });
+  t.after(() => delivery.stop());
+  for (let i = 0; i < 4; i++) {
+    delivery.enqueue(`r${i}`, content, clock, "run.completed", { digest: true });
+    await delivery.flush();
+    clock += 900;
+  }
+  // 首条在 100000 入队；只按"最后一条后静默"会拖到 103700，最迟窗口把它压在 103000。
+  assert.equal(digests.length, 0);
+  clock = 103001;
+  await delivery.flush();
+  assert.deepEqual(digests, [["r0", "r1", "r2", "r3"]]);
+});
+
+test("补发汇总失败保留整批，重试成功后不再补发", async (t) => {
+  let attempts = 0;
+  let failing = true;
+  const delivery = new MobileNotificationDelivery({ scope: "a", store: memoryStore(), enabled: () => true,
+    send: async () => {}, sendDigest: async () => { attempts++; if (failing) throw new Error("系统通知发送失败"); },
+    digestQuietMs: 0, digestMaxWaitMs: 0 });
+  t.after(() => delivery.stop());
+  delivery.enqueue("r1", content, Date.now(), "run.completed", { digest: true });
+  delivery.enqueue("r2", content, Date.now(), "run.failed", { digest: true });
+  await delivery.flush();
+  assert.equal(attempts, 1);
+  assert.equal(delivery.pendingCount, 2, "整批失败要整批保留");
+  assert.equal(delivery.diagnostic?.status, "failed");
+  failing = false;
+  await delivery.resume();
+  assert.equal(attempts, 2);
+  assert.equal(delivery.pendingCount, 0);
+});
+
+test("汇总发送期间新到的补发项会重新开窗，不会滞留在队列里", async (t) => {
+  const digests: string[][] = [];
+  let release!: () => void;
+  let started!: () => void;
+  const sendStarted = new Promise<void>((resolve) => { started = resolve; });
+  const delivery = new MobileNotificationDelivery({
+    scope: "a", store: memoryStore(), enabled: () => true,
+    send: async () => {},
+    sendDigest: async (items) => {
+      digests.push(items.map((item) => item.id));
+      if (digests.length === 1) { started(); await new Promise<void>((resolve) => { release = resolve; }); }
+    },
+    // 最迟窗口比静默窗口短：开始发送时旧窗口一定已经到点。
+    digestQuietMs: 300, digestMaxWaitMs: 150,
+  });
+  t.after(() => delivery.stop());
+  delivery.enqueue("a", content, Date.now(), "run.completed", { digest: true });
+  await delivery.flush();
+  await sendStarted;
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  // 第一批还在发送挂起时新到一条。沿用旧窗口会得到一个过去的截止时间，
+  // finally 既没有未来窗口、也没有 retryAt 可等，就再也不会排定时器。
+  delivery.enqueue("b", content, Date.now(), "run.completed", { digest: true });
+  await delivery.flush();
+  assert.deepEqual(digests, [["a"]]);
+  release();
+  const deadline = Date.now() + 3000;
+  while (digests.length < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(digests, [["a"], ["b"]], "等待发送期间到达的结果必须自动补发");
+  assert.equal(delivery.pendingCount, 0);
+});
+
+test("发送耗时超过汇总窗口时，新到项在发送结束后立即补发", async (t) => {
+  const digests: string[][] = [];
+  let release!: () => void;
+  let started!: () => void;
+  const sendStarted = new Promise<void>((resolve) => { started = resolve; });
+  const delivery = new MobileNotificationDelivery({
+    scope: "a", store: memoryStore(), enabled: () => true,
+    send: async () => {},
+    sendDigest: async (items) => {
+      digests.push(items.map((item) => item.id));
+      if (digests.length === 1) { started(); await new Promise<void>((resolve) => { release = resolve; }); }
+    },
+    digestQuietMs: 40, digestMaxWaitMs: 80,
+  });
+  t.after(() => delivery.stop());
+  delivery.enqueue("a", content, Date.now(), "run.completed", { digest: true });
+  await delivery.flush();
+  await sendStarted;
+  delivery.enqueue("b", content, Date.now(), "run.completed", { digest: true });
+  await delivery.flush();
+  // 发送返回前，b 的汇总窗口也已经过期；finally 算不出未来唤醒时间。
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  release();
+  const deadline = Date.now() + 3000;
+  while (digests.length < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(digests, [["a"], ["b"]], "慢发送结束后必须重新检查到期项");
+  assert.equal(delivery.pendingCount, 0);
+});
+
+test("补发标记随队列持久化，重启后合并发送；没有标记的旧记录仍逐条", async (t) => {
+  const store = memoryStore();
+  const first = new MobileNotificationDelivery({ scope: "a", store, enabled: () => false, send: async () => {}, sendDigest: async () => {} });
+  first.enqueue("r1", content, Date.now(), "run.completed", { digest: true });
+  first.enqueue("r2", content, Date.now(), "run.failed", { digest: true });
+  first.stop();
+  const digests: string[][] = [];
+  const restored = new MobileNotificationDelivery({ scope: "a", store, enabled: () => true,
+    send: async () => {}, sendDigest: async (items) => { digests.push(items.map((item) => item.id)); } });
+  t.after(() => restored.stop());
+  await restored.resume();
+  assert.deepEqual(digests, [["r1", "r2"]], "重启后多条补发仍要合成一条");
+
+  const legacyStore = memoryStore();
+  legacyStore.setItem("milevia.notification-delivery.v1:a", JSON.stringify({
+    pending: [{ id: "legacy", content, createdAt: Date.now(), attempts: 0, retryAt: 0 }], delivered: [], diagnostic: null,
+  }));
+  const singles: string[] = [];
+  const legacy = new MobileNotificationDelivery({ scope: "a", store: legacyStore, enabled: () => true,
+    send: async (item) => { singles.push(item.id); }, sendDigest: async (items) => { digests.push(items.map((item) => item.id)); } });
+  t.after(() => legacy.stop());
+  await legacy.resume();
+  assert.deepEqual(singles, ["legacy"]);
+  assert.equal(digests.length, 1, "旧记录不应被当成补发批次");
+});
+
 test("通知分类开关和跨午夜免打扰生效，高优先级仍服从总开关", () => {
   const preferences = { systemNotificationsEnabled: true, taskNotificationsEnabled: true, lowPriorityNotificationsEnabled: false,
     quietHoursEnabled: false, quietHoursStart: "22:00", quietHoursEnd: "08:00" };

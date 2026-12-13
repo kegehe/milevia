@@ -327,6 +327,12 @@ func (s *Server) fsExplorerPath(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fs := &LocalFilesystem{projectPath: workspace.Workspace.Path}
+	// 未安装 WSL 时不要碰 UNC：下面的 os.OpenRoot / os.Lstat 会触发 9P 服务拉起
+	// wsl.exe 安装提示（见 errWSLUncHostAccess）。
+	if err := guardWSLUncHostAccess(workspace.Workspace.Path); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
 	// Keep the final component so Explorer can select a link itself.
 	absPath, err := fs.resolveMutationPath(path)
 	if err == nil && isWSLUncPath(fs.projectPath) {

@@ -124,6 +124,14 @@ test("coalesces multiple CLI stderr events from one run into one diagnostic", ()
   assert.match(errors[0].detail, /\n/);
 });
 
+test("keeps the terminal failure when the same run has unrelated stderr", () => {
+  const timeline = buildTimeline([], [
+    event("stderr", "stderr", { message: "WARNING: optional configuration was skipped" }),
+    event("terminal", "run.failed", { error: "Codex 运行失败：exit status 1" }),
+  ]);
+  assert.deepEqual(timeline.filter((item) => item.kind === "error").map((item) => item.title), ["CLI 输出", "执行失败"]);
+});
+
 test("explains Codex tool notices and keeps an otherwise unexplained run failure", () => {
   const notion = String.raw`2026-11-19T11:49:01.877789Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { www_authenticate_header: "Bearer realm=\"OAuth\", resource_metadata=\"https://mcp.notion.com/.well-known/oauth-protected-resource/mcp\", scope=\"default\"" })`;
   const staleSession = "2026-11-19T11:49:12.455095Z ERROR codex_core::tools::router: error=write_stdin failed: Unknown process id 66765";
@@ -134,27 +142,65 @@ test("explains Codex tool notices and keeps an otherwise unexplained run failure
   ]);
 
   const errors = timeline.filter((item) => item.kind === "error");
-  assert.deepEqual(errors.map((item) => item.detail), [
-    "Notion MCP 需要 OAuth 授权，请检查当前运行使用的 Notion 连接。\nCodex 命令会话 66765 已失效。需要该命令的结果时，请重新运行该命令。",
-    "Codex 运行失败：exit status 1",
+  const notices = timeline.filter((item) => item.kind === "system");
+  assert.deepEqual(notices.map((item) => item.system.detail), [
+    "本轮无法使用 Notion MCP，请在对应运行环境中重新授权。\nCodex 命令会话 66765 已失效。需要该命令的结果时，请重新运行该命令。",
   ]);
+  assert.equal(notices[0].system.rawOutput, [notion, staleSession].join("\n"));
+  assert.deepEqual(errors.map((item) => item.detail), ["Codex 运行失败：exit status 1"]);
   const mixed = buildTimeline([], [
     event("notion", "stderr", { message: notion }),
     event("internal", "stderr", { message: "panic: internal diagnostic" }),
     event("terminal", "run.failed", { error: "Codex 运行失败：exit status 1" }),
   ]).filter((item) => item.kind === "error");
-  assert.match(mixed[0]?.detail || "", /Notion MCP 需要 OAuth 授权/);
+  assert.match(mixed[0]?.detail || "", /本轮无法使用 Notion MCP/);
   assert.doesNotMatch(mixed[0]?.detail || "", /panic: internal diagnostic/);
   assert.equal(mixed[1]?.detail, "Codex 运行失败：exit status 1");
+});
+
+test("recognizes timestamped write_stdin notices with extra spacing", () => {
+  // 时间戳与级别之间可能出现多个空格；`(?:\S+ )?` 只吃掉一个。
+  const line = "2026-12-08T06:00:21.944839Z  ERROR codex_core::tools::router: error=write_stdin failed: Unknown process id 66765";
+  const timeline = buildTimeline([], [event("stale", "stderr", { message: line })]);
+  const notices = timeline.filter((item) => item.kind === "system");
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0]?.system.title, "CLI 提示");
+  assert.match(notices[0]?.system.detail ?? "", /66765/);
+  assert.equal(timeline.filter((item) => item.kind === "error").length, 0);
 });
 
 test("coalesces repeated Notion transport errors without mislabeling them as OAuth", () => {
   const message = (time: string) => `2026-11-19T${time}Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when Client(HttpRequest(HttpRequest("http/request failed: error sending request for url (https://mcp.notion.com/mcp)")))`;
   const events = ["11:51:24.351658", "11:51:24.891718", "11:51:26.124513"].map((time) => event(time, "stderr", { message: message(time) }));
   const timeline = buildTimeline([], [...events, event("completed", "run.completed", { status: "completed" })]);
-  assert.deepEqual(timeline.filter((item) => item.kind === "error").map((item) => item.detail), [
+  assert.deepEqual(timeline.filter((item) => item.kind === "system").map((item) => item.system.detail), [
     "Notion MCP 请求发送异常。请检查网络或代理，并在 MCP 管理中测试连接。",
   ]);
+  assert.equal(timeline.filter((item) => item.kind === "error").length, 0);
+});
+
+test("shows the Codex approval and Notion startup/OAuth logs as notices on a completed turn", () => {
+  const approval = "WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives.";
+  const guidance = [
+    "- To review requests yourself, run this turn from the TUI.",
+    "- To change the thread's saved reviewer, pass --config 'approvals_reviewer=\"auto_review\"' to `codex exec resume`.",
+    "- To disable approval prompts for this and future turns, pass --config 'approval_policy=\"never\"' to `codex exec resume`.",
+  ];
+  const startup = '2026-12-08T06:00:21.944839Z  WARN codex_mcp_startup: MCP server unavailable server_name="notion" reason="startup still pending; omitted from this turn"';
+  const auth = '2026-12-08T06:00:22.210767Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { resource_metadata=https://mcp.notion.com/.well-known/oauth-protected-resource/mcp })';
+  const lines = [approval, ...guidance, startup, auth];
+  const timeline = buildTimeline([], [
+    ...lines.map((message, index) => event(`stderr-${index}`, "stderr", { message })),
+    event("completed", "run.completed", { status: "completed" }),
+  ]);
+  assert.equal(timeline.length, 1);
+  const notice = timeline[0];
+  assert.equal(notice.kind, "system");
+  assert.equal(notice.system.title, "CLI 提示");
+  assert.match(notice.system.detail ?? "", /人工审批/);
+  assert.match(notice.system.detail ?? "", /本轮无法使用 Notion MCP/);
+  assert.doesNotMatch(notice.system.detail ?? "", /工具输出异常|启动未完成/);
+  assert.equal(notice.system.rawOutput, lines.join("\n"));
 });
 
 test("shows the Codex memory error on the terminal card while preserving other CLI output", () => {
@@ -211,7 +257,7 @@ test("renders decoded WSL launcher warning as readable detail, no fallback prefi
 //
 // 两边是两条不同的链：
 //  - rawOutputTerms（宽表）：工具结果、Codex 输出、聚合 stderr。服务端在这些链上只做搬运
-//    （tool_result / item.* 原样转发，stderr 逐行发事件且刻意不进快照），本地化根本没经手，
+//    （tool_result / item.* 原样转发，stderr 逐行发事件），本地化根本没经手，
 //    所以口径由前端自己定，取宽一点 —— 一条含 wsl/NAT 的可读中文不该被套前缀。
 //  - allowedTechnicalTerms（窄表 = app.go 那份）：run.failed / error / turn.failed /
 //    stream.error 的 detail 在服务端已经被 localizedErrorText 判过一道，前端再判时必须

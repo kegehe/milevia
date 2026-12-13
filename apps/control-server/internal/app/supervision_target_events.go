@@ -59,11 +59,19 @@ func (s *Server) migrateSupervisionTargetEvents(ctx context.Context) error {
 	 id text primary key, session_id text not null references supervision_sessions(id) on delete cascade,
 	 state text not null check(state in ('pending','committed','abandoned')),
 	 state_version integer not null, admission_epoch integer not null,
-	 spec text not null, checks text not null, receipt text not null default ''
+	 spec text not null, checks text not null, ignores text not null default '[]', receipt text not null default ''
 	);
 	create unique index if not exists supervision_target_finalizations_active on supervision_target_finalizations(session_id) where state='pending'
 	;`)
-	return err
+	if err != nil {
+		return err
+	}
+	// 旧版在交接意图里没有忽略目录字段；补列并保持默认空列表。
+	if err := ensureColumn(ctx, s.db, "supervision_target_finalizations", "ignores", "text not null default '[]'"); err != nil {
+		return err
+	}
+	// 粘性排除范围同理：没有该列的旧交接按空处理，目标侧重新判定超预算目录。
+	return ensureColumn(ctx, s.db, "supervision_target_finalizations", "over_budget", "text not null default '[]'")
 }
 
 // Persist the destination and immutable target spec before sending start. The

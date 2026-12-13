@@ -196,6 +196,9 @@ func validateSQLitePreviewPath(fs *LocalFilesystem, path string) (string, error)
 	if ext != ".db" && ext != ".sqlite" && ext != ".sqlite3" {
 		return "", errNotSQLiteDatabase
 	}
+	if err := fs.ensureHostAccessible(); err != nil {
+		return "", err
+	}
 	absPath, err := fs.resolvePath(path)
 	if err != nil {
 		return "", err

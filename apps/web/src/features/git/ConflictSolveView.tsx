@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
 import type { GitConflictContent } from "./git-model";
-import { countConflictMarkers, parseConflictBlocks, resolveConflictBlock, type ConflictChoice } from "./conflict-blocks";
+import { countConflictMarkers, parseConflictBlocks, preserveLineEndings, resolveConflictBlock, type ConflictChoice } from "./conflict-blocks";
 import { CodeFileView } from "../files/CodeFileView";
 import { useCodeFontSize } from "../files/useCodeFontSize";
 
@@ -217,7 +217,7 @@ export function ConflictSolveView({ projectID, conversationId, path, conflictPat
             : suggestion.status === "completed" ? <>
               {suggestion.explanation ? <p className="git-conflict-ai-explanation">{suggestion.explanation}</p> : null}
               <pre className="git-conflict-ai-result">{suggestion.merged}</pre>
-              <footer><button type="button" className="secondary" disabled={busy} onClick={() => setSuggestion(null)}>拒绝</button><button type="button" className="primary" disabled={busy} onClick={() => suggestion.merged !== undefined && onResolve(path, "working", suggestion.merged)}>接受并标记为已解决</button></footer>
+              <footer><button type="button" className="secondary" disabled={busy} onClick={() => setSuggestion(null)}>拒绝</button><button type="button" className="primary" disabled={busy} onClick={() => suggestion.merged !== undefined && onResolve(path, "working", preserveLineEndings(workingText ?? "", suggestion.merged))}>接受并标记为已解决</button></footer>
             </> : <>
               <p className="git-conflict-ai-hint error">{suggestion.error || (suggestion.status === "cancelled" ? "AI 建议已取消" : "生成失败，请重试或手动解决")}</p>
               <footer><button type="button" className="secondary" disabled={busy} onClick={() => setSuggestion(null)}>关闭</button>{suggestion.status === "failed" ? <button type="button" className="secondary" disabled={busy || suggestStarting} onClick={() => void startSuggestion()}>重试</button> : null}</footer>

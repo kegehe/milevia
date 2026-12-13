@@ -69,7 +69,7 @@ func TestSupervisionTargetSnapshotTransfersLargeBlobAndRejectsCorruptionOrDrift(
 				t.Fatal(err)
 			}
 			link := &supervisionTargetLink{Client: client, TargetID: control.TargetID, Artifact: targetexec.HelperArtifact{OS: runtime.GOOS}}
-			collected, err := collectSupervisionTargetWorkspace(ctx, link, control)
+			collected, err := collectSupervisionTargetWorkspace(ctx, link, control, nil, nil)
 			if mode != "complete" {
 				if err == nil || len(collected.Blobs) != 0 {
 					t.Fatal("incomplete remote capture entered CAS", mode, err)

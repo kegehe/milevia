@@ -58,14 +58,19 @@ export const insightTaskStatusLabels: Record<string, string> = {
   cancelled: "已取消",
 };
 
+/** 任务终态：与后端 insightTaskTerminal（done/cancelled）一一对应，终态意味着
+ *  「该问题已被处理过一轮」，可重新为同一建议建任务。 */
+function insightTaskTerminal(status: string): boolean {
+  return status === "done" || status === "cancelled";
+}
+
 /** 已关联任务的展示文案；任务已完成/取消时提示可重新转任务。 */
 export function insightLinkedTaskLabel(finding: InsightFinding): string | null {
   const status = finding.linkedTaskStatus;
   if (!status) return null;
   const label = insightTaskStatusLabels[status] ?? status;
-  const terminal = status === "done" || status === "cancelled";
   const base = `已转为任务 · ${label}`;
-  return terminal ? `${base}（可重新添加）` : base;
+  return insightTaskTerminal(status) ? `${base}（可重新添加）` : base;
 }
 
 // 「不再提示」状态：用户显式处置过的建议，折叠展示、不再被扫描上报。
@@ -346,4 +351,38 @@ export function insightFindingCounts(findings: InsightFinding[]): Record<Insight
   const counts: Record<InsightFilter, number> = { all: findings.length, bug: 0, style: 0, optimization: 0, feature: 0, cleanup: 0 };
   for (const f of findings) counts[normalizeInsightType(f.type)] += 1;
   return counts;
+}
+
+// ── 「全部添加为任务」弹层的类型读数 ─────────────────────────────────────
+// 分类维度是建议类型（与列表的类型筛选 / insight-type-* 色同源），不是严重度。
+// 换算判据只有这一份：弹层与任何新渲染点都必须调它，不许各自再数一遍。
+
+export type InsightTaskTypeStat = {
+  type: InsightType;
+  // 该类型里本次会真正转成任务的条数（不含会被跳过的）。
+  convert: number;
+  // 该类型里本次会被跳过的条数：复核中（pending），或同指纹已有未完成任务
+  // （服务端 convertInsightToTask 的 pending 删除防护 + activeTask 去重都会按跳过计数）。
+  skipped: number;
+};
+
+/** 同指纹已有未完成任务 → 服务端按跳过处理；终态判定与 insightLinkedTaskLabel 同源。 */
+function insightLinkedTaskActive(finding: InsightFinding): boolean {
+  const status = finding.linkedTaskStatus;
+  return !!status && !insightTaskTerminal(status);
+}
+
+/** 按类型汇总可转换 / 跳过的条数；空类型不返回；顺序跟 insightTypeOrder。 */
+export function insightTaskBreakdown(findings: InsightFinding[]): InsightTaskTypeStat[] {
+  const stats = new Map<InsightType, InsightTaskTypeStat>();
+  for (const finding of findings) {
+    const type = normalizeInsightType(finding.type);
+    const stat = stats.get(type) ?? { type, convert: 0, skipped: 0 };
+    if (normalizeInsightVerification(finding.verificationResult) === "pending" || insightLinkedTaskActive(finding)) stat.skipped += 1;
+    else stat.convert += 1;
+    stats.set(type, stat);
+  }
+  return insightTypeOrder
+    .map((type) => stats.get(type))
+    .filter((stat): stat is InsightTaskTypeStat => stat !== undefined);
 }

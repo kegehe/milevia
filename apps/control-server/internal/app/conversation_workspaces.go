@@ -258,6 +258,19 @@ func (s *Server) removeConversationWorktrees(ctx context.Context, projectID, con
 		if !isExpectedConversationWorktree(value.projectPath, projectID, value.conversationID, value.generation, value.path) {
 			continue
 		}
+		// 本机未安装 WSL 时，WSL UNC 工作区不能 stat，也不能交给本机 git
+		// （两者都会触发 Windows 拉起 wsl.exe 安装提示）。按"目录已不存在"处理，
+		// 只清理台账与分支，不碰路径。
+		if err := guardWSLUncHostAccess(value.path); err != nil {
+			if value.branch != "" {
+				if _, err := git.runGit(ctx, repo, "branch", "-D", value.branch); err != nil {
+					if exists, checkErr := conversationBranchExists(ctx, git, repo, value.branch); checkErr != nil || exists {
+						return fmt.Errorf("remove project worktree branch: %w", err)
+					}
+				}
+			}
+			continue
+		}
 		if _, statErr := os.Stat(value.path); statErr == nil {
 			if _, err := git.runGit(ctx, repo, "worktree", "remove", "--force", value.path); err != nil {
 				return fmt.Errorf("remove project worktree: %w", err)
@@ -281,6 +294,10 @@ func (s *Server) removeConversationWorktrees(ctx context.Context, projectID, con
 
 func (s *Server) createConversationWorktree(w http.ResponseWriter, r *http.Request) {
 	conversationID := chi.URLParam(r, "conversationID")
+	if err := s.rejectImportedConversationCapability(r.Context(), conversationID); err != nil {
+		writeError(w, http.StatusConflict, err)
+		return
+	}
 	if err := rejectActiveSupervisionConversation(r.Context(), s.db, conversationID); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
@@ -575,6 +592,13 @@ func (s *Server) archiveConversationWorkspace(w http.ResponseWriter, r *http.Req
 	git, ok := runner.(workspaceGitRunner)
 	if !ok {
 		writeError(w, http.StatusConflict, errors.New("runner does not support isolated Git worktree cleanup"))
+		return
+	}
+	// WSL UNC 工作区在本机未安装 WSL 时，后面的 os.Stat、git worktree/status 都会 stat
+	// 该路径，触发 Windows 的 P9Rdr 服务拉起 wsl.exe 安装提示（见 errWSLUncHostAccess）。
+	// 明确拒绝并说明原因，而不是把历史数据伪装成"目录不存在"继续走 git 清理。
+	if err := guardWSLUncHostAccess(workspace.Path); err != nil {
+		writeError(w, http.StatusConflict, err)
 		return
 	}
 	pathExists := false

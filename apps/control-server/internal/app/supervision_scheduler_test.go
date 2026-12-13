@@ -188,7 +188,7 @@ func TestSupervisionSchedulerClaudeArgsAndEnvironmentCannotEnableExecution(t *te
 	}
 	request := schedulerCLIRequestForTest()
 	request.Profile = &AgentRuntimeProfile{AgentID: "claude-code", AuthMode: "api_key", Secret: "managed-test-secret", BaseURL: "https://example.invalid", Env: map[string]string{"CLAUDE_CODE_SAFE_MODE": "0", "AUTO_APPROVAL_TOKEN": "old-token"}}
-	args := supervisionSchedulerClaudeArgs(request)
+	args := supervisionSchedulerClaudeArgs(request, supervisionSchedulerClaudeSettings)
 	for _, pair := range [][2]string{{"--tools", ""}, {"--permission-mode", "dontAsk"}, {"--permission-prompts", "none"}, {"--mcp-config", `{"mcpServers":{}}`}, {"--model", "test-model"}, {"--effort", "low"}} {
 		if !containsArguments(args, pair[0], pair[1]) {
 			t.Fatalf("missing constrained args: %q", pair)
@@ -214,7 +214,7 @@ func TestSupervisionSchedulerClaudeArgsAndEnvironmentCannotEnableExecution(t *te
 
 func fakeSchedulerCLIForTest(t *testing.T, stream string, missingCapability bool) *claudeCLIRunner {
 	t.Helper()
-	help := strings.Join(supervisionSchedulerClaudeArgs(schedulerCLIRequestForTest()), " ")
+	help := strings.Join(supervisionSchedulerClaudeArgs(schedulerCLIRequestForTest(), supervisionSchedulerClaudeSettings), " ")
 	if missingCapability {
 		help = strings.ReplaceAll(help, "--safe-mode", "--unknown")
 	}

@@ -1,5 +1,5 @@
 // 卡片拖拽的判定与几何：全部是纯函数，直接调用来断言。
-// 这些数字（6px / 240ms / 320ms / 10px）是手感本身，不是实现细节 —— 改动必须在这里留下痕迹。
+// 手势阈值的变更在这里显式记录。
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -23,7 +23,7 @@ const rect = (left: number, top: number, width = 200, height = 120): CardRect =>
 test("手感阈值的具体数值被钉死", () => {
   assert.equal(MOUSE_LIFT_MOVE_PX, 6);
   assert.equal(MOUSE_LIFT_HOLD_MS, 240);
-  assert.equal(TOUCH_LIFT_HOLD_MS, 320);
+  assert.equal(TOUCH_LIFT_HOLD_MS, 260);
   assert.equal(TOUCH_ABORT_MOVE_PX, 10);
 });
 
@@ -53,6 +53,13 @@ test("触摸：位移先于长按发生就放弃（把滚动交还给页面）",
 
 test("触摸的长按阈值必须比鼠标长：短按就浮起会和滚动抢手势", () => {
   assert.ok(TOUCH_LIFT_HOLD_MS > MOUSE_LIFT_HOLD_MS);
+});
+
+test("触摸手柄：移动即可浮起，轻点不会触发拖拽", () => {
+  const input = { pointerType: "touch", fromHandle: true, held: 0 };
+  assert.equal(decideLift({ ...input, moved: 0 }), "idle");
+  assert.equal(decideLift({ ...input, moved: TOUCH_ABORT_MOVE_PX + 1 }), "lift");
+  assert.equal(liftHoldMs("touch", true), MOUSE_LIFT_HOLD_MS);
 });
 
 test("落点：没有槽位时给 null，不是给 0", () => {
@@ -106,6 +113,12 @@ test("自动滚动：中间不滚，贴边才滚，且越靠边越快", () => {
   assert.ok(bottomDeep > bottomShallow);
   // 指针跑到视口外（拖到浏览器窗口下方）也不该无限加速。
   assert.equal(autoscrollDelta(5000, 800), autoscrollDelta(800, 800));
+});
+
+test("短滚动容器的上下触发区不会重叠", () => {
+  assert.equal(autoscrollDelta(60, 120), 0);
+  assert.ok(autoscrollDelta(40, 120) < 0);
+  assert.ok(autoscrollDelta(80, 120) > 0);
 });
 
 test("视口高度不可用时什么都不滚（否则底边成负数 = 指针永远贴边、页面一路滚到底）", () => {

@@ -15,7 +15,6 @@ import (
 )
 
 const supervisionQoderContract = "qoder-controlled-input-v1"
-const supervisionQoderVersion = "1.1.82"
 
 // Resolve the known npm installation to its Node entry without interpreting a
 // shell/dispatcher. The dispatcher can auto-update or select a different binary;
@@ -61,8 +60,8 @@ func supervisionQoderNode(binary string) (supervisionCLIInfo, error) {
 		Name, Version string
 		Bin           map[string]string
 	}
-	if err != nil || len(raw) > 64<<10 || json.Unmarshal(raw, &pkg) != nil || pkg.Name != "@qoder-ai/qodercli" || pkg.Version != supervisionQoderVersion || pkg.Bin["qodercli"] != "bundle/qodercli.js" || pkg.Bin["qoder"] != "bundle/qoder-npm-dispatcher.cjs" || (entry != filepath.Join(root, "bundle", "qodercli.js") && entry != filepath.Join(root, "bundle", "qoder-npm-dispatcher.cjs")) {
-		return info, errors.New("Qoder 安装入口尚未通过受控协议核对（要求 npm 1.1.82）")
+	if err != nil || len(raw) > 64<<10 || json.Unmarshal(raw, &pkg) != nil || pkg.Name != "@qoder-ai/qodercli" || pkg.Version == "" || pkg.Bin["qodercli"] != "bundle/qodercli.js" || pkg.Bin["qoder"] != "bundle/qoder-npm-dispatcher.cjs" || (entry != filepath.Join(root, "bundle", "qodercli.js") && entry != filepath.Join(root, "bundle", "qoder-npm-dispatcher.cjs")) {
+		return info, errors.New("Qoder 安装入口尚未通过受控协议核对")
 	}
 	info.Entrypoint = filepath.Join(root, "bundle", "qodercli.js")
 	raw, err = os.ReadFile(info.Entrypoint)
@@ -252,7 +251,7 @@ func (r *qoderCLIRunner) runSupervisionScheduler(ctx context.Context, request su
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stream := &supervisionSchedulerStream{sink: sink, cancel: cancel, contract: supervisionQoderContract}
+	stream := &supervisionSchedulerStream{sink: sink, cancel: cancel, contract: supervisionQoderContract, expectedVersion: info.Version}
 	cmd := exec.Command(info.Path, supervisionQoderArgs(request, info, dir, projection)...)
 	cmd.Dir, cmd.Env, cmd.Stdin = work, supervisionIsolatedCLIEnvironment(dir), bytes.NewReader(request.Input)
 	cmd.Stdout, cmd.Stderr = stream, &supervisionSchedulerStderr{}

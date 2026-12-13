@@ -17,7 +17,9 @@ const {
   dismissMobileDragHint,
   moveProject,
   persistOrder,
+  persistMobileProjectOrder,
   readMobileDragHint,
+  readMobileProjectOrder,
   reorderIds,
   resetProjectOrder,
   sortProjectIds,
@@ -76,6 +78,18 @@ test("手机端与桌面端的顺序各存各的（同一个 origin 下互不冲
   resetProjectOrder();
   assert.deepEqual(sortProjectIds(["a", "b", "c"]), ["a", "b", "c"]);
   assert.deepEqual(sortProjectIds(["a", "b", "c"], MOBILE_PROJECT_ORDER_STORAGE_KEY), ["a", "c", "b"]);
+});
+
+test("手机端按电脑保存顺序，首次读取兼容旧版顺序", () => {
+  reset();
+  persistOrder(["b", "a"], MOBILE_PROJECT_ORDER_STORAGE_KEY);
+  assert.deepEqual(readMobileProjectOrder("pc1"), ["b", "a"]);
+  persistMobileProjectOrder("pc1", ["a", "b"]);
+  assert.deepEqual(readMobileProjectOrder("pc2"), ["b", "a"]);
+  persistMobileProjectOrder("pc2", ["c", "d"]);
+  assert.deepEqual(readMobileProjectOrder("pc1"), ["a", "b"]);
+  assert.deepEqual(readMobileProjectOrder("pc2"), ["c", "d"]);
+  assert.deepEqual(readMobileProjectOrder("pc3"), ["b", "a"]);
 });
 
 test("桌面端的 moveProject 保持原语义（按目标下标插入）", () => {

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/kegehe/milevia/apps/control-server/internal/targetexec"
 )
 
 // truncateInsightLog 把原始 agent 输出截断到安全长度，便于日志排查。
@@ -2484,6 +2485,48 @@ func (s *Server) resolveVerifyTargets(ctx context.Context, projectID string, ids
 	return out, nil
 }
 
+// insightSupervisedWorkspaceMessage 在确有会话占用准入时给出可指认的说明。
+// 必须核对准入行仍在：已释放工作区的会话保留 admission_id，但它什么都不占。
+func (s *Server) insightSupervisedWorkspaceMessage(ctx context.Context, projectID string) (string, bool) {
+	var state, reason string
+	err := s.db.QueryRowContext(ctx, `select state,reason from supervision_sessions where project_id=? and admission_id<>'' and state not in ('draft','stopped','completed','completed_with_issues','failed') and exists(select 1 from workspace_admissions a where a.id=supervision_sessions.admission_id) order by created_at desc limit 1`, projectID).Scan(&state, &reason)
+	if err != nil {
+		return "", false
+	}
+	label := map[string]string{"needs_input": "需要处理", "running": "托管中", "pausing": "正在暂停", "paused": "已暂停", "finalizing": "最终验收", "stopping": "正在停止"}[state]
+	if label == "" {
+		label = state
+	}
+	// 该原因只在采集失败的“需要处理”会话上成立；运行中的会话不会停在采集失败。
+	if reason == "workspace_capture_failed" && state == "needs_input" {
+		label += "（工作区基线采集失败，尚未开始执行）"
+	}
+	return fmt.Sprintf("项目正由任务托管占用：当前会话状态为%s。请到任务托管页停止并交还任务，或等待托管结束", label), true
+}
+
+// insightWorkspaceAdmissionError 把登记工作区失败翻译成用户能据此行动的说明：
+// 托管占用说清会话状态，普通占用说“被其他任务修改”，目录保护不可用等基础设施
+// 故障不再伪装成“有别的任务在改目录”。目标链路会把托管哨兵塌缩成 not_quiet，
+// 所以它同样按“可能有托管占用”处理。
+func (s *Server) insightWorkspaceAdmissionError(ctx context.Context, projectID string, admissionErr error) error {
+	switch {
+	case errors.Is(admissionErr, errWorkspaceSupervised), errors.Is(admissionErr, targetexec.ErrNotQuiet):
+		if message, ok := s.insightSupervisedWorkspaceMessage(ctx, projectID); ok {
+			return errors.New(message)
+		}
+		if errors.Is(admissionErr, errWorkspaceSupervised) {
+			// 目录被托管保护占用，却找不到持有它的会话：不能把人引向一个不存在的
+			// 会话去“停止并接管”。
+			return errors.New("项目目录仍被任务托管的目录保护占用，但当前没有持有它的会话。请到任务托管页确认会话都已结束；若仍无法操作，请重启应用后重试")
+		}
+		return errProjectWorkspaceBusy
+	case errors.Is(admissionErr, errProjectWorkspaceBusy):
+		return errProjectWorkspaceBusy
+	default:
+		return errors.New("项目工作区保护暂时不可用，无法登记本次操作，请稍后重试")
+	}
+}
+
 // verifyInsightFindings POST /api/projects/{projectID}/insights/verify
 // 对既有建议发起新一轮 AI 核验。可选 body {"agent":"codex","findingIds":[...]}，缺省 = 全部有效建议。
 // 异步执行：先把目标置 pending 并返回 202，后台跑只读 agent 后逐条写回
@@ -2539,10 +2582,10 @@ func (s *Server) verifyInsightFindings(w http.ResponseWriter, r *http.Request) {
 	// 项目；但若此刻项目正被别的任务改写，结论几乎必然在落库时被判作废，所以此时直接
 	// 让用户稍后再来。检查后立即释放：真正的互斥只发生在每批"版本复核 + 写库"那一小段
 	// （见 publishInsightResult）。
-	releaseAdmission, acquired := s.acquireProjectWorkspace(projectID, "insight-verify:"+verificationID)
-	if !acquired {
+	releaseAdmission, admissionErr := s.acquireProjectWorkspaceReason(projectID, "insight-verify:"+verificationID)
+	if admissionErr != nil {
 		release()
-		writeError(w, http.StatusConflict, errors.New("项目工作区正在被其他任务修改，请稍候再试"))
+		writeError(w, http.StatusConflict, s.insightWorkspaceAdmissionError(r.Context(), projectID, admissionErr))
 		return
 	}
 	releaseAdmission()
@@ -3256,10 +3299,10 @@ func (s *Server) triggerInsightScan(w http.ResponseWriter, r *http.Request) {
 	// 用项目；但若此刻项目正被别的任务改写，分析出的结论几乎必然在落库时被判作废，
 	// 因此此时直接告诉用户稍后再来，而不是让他白等一场。检查后立即释放，真正的互斥
 	// 只发生在"最终版本复核 + 写库"那一小段（见 publishInsightResult）。
-	releaseAdmission, acquired := s.acquireProjectWorkspace(projectID, "insight-scan:"+scanID)
-	if !acquired {
+	releaseAdmission, admissionErr := s.acquireProjectWorkspaceReason(projectID, "insight-scan:"+scanID)
+	if admissionErr != nil {
 		release()
-		writeError(w, http.StatusConflict, errors.New("项目工作区正在被其他任务修改，请稍候再试"))
+		writeError(w, http.StatusConflict, s.insightWorkspaceAdmissionError(r.Context(), projectID, admissionErr))
 		return
 	}
 	releaseAdmission()

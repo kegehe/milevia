@@ -6,7 +6,7 @@
 // 如何注入）也不上屏 —— 留空/必填一律用 placeholder 表达。
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../../lib/api";
-import type { AgentID } from "../../lib/types";
+import type { AgentID, AgentProfile } from "../../lib/types";
 import { agentDisplayName, catalogAgentID, useAgentCatalogState } from "../../lib/agent-registry";
 import "./project-ai-config.css";
 
@@ -70,6 +70,9 @@ export function ProjectAiConfigDialog({ projectId, runnerID, close }: { projectI
   const [pools, setPools] = useState<CredentialPool[]>([]);
   // 凭据池列表"读不到"要单独记住并如实上屏，不能折叠成空数组 —— 那是把读不到写成没有。
   const [poolsFailed, setPoolsFailed] = useState(false);
+  // 全局档案（runner 级，含 API Key 档案）：项目可以复用其中任意一个，只写路由指针。
+  const [profiles, setProfiles] = useState<AgentProfile[]>([]);
+  const [profilesFailed, setProfilesFailed] = useState(false);
   const [poolSelections, setPoolSelections] = useState<Partial<Record<AgentID, string>>>({});
   // 当前标签：null 表示用户还没点过（回落到目录第一个）。
   const [activeId, setActiveId] = useState<AgentID | null>(null);
@@ -81,9 +84,12 @@ export function ProjectAiConfigDialog({ projectId, runnerID, close }: { projectI
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const [nextConfig, poolsResult] = await Promise.all([
+      const [nextConfig, poolsResult, profilesResult] = await Promise.all([
         api<AgentConfigView>(`/api/projects/${projectId}/agent-config`),
         api<CredentialPool[]>(`/api/runners/${runnerID}/credential-pools`)
+          .then((value) => ({ ok: true as const, value }))
+          .catch(() => ({ ok: false as const })),
+        api<AgentProfile[]>(`/api/runners/${runnerID}/agent-profiles`)
           .then((value) => ({ ok: true as const, value }))
           .catch(() => ({ ok: false as const })),
       ]);
@@ -97,6 +103,13 @@ export function ProjectAiConfigDialog({ projectId, runnerID, close }: { projectI
       } else {
         setPools([]);
         setPoolsFailed(true);
+      }
+      if (profilesResult.ok) {
+        setProfiles(profilesResult.value);
+        setProfilesFailed(false);
+      } else {
+        setProfiles([]);
+        setProfilesFailed(true);
       }
       setError("");
     } catch (cause) {
@@ -141,6 +154,9 @@ export function ProjectAiConfigDialog({ projectId, runnerID, close }: { projectI
   const busy = saving && savingAgent === id;
   const poolRoute = entry?.mode === "pool";
   const compatiblePools = id ? pools.filter((pool) => pool.members.some((member) => member.agentId === id)) : [];
+  // 可复用的全局档案：同 runner、同工具的启用档案（含 API Key 档案）。已附着在项目上的
+  // 那一个不再列出 —— 选它等于什么都不做。复用只写路由指针，不会复制密钥。
+  const reusableProfiles = id ? profiles.filter((profile) => profile.agentId === id && profile.enabled && profile.state === "active" && profile.id !== entry?.profileId) : [];
 
   const selectTab = (next: AgentID) => {
     setActiveId(next);
@@ -238,6 +254,32 @@ export function ProjectAiConfigDialog({ projectId, runnerID, close }: { projectI
     }
   };
 
+  // 复用 AI 配置管理页里已有的全局档案：只把项目路由指过去，不新建、不复制 Key。
+  const attachProfile = async (agentId: AgentID, profileId: string) => {
+    if (!profileId || saving) return;
+    setSaving(true);
+    setSavingAgent(agentId);
+    setError("");
+    setNotice("");
+    try {
+      await api(`/api/projects/${projectId}/agent-profile`, { method: "PATCH", body: JSON.stringify({ agentId, profileId }) });
+      // 附着后清掉本地草稿，否则草稿优先级更高，下一次保存会把刚选中的档案覆盖回旧值。
+      setDrafts((current) => {
+        if (!(agentId in current)) return current;
+        const next = { ...current };
+        delete next[agentId];
+        return next;
+      });
+      setNotice(`已应用已有档案，${agentDisplayName(agentId)} 新会话将自动使用。`);
+      await refresh();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "无法应用已有档案");
+    } finally {
+      setSaving(false);
+      setSavingAgent(null);
+    }
+  };
+
   const applyPool = async (agentId: AgentID) => {
     const poolRevisionId = poolSelections[agentId];
     if (!poolRevisionId || saving) return;
@@ -331,6 +373,14 @@ export function ProjectAiConfigDialog({ projectId, runnerID, close }: { projectI
                     <input type="password" autoComplete="new-password" disabled={busy} value={draft.apiKey} onChange={(event) => setAgentDraft(id, { apiKey: event.target.value })} placeholder={entry?.profileId ? "已配置，留空不修改" : "sk-…（必填）"} />
                   </label>
                 </>}
+                <label className="project-config-field"><span>使用已有档案</span>
+                  <select aria-label={`${activeEntry?.name ?? id} 使用已有档案`} value="" disabled={saving || reusableProfiles.length === 0} onChange={(event) => void attachProfile(id, event.target.value)}>
+                    <option value="">{reusableProfiles.length === 0 ? "没有可复用的档案" : "选择 AI 配置管理里的档案…"}</option>
+                    {reusableProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name} · {profile.authMode === "api_key" ? "API Key" : "CLI 登录"}{profile.model ? ` · ${profile.model}` : ""}</option>)}
+                  </select>
+                </label>
+                {profilesFailed && <small className="project-config-links-failed">档案列表读取失败</small>}
+                {reusableProfiles.length > 0 && <small className="project-config-note">「使用已有档案」复用共享档案：之后在这里改模型/密钥会同步影响其它使用它的项目。</small>}
                 <div className="project-config-links">
                   {poolsFailed && <span className="project-config-links-failed">凭据池列表读取失败</span>}
                   {compatiblePools.length > 0 && <button type="button" className="project-config-link" onClick={() => setPoolPanelOpen((open) => !open)}>{poolPanelOpen ? "收起凭据池" : `使用凭据池（${compatiblePools.length} 个可用）`}</button>}

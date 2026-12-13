@@ -5,6 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 )
@@ -393,5 +398,94 @@ func TestSupervisionPlanMigrationAndTerminalCascadeKeepReferentialIntegrity(t *t
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// 字段被拒时要指出 JSON 路径与该对象允许的字段；调度动作才补“观察字段不能搬进
+// 动作”的提示，角色输出不能看到这句不属于它的纠正。
+func TestSupervisionFieldErrorsNamePathAndAudience(t *testing.T) {
+	scheduler := decodeSupervisionSchedulerAction(json.RawMessage(`{"type":"request_verification","checks":[{"id":"c","unexpected":1}]}`), &supervisionWorkflowAction{})
+	if scheduler == nil || !strings.Contains(scheduler.Error(), "action.checks[0].unexpected") || !strings.Contains(scheduler.Error(), "roleJobs") {
+		t.Fatalf("scheduler field error = %v", scheduler)
+	}
+	var unknown *supervisionUnknownFieldError
+	if !errors.As(scheduler, &unknown) || unknown.Path != "action.checks[0].unexpected" || !slices.Contains(unknown.Allowed, "acceptanceIds") {
+		t.Fatalf("scheduler field error is not typed: %v", scheduler)
+	}
+	role := decodeSupervisionRoleResult(`{"summary":"done","edits":[{"path":"a.go","content":"x","evidence":"copied"}]}`, &supervisionImplementationResult{})
+	if role == nil || !strings.Contains(role.Error(), "输出.edits[0].evidence") || strings.Contains(role.Error(), "roleJobs") || strings.Contains(role.Error(), "调度动作") {
+		t.Fatalf("role field error = %v", role)
+	}
+	// 同一份输出每次报同一个字段。
+	first := decodeSupervisionSchedulerAction(json.RawMessage(`{"type":"wait","zeta":1,"alpha":2}`), &supervisionWorkflowAction{})
+	second := decodeSupervisionSchedulerAction(json.RawMessage(`{"type":"wait","alpha":2,"zeta":1}`), &supervisionWorkflowAction{})
+	if first == nil || second == nil || first.Error() != second.Error() || !strings.Contains(first.Error(), "action.alpha") {
+		t.Fatalf("field error is not deterministic: %v / %v", first, second)
+	}
+	if err := decodeSupervisionRoleResult(`{"verdict":"pass","summary":"ok","points":[],"blockers":[],"acceptanceChangeApproved":false}`, &supervisionReviewResult{}); err != nil {
+		t.Fatalf("valid role output rejected: %v", err)
+	}
+}
+
+// 动作字段按类型核对：其它动作的字段放进本动作会被拒绝；提示词里列出的每种类型
+// 与服务端清单必须一致。
+func TestSupervisionSchedulerActionFieldsAreEnforcedPerType(t *testing.T) {
+	err := decodeSupervisionSchedulerAction(json.RawMessage(`{"type":"wait","sessionId":"s","condition":"x","checks":[]}`), &supervisionWorkflowAction{})
+	if err == nil || !strings.Contains(err.Error(), "action.checks") || !strings.Contains(err.Error(), "condition") {
+		t.Fatalf("field of another action type accepted: %v", err)
+	}
+	for _, sample := range []string{
+		`{"type":"wait","sessionId":"s","condition":"x"}`,
+		`{"type":"read_context","sessionId":"s","paths":["a.go"],"taskId":"t","manifestOffset":0}`,
+		`{"type":"ask_user","sessionId":"s","question":"q","taskId":"t"}`,
+		`{"type":"record_acceptance","sessionId":"s","taskId":"t","requirementsRevision":1,"planRevision":1,"contextId":"c"}`,
+		`{"type":"record_task_disposition","sessionId":"s","taskId":"t","requirementsRevision":1,"planRevision":1,"contextId":"c","disposition":"deferred","instruction":"why"}`,
+		`{"type":"dispatch_implementation","sessionId":"s","taskId":"t","requirementsRevision":1,"planRevision":1,"contextId":"c","instruction":"do","paths":["a.go"]}`,
+		`{"type":"request_review","sessionId":"s","taskId":"t","requirementsRevision":1,"planRevision":1,"contextId":"c","instruction":"review","paths":["a.go"]}`,
+		`{"type":"request_verification","sessionId":"s","taskId":"t","requirementsRevision":1,"planRevision":1,"contextId":"c","checks":[]}`,
+	} {
+		if err := decodeSupervisionSchedulerAction(json.RawMessage(sample), &supervisionWorkflowAction{}); err != nil {
+			t.Fatalf("%s rejected: %v", sample, err)
+		}
+	}
+	if err := decodeSupervisionSchedulerAction(json.RawMessage(`{"type":"wait","sessionId":"s","condition":"x","workItemId":"w"}`), &supervisionWorkflowAction{}); err == nil {
+		t.Fatal("workItemId is not a field of any action but was accepted")
+	}
+	// record_plan 由专用结构体校验，不走类型清单。
+	if err := decodeSupervisionSchedulerAction(json.RawMessage(`{"type":"record_plan","sessionId":"s","taskId":"t","requirementsRevision":1,"expectedPlanRevision":0,"contextId":"c","revisionId":"r","rulesHash":"h","plan":{}}`), &supervisionRecordPlanAction{}); err != nil {
+		t.Fatalf("record_plan rejected: %v", err)
+	}
+	// 提示词与清单一致：每个“类型={字段,…}”段落都必须与 supervisionSchedulerActionFields 相同。
+	listed := map[string][]string{}
+	for _, match := range regexp.MustCompile(`([a-z_]+)=\{([a-zA-Z,]+)\}`).FindAllStringSubmatch(supervisionSchedulerSystemPrompt, -1) {
+		listed[match[1]] = strings.Split(match[2], ",")
+	}
+	// record_plan 由专用结构体校验，字段清单直接取自它的 json 标签。
+	expected := map[string][]string{}
+	for actionType, fields := range supervisionSchedulerActionFields {
+		expected[actionType] = fields
+	}
+	planType := reflect.TypeOf(supervisionRecordPlanAction{})
+	planFields := []string{}
+	for i := 0; i < planType.NumField(); i++ {
+		planFields = append(planFields, strings.Split(planType.Field(i).Tag.Get("json"), ",")[0])
+	}
+	expected["record_plan"] = planFields
+	if len(listed) != len(expected) {
+		t.Fatalf("prompt lists %d action types, server enforces %d (%v)", len(listed), len(expected), listed)
+	}
+	for actionType, fields := range expected {
+		want := append([]string{}, fields...)
+		sort.Strings(want)
+		got := append([]string{}, listed[actionType]...)
+		sort.Strings(got)
+		if !slices.Equal(want, got) {
+			t.Fatalf("prompt fields for %s = %v, server = %v", actionType, got, want)
+		}
+	}
+	// 角色输出不受按类型清单约束，仍是通用措辞。
+	role := decodeSupervisionRoleResult(`{"verdict":"pass","summary":"ok","points":[],"blockers":[],"acceptanceChangeApproved":false,"extra":1}`, &supervisionReviewResult{})
+	if role == nil || !strings.Contains(role.Error(), "输出.extra") || strings.Contains(role.Error(), "该 type") {
+		t.Fatalf("role field error = %v", role)
 	}
 }

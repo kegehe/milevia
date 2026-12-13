@@ -1,0 +1,301 @@
+/* 终端原生会话面板（docs/59）。样式只作用于 .external-sessions-modal 内部。 */
+
+.external-sessions-modal {
+  width: min(860px, calc(100vw - 48px));
+  max-height: min(82vh, 900px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.external-sessions-modal > header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 20px 12px;
+}
+
+.external-sessions-heading h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.external-sessions-heading small {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted-foreground, #8a8f98);
+}
+
+.external-sessions-modal > header .external-sessions-close {
+  border: none;
+  background: transparent;
+  font-size: 20px;
+  line-height: 1;
+  padding: 4px 8px;
+  cursor: pointer;
+  color: inherit;
+}
+
+.xs-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 20px 10px;
+  color: var(--muted-foreground, #8a8f98);
+  font-size: 13px;
+}
+
+.xs-list,
+.xs-transcript {
+  overflow: auto;
+  padding: 0 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.xs-row {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.25));
+  border-radius: 10px;
+}
+
+.xs-row-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.xs-title {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xs-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted-foreground, #8a8f98);
+}
+
+.xs-adopted {
+  color: var(--accent-foreground, #2f7f4f);
+}
+
+.xs-path {
+  margin-top: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--muted-foreground, #8a8f98);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.xs-reason {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #b06000;
+}
+
+.xs-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.xs-empty {
+  margin: 0;
+  padding: 24px 20px;
+  text-align: center;
+  color: var(--muted-foreground, #8a8f98);
+  font-size: 13px;
+}
+
+.xs-empty.xs-error {
+  color: #b42318;
+}
+
+.xs-preview {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+
+.xs-preview-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 20px 10px;
+  font-size: 12px;
+  color: var(--muted-foreground, #8a8f98);
+}
+
+.xs-preview-toolbar span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.xs-bubble {
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.2));
+}
+
+.xs-bubble.xs-user {
+  background: var(--muted, rgba(128, 128, 128, 0.08));
+}
+
+.xs-role {
+  flex-shrink: 0;
+  width: 36px;
+  font-size: 11px;
+  color: var(--muted-foreground, #8a8f98);
+  padding-top: 2px;
+}
+
+.xs-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.xs-tool {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--muted, rgba(128, 128, 128, 0.06));
+  font-size: 12px;
+}
+
+.xs-tool-name {
+  font-weight: 600;
+}
+
+.xs-tool code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+.xs-tool-result {
+  flex-basis: 100%;
+}
+
+.xs-tool-result summary {
+  cursor: pointer;
+  color: var(--muted-foreground, #8a8f98);
+}
+
+.xs-tool-result pre {
+  margin: 6px 0 0;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 11px;
+}
+
+.xs-tool-result.error summary {
+  color: #b42318;
+}
+
+.xs-more {
+  margin: 0 20px 16px;
+}
+
+/* 认领确认条：提示先关闭终端里的会话。 */
+.xs-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  justify-content: space-between;
+  margin: 0 20px 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border, rgba(128, 128, 128, 0.3));
+  border-radius: 8px;
+  background: var(--muted, rgba(128, 128, 128, 0.06));
+  font-size: 12px;
+}
+
+.xs-confirm b {
+  display: block;
+  margin-bottom: 4px;
+}
+
+.xs-confirm span {
+  color: var(--muted-foreground, #8a8f98);
+}
+
+.xs-confirm-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 620px) {
+  .external-sessions-modal {
+    width: calc(100vw - 24px);
+    max-height: calc(100dvh - 24px);
+  }
+
+  .xs-row {
+    flex-direction: column;
+  }
+
+  .xs-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .xs-confirm {
+    margin: 0 12px 10px;
+  }
+}
+
+/* 会话页顶部：导入来源提示与降级入口。 */
+.import-source-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--muted, rgba(128, 128, 128, 0.08));
+  font-size: 12px;
+  color: var(--muted-foreground, #8a8f98);
+}
+
+.import-source-banner em {
+  font-style: normal;
+  color: var(--accent-foreground, #2f7f4f);
+}
+
+.import-source-banner button {
+  margin-left: auto;
+  font-size: 12px;
+  padding: 4px 10px;
+}

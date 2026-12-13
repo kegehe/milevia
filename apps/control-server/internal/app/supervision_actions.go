@@ -35,7 +35,7 @@ func (s *Server) applySupervisionAction(ctx context.Context, decisionID string, 
 		return true, nil
 	}
 	var a supervisionWorkflowAction
-	invalid := decodeSupervisionAction(p.Action, &a)
+	invalid := decodeSupervisionSchedulerAction(p.Action, &a)
 	if invalid == nil {
 		_, err = s.captureSupervisionProjectContext(ctx, d.SessionID, d.ExpectedStateVersion)
 		if err != nil {
@@ -83,7 +83,7 @@ func (s *Server) applySupervisionAction(ctx context.Context, decisionID string, 
 			invalid = s.validateSupervisionWorkflowTx(ctx, tx, ss, a, pc)
 		}
 		if invalid != nil && !errors.Is(invalid, errSupervisionPlanInvalid) { // 字段解码错误是领域错误；存储错误须回滚。
-			if err := decodeSupervisionAction(p.Action, &supervisionWorkflowAction{}); err == nil {
+			if err := decodeSupervisionSchedulerAction(p.Action, &supervisionWorkflowAction{}); err == nil {
 				return invalid
 			}
 		}

@@ -232,7 +232,9 @@ async function fetchInstaller(url, { probe = false } = {}) {
   const response = await fetch(url, {
     cache: "no-store",
     headers: probe ? { Range: "bytes=0-0" } : undefined,
-    signal: AbortSignal.timeout(probe ? 15_000 : 90_000),
+    // 探针只取 1 字节；完整下载要算 SHA-256。40MB 安装包在本机实测约 400KB/s，
+    // 90s 的上限会被正常发布打穿（下载超时后失败清理会把已上传的包撤回）。
+    signal: AbortSignal.timeout(probe ? 15_000 : 600_000),
   });
   if (response.status === 404) {
     await response.body?.cancel();

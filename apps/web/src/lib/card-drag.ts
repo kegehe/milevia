@@ -4,7 +4,7 @@
 // 手感的四条硬规则（改之前先读这里，配套断言在 card-drag.test.ts）：
 //  ① 鼠标（含触控笔）位移超过 6px 就抓起 —— 拖动是训练有素的手势，不该让人等长按；
 //  ② 鼠标原地按住 240ms 也会抓起 —— 「按住卡片就有悬浮感」这句话得成立；
-//  ③ 触摸必须长按 320ms，长按期间位移超过 10px 就放弃 —— 否则会和页面滚动抢手势；
+//  ③ 触摸卡片需长按 260ms，期间位移超过 10px 就放弃；拖动手柄可直接移动；
 //  ④ 抓起后按主导轴判前后（两列网格看左右、单列看上下），不是按"离哪个更近"。
 
 /** 鼠标/触控笔：位移超过这么多像素即视为抓起。 */
@@ -12,7 +12,7 @@ export const MOUSE_LIFT_MOVE_PX = 6;
 /** 鼠标/触控笔：原地按住这么久也抓起。 */
 export const MOUSE_LIFT_HOLD_MS = 240;
 /** 触摸：必须按住这么久才抓起。 */
-export const TOUCH_LIFT_HOLD_MS = 320;
+export const TOUCH_LIFT_HOLD_MS = 260;
 /** 触摸：长按期间位移超过这么多像素就放弃（把手势还给页面滚动）。 */
 export const TOUCH_ABORT_MOVE_PX = 10;
 
@@ -25,20 +25,21 @@ export type LiftDecision = "idle" | "lift" | "abort";
 
 export type LiftInput = {
   pointerType: string;
+  fromHandle?: boolean;
   /** 自 pointerdown 起算的累计位移（px）。 */
   moved: number;
   /** 自 pointerdown 起算的时长（ms）。 */
   held: number;
 };
 
-/** 长按定时器该挂多久：触摸要更久，鼠标短一些。 */
-export function liftHoldMs(pointerType: string): number {
-  return pointerType === "touch" ? TOUCH_LIFT_HOLD_MS : MOUSE_LIFT_HOLD_MS;
+/** 卡片正文的触摸长按需要给普通滑动留出判定时间。 */
+export function liftHoldMs(pointerType: string, fromHandle = false): number {
+  return pointerType === "touch" && !fromHandle ? TOUCH_LIFT_HOLD_MS : MOUSE_LIFT_HOLD_MS;
 }
 
 /** 一次指针手势该「继续等」「抓起」还是「放弃」。 */
 export function decideLift(input: LiftInput): LiftDecision {
-  if (input.pointerType === "touch") {
+  if (input.pointerType === "touch" && !input.fromHandle) {
     if (input.moved > TOUCH_ABORT_MOVE_PX) return "abort";
     return input.held >= TOUCH_LIFT_HOLD_MS ? "lift" : "idle";
   }
@@ -98,15 +99,16 @@ export function autoscrollDelta(pointerY: number, viewportHeight: number): numbe
   // 视口高度拿不到时（隐藏容器、布局还没算完）什么都不做。
   // 不挡这一下的话 bottomEdge 会变成负数，指针"永远在底边之下"——页面会自己一路滚到底。
   if (!Number.isFinite(viewportHeight) || viewportHeight <= 0) return 0;
-  if (pointerY < AUTOSCROLL_EDGE_PX) {
-    const depth = AUTOSCROLL_EDGE_PX - Math.max(0, pointerY);
-    const ratio = depth / AUTOSCROLL_EDGE_PX;
+  const edge = Math.min(AUTOSCROLL_EDGE_PX, viewportHeight / 2);
+  if (pointerY < edge) {
+    const depth = edge - Math.max(0, pointerY);
+    const ratio = depth / edge;
     return -Math.max(1, Math.round(ratio * AUTOSCROLL_MAX_PX));
   }
-  const bottomEdge = viewportHeight - AUTOSCROLL_EDGE_PX;
+  const bottomEdge = viewportHeight - edge;
   if (pointerY > bottomEdge) {
     const depth = Math.min(viewportHeight, pointerY) - bottomEdge;
-    const ratio = depth / AUTOSCROLL_EDGE_PX;
+    const ratio = depth / edge;
     return Math.max(1, Math.round(ratio * AUTOSCROLL_MAX_PX));
   }
   return 0;

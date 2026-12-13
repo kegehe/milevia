@@ -11,6 +11,7 @@ import { CodeFileView } from "./CodeFileView";
 import { JsonViewer } from "./JsonViewer";
 import { SqliteViewer } from "./SqliteViewer";
 import { FileIcon } from "./FileIcon";
+import { fileResourceUrl, projectResponseError, resolveProjectImageSource } from "./fs-resource";
 
 interface FileViewerScope {
   projectId: string;
@@ -242,19 +243,20 @@ function ProjectImage({ url, alt, onError, loading }: { url: string; alt: string
       setSource(apiURL(url));
       return;
     }
+    // 桌面端的取字节口径在 fs-resource.ts（与附件胶囊悬浮缩略图同一份），这里只管生命周期：
+    // 拿到的 objectURL 必须在取消/卸载时撤销。
     setSource(null);
     let cancelled = false;
     let objectURL = "";
     const controller = new AbortController();
-    void fetch(apiURL(url), { headers: sessionHeaders(), signal: controller.signal })
-      .then(async (response) => {
-        if (!response.ok) throw new Error(await responseError(response));
-        return response.blob();
-      })
-      .then((blob) => {
-        if (cancelled) return;
-        objectURL = URL.createObjectURL(blob);
-        setSource(objectURL);
+    void resolveProjectImageSource(url, controller.signal)
+      .then((resolved) => {
+        if (cancelled) {
+          URL.revokeObjectURL(resolved);
+          return;
+        }
+        objectURL = resolved;
+        setSource(resolved);
       })
       .catch((error: unknown) => {
         if (!cancelled && !(error instanceof DOMException && error.name === "AbortError")) onError?.();
@@ -289,7 +291,7 @@ function DownloadLink({ url, filename }: { url: string; filename: string }) {
         headers: sessionHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ path }),
       });
-      if (!response.ok) throw new Error(await responseError(response));
+      if (!response.ok) throw new Error(await projectResponseError(response));
       const ticket = await response.json() as { url?: string };
       if (!ticket.url) throw new Error("下载授权无效");
       const link = document.createElement("a");
@@ -308,11 +310,6 @@ function DownloadLink({ url, filename }: { url: string; filename: string }) {
 
   if (!desktop) return <a className="binary-info-download" href={apiURL(url)} download={filename}>下载</a>;
   return <><button type="button" className="binary-info-download" onClick={() => void download()} disabled={downloading}>{downloading ? "下载中..." : "下载"}</button>{error && <div className="file-preview-message error" role="alert">下载失败：{error}</div>}</>;
-}
-
-async function responseError(response: Response): Promise<string> {
-  const body = await response.json().catch(() => null);
-  return typeof body?.error === "string" ? body.error : `请求失败（状态码 ${response.status}）`;
 }
 
 function safeHref(href: string | undefined): string | undefined {
@@ -335,11 +332,4 @@ function markdownImagePath(src: string, baseDir: string): string | null {
   const parts = baseDir.split("/").filter(Boolean);
   for (const part of path.split("/")) { if (!part || part === ".") continue; if (part === "..") parts.pop(); else parts.push(part); }
   return parts.join("/");
-}
-
-function fileResourceUrl(action: "raw" | "download", path: string, { projectId, conversationId, workspaceId }: FileViewerScope): string {
-  const query = new URLSearchParams({ path });
-  if (conversationId) query.set("conversationId", conversationId);
-  if (workspaceId) query.set("workspaceId", workspaceId);
-  return `/api/projects/${projectId}/fs/${action}?${query}`;
 }

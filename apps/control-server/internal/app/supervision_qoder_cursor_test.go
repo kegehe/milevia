@@ -13,7 +13,7 @@ import (
 )
 
 func TestSupervisionQoderAndCursorHaveIndependentFailClosedStreams(t *testing.T) {
-	qoderInit := `{"type":"system","subtype":"init","session_id":"qoder-session","qodercli_version":"1.1.82","permissionMode":"dont_ask","tools":[],"mcp_servers":[],"plugins":[],"agents":[],"skills":[]}`
+	qoderInit := `{"type":"system","subtype":"init","session_id":"qoder-session","qodercli_version":"9.7.3","permissionMode":"dont_ask","tools":[],"mcp_servers":[],"plugins":[],"agents":[],"skills":[]}`
 	cursorInit := `{"type":"system","subtype":"init","session_id":"cursor-session","permissionMode":"default"}`
 	for _, tc := range []struct {
 		name, contract, frames string
@@ -23,7 +23,7 @@ func TestSupervisionQoderAndCursorHaveIndependentFailClosedStreams(t *testing.T)
 		{"qoder_tools", supervisionQoderContract, strings.Replace(qoderInit, `"tools":[]`, `"tools":["Bash"]`, 1), false},
 		{"qoder_skills", supervisionQoderContract, strings.Replace(qoderInit, `"skills":[]`, `"skills":["canary"]`, 1), false},
 		{"qoder_agents", supervisionQoderContract, strings.Replace(qoderInit, `"agents":[]`, `"agents":["agent"]`, 1), false},
-		{"qoder_wrong_version", supervisionQoderContract, strings.Replace(qoderInit, `1.1.82`, `1.1.83`, 1), false},
+		{"qoder_wrong_version", supervisionQoderContract, strings.Replace(qoderInit, `9.7.3`, `9.7.4`, 1), false},
 		{"qoder_wrong_permissions", supervisionQoderContract, strings.Replace(qoderInit, `dont_ask`, `default`, 1), false},
 		{"qoder_cursor_init", supervisionQoderContract, cursorInit, false},
 		{"cursor_success", supervisionCursorContract, cursorInit, true},
@@ -38,7 +38,7 @@ func TestSupervisionQoderAndCursorHaveIndependentFailClosedStreams(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			stream := &supervisionSchedulerStream{sink: &claudeOutputTestSink{}, cancel: cancel, contract: tc.contract}
+			stream := &supervisionSchedulerStream{sink: &claudeOutputTestSink{}, cancel: cancel, contract: tc.contract, expectedVersion: "9.7.3"}
 			_, _ = stream.Write([]byte(tc.frames + "\n" + `{"type":"result","subtype":"success","is_error":false,"result":"{}"}` + "\n"))
 			stream.flush()
 			if (stream.failure() == nil) != tc.accepted || tc.accepted && (!stream.initialized || !stream.completed || stream.output != "{}") || !tc.accepted && ctx.Err() == nil {
@@ -174,7 +174,7 @@ func TestSupervisionQoderInstalledEntryResolvesWithoutCredentialsOrModel(t *test
 	cmd := exec.CommandContext(ctx, info.Path, info.Entrypoint, "--version")
 	cmd.Dir, cmd.Env = home, supervisionIsolatedCLIEnvironment(home)
 	raw, err := runProbeCommand(ctx, cmd)
-	if err != nil || agentVersionFromOutput(string(raw)) != supervisionQoderVersion || !info.ValidationPending || info.EntrypointSHA256 == "" {
+	if err != nil || agentVersionFromOutput(string(raw)) != info.Version || !info.ValidationPending || info.EntrypointSHA256 == "" {
 		t.Fatal("installed Qoder not independently resolved", runtime.GOOS, err)
 	}
 }

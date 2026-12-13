@@ -20,6 +20,9 @@ type supervisionTargetCheckInput struct {
 	RulesHash  string              `json:"rulesHash"`
 	Plan       supervisionTaskPlan `json:"plan"`
 	Check      supervisionCheck    `json:"check"`
+	Ignores    []string            `json:"ignores,omitempty"`
+	// 已接受基线里自动排除的目录：目标侧按同一范围采集，否则清单指纹对不上。
+	OverBudget []string `json:"overBudget,omitempty"`
 }
 
 func (r *supervisionTargetRuntime) runVerification(ctx context.Context, execution targetexec.Execution, input targetexec.Input, handshake targetexec.Handshake) (targetexec.Receipt, error) {
@@ -32,7 +35,11 @@ func (r *supervisionTargetRuntime) runVerification(ctx context.Context, executio
 	if err != nil {
 		return receipt, err
 	}
-	collected, err := collectSupervisionWorkspace(ctx, admission, r.storage)
+	ignores, err := normalizeSupervisionIgnores(request.Ignores)
+	if err != nil {
+		return receipt, targetexec.ErrConflict
+	}
+	collected, err := collectSupervisionWorkspaceSticky(ctx, admission, r.storage, ignores, normalizeSupervisionSticky(request.OverBudget))
 	if err != nil {
 		return receipt, err
 	}
@@ -69,7 +76,7 @@ func (r *supervisionTargetRuntime) runVerification(ctx context.Context, executio
 	}
 	result.Executable = binary
 	if runErr == nil {
-		result.Environment, runErr = supervisionCheckEnvironment(ctx, admission.OriginalPath, request.Check)
+		result.Environment, runErr = supervisionCheckEnvironment(ctx, admission.OriginalPath, request.Check, ignores, supervisionOverBudgetPaths(collected.Manifest))
 	}
 	stdout, stderr := &supervisionTargetOutput{sink: sink, stream: "stdout"}, &supervisionTargetOutput{sink: sink, stream: "stderr"}
 	if runErr == nil {
@@ -145,7 +152,7 @@ func (r *supervisionTargetRuntime) runVerification(ctx context.Context, executio
 		}
 	}
 	if runErr == nil {
-		environment, err := supervisionCheckEnvironment(ctx, admission.OriginalPath, request.Check)
+		environment, err := supervisionCheckEnvironment(ctx, admission.OriginalPath, request.Check, ignores, supervisionOverBudgetPaths(collected.Manifest))
 		if err != nil {
 			runErr = err
 		} else if environment != result.Environment {

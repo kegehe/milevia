@@ -85,52 +85,139 @@ func (s *Server) migrateSupervisionPlans(ctx context.Context) error {
 	return err
 }
 
-// 拒绝未知字段和大小写别名；重复键和深度已由外层提案解析器检查。
+// supervisionUnknownFieldError 记录被拒字段的 JSON 路径与该对象允许的字段。
+// 纠正提示必须可执行：模型要知道是哪个对象的哪个字段被拒、该对象只允许什么，
+// 否则只会换一种写法再被拒，两次纠正后整个会话停在“输出无效”。
+type supervisionUnknownFieldError struct {
+	Path    string
+	Allowed []string
+}
+
+func (e *supervisionUnknownFieldError) Error() string {
+	return fmt.Sprintf("JSON 输出包含未知或非规范字段：%s（该对象只允许 %s）", e.Path, strings.Join(e.Allowed, "、"))
+}
+
+// 拒绝未知字段和大小写别名；重复键和深度已由外层提案解析器检查。措辞对调度动作
+// 与角色输出通用——角色输出的字段集与调度动作不同，不能借用后者的提示。
 func decodeSupervisionAction(raw json.RawMessage, target any) error {
+	return decodeSupervisionFields(raw, target, "输出")
+}
+
+// supervisionSchedulerActionFields 是每种调度动作允许出现的字段。提示词按这份清单
+// 说明，服务端也按它拒绝：不属于该类型的字段不会被悄悄忽略（放进 wait 的 checks
+// 之类不生效，却会让人以为已经派发）。
+var supervisionSchedulerActionFields = map[string][]string{
+	"read_context":            {"type", "sessionId", "paths", "taskId", "manifestOffset"},
+	"dispatch_implementation": {"type", "sessionId", "taskId", "requirementsRevision", "planRevision", "contextId", "instruction", "paths"},
+	"request_verification":    {"type", "sessionId", "taskId", "requirementsRevision", "planRevision", "contextId", "checks"},
+	"request_review":          {"type", "sessionId", "taskId", "requirementsRevision", "planRevision", "contextId", "instruction", "paths"},
+	"record_acceptance":       {"type", "sessionId", "taskId", "requirementsRevision", "planRevision", "contextId"},
+	"record_task_disposition": {"type", "sessionId", "taskId", "requirementsRevision", "planRevision", "contextId", "disposition", "instruction"},
+	"wait":                    {"type", "sessionId", "condition"},
+	"ask_user":                {"type", "sessionId", "taskId", "question"},
+}
+
+// decodeSupervisionSchedulerAction 在通用字段校验之上按动作类型核对字段，并补上
+// “观察里的字段不能搬进动作”这句只对调度动作有效的提示；路径根标成 action。
+func decodeSupervisionSchedulerAction(raw json.RawMessage, target any) error {
+	err := decodeSupervisionFields(raw, target, "action")
+	if err == nil {
+		err = checkSupervisionSchedulerActionFields(raw)
+	}
+	var unknown *supervisionUnknownFieldError
+	if errors.As(err, &unknown) {
+		return fmt.Errorf("%w；调度动作只能包含该 type 允许的字段，不要把观察里的 evidence、roleJobs、sources、tasks、plans 等搬进动作", err)
+	}
+	return err
+}
+
+func checkSupervisionSchedulerActionFields(raw json.RawMessage) error {
+	var object map[string]json.RawMessage
+	var probe struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &object) != nil || json.Unmarshal(raw, &probe) != nil {
+		return nil // 结构问题由字段解码报告。
+	}
+	allowed, known := supervisionSchedulerActionFields[probe.Type]
+	if !known {
+		return nil // record_plan 有专用结构体；未知类型由领域校验给出原因。
+	}
+	permitted := make(map[string]bool, len(allowed))
+	for _, name := range allowed {
+		permitted[name] = true
+	}
+	keys := make([]string, 0, len(object))
+	for key := range object {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if !permitted[key] {
+			sorted := append([]string{}, allowed...)
+			sort.Strings(sorted)
+			return &supervisionUnknownFieldError{Path: "action." + key, Allowed: sorted}
+		}
+	}
+	return nil
+}
+
+func decodeSupervisionFields(raw json.RawMessage, target any, root string) error {
 	var value any
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	if err := decoder.Decode(&value); err != nil {
 		return err
 	}
-	var check func(any, reflect.Type) error
-	check = func(value any, typ reflect.Type) error {
+	var check func(any, reflect.Type, string) error
+	check = func(value any, typ reflect.Type, at string) error {
 		if typ.Kind() == reflect.Pointer {
 			typ = typ.Elem()
 		}
 		if typ.Kind() == reflect.Struct {
 			object, ok := value.(map[string]any)
 			if !ok {
-				return errors.New("调度动作对象不能为空")
+				return errors.New("输出对象不能为空")
 			}
 			fields := map[string]reflect.Type{}
 			for i := 0; i < typ.NumField(); i++ {
 				field := typ.Field(i)
 				fields[strings.Split(field.Tag.Get("json"), ",")[0]] = field.Type
 			}
-			for key, child := range object {
+			// 按键名排序：同一份输出每次给出同一个被拒字段，纠正才可重复。
+			keys := make([]string, 0, len(object))
+			for key := range object {
+				keys = append(keys, key)
+			}
+			sort.Strings(keys)
+			for _, key := range keys {
 				field, ok := fields[key]
 				if !ok {
-					return errors.New("调度动作包含未知或非规范字段")
+					allowed := make([]string, 0, len(fields))
+					for name := range fields {
+						allowed = append(allowed, name)
+					}
+					sort.Strings(allowed)
+					return &supervisionUnknownFieldError{Path: at + "." + key, Allowed: allowed}
 				}
-				if err := check(child, field); err != nil {
+				if err := check(object[key], field, at+"."+key); err != nil {
 					return err
 				}
 			}
 		} else if typ.Kind() == reflect.Slice && value != nil {
 			array, ok := value.([]any)
 			if !ok {
-				return errors.New("调度动作列表类型无效")
+				return errors.New("输出列表类型无效")
 			}
-			for _, child := range array {
-				if err := check(child, typ.Elem()); err != nil {
+			for index, child := range array {
+				if err := check(child, typ.Elem(), fmt.Sprintf("%s[%d]", at, index)); err != nil {
 					return err
 				}
 			}
 		}
 		return nil
 	}
-	if err := check(value, reflect.TypeOf(target)); err != nil {
+	if err := check(value, reflect.TypeOf(target), root); err != nil {
 		return err
 	}
 	return json.Unmarshal(raw, target)
@@ -152,6 +239,11 @@ func validateSupervisionPlan(plan *supervisionTaskPlan, manifest supervisionWork
 		if !supervisionManifestPathLocal(manifest, name) || path.Clean(name) != name || strings.ContainsAny(name, "\\:*?[]\x00") || seen[key] {
 			return errors.New("计划范围必须是项目内不重复的明确相对路径")
 		}
+		// 忽略目录不存在时没有清单缺口可以拦截；新建文件仍不能落进忽略范围，
+		// 否则写入内容对后续快照与验收永久不可见。
+		if supervisionManifestIgnored(name, manifest) {
+			return errors.New("计划范围位于托管忽略目录内")
+		}
 		seen[key] = true
 		for _, segment := range strings.Split(name, "/") {
 			if supervisionSnapshotExclusion(segment, true) != "" || supervisionGeneratedPath(segment, true) || strings.TrimRight(segment, ". ") != segment {
@@ -169,7 +261,19 @@ func validateSupervisionPlan(plan *supervisionTaskPlan, manifest supervisionWork
 			if key != entryPath && ancestor && entry.Kind != "directory" && entry.Gap == "" {
 				return errors.New("计划范围的祖先必须是目录")
 			}
-			if (ancestor || descendant) && entry.Gap != "" {
+			// 忽略路径与自动排除目录的缺口条目不阻止它们的“祖先目录”作为范围：
+			// 范围落在其中已由上面的 supervisionManifestIgnored 与缺口条目拦截，
+			// 写入其中由逐条编辑校验拦截。缺少这条豁免时，一个尚不存在的忽略目录
+			// 或一个超预算目录会让它的祖先永久无法作为计划范围，且错误文案指不到原因。
+			if (ancestor || descendant) && entry.Gap != "" && !(descendant && (entry.Gap == "project_ignored" || entry.Gap == "over_budget_directory")) {
+				// 缺口来自用户声明或自动排除时必须指认路径，否则用户只会看到一句
+				// 笼统的“未覆盖”，无从判断该改范围还是该调整忽略配置。
+				switch entry.Gap {
+				case "project_ignored":
+					return fmt.Errorf("计划范围位于托管忽略目录内：%s", entry.Path)
+				case "over_budget_directory":
+					return fmt.Errorf("计划范围位于自动排除的超预算目录内：%s（该目录自身超过基线预算 64 MiB 或 10000 项）", entry.Path)
+				}
 				return errors.New("计划范围包含未覆盖、排除或链接输入")
 			}
 		}
@@ -216,6 +320,9 @@ func validateSupervisionPlan(plan *supervisionTaskPlan, manifest supervisionWork
 // may run on another OS; filepath.IsLocal and runtime.GOOS cannot interpret a
 // remote manifest. Legacy manifests were local-only and retain their semantics.
 func supervisionManifestWindows(manifest supervisionWorkspaceManifest) bool {
+	if manifest.CaseInsensitive != nil {
+		return *manifest.CaseInsensitive
+	}
 	return manifest.TargetOS == "windows" || manifest.TargetOS == "" && runtime.GOOS == "windows"
 }
 
@@ -308,7 +415,7 @@ func (s *Server) applySupervisionPlanDecision(ctx context.Context, decisionID st
 		return true, nil
 	}
 	var action supervisionRecordPlanAction
-	validationErr := decodeSupervisionAction(proposal.Action, &action)
+	validationErr := decodeSupervisionSchedulerAction(proposal.Action, &action)
 	if validationErr == nil {
 		// 即使没有已登记的执行器，外部编辑器也可能改动；应用前重新观察。
 		_, err = s.captureSupervisionProjectContext(ctx, d.SessionID, d.ExpectedStateVersion)

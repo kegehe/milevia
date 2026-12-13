@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -28,7 +29,10 @@ type workspaceGuardRecord struct {
 	CLIStarted    bool                        `json:"cliStarted,omitempty"`
 	CLILeaseUntil time.Time                   `json:"cliLeaseUntil,omitempty"`
 	CLIProcess    *supervisionProcessIdentity `json:"cliProcess,omitempty"`
-	helperSHA256  string                      // controller-only deployment hint, never a journal fact
+	// Discard 仅用于托管记录的释放：删除而不是留墓碑。同一会话释放工作区后还可能
+	// 重新申请，而墓碑会让同 ID 的再次 reserve 永远被拒。普通操作不使用。
+	Discard      bool   `json:"discard,omitempty"`
+	helperSHA256 string // controller-only deployment hint, never a journal fact
 }
 
 type workspaceGuardFacts struct {
@@ -259,7 +263,9 @@ func changeWorkspaceGuard(ctx context.Context, config Config, method string, req
 					continue
 				}
 				if other.Kind == "supervision" {
-					return errors.Join(errWorkspaceSupervised, targetexec.ErrNotQuiet)
+					// 指认占用方：否则用户只会看到“稍后再试”，而这条记录可能属于
+					// 另一个实例或已丢失的会话，重试永远不会成功。
+					return errors.Join(errWorkspaceSupervised, targetexec.ErrNotQuiet, fmt.Errorf("目录保护记录属于托管会话 %s", other.ID))
 				}
 			}
 			requested.State = "pending"
@@ -306,7 +312,12 @@ func changeWorkspaceGuard(ctx context.Context, config Config, method string, req
 				}
 			}
 			prior.State = "released"
-			facts.Records[requested.ID], result = prior, prior
+			if requested.Discard && prior.Kind == "supervision" {
+				delete(facts.Records, requested.ID)
+			} else {
+				facts.Records[requested.ID] = prior
+			}
+			result = prior
 		default:
 			return targetexec.ErrProtocol
 		}

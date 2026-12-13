@@ -244,9 +244,17 @@ const (
 // remoteNoticeTypesSQL 是快照回放要带的"运行状态/诊断"事件类型（SQL 片段，值全部是
 // 本文件的字面常量，不含任何用户输入）。approval.% 用 LIKE 覆盖 pending/allow/deny/
 // aborted/timeout："卡在等工具确认"是重新打开会话时最需要看到的状态，漏掉它用户只会
-// 以为程序死了。stderr 刻意不在其中——它逐行产生，几十行会把配额挤爆，而且真正的原因
-// 通常已经在 run.failed / error 的 detail 里；实时通道仍会把它聚合成一条"CLI 输出"。
-const remoteNoticeTypesSQL = `type in ('system','run.failed','run.interrupted','error','turn.failed','stream.error') or type like 'approval.%' or type like 'ask.%'`
+// 以为程序死了。普通 stderr 仍由实时通道收集。只回放能说明审批或 Notion 授权问题的
+// Codex 日志，避免成批命令输出挤占快照配额。
+const remoteNoticeTypesSQL = `type in ('system','run.failed','run.interrupted','error','turn.failed','stream.error') or type like 'approval.%' or type like 'ask.%'
+or (type = 'stderr' and (
+	instr(cast(payload as text), 'WARNING: This thread is configured to ask a human for approval.') > 0
+	or (instr(cast(payload as text), 'WARN codex_mcp_startup: MCP server unavailable server_name=\"notion\"') > 0
+		and instr(cast(payload as text), 'startup still pending; omitted from this turn') > 0)
+	or (instr(cast(payload as text), 'ERROR rmcp::transport::worker:') > 0
+		and instr(cast(payload as text), 'AuthRequired(AuthRequiredError') > 0
+		and instr(cast(payload as text), 'https://mcp.notion.com/.well-known/oauth-protected-resource/') > 0)
+))`
 
 // remoteNoticeReplayPredicate 是快照运行记录的完整取数条件：类型命中 remoteNoticeTypesSQL、
 // 不是渲染不出来的空转子类型（unrenderedSystemSubtypePredicate）、也不是历史遗留的

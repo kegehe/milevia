@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-func TestSupervisionTargetReleaseGuardsArchiveAndArtifactCleanupAPI(t *testing.T) {
+func TestSupervisionTargetReleaseGuardsArtifactCleanupAPI(t *testing.T) {
 	for _, missingAdmission := range []bool{false, true} {
 		t.Run(fmt.Sprintf("missing_admission_%t", missingAdmission), func(t *testing.T) {
 			s, _, _, ss, _ := supervisionTargetHandoffFixture(t, nil)
@@ -39,12 +39,7 @@ func TestSupervisionTargetReleaseGuardsArchiveAndArtifactCleanupAPI(t *testing.T
 					t.Fatal(err)
 				}
 			}
-			archivePath := "/api/supervision/" + ss.ID + "/archive"
 			artifactPath := "/api/supervision/" + ss.ID + "/artifacts"
-			body := fmt.Sprintf(`{"stateVersion":%d,"archived":true}`, ss.StateVersion)
-			if response := supervisionRequestForTest(s, "PUT", archivePath, "before-release", body); response.Code != 409 {
-				t.Fatal("unreleased session archived through API", response.Code, response.Body.String())
-			}
 			if response := supervisionRequestForTest(s, "DELETE", artifactPath, "", ""); response.Code != 409 {
 				t.Fatal("unreleased artifacts removed through API", response.Code, response.Body.String())
 			}
@@ -52,13 +47,10 @@ func TestSupervisionTargetReleaseGuardsArchiveAndArtifactCleanupAPI(t *testing.T
 				t.Fatal("rejected cleanup changed artifact", err)
 			}
 			if missingAdmission {
-				return // No durable release proof: missing metadata cannot unlock either API.
+				return // No durable release proof: missing metadata cannot unlock the API.
 			}
 			if err := s.releaseTerminalSupervision(ctx, ss); err != nil {
 				t.Fatal(err)
-			}
-			if response := supervisionRequestForTest(s, "PUT", archivePath, "after-release", body); response.Code != 204 {
-				t.Fatal("released session could not archive", response.Code, response.Body.String())
 			}
 			if response := supervisionRequestForTest(s, "DELETE", artifactPath, "", ""); response.Code != 204 {
 				t.Fatal("released artifacts could not clean", response.Code, response.Body.String())

@@ -36,7 +36,7 @@ func supervisionTargetHandoffFixture(t *testing.T, hook func(targetexec.Request,
 		t.Fatal(err)
 	}
 	check := supervisionCheck{ID: "behavior", AcceptanceIDs: []string{"behavior"}, Program: "node", Args: []string{"a/check.cjs"}, Directory: ".", TimeoutMillis: 30000}
-	environment, err := supervisionCheckEnvironment(ctx, project.Path, check)
+	environment, err := supervisionCheckEnvironment(ctx, project.Path, check, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,13 +84,14 @@ func TestSupervisionTargetHandoffSealsAcceptedSubsetAndReleasesOnce(t *testing.T
 			t.Fatal("wrong accepted subset", i, status, err)
 		}
 	}
-	var state, saved, spec, checks string
+	var state, saved, spec, checks, ignores string
 	var h supervisionTargetHandoff
-	if err := s.db.QueryRow(`select id,state,state_version,admission_epoch,spec,checks,receipt from supervision_target_finalizations where session_id=?`, ss.ID).Scan(&h.ID, &state, &h.StateVersion, &h.AdmissionEpoch, &spec, &checks, &saved); err != nil || state != "committed" {
+	if err := s.db.QueryRow(`select id,state,state_version,admission_epoch,spec,checks,ignores,receipt from supervision_target_finalizations where session_id=?`, ss.ID).Scan(&h.ID, &state, &h.StateVersion, &h.AdmissionEpoch, &spec, &checks, &ignores, &saved); err != nil || state != "committed" {
 		t.Fatal("missing durable handoff", state, err)
 	}
 	json.Unmarshal([]byte(spec), &h.Payload.Spec)
 	json.Unmarshal([]byte(checks), &h.Payload.Checks)
+	json.Unmarshal([]byte(ignores), &h.Payload.Ignores)
 	var receipt targetexec.Finalization
 	json.Unmarshal([]byte(saved), &receipt)
 	if err := s.commitSupervisionTargetHandoff(ctx, supervisionWorkspaceSource{}, h, receipt, supervisionLease{}); err != nil {

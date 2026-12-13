@@ -45,7 +45,7 @@ function notification(id, time = Date.now()) {
   return { id, type: "task.done", projectId: "", projectName: "", title: id, body: "", priority: "normal", actionUrl: "/", createdAt: new Date(time).toISOString() };
 }
 
-async function fixture(initial, holdInitial = false, strict = false) {
+async function fixture(initial, holdInitial = false, strict = false, desktop = false) {
   const context = await browser.newContext();
   const page = await context.newPage();
   const errors = [];
@@ -56,6 +56,24 @@ async function fixture(initial, holdInitial = false, strict = false) {
   const held = [];
   const writes = [];
   page.on("pageerror", (error) => errors.push(error.message));
+  if (desktop) {
+    await page.addInitScript(() => {
+      window.__MILEVIA_DESKTOP_RUNTIME__ = { apiBase: location.origin, wsBase: location.origin.replace(/^http/, "ws"), sessionToken: "test" };
+      localStorage.setItem("milevia:settings:v1", JSON.stringify({ windowsToastsEnabled: true }));
+      document.hasFocus = () => false;
+      window.nativeCalls = [];
+      window.__TAURI_INTERNALS__ = {
+        transformCallback: () => 1,
+        invoke: async (command, args) => {
+          window.nativeCalls.push({ command, args });
+          if (command === "show_system_notification") {
+            await new Promise((resolve) => { window.finishNativeShow = resolve; });
+          }
+          return 1;
+        },
+      };
+    });
+  }
   await page.routeWebSocket(/\/ws\/notifications/, (ws) => { socket = ws; });
   await page.routeWebSocket(/\/ws\/events/, (ws) => { stateSocket = ws; });
   await page.route(/\/notification-retention-probe(?:\?.*)?$/, (route) => route.fulfill({
@@ -85,6 +103,10 @@ async function fixture(initial, holdInitial = false, strict = false) {
   };
   return {
     page, waitCount, waitHeld, writes,
+    waitNative(command, id) {
+      return page.waitForFunction(({ command, id }) => window.nativeCalls.some((call) => call.command === command && call.args.notificationId === id), { command, id });
+    },
+    disconnectNotifications() { socket.close(); },
     setList(list) { current = list; },
     holdNext() { holdNext = true; },
     async refresh() {
@@ -115,8 +137,8 @@ async function fixture(initial, holdInitial = false, strict = false) {
   };
 }
 
-async function verify(name, initial, run, holdInitial = false, strict = false) {
-  const test = await fixture(initial, holdInitial, strict);
+async function verify(name, initial, run, holdInitial = false, strict = false, desktop = false) {
+  const test = await fixture(initial, holdInitial, strict, desktop);
   try {
     await run(test);
     console.log(`通过：${name}`);
@@ -262,6 +284,58 @@ try {
     await popup.waitFor({ state: "hidden" });
     assert.deepEqual(test.writes, []);
   });
+  await verify("提问在系统弹窗显示期间结束，显示后立即撤下", [], async (test) => {
+    await test.refresh();
+    const event = { ...notification("ask-ends-during-show"), type: "ask.pending", priority: "high" };
+    await test.send(event);
+    await test.waitNative("show_system_notification", event.id);
+    await test.waitCount(1);
+    await test.send({ ...event, type: "notification.dismissed" });
+    await test.waitCount(0);
+    assert.equal(await test.page.evaluate(() => window.nativeCalls.some(({ command }) => command === "dismiss_system_notification")), false);
+    await test.page.evaluate(() => window.finishNativeShow());
+    await test.waitNative("dismiss_system_notification", event.id);
+    assert.deepEqual(test.writes, []);
+  }, false, false, true);
+  await verify("提问在通知断线期间结束，重连后撤下系统弹窗", [], async (test) => {
+    await test.refresh();
+    const event = { ...notification("ask-ends-while-disconnected"), type: "ask.pending", priority: "high" };
+    test.setList([event]);
+    await test.send(event);
+    await test.waitNative("show_system_notification", event.id);
+    await test.page.evaluate(() => window.finishNativeShow());
+    await test.waitCount(1);
+    test.disconnectNotifications();
+    test.setList([]);
+    await test.waitCount(0);
+    await test.waitNative("dismiss_system_notification", event.id);
+    assert.deepEqual(test.writes, []);
+  }, false, false, true);
+  await verify("客户端重启后按未读快照撤下已结束的系统弹窗", [], async (test) => {
+    await test.refresh();
+    const ended = { ...notification("ask-ended-on-restart"), type: "ask.pending", priority: "high" };
+    const pending = { ...notification("ask-still-pending-on-restart"), type: "ask.pending", priority: "high" };
+    for (const event of [ended, pending]) {
+      await test.send(event);
+      await test.waitNative("show_system_notification", event.id);
+      await test.page.evaluate(() => window.finishNativeShow());
+    }
+    await test.waitCount(2);
+    test.setList([pending]);
+    test.holdNext();
+    await test.page.reload();
+    await test.waitHeld();
+    await test.send(pending);
+    await test.waitCount(1);
+    assert.equal(await test.page.evaluate(() => window.nativeCalls.some(({ command }) => command === "dismiss_system_notification")), false);
+    await test.release();
+    await test.waitNative("dismiss_system_notification", ended.id);
+    assert.deepEqual(await test.page.evaluate(() => window.nativeCalls
+      .filter(({ command }) => command === "dismiss_system_notification")
+      .map(({ args }) => args.notificationId)), [ended.id]);
+    await test.page.waitForFunction((id) => localStorage.getItem("milevia:ask-system-toasts") === JSON.stringify([id]), pending.id);
+    assert.deepEqual(test.writes, []);
+  }, false, false, true);
   await verify("另一标签页已读后同时收起本页持久弹窗", [], async (test) => {
     await test.refresh();
     const event = { ...notification("persistent-before-peer-dismiss"), priority: "high" };

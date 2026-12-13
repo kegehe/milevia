@@ -35,9 +35,10 @@ type Config struct {
 	WorkspaceGuardDir        string
 	SupervisionTargetsDir    string
 	DisableSupervisionWorker bool
-	// DisableWSLProbe 跳过 Windows 下的 WSL 探测与 wsl-local 注册（启动期与请求期补注册都跳）。
-	// 仅供测试：单测夹具每建一个 Server 都要跑两条 wsl.exe（实测每条 0.1~0.2s，冷启动可达数秒），
-	// 全量用例累计约 1200 次探测、折合四五分钟。生产配置恒为 false。
+	// DisableWSLProbe 跳过 Windows 下的 WSL 自动探测、wsl-local 注册与保活。
+	// 测试用例默认置 true：单测夹具每建一个 Server 都要跑两条 wsl.exe（实测每条 0.1~0.2s，
+	// 冷启动可达数秒），全量用例累计约 1200 次探测、折合四五分钟。
+	// 生产可用环境变量 AUTO_DISABLE_WSL_PROBE=1 强制关闭（例如这台机器上从不使用 WSL）。
 	DisableWSLProbe              bool
 	DatabasePath                 string
 	DataDir                      string
@@ -188,6 +189,7 @@ func ConfigFromEnv() Config {
 		DataDir:                       dataDir,
 		SupervisionTargetsDir:         strings.TrimSpace(os.Getenv("AUTO_SUPERVISION_TARGETS_DIR")),
 		Mode:                          "web",
+		DisableWSLProbe:               os.Getenv("AUTO_DISABLE_WSL_PROBE") == "1",
 		AllowedRoot:                   root,
 		ClaudePath:                    claudePath,
 		CodexPath:                     codexPath,
@@ -313,6 +315,9 @@ type Server struct {
 	storageMu          sync.Mutex
 	storageDBMu        sync.Mutex
 	storageDB          *sql.DB
+	// externalSessionsMu 保护终端原生会话列表的 60 秒缓存（docs/59）。
+	externalSessionsMu    sync.Mutex
+	externalSessionsCache map[string]externalSessionsCacheEntry
 	// storageReclaiming 为真表示后台正在做一次性空间回收（VACUUM，会长时间独占唯一那条
 	// SQLite 连接）。对外暴露在存储用量接口里，让设置页能说明"这段时间为什么卡"。
 	storageReclaiming atomic.Bool
@@ -434,15 +439,23 @@ type Server struct {
 	workspaceAdmissions    map[string]WorkspaceAdmission
 	supervisionMu          sync.Mutex
 	supervisionCompletions map[string]chan struct{}
-	supervisionWG          sync.WaitGroup
-	supervisionWorker      *supervisionWorker
-	supervisionTargets     *supervisionTargetConnections
-	workspaceGuardTargets  *supervisionTargetConnections
-	gitIndexLocks          map[string]*sync.Mutex
-	gitIndexActive         map[string]bool
-	runWorkspaceReleases   map[string]func()
-	nonStreamingLaunches   map[string]*nonStreamingRunLaunch
-	stoppingQueuedRuns     map[string]struct{} // queued runs claimed by force-stop, protected by mu
+	// 同一会话的目录保护记录（reserve/own/release/discard）在本进程内串行：释放、
+	// 重新申请和准入都会改同一条以会话 ID 为键的记录。它不跨进程——共用同一数据
+	// 目录的两个实例之间只靠日志文件锁保护每一次单独变更。
+	supervisionGuardMu    sync.Mutex
+	supervisionGuardLocks map[string]*supervisionGuardLock
+	// 有删除留下的墓碑待清理（产物被占用、目录保护记录删不掉）。worker 只在置位时
+	// 才去补做：平时每轮维护不为此多查一次库、不碰目录保护日志。
+	supervisionCleanupPending atomic.Bool
+	supervisionWG             sync.WaitGroup
+	supervisionWorker         *supervisionWorker
+	supervisionTargets        *supervisionTargetConnections
+	workspaceGuardTargets     *supervisionTargetConnections
+	gitIndexLocks             map[string]*sync.Mutex
+	gitIndexActive            map[string]bool
+	runWorkspaceReleases      map[string]func()
+	nonStreamingLaunches      map[string]*nonStreamingRunLaunch
+	stoppingQueuedRuns        map[string]struct{} // queued runs claimed by force-stop, protected by mu
 	// stopDeadlines 是每轮"已经受理停止、但还没进终态"的兜底计时器（见 armStopDeadline）。
 	// 它不是主路径：正常停止由终结事件 / 进程退出收尾；只有两者都没发生时才会到点强制收尾。
 	stopDeadlines map[string]*time.Timer
@@ -720,6 +733,10 @@ type Conversation struct {
 	// PendingContextRebuild 为真表示"原生 CLI 会话已被重置，下一轮要把保留的对话历史
 	// 重新喂回去"（会话回退到某个节点后由 rewindConversation 置位，喂完即清）。
 	PendingContextRebuild bool `json:"-"`
+	// ImportSourcePath 非空表示该会话是从终端原生 transcript 认领来的（docs/59）。
+	// 路径只留在服务端：对外只暴露布尔标记，避免把本机用户名/目录结构带给所有客户端。
+	ImportSourcePath string `json:"-"`
+	Imported         bool   `json:"imported,omitempty"`
 }
 
 // recentConversations 返回结构：内嵌 Conversation 全部摘要字段并追加所属项目名。
@@ -1038,6 +1055,12 @@ func NewWithRunner(ctx context.Context, config Config, runner AgentRunner) (*Ser
 		_ = dataLock.close()
 		return nil, fmt.Errorf("restore supervision state: %w", err)
 	}
+	// 上次删除若在“删库”与“删产物文件”之间中断，这里补做清理。失败不阻断启动：
+	// 墓碑留着，下次启动再试。
+	if err := s.sweepSupervisionDeletedSessions(ctx); err != nil {
+		log.Printf("[supervision] 补做已删除会话的产物清理失败：%v", err)
+		s.supervisionCleanupPending.Store(true)
+	}
 	// 把登记表里的实测路径载入解析器。顺序在 migrate 之后：表是 migrate 建的。
 	// 载入失败不阻断启动（解析器还有 PATH 与平台兜底两级），但要如实记下来，
 	// 否则"装过的东西忽然找不到了"会没有任何线索。
@@ -1058,6 +1081,7 @@ func NewWithRunner(ctx context.Context, config Config, runner AgentRunner) (*Ser
 		_ = dataLock.close()
 		return nil, err
 	}
+	s.reconcilePendingAsks(ctx)
 	s.startRemoteCommandWorker()
 	// 清理上次异常退出遗留的 MCP 运行时临时配置（正常路径由 defer 删除）。
 	s.cleanupStaleMCPRuntimeFiles()
@@ -1096,7 +1120,6 @@ func NewWithRunner(ctx context.Context, config Config, runner AgentRunner) (*Ser
 		log.Printf("[ssh] failed to recover SSH connections: %v", err)
 	}
 	s.recoverOrchestration(ctx)
-	s.reconcilePendingAsks(ctx)
 	s.startScheduledTaskLoop()
 	s.sessionManager.start()
 	if !s.config.DisableSupervisionWorker {
@@ -1645,6 +1668,9 @@ func (s *Server) routes() http.Handler {
 	r.Get("/api/scheduled-tasks/{scheduledTaskID}/runs", s.listScheduledTaskRuns)
 	r.Get("/api/projects/{projectID}/conversations", s.listConversations)
 	r.Post("/api/projects/{projectID}/conversations", s.createConversation)
+	r.Get("/api/projects/{projectID}/external-sessions", s.listExternalSessions)
+	r.Get("/api/projects/{projectID}/external-sessions/{externalID}/transcript", s.previewExternalSession)
+	r.Post("/api/projects/{projectID}/external-sessions/{externalID}/adopt", s.adoptExternalSessionHandler)
 	r.Delete("/api/projects/{projectID}/conversations", s.deleteProjectConversations)
 	r.Post("/api/projects/{projectID}/conversations/activity", s.listConversationActivity)
 	r.Post("/api/projects/{projectID}/terminal/sessions", s.createTerminal)
@@ -1671,6 +1697,7 @@ func (s *Server) routes() http.Handler {
 	r.Post("/api/conversations/{conversationID}/stop", s.stopConversationRuns)
 	r.Delete("/api/conversations/{conversationID}", s.deleteConversation)
 	r.Post("/api/conversations/{conversationID}/activate", s.activateConversation)
+	r.Post("/api/conversations/{conversationID}/rebuild-imported", s.rebuildImportedConversation)
 	r.Post("/api/conversations/{conversationID}/permission-mode", s.setConversationPermissionMode)
 	r.Post("/api/conversations/{conversationID}/model", s.setConversationModel)
 	r.Get("/api/conversations/{conversationID}/models", s.conversationModels)
@@ -2118,6 +2145,9 @@ create index if not exists conversation_handoffs_source_status on conversation_h
 		return fmt.Errorf("migrate persisted runners: %w", err)
 	}
 	if err := s.migrateAgentProfiles(ctx); err != nil {
+		return err
+	}
+	if err := s.migrateExternalSessions(ctx); err != nil {
 		return err
 	}
 	// 一次性修复 v1 种子数据里已失效的 `/review` 默认命令（见函数注释与 docs/37 §2.4）。
@@ -3077,6 +3107,19 @@ func (s *Server) deleteProjectLocked(ctx context.Context, projectID string) (run
 	}
 	releaseWorkspace, acquired := s.acquireProjectWorkspace(projectID, projectDeleteWorkspaceOwner)
 	if !acquired {
+		// Windows 上 WSL 项目的共享目录守卫由 wsl-local runner 承担。WSL 确实未安装时
+		// 守卫无法建立（errSupervisionProcessUnsupported），删除会被误报成"工作区
+		// 被占用"而永远完成不了。这种项目不可能有受守卫的进程，退回只取内存租约
+		// 的准入：仍与消息准入互斥，但不再要求 WSL 侧的守卫。
+		//
+		// 只认「未安装」而不是「runner 未注册」：WSL 装了但探测失败（冷启动超时）时
+		// 仍应保留守卫，等 runner 补注册后删除自然可用，避免绕过对真实 WSL 进程的隔离。
+		if project, err := s.getProjectByID(ctx, projectID); err == nil && projectRunUsesWSLExec(project.Runner) && !wslInstalled() {
+			log.Printf("[workspace] delete project %s without shared guard: WSL not installed", projectID)
+			releaseWorkspace, acquired = s.acquireWorkspaceMode(projectID, projectDeleteWorkspaceOwner, false)
+		}
+	}
+	if !acquired {
 		return nil, nil, http.StatusConflict, s.projectWorkspaceOccupiedError(projectID)
 	}
 	defer releaseWorkspace()
@@ -3541,7 +3584,11 @@ const maxConversationHistoryPerProject = 100
 // （调用方据此决定要不要广播通知失效信号，避免每次新建会话都触发一次重拉）。
 func pruneConversationHistoryTx(ctx context.Context, tx *sql.Tx, projectID string) (bool, error) {
 	var count int
-	if err := tx.QueryRowContext(ctx, `select count(*) from conversations where project_id=?`, projectID).Scan(&count); err != nil {
+	// 导入的终端会话不参与 100 条裁剪：它们另有一套独立上限
+	// （maxImportedConversationsPerProject）。count 与删除 SQL 必须同一口径——
+	// 只豁免删除而把导入会话计入 count，会让一次新建会话就把正常历史删光
+	// （docs/59 §9）。
+	if err := tx.QueryRowContext(ctx, `select count(*) from conversations where project_id=? and import_source_path=''`, projectID).Scan(&count); err != nil {
 		return false, err
 	}
 	excess := count - maxConversationHistoryPerProject
@@ -3551,7 +3598,7 @@ func pruneConversationHistoryTx(ctx context.Context, tx *sql.Tx, projectID strin
 	// 尚未派发的定时运行已经握着一个占位会话（排队等工作区空闲时会一直留着）。
 	// 把它当普通历史淘汰，run.conversation_id 就指向一条不存在的会话，这一轮之后
 	// 再也派发不出去 —— 所以这类会话不参与裁剪。
-	rows, err := tx.QueryContext(ctx, `select id from conversations where project_id=? and is_current=0 and status not in ('running','active') and not exists(select 1 from supervision_conversation_links l where l.conversation_id=conversations.id) and not exists(select 1 from scheduled_task_runs r where r.conversation_id=conversations.id and r.status='`+scheduledRunQueued+`' and r.run_id='') order by last_activity_at asc,created_at asc,id asc limit ?`, projectID, excess)
+	rows, err := tx.QueryContext(ctx, `select id from conversations where project_id=? and import_source_path='' and is_current=0 and status not in ('running','active') and not exists(select 1 from supervision_conversation_links l where l.conversation_id=conversations.id) and not exists(select 1 from scheduled_task_runs r where r.conversation_id=conversations.id and r.status='`+scheduledRunQueued+`' and r.run_id='') order by last_activity_at asc,created_at asc,id asc limit ?`, projectID, excess)
 	if err != nil {
 		return false, err
 	}
@@ -4305,6 +4352,7 @@ func (s *Server) deleteConversation(w http.ResponseWriter, r *http.Request) {
 	}
 	// 指向该会话的通知已一并删除：让客户端重拉未读列表。
 	s.broadcastStateEvent(stEvNotifications, projectID)
+	s.invalidateExternalSessionsCache(projectID)
 	// Mark the old session before another lifecycle operation can reactivate
 	// the conversation. Stopping the underlying native process happens after
 	// releasing the global lock because it may block.
@@ -4461,6 +4509,7 @@ func (s *Server) deleteProjectConversations(w http.ResponseWriter, r *http.Reque
 	}
 	// 被删会话的通知已一并清掉：让客户端重拉未读列表。
 	s.broadcastStateEvent(stEvNotifications, projectID)
+	s.invalidateExternalSessionsCache(projectID)
 
 	sessions := s.stopConversationSessions(ids)
 	s.projectLifecycleMu.Unlock()
@@ -4501,11 +4550,12 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var c Conversation
-	err = s.db.QueryRowContext(r.Context(), `select id,project_id,claude_session_id,agent_id,agent_session_id,agent_runtime_id,agent_profile_revision_id,execution_policy,status,permission_mode,model_override,title,last_activity_at,claude_initialized,agent_initialized,is_current,created_at,exists(select 1 from git_task_records r where r.conversation_id=conversations.id) from conversations where id=$1`, id).Scan(&c.ID, &c.ProjectID, &c.ClaudeSessionID, &c.AgentID, &c.AgentSessionID, &c.AgentRuntimeID, &c.AgentProfileRevisionID, &c.ExecutionPolicy, &c.Status, &c.PermissionMode, &c.ModelOverride, &c.Title, &c.LastActivityAt, &c.ClaudeInitialized, &c.AgentInitialized, &c.IsCurrent, &c.CreatedAt, &c.IsOrchestration)
+	err = s.db.QueryRowContext(r.Context(), `select id,project_id,claude_session_id,agent_id,agent_session_id,agent_runtime_id,agent_profile_revision_id,execution_policy,status,permission_mode,model_override,title,last_activity_at,claude_initialized,agent_initialized,is_current,created_at,exists(select 1 from git_task_records r where r.conversation_id=conversations.id),coalesce(import_source_path,'') from conversations where id=$1`, id).Scan(&c.ID, &c.ProjectID, &c.ClaudeSessionID, &c.AgentID, &c.AgentSessionID, &c.AgentRuntimeID, &c.AgentProfileRevisionID, &c.ExecutionPolicy, &c.Status, &c.PermissionMode, &c.ModelOverride, &c.Title, &c.LastActivityAt, &c.ClaudeInitialized, &c.AgentInitialized, &c.IsCurrent, &c.CreatedAt, &c.IsOrchestration, &c.ImportSourcePath)
 	if err != nil {
 		writeError(w, 404, errors.New("conversation not found"))
 		return
 	}
+	c.Imported = strings.TrimSpace(c.ImportSourcePath) != ""
 	cutoff, rewoundAt, err := checkpointVisibilityFor(r.Context(), s.db, id)
 	if err != nil {
 		writeError(w, 500, err)
@@ -6610,6 +6660,12 @@ func (s *Server) acquireProjectWorkspace(projectID, owner string) (func(), bool)
 	return s.acquireWorkspace(projectID, owner)
 }
 
+// acquireProjectWorkspaceReason 保留被拒原因，供需要区分“目录正由任务托管持有”
+// 与普通占用的入口使用。
+func (s *Server) acquireProjectWorkspaceReason(projectID, owner string) (func(), error) {
+	return s.acquireWorkspaceWithReason(projectID, owner, true)
+}
+
 // acquireGitIndexLock serializes only Git index mutations. It deliberately
 // does not inspect or acquire the project workspace lease, so staging can run
 // while an AI process continues editing the worktree.
@@ -6644,9 +6700,18 @@ func (s *Server) acquireWorkspace(workspaceKey, owner string) (func(), bool) {
 }
 
 func (s *Server) acquireWorkspaceMode(workspaceKey, owner string, shared bool) (func(), bool) {
+	release, err := s.acquireWorkspaceWithReason(workspaceKey, owner, shared)
+	return release, err == nil
+}
+
+var errProjectWorkspaceBusy = errors.New("项目工作区正在被其他任务修改，请稍候再试")
+
+// acquireWorkspaceWithReason 保留被拒原因：调用方需要区分“目录正由任务托管持有”
+// 与普通占用，前者的出路是到任务托管页停止会话。
+func (s *Server) acquireWorkspaceWithReason(workspaceKey, owner string, shared bool) (func(), error) {
 	releaseAdmission, err := s.beginWorkspaceOperationMode(workspaceKey, owner, shared)
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
 	s.mu.Lock()
 	if s.projectWorkspaceLeases == nil {
@@ -6655,7 +6720,7 @@ func (s *Server) acquireWorkspaceMode(workspaceKey, owner string, shared bool) (
 	if s.gitIndexActive[workspaceKey] && !isAIWorkspaceOwner(owner) {
 		s.mu.Unlock()
 		releaseAdmission()
-		return nil, false
+		return nil, errProjectWorkspaceBusy
 	}
 	lease := s.projectWorkspaceLeases[workspaceKey]
 	// AI runs edit the same directory concurrently, just like independent CLI
@@ -6667,7 +6732,7 @@ func (s *Server) acquireWorkspaceMode(workspaceKey, owner string, shared bool) (
 	if lease != nil && ((lease.teardown && owner != projectDeleteWorkspaceOwner) || !workspaceLeaseCompatible(lease.owner, owner)) {
 		s.mu.Unlock()
 		releaseAdmission()
-		return nil, false
+		return nil, errProjectWorkspaceBusy
 	}
 	if lease == nil {
 		lease = &projectWorkspaceLease{owner: owner}
@@ -6697,7 +6762,7 @@ func (s *Server) acquireWorkspaceMode(workspaceKey, owner string, shared bool) (
 				delete(s.projectWorkspaceLeases, workspaceKey)
 			}
 		})
-	}, true
+	}, nil
 }
 
 func (s *Server) projectWorkspaceOccupiedError(projectID string) error {
@@ -8863,6 +8928,34 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, target any, allowEmpty b
 	}
 	return true
 }
+
+// decodeLimited 在 decode 的基础上强制 maxJSONBodyBytes 上限，失败时按超限/格式
+// 错误分别返回 413/400。invalidMessage 用于保留各接口原有的提示文案。
+func decodeLimited(w http.ResponseWriter, r *http.Request, target any, invalidMessage string) bool {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)).Decode(target); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, errors.New("request body too large"))
+		} else {
+			writeError(w, http.StatusBadRequest, errors.New(invalidMessage))
+		}
+		return false
+	}
+	return true
+}
+
+// decodeOptionalLenient 用于把请求体当作可选补充信息的接口（如插件启用/禁用）：
+// 格式错误按原逻辑忽略，但体积仍受 maxJSONBodyBytes 限制，超限时拒绝请求。
+func decodeOptionalLenient(w http.ResponseWriter, r *http.Request, target any) bool {
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)).Decode(target)
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		writeError(w, http.StatusRequestEntityTooLarge, errors.New("request body too large"))
+		return false
+	}
+	return true
+}
+
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -9007,6 +9100,15 @@ func localizedErrorText(err error, fallback string) string {
 	}
 	if strings.Contains(message, errTaskExecutionClaimed.Error()) {
 		return "任务已由其他执行来源管理，请先结束原执行或显式移出原队列。"
+	}
+	// 托管基线的两类错误已经写清了原因与可执行的出路（超限、忽略目录无法核对），
+	// 忽略目录的保存校验同理。它们同样以 409/400 返回，且可能经过目标协议包装，
+	// 不能再套上“操作冲突”兜底句。只认稳定哨兵：哈希不匹配、目标侧其它原因等
+	// 仍走正常兜底与内部错误过滤。
+	for _, prefix := range []string{supervisionSnapshotLimitPrefix, supervisionIgnoredProbePrefix, supervisionIgnoreRejectPrefix} {
+		if index := strings.Index(message, prefix); index >= 0 {
+			return message[index:]
+		}
 	}
 	if strings.HasPrefix(message, "project workspace is occupied") {
 		return "项目工作区正被其他 AI 任务或 Git 操作占用，请等待当前操作完成后重试。"
@@ -9205,6 +9307,9 @@ func containsUntranslatedEnglish(value string) bool {
 		"MCP": true, "Node": true, "OpenCode": true, "Qoder": true, "Windows": true, "npm": true,
 		"Git": true, "HTTP": true, "ID": true, "JSON": true, "NUL": true,
 		"SSH": true, "URL": true, "WSL": true,
+		// 大小单位夹在中文说明里时不能被判成“未翻译英文”，否则整句会被套上
+		// 与本意无关的兜底前缀。
+		"KiB": true, "MiB": true, "GiB": true,
 	}
 	for index := 0; index < len(value); {
 		if (value[index] < 'A' || value[index] > 'Z') && (value[index] < 'a' || value[index] > 'z') {

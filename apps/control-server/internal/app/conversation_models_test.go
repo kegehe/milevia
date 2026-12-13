@@ -178,6 +178,9 @@ func TestSSHCommandsCarryModel(t *testing.T) {
 	if !strings.Contains(codexCmd, "--skip-git-repo-check") {
 		t.Fatalf("SSH resume 缺少 --skip-git-repo-check，远端非 git 目录无法恢复会话: %q", codexCmd)
 	}
+	if !strings.Contains(codexCmd, `resume -c 'sandbox_mode="read-only"' -c 'approval_policy="never"'`) {
+		t.Fatalf("SSH resume 必须覆盖已保存的审批策略并保留只读沙箱: %q", codexCmd)
+	}
 
 	freshCodex := buildSSHCodexExecCommand(
 		AgentRunRequest{Prompt: "hi", ProjectPath: "/srv/app", Model: "gpt-5.5"},
@@ -185,6 +188,9 @@ func TestSSHCommandsCarryModel(t *testing.T) {
 	)
 	if !strings.Contains(freshCodex, `--disable responses_websockets -c 'model="gpt-5.5"' -c 'sandbox_mode=`) {
 		t.Fatalf("新会话的模型覆盖也应紧跟 transport 参数、排在 sandbox 之前: %q", freshCodex)
+	}
+	if !strings.Contains(freshCodex, `-c 'sandbox_mode="workspace-write"' -c 'approval_policy="never"'`) || !strings.Contains(freshCodex, "--sandbox workspace-write") {
+		t.Fatalf("SSH 新会话必须覆盖人工审批并保留工作区沙箱: %q", freshCodex)
 	}
 
 	// 无模型时不得出现 model 参数（Codex 与 Claude 两个分支都测）。
@@ -635,6 +641,9 @@ func TestCodexExecArgsPassModel(t *testing.T) {
 	if modelIndex < 0 || resumeIndex < 0 || modelIndex > resumeIndex {
 		t.Fatalf("模型覆盖应排在 resume 之前（与既有行为一致）: %q", resume)
 	}
+	if approvalIndex := indexOfArgument(resume, `approval_policy="never"`); approvalIndex <= resumeIndex || !containsArguments(resume, `sandbox_mode="read-only"`) {
+		t.Fatalf("审批覆盖必须传给 resume 子命令，并保留只读沙箱: %q", resume)
+	}
 
 	fresh := codexExecArgs(AgentRunRequest{Prompt: "hi", ProjectPath: "/p", Model: "gpt-5.5"}, nil, "/tmp/schema.json", "workspace-write")
 	if !strings.Contains(strings.Join(fresh, " "), `--output-schema /tmp/schema.json`) {
@@ -645,6 +654,9 @@ func TestCodexExecArgsPassModel(t *testing.T) {
 	}
 	if fresh[len(fresh)-1] != "-" || containsArguments(fresh, "hi") || !strings.Contains(strings.Join(fresh, " "), `-C /p --sandbox workspace-write`) {
 		t.Fatalf("新会话参数装配异常: %q", fresh)
+	}
+	if !containsArguments(fresh, `approval_policy="never"`) {
+		t.Fatalf("新会话必须显式使用后台审批策略: %q", fresh)
 	}
 
 	// 没有模型时不得注入任何 model 覆盖。

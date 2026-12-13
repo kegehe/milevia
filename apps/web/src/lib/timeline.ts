@@ -7,7 +7,7 @@ import { contentToText, agentSummary, toolSummary, formatTokens, formatDuration 
 const ignoredCodexStderr = new Set(["Reading additional input from stdin..."]);
 
 // allowedTechnicalTerms 是 app.go 的 containsUntranslatedEnglish 那份白名单的**逐词拷贝**
-// （13 个词，顺序也照抄）。localizedErrorDetail 是服务端那套本地化的镜像，判定必须与它
+// （顺序也照抄；大小单位 KiB/MiB/GiB 与其它技术词同等对待）。localizedErrorDetail 是服务端那套本地化的镜像，判定必须与它
 // 完全一致 —— **包括这份表**，因为差异就出在表上。
 //
 // 2026-10-08 对齐：这里原先写的是"先 replace 掉一份术语表、再看还剩没有 [A-Za-z]{3,}"，
@@ -22,15 +22,14 @@ const ignoredCodexStderr = new Set(["Reading additional input from stdin..."]);
 // 别凭记忆补词，也别改断词规则：timeline.test.ts 里有用例直接从 app.go 读出这份表逐词
 // 比对，另有一条钉住数字/下划线紧邻的形态。
 const allowedTechnicalTerms = new Set([
-  "AI", "API", "CLI", "Code", "CodeBuddy", "Codex", "Claude", "Cursor", "Git", "HTTP", "ID", "JSON", "MCP", "NUL", "Node", "OpenCode", "Qoder", "SSH", "URL", "WSL", "Windows", "npm",
+  "AI", "API", "CLI", "Code", "CodeBuddy", "Codex", "Claude", "Cursor", "Git", "HTTP", "ID", "JSON", "MCP", "NUL", "Node", "OpenCode", "Qoder", "SSH", "URL", "WSL", "Windows", "npm", "KiB", "MiB", "GiB",
 ]);
 
 // rawOutputTerms 在 app.go 那份之外多了三个词（NAT / localhost / wsl 小写），**只**用于
 // 本地化根本不经手的那几条路径 —— 工具结果、Codex 的命令/文件输出、聚合后的原始 stderr。
 //
 // 它们与服务端无从对齐，因为服务端在这几条链上只做搬运、不做本地化：tool_result 与
-// item.* 是 CLI 事件原样转发，stderr 更是逐行发事件（remote_control.go 的
-// remoteNoticeTypesSQL 刻意不含 stderr）。所以"这条原始输出要不要包一层兜底"的口径由
+// item.* 是 CLI 事件原样转发，stderr 更是逐行发事件。所以"这条原始输出要不要包一层兜底"的口径由
 // 前端自己定，取宽一点：wsl.exe 的 UTF-16LE 主机侧警告
 // 「wsl: 检测到 localhost 代理配置，但未镜像到 WSL。NAT 模式下的 WSL 不支持 localhost
 // 代理。」本身已经是可读中文 —— 而这三个词**不在**服务端白名单里（实测：服务端会把它判成
@@ -119,25 +118,6 @@ function localizedErrorDetail(value: unknown, fallback: string, allowed: Set<str
   // English or mixed-language errors \u2014 keep the fallback as a prefix, then
   // append the original error so users can see the real cause.
   return fallback + "\uff1a" + detail;
-}
-
-// Codex emits top-level failures as JSONL events. Depending on the failure
-// phase, its diagnostic is a string or a nested error object.
-//
-// 目前没有调用点（实际走的是导出的 eventDiagnostic）。真要启用它，先决定该配哪张词表：
-// 原始 CLI 事件传 rawOutputTerms，服务端已判过的 detail 用默认表。
-function eventErrorDetail(payload: Record<string, any>): string {
-  const nestedError = asRecord(payload.error);
-  return localizedErrorDetail(firstText(
-    payload.message,
-    payload.detail,
-    payload.reason,
-    typeof payload.error === "string" ? payload.error : "",
-    nestedError.message,
-    nestedError.detail,
-    nestedError.reason,
-    nestedError.code,
-  ), "任务执行失败，请查看任务日志后重试。");
 }
 
 // Codex 的裸退出诊断：只有退出码、没有可读原因。桌面端靠它决定这条失败要不要
@@ -385,18 +365,29 @@ export function eventDiagnostic(event: Event): EventDiagnostic | null {
   return null;
 }
 
+const codexApprovalNotice = "当前 Codex 会话配置了人工审批。后台运行无法接收人工确认，需要审批的操作会被拒绝。";
+const notionStartupNotice = "Notion MCP 启动未完成，本轮无法使用 Notion。";
+const notionAuthorizationNotice = "本轮无法使用 Notion MCP，请在对应运行环境中重新授权。";
+
 function codexToolNotice(message: string): string {
-  if (/^(?:\S+ )?ERROR rmcp::transport::worker: /.test(message)) {
+  if (/^WARNING: This thread is configured to ask a human for approval\./.test(message)
+    || /^- To (?:review requests yourself, run this turn from the TUI\.|change the thread's saved reviewer, pass .* to `codex exec resume`\.|disable approval prompts for this and future turns, pass .* to `codex exec resume`\.)$/.test(message)) {
+    return codexApprovalNotice;
+  }
+  if (/^(?:\S+\s+)?WARN codex_mcp_startup: MCP server unavailable server_name="notion" reason="startup still pending; omitted from this turn"$/.test(message)) {
+    return notionStartupNotice;
+  }
+  if (/^(?:\S+\s+)?ERROR rmcp::transport::worker: /.test(message)) {
     if (message.includes("AuthRequired(AuthRequiredError")
       && message.includes("https://mcp.notion.com/.well-known/oauth-protected-resource/")) {
-      return "Notion MCP 需要 OAuth 授权，请检查当前运行使用的 Notion 连接。";
+      return notionAuthorizationNotice;
     }
     if (message.includes("when Client(HttpRequest(")
       && message.includes("error sending request for url (https://mcp.notion.com/mcp)")) {
       return "Notion MCP 请求发送异常。请检查网络或代理，并在 MCP 管理中测试连接。";
     }
   }
-  const session = /^(?:\S+ )?ERROR codex_core::tools::router: error=write_stdin failed: Unknown process id (\d+)$/.exec(message);
+  const session = /^(?:\S+\s+)?ERROR codex_core::tools::router: error=write_stdin failed: Unknown process id (\d+)$/.exec(message);
   return session ? `Codex 命令会话 ${session[1]} 已失效。需要该命令的结果时，请重新运行该命令。` : "";
 }
 
@@ -405,30 +396,36 @@ function codexToolNotice(message: string): string {
 // CLI 是每条 stderr 一个事件（进度行、编译器提示、真实报错混在一起），逐条展示会刷屏，
 // 所以桌面按 run 聚合成一条"CLI 输出"；手机端也共用这条聚合规则（它把后续行并进同一条卡），
 // 两个界面对同一次失败给出的原因才会是同一段文字。
-export function cliOutputDiagnostic(messages: string[]): { title: string; detail: string; hasErrorDetail: boolean } | null {
+export function cliOutputDiagnostic(messages: string[]): { title: string; detail: string; rawOutput?: string; noticeOnly: boolean } | null {
   const kept = messages.map((message) => message.trim()).filter((message) => message && !isIgnoredCLIStderr(message));
   if (kept.length === 0) return null;
   const notices = new Set<string>();
   const details: string[] = [];
+  const rawOutput: string[] = [];
   let noticeOnly = true;
   for (const message of kept) {
     const notice = codexToolNotice(message);
     if (notice) {
       if (!notices.has(notice)) details.push(notice);
       notices.add(notice);
+      rawOutput.push(message);
     } else {
       noticeOnly = false;
       details.push(message);
     }
+  }
+  if (notices.has(notionAuthorizationNotice) && notices.delete(notionStartupNotice)) {
+    details.splice(details.indexOf(notionStartupNotice), 1);
   }
   const detail = details.join("\n");
   const fallback = "工具输出异常，请查看任务日志后重试。";
   const localized = noticeOnly ? detail : localizedErrorDetail(detail, fallback, rawOutputTerms);
   // 内部错误触发整组日志兜底时，仍保留已经转成安全文案的工具提示。
   return {
-    title: "CLI 输出",
+    title: noticeOnly ? "CLI 提示" : "CLI 输出",
     detail: localized === fallback ? [...notices, fallback].join("\n") : localized,
-    hasErrorDetail: !noticeOnly && localized !== fallback,
+    rawOutput: rawOutput.length ? rawOutput.join("\n") : undefined,
+    noticeOnly,
   };
 }
 
@@ -590,7 +587,7 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
   const fallbackTerminalFailures: Array<{ event: Event; detail: string }> = [];
   const codexFastFailEvents = new Map<string, { event: Event; detail: string }>();
   const stderrDiagnostics = new Map<string, { event: Event; messages: string[] }>();
-  const addDiagnostic = (event: Event, title: string, detail: string, detailed = true) => {
+  const addDiagnostic = (event: Event, title: string, detail: string, detailed = true, rawOutput?: string) => {
     const normalized = detail.trim();
     if (!normalized) return;
     const key = `${event.runId}:${normalized}`;
@@ -599,7 +596,7 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
     if (detailed) detailedRuns.add(event.runId);
     const payload = asRecord(event.payload);
     const taskId = typeof payload.taskId === "string" && payload.taskId ? payload.taskId : undefined;
-    errorItems.push({ kind: "error", id: event.id, createdAt: event.createdAt, runId: event.runId, title, detail: normalized, taskId });
+    errorItems.push({ kind: "error", id: event.id, createdAt: event.createdAt, runId: event.runId, title, detail: normalized, taskId, rawOutput });
   };
   for (const event of events) {
     const payload = asRecord(event.payload);
@@ -635,10 +632,16 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
   // progress line and compiler message.
   for (const { event, messages } of stderrDiagnostics.values()) {
     const diagnostic = cliOutputDiagnostic(messages);
-    if (diagnostic) addDiagnostic(event, diagnostic.title, diagnostic.detail, diagnostic.hasErrorDetail);
+    if (!diagnostic) continue;
+    if (diagnostic.noticeOnly) {
+      const system: SystemItem = { id: event.id, createdAt: event.createdAt, runId: event.runId, variant: "session", title: diagnostic.title, detail: diagnostic.detail, rawOutput: diagnostic.rawOutput };
+      systemItems.push(system);
+    } else {
+      addDiagnostic(event, diagnostic.title, diagnostic.detail, false, diagnostic.rawOutput);
+    }
   }
-  // The process exit code is useful only when the CLI provided no actionable
-  // diagnostic in JSONL or stderr for the same run.
+  // A structured error can replace a generic exit status. Stderr may contain
+  // unrelated diagnostics and cannot establish the outcome of the turn.
   for (const { event, detail } of fallbackTerminalFailures) {
     if (!detailedRuns.has(event.runId)) addDiagnostic(event, "执行失败", detail, false);
   }

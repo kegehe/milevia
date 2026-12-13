@@ -56,13 +56,26 @@ func (s *Server) refreshSupervisionEvidenceEnvironments(ctx context.Context, id 
 		return nil
 	}
 	var source supervisionWorkspaceSource
+	var overBudget []string
 	if err := s.withSupervisionTx(ctx, id, time.Now().UTC(), func(tx *sql.Tx, admissions map[string]WorkspaceAdmission, current *supervisionSession) error {
 		if current.StateVersion != ss.StateVersion || current.Control != "" || current.RecoveryState != "ready" {
 			return errSupervisionState
 		}
 		var err error
 		source, err = s.supervisionWorkspaceSourceTx(ctx, tx, current, admissions[current.AdmissionID])
-		return err
+		if err != nil {
+			return err
+		}
+		// 环境复核的对象是“当前上下文里的证据”，必须按该基线记录的忽略范围
+		// 重新观察。改用项目最新设置会在用户尚未接受漂移时把未变化的环境
+		// 误判成变化，并连带把任务打回修复。
+		pc, err := loadSupervisionProjectContext(ctx, tx, id, "current")
+		if err != nil {
+			return err
+		}
+		source.Ignores = supervisionBaselineIgnores(pc.Manifest.Ignored)
+		overBudget = supervisionOverBudgetPaths(pc.Manifest)
+		return nil
 	}); err != nil {
 		return err
 	}
@@ -74,7 +87,7 @@ func (s *Server) refreshSupervisionEvidenceEnvironments(ctx context.Context, id 
 		key := supervisionCheckSemanticHash(result.Check)
 		actual, exists := cache[key]
 		if !exists {
-			actual, err = source.environment(ctx, s, item.Plan, result.Check)
+			actual, err = source.environment(ctx, s, item.Plan, result.Check, overBudget)
 			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()

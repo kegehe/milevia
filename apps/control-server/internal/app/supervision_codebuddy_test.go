@@ -42,7 +42,7 @@ func TestSupervisionCodebuddyArgumentsDenyAllKnownBuiltinsAndUseStdin(t *testing
 	request := schedulerCLIRequestForTest()
 	request.ReasoningEffort = ""
 	args := supervisionCodebuddyArgs(request, supervisionCLIInfo{Entrypoint: "/trusted/entry"})
-	if !containsArguments(args, "--tools", "MileviaNoExecutionTool") || !containsArguments(args, "--setting-sources", "") || !containsArguments(args, "--permission-mode", "dontAsk") {
+	if !containsArguments(args, "--tools", "MileviaNoExecutionTool") || !containsArguments(args, "--disallowedTools", "WeComChannel", "Compact") || !containsArguments(args, "--channels", "") || !containsArguments(args, "--setting-sources", "") || !containsArguments(args, "--permission-mode", "dontAsk") {
 		t.Fatal("missing isolation options")
 	}
 	var settings struct {

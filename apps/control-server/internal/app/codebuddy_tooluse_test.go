@@ -1,18 +1,11 @@
 package app
 
 import (
-	"bufio"
-	"bytes"
-	"context"
-	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
-	"time"
 )
 
 // 钉死 codebuddy 在"需要实际工具调用"（这里用内置 Read 读一个文件）时的 stream-json
@@ -30,51 +23,7 @@ func TestCodebuddyLiveToolUse(t *testing.T) {
 	}
 	frames := []string{`{"type":"user","message":{"role":"user","content":"Read the file data.txt in the current directory and tell me its exact content verbatim."}}`}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-	var cmd *exec.Cmd
-	if strings.HasSuffix(strings.ToLower(bin), ".cmd") || strings.HasSuffix(strings.ToLower(bin), ".bat") {
-		cmd = exec.CommandContext(ctx, "cmd", "/d", "/c", bin, "-p", "--input-format", "stream-json", "--output-format", "stream-json")
-	} else {
-		cmd = exec.CommandContext(ctx, bin, "-p", "--input-format", "stream-json", "--output-format", "stream-json")
-	}
-	cmd.Dir = dir
-	// 直接子进程退出不代表管道关闭：CLI 派生的后代若继承了 stdout，Wait 会一直等
-	// 那个写端关闭（本机实测能挂到外层测试超时）。给 I/O 收尾设上限，超时就关管道返回。
-	cmd.WaitDelay = 10 * time.Second
-	if runtime.GOOS != "windows" {
-		configureProcessGroup(cmd)
-	}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatalf("open stdin: %v", err)
-	}
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start codebuddy: %v", err)
-	}
-	for _, frame := range frames {
-		if _, err := stdin.Write([]byte(frame + "\n")); err != nil {
-			t.Fatalf("write frame: %v", err)
-		}
-	}
-	_ = stdin.Close()
-	_ = cmd.Wait()
-
-	var events []map[string]any
-	sc := bufio.NewScanner(&out)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		var ev map[string]any
-		if json.Unmarshal([]byte(line), &ev) == nil {
-			events = append(events, ev)
-		}
-	}
+	events := runCodebuddyStreamJSON(t, bin, dir, frames)
 
 	var types []string
 	for _, ev := range events {

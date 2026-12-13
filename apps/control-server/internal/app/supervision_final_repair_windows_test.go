@@ -36,7 +36,9 @@ func TestSupervisionFinalFailureReopensOnlyAffordableUncontrolledRepair(t *testi
 				setSupervisionPhaseForTest(t, s, ss.ID, "finalizing")
 				action := supervisionWorkflowAction{Type: "request_review", SessionID: ss.ID, TaskID: ids[0], RequirementsRevision: 1, PlanRevision: 1, ContextID: pc.ID, Instruction: "根据当前代码和测试证据逐点独立审查"}
 				if role == "test" {
+					// 验证动作不带 instruction：字段按动作类型核对。
 					action.Type = "request_verification"
+					action.Instruction = ""
 					action.Checks = []supervisionCheck{{ID: "behavior", AcceptanceIDs: []string{"behavior"}, Program: "node", Args: []string{"a/check.cjs"}, Directory: ".", TimeoutMillis: 30000}}
 				}
 				applyWorkflowActionForTest(t, s, ss.ID, action)

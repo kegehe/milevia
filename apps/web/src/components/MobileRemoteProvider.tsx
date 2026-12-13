@@ -9,7 +9,7 @@ import { MobileRemoteEventStreamContext, useMobileRemoteEventStream, type Shared
 import { mobileStreamScope, initializeMobileStreamCursor, readMobileNotificationBaseline, saveMobileStreamCursor } from "../features/remote/mobile-stream-state";
 import { MobileNotificationDelivery, MOBILE_NOTIFICATION_MAX_AGE_MS, isRecoverableMobileNotification, sendNativeMobileNotification, type NotificationDiagnostic } from "../features/remote/mobile-notification-delivery";
 import { MOBILE_DEVICES_CHANGED_EVENT, markDeviceRevoked, readActiveToken, readDevices, reconcileDevices, setActiveToken, updateDevice } from "../lib/mobile-devices";
-import { mobileNotificationContent, notificationIDFromEventID, shouldNotifyWhileAway, shouldPresentMobileNotification, toNotificationPermission } from "../lib/mobile-notify";
+import { isBackloggedMobileEvent, mobileNotificationContent, mobileNotificationDigest, notificationIDFromEventID, shouldNotifyWhileAway, shouldPresentMobileNotification, toNotificationPermission } from "../lib/mobile-notify";
 import { useDocumentVisible } from "../lib/useDocumentVisible";
 import { useUIPreferences } from "../stores/useUIPreferences";
 
@@ -178,6 +178,18 @@ export function MobileRemoteProvider({ children }: { children: ReactNode }) {
           new Notification(item.content.title, { body: item.content.body, tag: `${scope}:${item.id}` });
         }
       },
+      // 断线/关 App 期间的补发结果合成一条；否则打开 App 会把之前跑过的任务逐条重弹。
+      sendDigest: async (items) => {
+        const single = items.length === 1 ? items[0] : null;
+        const content = mobileNotificationDigest(items);
+        const id = notificationIDFromEventID(single ? `${scope}:${single.id}` : `${scope}:digest:${items[0].id}:${items[items.length - 1].id}:${items.length}`);
+        if (Capacitor.isNativePlatform()) await sendNativeMobileNotification(LocalNotifications, id, content, instanceId,
+          () => !cancelled && preferencesRef.current.systemNotificationsEnabled && isCurrentMobileToken(token));
+        else {
+          if (typeof Notification === "undefined" || Notification.permission !== "granted") throw new Error("浏览器尚未允许系统通知。");
+          new Notification(content.title, { body: content.body, tag: single ? `${scope}:${single.id}` : `${scope}:digest:${items[0].id}:${items[items.length - 1].id}:${items.length}` });
+        }
+      },
       onDiagnostic: (value) => { setDiagnostic(value); if (value.status === "failed") console.warn("[mobile-notifications]", value.message); },
     });
     queueRef.current = queue;
@@ -269,10 +281,15 @@ export function MobileRemoteProvider({ children }: { children: ReactNode }) {
       // 锁屏期间积压、回前台才被 JS 处理的完成事件，也属于补发，不能按“此刻在前台”丢弃。
       const missedWhileAway = awayIntervalsRef.current.some((interval) => createdAt >= interval.start && createdAt <= interval.end);
       const recovered = Number.isFinite(createdAt) && (createdAt < startedAtRef.current || missedWhileAway) && isRecoverableMobileNotification(value.type);
+      // 解冻/重连时 SSE 读循环可能先于前后台回调处理积压，那时 away 为真、离场区间未闭合，
+      // recovered 兜不住；"事件已经放了多久"是独立于回调顺序的判据。
+      // 只汇总结果类事件：审批/提问这类可操作状态即使积压也要单独弹，不能埋进结果摘要。
+      const backlog = isBackloggedMobileEvent(createdAt) && isRecoverableMobileNotification(value.type);
       const content = mobileNotificationContent(value);
       if (content && value.eventId && afterBaseline) {
         if (recent && (away || recovered) && allowsNotification(value.type || "")) {
-          queueRef.current?.enqueue(value.eventId, content, Number.isFinite(createdAt) ? createdAt : Date.now(), value.type);
+          // 补发（断线/关 App/锁屏积压）的结果聚合成一条，避免打开 App 时逐条重弹。
+          queueRef.current?.enqueue(value.eventId, content, Number.isFinite(createdAt) ? createdAt : Date.now(), value.type, { digest: recovered || backlog });
           void queueRef.current?.flush().catch(reportError);
         } else {
           queueRef.current?.rememberHandled(value.eventId);

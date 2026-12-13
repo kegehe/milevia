@@ -333,8 +333,7 @@ func checkpointSnapshotPresent(path string, cache map[string]bool) bool {
 func (s *Server) rewindConversation(w http.ResponseWriter, r *http.Request) {
 	conversationID := chi.URLParam(r, "conversationID")
 	var req rewindRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, errors.New("invalid rewind request"))
+	if !decodeLimited(w, r, &req, "invalid rewind request") {
 		return
 	}
 	if req.Mode == "" {
@@ -352,6 +351,10 @@ func (s *Server) rewindConversation(w http.ResponseWriter, r *http.Request) {
 	// 禁掉了，手机与直接调用没有那层保护。
 	if s.isOrchestrationConversation(r.Context(), conversationID) {
 		writeError(w, http.StatusConflict, errors.New("automatic orchestration conversations are read-only"))
+		return
+	}
+	if err := s.rejectImportedConversationCapability(r.Context(), conversationID); err != nil {
+		writeError(w, http.StatusConflict, err)
 		return
 	}
 	if err := rejectActiveSupervisionConversation(r.Context(), s.db, conversationID); err != nil {
@@ -914,6 +917,11 @@ func checkpointShadowDir(storageRoot, conversationID string) string {
 func (s *Server) checkpointGitPaths(projectPath, projectRunner, gitDir string) (string, string, error) {
 	switch projectRunner {
 	case "", "windows-local":
+		// 历史数据可能把 WSL UNC 路径挂在 local runner 下；未安装 WSL 时交给本机
+		// git 会 stat 该路径并触发安装提示（见 errWSLUncHostAccess）。
+		if err := guardWSLUncHostAccess(projectPath); err != nil {
+			return "", "", err
+		}
 		return projectPath, gitDir, nil
 	case "wsl-local":
 		// The native Linux/WSL service uses wsl-local as its own Runner ID.
@@ -1136,6 +1144,11 @@ func (s *Server) restoreCheckpointCode(ctx context.Context, req checkpointRestor
 	if workTree == "" {
 		// 升级前的节点（或工作区从未记录）：那时拍的就是项目根。
 		workTree = req.ProjectPath
+	}
+	// 历史节点的工作区可能是 \\wsl$ UNC。本机没装 WSL 时不要 stat：它会触发 Windows
+	// 拉起 wsl.exe 安装提示（见 errWSLUncHostAccess），按"工作区不可用"返回即可。
+	if err := guardWSLUncHostAccess(workTree); err != nil {
+		return errors.New("checkpoint workspace unavailable")
 	}
 	if _, err := os.Stat(workTree); err != nil {
 		return errors.New("checkpoint workspace unavailable")
@@ -1565,9 +1578,13 @@ func (s *Server) clearContextRebuildFlag(conversationID string) {
 // 发送路径只有一条 SQLite 连接。
 func (s *Server) contextRebuildPreamble(ctx context.Context, tx *sql.Tx, conversationID string) (string, error) {
 	cutoff, rewoundAt, err := checkpointVisibilityFor(ctx, tx, conversationID)
-	if err != nil || cutoff == nil {
+	if err != nil {
 		return "", err
 	}
+	// cutoff 为 NULL 有两种来源：从未回退过的普通会话（不会走到这里），以及从终端导入、
+	// 刚被「改用历史重建」的会话。后者没有 checkpoint，但仍要把导入的 messages 喂回去，
+	// 否则重建出来的是一个空会话（docs/59 §6.6）。
+	// checkpointVisibilityClause 在 cutoff 为 nil 时返回空串，下面的查询就是全量历史。
 	query := `select role,content,attachments from messages where conversation_id=? and parent_tool_use_id='' and role in ('user','assistant')`
 	args := []any{conversationID}
 	if clause, clauseArgs := checkpointVisibilityClause("created_at", cutoff, rewoundAt); clause != "" {

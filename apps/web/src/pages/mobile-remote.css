@@ -1323,13 +1323,13 @@ html.barcode-scanner-active .mobile-remote > *:not(.mobile-scan) { visibility: h
 }
 /* 卡片是「按住拖动」的载体：长按时浏览器的文本选择与放大镜会打断自己的手势判定
    （Android 的选择工具条一出来就可能把 pointer 掐掉）。项目名与分支不是用户需要选中的内容，
-   直接把浏览器的长按能力关掉，交给自己的 320ms 判定。 */
+   直接把浏览器的长按能力关掉，交给卡片的手势判定。 */
 .mobile-project-choice { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 
 /* 桌面浏览器打开 /mobile 时也给个像样的光标（触摸端无感）。 */
 body.card-drag-active .mobile-project-choice { cursor: grabbing; }
 
-/* 「长按磁贴可拖动换位」：只在没成功拖过一次时出现，拖成一次就永久收起。 */
+/* 首次排序提示在用户成功调整顺序后收起。 */
 .mobile-project-drag-hint { margin: -2px 0 10px; color: #587568; font-size: 12px; line-height: 1.45; }
 
 /* 配对状态行：沿用"刷新结果条"的视觉语言（同一页里"流程结果"长得一样）。
@@ -1849,7 +1849,7 @@ body.card-drag-active .mobile-project-choice { cursor: grabbing; }
 .mobile-ask footer button, .mobile-approval footer button, .mobile-sheet-actions button, .mobile-sheet-custom button { flex: 1; min-height: 36px; border-radius: 8px; font-weight: 700; }
 .mobile-ask footer button.primary, .mobile-approval footer button.primary, .mobile-sheet-custom button { border: 0; color: #fff; background: #2c7567; }
 .mobile-sheet-actions button.danger { border: 0; color: #fff; background: #a33b32; }
-.mobile-approval p, .mobile-sheet-note, .mobile-sheet-current { margin: 8px 0 0; color: #3d5149; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mobile-approval p, .mobile-sheet-note { margin: 8px 0 0; color: #3d5149; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .mobile-sheet-backdrop { position: fixed; z-index: 80; inset: 0; display: flex; align-items: flex-end; background: rgba(18, 32, 28, .35); }
 .mobile-sheet { width: min(640px, 100%); margin: 0 auto; border-radius: 16px 16px 0 0; padding: 14px 14px calc(14px + env(safe-area-inset-bottom)); background: #fff; }
 .mobile-sheet header { display: flex; align-items: center; justify-content: space-between; }
@@ -1884,3 +1884,36 @@ body.card-drag-active .mobile-project-choice { cursor: grabbing; }
 @media (prefers-reduced-motion: reduce) { .mobile-attachment-quota-bar i { transition: none; } }
 .mobile-attachment-quota small { display: block; margin-top: 6px; color: #8a95a7; font-size: 11px; line-height: 1.5; }
 .mobile-composer-schedule { margin-bottom: 2px; }
+
+/* ── 切换模型弹窗（方案③ 双栏卡阵）────────────────────────────────────
+   骨架限高：.mobile-sheet 三处共用（模型 / 执行权限 / 附件面板），列表一长
+   不再把标题顶出屏幕（实测 18 条时 sheet 1406px vs 视口 915px）。
+   模型弹窗再分固定 header/note + 滚动内容区（.mobile-model-scroll）；
+   推理强度复用线上 .mobile-priority-picker 分段（替换原生 select）；
+   目录徽标底色判据收口在 MobileSessionDock 的 modelBrandColor 纯函数。 */
+.mobile-sheet { max-height: calc(100dvh - 32px); overflow-y: auto; overscroll-behavior: contain; }
+.mobile-model-sheet { display: flex; flex-direction: column; overflow-y: hidden; }
+.mobile-model-note { margin: 6px 0 0; color: #748b81; font-size: 12px; line-height: 1.5; }
+.mobile-model-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin-top: 4px; }
+.mobile-model-hero { display: flex; align-items: center; gap: 14px; margin-top: 10px; padding: 16px; border-radius: 18px; background: linear-gradient(135deg, #2c7567, #1d4a3e); color: #fff; box-shadow: 0 8px 20px rgba(28, 74, 62, .28); }
+.mobile-model-mark { flex: none; width: 28px; height: 28px; border-radius: 9px; display: flex; align-items: center; justify-content: center; color: #fff; font-size: 13px; font-weight: 800; }
+.mobile-model-hero .mobile-model-mark { width: 44px; height: 44px; border-radius: 14px; font-size: 19px; background: rgba(255, 255, 255, .18); }
+.mobile-model-hero-t { flex: 1; min-width: 0; }
+.mobile-model-hero-t b { display: block; font-size: 16px; font-weight: 800; }
+.mobile-model-hero-t small { display: block; margin-top: 2px; font-size: 11.5px; color: #cfe4d8; }
+.mobile-model-hero-t small:empty { display: none; }
+.mobile-model-now { flex: none; font-size: 11.5px; font-weight: 800; color: #d9f2e4; }
+.mobile-model-cap { margin: 16px 2px 8px; font-size: 10px; font-weight: 800; letter-spacing: 1.6px; color: #748b81; }
+.mobile-model-reasoning { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-top: 0; }
+.mobile-model-reasoning .mobile-priority-option { min-height: 38px; }
+.mobile-model-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+.mobile-model-card { position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 7px; text-align: left; border: 1px solid #e3ece7; border-radius: 15px; padding: 12px; background: #fff; font: inherit; cursor: pointer; }
+.mobile-model-card b { font-size: 12.5px; font-weight: 700; color: #1d3a31; overflow-wrap: anywhere; }
+.mobile-model-card small { font-size: 10.5px; color: #748b81; line-height: 1.35; min-height: 14px; }
+.mobile-model-card:disabled { cursor: default; opacity: .6; }
+.mobile-model-card.selected { border-color: #2c7567; background: #f0f9f4; box-shadow: 0 0 0 1px #2c7567 inset; }
+.mobile-model-card.selected::after { content: "✓"; position: absolute; top: 9px; right: 10px; width: 18px; height: 18px; border-radius: 50%; background: #2c7567; color: #fff; font-size: 11px; font-weight: 800; display: flex; align-items: center; justify-content: center; }
+/* 自定义表单（模型名 / variant）：输入框占满一行、按钮不换行——
+   上面那条 `.mobile-sheet-custom button { flex: 1 }` 会把两字按钮压成竖排。 */
+.mobile-sheet-custom div input { flex: 1; min-width: 0; width: auto; }
+.mobile-sheet-custom div button { flex: none; padding: 0 16px; white-space: nowrap; }

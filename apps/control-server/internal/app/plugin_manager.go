@@ -1706,8 +1706,7 @@ func (s *Server) pluginDetailsHandler(w http.ResponseWriter, r *http.Request) {
 func (s *Server) installRunnerPlugin(w http.ResponseWriter, r *http.Request) {
 	runnerID := chi.URLParam(r, "runnerID")
 	var request pluginInstallRequest
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-		writeError(w, http.StatusBadRequest, errors.New("请求格式无效"))
+	if !decodeLimited(w, r, &request, "请求格式无效") {
 		return
 	}
 	if err := validatePluginSelector(request.Plugin); err != nil {
@@ -1760,7 +1759,9 @@ func (s *Server) setRunnerPluginEnabled(w http.ResponseWriter, r *http.Request) 
 		ProjectID         string `json:"projectId,omitempty"`
 		RecordProjectPath string `json:"recordProjectPath,omitempty"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&request)
+	if !decodeOptionalLenient(w, r, &request) {
+		return
+	}
 	s.runPluginMutation(w, r, runnerID, firstNonEmpty(request.AgentID, pluginQueryAgent(r)), pluginID, request.Scope, request.ProjectID, request.RecordProjectPath, func(adapter pluginAdapter, exec *pluginExec, projectPath string, record PluginRecord) (PluginActionResult, error) {
 		return adapter.SetEnabled(r.Context(), exec, projectPath, record, enabled)
 	})
@@ -1776,7 +1777,9 @@ func (s *Server) updateRunnerPlugin(w http.ResponseWriter, r *http.Request) {
 		RecordProjectPath   string `json:"recordProjectPath,omitempty"`
 		AcceptCommandSHA256 string `json:"acceptCommandSha256,omitempty"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&request)
+	if !decodeOptionalLenient(w, r, &request) {
+		return
+	}
 	s.runPluginMutation(w, r, runnerID, firstNonEmpty(request.AgentID, pluginQueryAgent(r)), pluginID, request.Scope, request.ProjectID, request.RecordProjectPath, func(adapter pluginAdapter, exec *pluginExec, projectPath string, record PluginRecord) (PluginActionResult, error) {
 		return adapter.Update(r.Context(), exec, projectPath, record, request.AcceptCommandSHA256)
 	})
@@ -1876,8 +1879,7 @@ func (s *Server) addPluginMarketplace(w http.ResponseWriter, r *http.Request) {
 		Scope     string `json:"scope"`
 		ProjectID string `json:"projectId,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-		writeError(w, http.StatusBadRequest, errors.New("请求格式无效"))
+	if !decodeLimited(w, r, &request, "请求格式无效") {
 		return
 	}
 	if err := validatePluginName("市场来源", request.Source, false); err != nil {
@@ -1951,7 +1953,9 @@ func (s *Server) updatePluginMarketplaces(w http.ResponseWriter, r *http.Request
 		Name      string `json:"name"`
 		ProjectID string `json:"projectId,omitempty"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&request)
+	if !decodeOptionalLenient(w, r, &request) {
+		return
+	}
 	// 空名称表示刷新全部市场；非空时同样要做参数校验。
 	if err := validatePluginName("市场名称", request.Name, true); err != nil {
 		writeError(w, http.StatusBadRequest, err)

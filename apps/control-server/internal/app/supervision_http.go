@@ -37,6 +37,8 @@ func (s *Server) registerSupervisionRoutes(r chi.Router) {
 	r.Post("/api/supervision-profiles/{profileID}/disable", s.supervisionProfileHandler(s.disableAgentProfile))
 	r.Post("/api/supervision-profile-revisions/{revisionID}/revoke", s.supervisionProfileHandler(s.revokeAgentProfileRevision))
 	r.Get("/api/projects/{projectID}/supervision/capabilities", s.supervisionCapabilitiesHTTP)
+	r.Get("/api/projects/{projectID}/supervision/ignores", s.supervisionIgnoresHTTP)
+	r.Put("/api/projects/{projectID}/supervision/ignores", s.updateSupervisionIgnoresHTTP)
 	r.Get("/api/projects/{projectID}/supervision", s.listSupervisionHTTP)
 	r.With(s.supervisionRequestMiddleware).Post("/api/projects/{projectID}/supervision", s.createSupervisionHTTP)
 	r.Get("/api/supervision/{supervisionID}", s.supervisionDetailHTTP)
@@ -44,7 +46,6 @@ func (s *Server) registerSupervisionRoutes(r chi.Router) {
 	r.With(s.supervisionRequestMiddleware).Post("/api/supervision/{supervisionID}/control", s.supervisionControlHTTP)
 	r.With(s.supervisionRequestMiddleware).Put("/api/supervision/{supervisionID}/budget", s.supervisionBudgetHTTP)
 	r.With(s.supervisionRequestMiddleware).Put("/api/supervision/{supervisionID}/roles", s.supervisionRolesHTTP)
-	r.With(s.supervisionRequestMiddleware).Put("/api/supervision/{supervisionID}/archive", s.supervisionArchiveHTTP)
 	r.With(s.supervisionRequestMiddleware).Post("/api/supervision/{supervisionID}/instructions", s.supervisionInstructionHTTP)
 	r.With(s.supervisionRequestMiddleware).Post("/api/supervision/{supervisionID}/questions/{questionID}/answer", s.supervisionAnswerHTTP)
 	r.With(s.supervisionRequestMiddleware).Post("/api/supervision/{supervisionID}/manual-evidence", s.supervisionManualEvidenceHTTP)
@@ -53,6 +54,7 @@ func (s *Server) registerSupervisionRoutes(r chi.Router) {
 	r.Get("/api/supervision/{supervisionID}/changes", s.supervisionChangesHTTP)
 	r.Get("/api/supervision/{supervisionID}/artifacts/{executionID}/{asset}", s.supervisionArtifactHTTP)
 	r.Delete("/api/supervision/{supervisionID}/artifacts", s.cleanSupervisionArtifactsHTTP)
+	r.Delete("/api/supervision/{supervisionID}", s.deleteSupervisionHTTP)
 }
 
 func (s *Server) supervisionCapabilityForProject(ctx context.Context, project Project, agent string, probe bool) supervisionCapability {
@@ -122,6 +124,13 @@ func (s *Server) supervisionCapabilitiesHTTP(w http.ResponseWriter, r *http.Requ
 		writeSupervisionHTTPError(w, err)
 		return
 	}
+	// 忽略目录读取失败只降级这一项：能力接口是托管页的总入口，不能因为一张
+	// 项目设置表读不到就让整页不可用。错误随响应回传，由编辑器展示。
+	ignoredPaths, ignoredPathsDropped, loadErr := readSupervisionProjectIgnores(r.Context(), s.db, project.ID)
+	ignoredPathsError := ""
+	if loadErr != nil {
+		ignoredPaths, ignoredPathsDropped, ignoredPathsError = []string{}, []string{}, redactAgentText(loadErr.Error())
+	}
 	agents := make([]supervisionCapability, 0, len(agentCatalogEntries))
 	for _, entry := range agentCatalog() {
 		agents = append(agents, s.supervisionCapabilityForProject(r.Context(), project, entry.ID, false))
@@ -159,7 +168,7 @@ func (s *Server) supervisionCapabilitiesHTTP(w http.ResponseWriter, r *http.Requ
 	}
 	target := s.supervisionProjectTarget(project)
 	target.TargetID = destination
-	writeJSON(w, http.StatusOK, map[string]any{"profiles": profiles, "agents": agents, "target": target, "defaultAgentId": preferences.DefaultAgentID, "defaultBudget": defaultSupervisionBudget(), "browser": "按需核对项目目标环境的Playwright、Chromium及独立测试服务", "maxTasks": 500})
+	writeJSON(w, http.StatusOK, map[string]any{"profiles": profiles, "agents": agents, "target": target, "defaultAgentId": preferences.DefaultAgentID, "defaultBudget": defaultSupervisionBudget(), "ignoredPaths": ignoredPaths, "ignoredPathsDropped": ignoredPathsDropped, "ignoredPathsError": ignoredPathsError, "browser": "按需核对项目目标环境的Playwright、Chromium及独立测试服务", "maxTasks": 500})
 }
 
 func writeSupervisionHTTPError(w http.ResponseWriter, err error) {
@@ -174,7 +183,7 @@ func writeSupervisionHTTPError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) listSupervisionHTTP(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.QueryContext(r.Context(), `select id from supervision_sessions where project_id=? and (archived_at is null or ?) order by created_at desc,id desc limit 100`, chi.URLParam(r, "projectID"), r.URL.Query().Get("includeArchived") == "1")
+	rows, err := s.db.QueryContext(r.Context(), `select id from supervision_sessions where project_id=? order by created_at desc,id desc limit 100`, chi.URLParam(r, "projectID"))
 	if err != nil {
 		writeSupervisionHTTPError(w, err)
 		return
@@ -491,7 +500,7 @@ func (s *Server) supervisionDetailHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jobs := []supervisionRoleJob{}
-	rows, err = tx.QueryContext(ctx, `select execution_id from supervision_role_jobs where session_id=? order by created_at desc limit 100`, id)
+	rows, err = tx.QueryContext(ctx, `select execution_id from supervision_role_jobs where session_id=? order by created_at desc limit 101`, id)
 	if err != nil {
 		writeSupervisionHTTPError(w, err)
 		return
@@ -512,6 +521,10 @@ func (s *Server) supervisionDetailHTTP(w http.ResponseWriter, r *http.Request) {
 		writeSupervisionHTTPError(w, err)
 		return
 	}
+	jobsTruncated := len(ids) > 100
+	if jobsTruncated {
+		ids = ids[:100]
+	}
 	for _, execution := range ids {
 		job, err := loadSupervisionRoleJob(ctx, tx, execution)
 		if err != nil {
@@ -519,6 +532,15 @@ func (s *Server) supervisionDetailHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		jobs = append(jobs, job)
+	}
+	// 证据取满 100 条时再问一次是否还有：只按条数判断会把“正好 100 条”误报成截断。
+	evidenceTruncated := false
+	if len(evidence) == 100 {
+		taskFilter := r.URL.Query().Get("taskId")
+		if err := tx.QueryRowContext(ctx, `select exists(select 1 from (select 1 from supervision_evidence where session_id=? and (?='' or task_id=?) order by rowid desc limit 1 offset 100))`, id, taskFilter, taskFilter).Scan(&evidenceTruncated); err != nil {
+			writeSupervisionHTTPError(w, err)
+			return
+		}
 	}
 	questions := []map[string]any{}
 	rows, err = tx.QueryContext(ctx, `select id,task_id,question,answer,created_at,answered_at,expired from supervision_questions where session_id=? order by created_at,id`, id)
@@ -610,6 +632,11 @@ func (s *Server) supervisionDetailHTTP(w http.ResponseWriter, r *http.Request) {
 		writeSupervisionHTTPError(w, err)
 		return
 	}
+	progress, err := supervisionProgressTx(ctx, tx, ss, wait)
+	if err != nil {
+		writeSupervisionHTTPError(w, err)
+		return
+	}
 	protection, err := supervisionProtectionViewTx(ctx, tx, ss)
 	if err != nil {
 		writeSupervisionHTTPError(w, err)
@@ -629,13 +656,15 @@ func (s *Server) supervisionDetailHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var projectContext any
 	if contextErr == nil {
-		projectContext = map[string]any{"id": pc.ID, "revisionId": pc.RevisionID, "rulesHash": pc.RulesHash, "rules": pc.Rules, "entries": len(pc.Manifest.Entries)}
+		projectContext = map[string]any{"id": pc.ID, "revisionId": pc.RevisionID, "rulesHash": pc.RulesHash, "rules": pc.Rules, "entries": len(pc.Manifest.Entries), "ignored": supervisionBaselineIgnores(pc.Manifest.Ignored), "overBudget": supervisionOverBudgetPaths(pc.Manifest)}
 	}
 	storage := map[string]any{"reservedBytes": reserved, "bytes": stored, "limitBytes": ss.Budget.storageLimit(), "diskReserveBytes": supervisionDiskReserve, "accounting": "logical_payload"}
 	if diskErr == nil {
 		storage["diskFreeBytes"] = diskFree
 	}
-	response := map[string]any{"protection": protection, "wait": wait, "storage": storage, "session": ss, "tasks": tasks, "plans": plans, "jobs": jobs, "evidence": evidence, "questions": questions, "events": events, "projectContext": projectContext, "artifacts": artifacts, "evidenceTruncated": len(evidence) == 100, "jobsTruncated": len(jobs) == 100, "eventsTruncated": len(events) == 150 && events[len(events)-1].Seq > 1}
+	// serverTime 让页面用服务端时钟给 progress 里的时间戳做差：手机端或局域网页面
+	// 的本地时钟可能偏差几分钟，直接相减会把健康回合显示成“长时间没有输出”。
+	response := map[string]any{"progress": progress, "serverTime": time.Now().UTC(), "protection": protection, "wait": wait, "storage": storage, "session": ss, "tasks": tasks, "plans": plans, "jobs": jobs, "evidence": evidence, "questions": questions, "events": events, "projectContext": projectContext, "artifacts": artifacts, "evidenceTruncated": evidenceTruncated, "jobsTruncated": jobsTruncated, "eventsTruncated": len(events) == 150 && events[len(events)-1].Seq > 1}
 	if schedulerError != "" {
 		response["schedulerError"] = redactAgentText(schedulerError)
 	}
@@ -656,7 +685,14 @@ func (s *Server) supervisionProcessHTTP(w http.ResponseWriter, r *http.Request) 
 	}
 	messages := []map[string]any{}
 	events := []map[string]any{}
-	rows, err := s.db.QueryContext(r.Context(), `select m.rowid,m.id,m.run_id,m.role,m.content,m.created_at,l.role,l.task_id,l.conversation_id from messages m join supervision_run_links l on l.run_id=m.run_id where l.session_id=? and m.rowid>? order by m.rowid limit 100`, id, afterMessage)
+	// tail=1 用于页面首次加载：从最新一条往回取一页。正序游标只能拿到最早的消息，
+	// 长会话首屏会变成“从历史开头回放”，用户要等好几轮轮询才看到正在发生的事。
+	tail := r.URL.Query().Get("tail") == "1"
+	order := "asc"
+	if tail {
+		order = "desc"
+	}
+	rows, err := s.db.QueryContext(r.Context(), `select m.rowid,m.id,m.run_id,m.role,m.content,m.created_at,l.role,l.task_id,l.conversation_id from messages m join supervision_run_links l on l.run_id=m.run_id where l.session_id=? and m.rowid>? order by m.rowid `+order+` limit 100`, id, afterMessage)
 	if err != nil {
 		writeSupervisionHTTPError(w, err)
 		return
@@ -679,7 +715,7 @@ func (s *Server) supervisionProcessHTTP(w http.ResponseWriter, r *http.Request) 
 		writeSupervisionHTTPError(w, err)
 		return
 	}
-	rows, err = s.db.QueryContext(r.Context(), `select e.rowid,e.id,e.run_id,e.type,e.payload,e.created_at,l.role,l.task_id from events e join supervision_run_links l on l.run_id=e.run_id where l.session_id=? and e.rowid>? and e.type<>'assistant.message' order by e.rowid limit 200`, id, afterEvent)
+	rows, err = s.db.QueryContext(r.Context(), `select e.rowid,e.id,e.run_id,e.type,e.payload,e.created_at,l.role,l.task_id from events e join supervision_run_links l on l.run_id=e.run_id where l.session_id=? and e.rowid>? and e.type<>'assistant.message' order by e.rowid `+order+` limit 200`, id, afterEvent)
 	if err != nil {
 		writeSupervisionHTTPError(w, err)
 		return
@@ -702,7 +738,26 @@ func (s *Server) supervisionProcessHTTP(w http.ResponseWriter, r *http.Request) 
 		writeSupervisionHTTPError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": messages, "events": events, "afterMessage": afterMessage, "afterEvent": afterEvent, "hasMore": len(messages) == 100 || len(events) == 200})
+	hasMore := len(messages) == 100 || len(events) == 200
+	if tail {
+		// 倒序取回后再正序交给页面；游标用页内最大值，后续轮询接着往前追。
+		reverseSupervisionProcess(messages)
+		reverseSupervisionProcess(events)
+		if n := len(messages); n > 0 {
+			afterMessage = messages[n-1]["cursor"].(int64)
+		}
+		if n := len(events); n > 0 {
+			afterEvent = events[n-1]["cursor"].(int64)
+		}
+		hasMore = false
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"messages": messages, "events": events, "afterMessage": afterMessage, "afterEvent": afterEvent, "hasMore": hasMore})
+}
+
+func reverseSupervisionProcess(entries []map[string]any) {
+	for left, right := 0, len(entries)-1; left < right; left, right = left+1, right-1 {
+		entries[left], entries[right] = entries[right], entries[left]
+	}
 }
 
 func (s *Server) supervisionSourceHTTP(w http.ResponseWriter, r *http.Request) {

@@ -359,22 +359,10 @@
   text-align: center;
 }
 
-.insights-progress {
-  display: grid;
-  gap: 12px;
-  border: 1px solid #dbe9e1;
-  border-radius: 12px;
-  padding: 18px 20px;
-  background: #f4faf6;
-}
-.insights-progress-head { display: flex; align-items: center; gap: 14px; }
-.insights-progress-copy { min-width: 0; }
-.insights-progress-copy b { color: #264a40; font-size: 14px; }
-.insights-progress-copy small { display: block; margin-top: 3px; color: #6f887e; font-size: 11px; }
-
 /* ── P1 扫描进行中：环形计时 + 阶段流水线（摆位 A）─────────────────────
    环填充 = 阶段进度（(阶段+1)/4，conic-gradient 变量驱动），中心走秒 =
    now − scan.startedAt。阶段 4 段与后端 runProjectInsightScan 实际流程对应。
+   两端同源：PC 与手机共用本结构（方案 C，旧 PC 简版 .insights-progress 已删）。
    复核（verification）另有独立的分段点阵进度块，两者并存、互不顶替。 */
 .insights-scan-prog {
   display: grid;
@@ -1234,3 +1222,41 @@
   .insight-card-body > .insight-card-top { grid-column: 1; grid-row: auto; }
   .insight-card-body > .insight-card-actions { grid-column: 1; grid-row: auto; justify-self: end; }
 }
+
+/* ── 「全部添加为任务」确认弹层（F-1 彩底胶囊） ────────────────────────
+   分类维度 = 建议类型；胶囊的色/文案与列表卡片 .insight-stamp.insight-type-*
+   是同一套 token（下方字面量必须与那五条保持一致，改一处必须同步另一处）。
+   数字 = 该类型可转换数；琥珀「跳 N」= 会跳过的条数（复核中 / 同指纹已有未完成任务，
+   判据在 insights-model 的 insightTaskBreakdown，0 不渲染）。
+   桌面容器 = ConfirmDialog；手机容器 = .insights-drawer 底部抽屉（复用其
+   遮罩 / grab / 主按钮 / reduced-motion 降级），这里只补内容排布。 */
+.confirm-dialog.insight-addall-dialog { width: min(460px, 100%); }
+.insight-addall-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.insight-addall-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  border: 1px solid; border-radius: 99px; padding: 8px 13px;
+  font-size: 12px; font-weight: 700; line-height: 1;
+}
+.insight-addall-pill b { font-size: 15px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.insight-addall-skip {
+  border-radius: 99px; padding: 3px 7px;
+  background: #ffffffc4; color: #8a631c; font-size: 9.5px; font-weight: 700;
+}
+.insight-addall-pill.insight-type-bug { color: #a73c2a; border-color: #f0d3cb; background: #fff4f1; }
+.insight-addall-pill.insight-type-style { color: #7b4b6d; border-color: #e5cfe0; background: #faf3f8; }
+.insight-addall-pill.insight-type-optimization { color: #2c6558; border-color: #d8e8de; background: #f4faf6; }
+.insight-addall-pill.insight-type-feature { color: #35608a; border-color: #cddcea; background: #f2f6fb; }
+.insight-addall-pill.insight-type-cleanup { color: #8a5a22; border-color: #ead8bd; background: #fff8ec; }
+.confirm-dialog .insight-addall-pills { justify-content: center; padding: 6px 0 2px; }
+.insight-addall-note { display: block; margin: 10px 0 0; color: #748b81; font-size: 11px; line-height: 1.6; text-align: center; }
+.insight-addall-fallback { color: inherit; }
+.insights-addall-sheet .insight-addall-body { margin-top: 12px; }
+.insights-addall-sheet .insight-addall-pills { justify-content: center; margin-top: 6px; }
+.insights-addall-cancel {
+  width: 100%; margin-top: 4px; border: 0; padding: 11px;
+  background: transparent; color: #748b81; font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.insights-addall-cancel:hover:not(:disabled) { color: #4c6b60; }
+.insights-addall-cancel:disabled { cursor: default; opacity: 0.55; }
+/* 手机端转换失败的内联错误：接在统计行与主按钮之间。 */
+.insights-addall-sheet .insight-addall-error { margin: 10px 0 0; }

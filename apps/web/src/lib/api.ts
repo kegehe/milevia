@@ -32,6 +32,12 @@ const probeTimeoutMs = 60_000;
 const runnerListTimeoutMs = 120_000;
 /** 外部进程/网络类长任务：服务端按 30 秒~2 分钟设计（单条 git 命令、MCP 探针、SSH 握手、UAC 等待）。 */
 const externalTaskTimeoutMs = 120_000;
+/**
+ * 托管启动：服务端要为每个角色同步核对一次 CLI 能力，最多三个不同 Agent 串行。
+ * 本地目标每次 5~15 秒；远端目标每次 connect + capability 共用 35 秒预算，最坏约 105 秒。
+ * 取 150 秒贴着这个上限，再大就只是把真卡死也拖到更久之后才报。
+ */
+const supervisionStartTimeoutMs = 150_000;
 /** 起草任务。服务端 taskDraftTimeout 是 90 秒；这里多留 10 秒，让服务端的超时文案先回来。 */
 const taskDraftTimeoutMs = 100_000;
 /**
@@ -41,6 +47,18 @@ const taskDraftTimeoutMs = 100_000;
  * "客户端超时"而不是服务端的原因。
  */
 const pluginListTimeoutMs = 110_000;
+/**
+ * 「回退到某个节点」的等待上限。
+ *
+ * 服务端 `checkpointRewindTimeout = 10 * time.Minute`：回退要把整棵工作区写回去，而且
+ * 它跑在**服务运行时上下文**上（不跟 HTTP 请求走），客户端提前断开不会终止服务端。
+ * 这里多留 1 分钟，让服务端自己的超时文案先回来，也避免把一次其实会成功的回退判成失败。
+ *
+ * ⚠️ 这条调用是**破坏性 POST**（会改写/删除工作区文件），`apiWithTimeout` 的第三个实参
+ * 是**重试次数**，不是毫秒；必须传 0。历史上这里传了 180_000，5xx 时同一个回退请求
+ * 会被反复重发。
+ */
+export const checkpointRewindTimeoutMs = 11 * 60_000;
 /** 安装类长任务：服务端按 15 分钟设计（`Config.AgentUpdateTimeout`，见 `defaultAgentUpdateTimeout`）。 */
 const installTimeoutMs = 16 * 60_000;
 /** 插件写操作：服务端 `pluginMutationTimeout` 是 5 分钟；多留 1 分钟让服务端文案先回来。 */
@@ -67,6 +85,7 @@ const pluginMutationTimeoutMs = 6 * 60_000;
  * 分档照抄服务端的预算量级，不搞"一律给满"：
  *   - `probeTimeoutMs`  ｜ registry 往返、逐工具探测
  *   - `externalTaskTimeoutMs` ｜ 单条 git 命令（30s）、MCP 探针（25s）、SSH 握手、终端 UAC（2min）
+ *   - `checkpointRewindTimeoutMs` ｜ 回退节点（服务端 checkpointRewindTimeout = 10min）
  *   - `installTimeoutMs` ｜ npm 全局安装/升级、运行时下载（15min）
  *
  * ⚠️ **必须带方法**。同一条路径上往往同时挂着读与写（`GET /api/projects` 列项目、
@@ -75,7 +94,11 @@ const pluginMutationTimeoutMs = 6 * 60_000;
  * 会跟着拿到分钟级预算 —— 那既丢掉了 15 秒的早发现，又让它们失去"重试一次"的资格。
  */
 const longRunningEndpoints: Array<{ methods: string[]; pattern: RegExp; timeoutMs: number }> = [
-	{ methods: ["POST"], pattern: /^\/api\/conversations\/[^/]+\/rewind$/, timeoutMs: externalTaskTimeoutMs },
+	{ methods: ["POST"], pattern: /^\/api\/conversations\/[^/]+\/rewind$/, timeoutMs: checkpointRewindTimeoutMs },
+	// 终端会话导入（docs/59）：预览要扫 20MB transcript，认领要在一个事务里物化几千条事件。
+	{ methods: ["GET"], pattern: /^\/api\/projects\/[^/]+\/external-sessions(\/|$)/, timeoutMs: externalTaskTimeoutMs },
+	{ methods: ["POST"], pattern: /^\/api\/projects\/[^/]+\/external-sessions\/[^/]+\/adopt$/, timeoutMs: externalTaskTimeoutMs },
+	{ methods: ["POST"], pattern: /^\/api\/conversations\/[^/]+\/rebuild-imported$/, timeoutMs: externalTaskTimeoutMs },
 	{ methods: ["POST"], pattern: /^\/api\/projects\/[^/]+\/fs\/move$/, timeoutMs: externalTaskTimeoutMs },
 	// ── 装 / 升级 / 修复 / 运行时 ── 服务端一律取 agentUpdateTimeout（默认 15 分钟）
 	{ methods: ["POST"], pattern: /^\/api\/runners\/[^/]+\/(agents\/[^/]+\/(install|update|repair)|runtime\/install)$/, timeoutMs: installTimeoutMs },
@@ -180,6 +203,21 @@ const longRunningEndpoints: Array<{ methods: string[]; pattern: RegExp; timeoutM
 	// registry 往返：实测 2~3 秒/次，最坏一次 14.6 秒才失败（docs/42 §25）—— 正好贴着 15 秒
 	{ methods: ["POST"], pattern: /^\/api\/runners\/[^/]+\/agents\/[^/]+\/check-update$/, timeoutMs: probeTimeoutMs },
 	{ methods: ["GET"], pattern: /^\/api\/runtimes\/catalog$/, timeoutMs: probeTimeoutMs },
+	// ── 任务托管 ──
+	// 启动（start）会为每个角色同步跑一次 CLI 探测，角色跟随不同 Agent 时最多串行三次：
+	// 本地目标 claude 是 --version + --help 各 5 秒硬超时，codebuddy/opencode 约 10 秒、
+	// cursor 约 15 秒；远端目标每次 connect + capability 共用 35 秒预算，三次最坏约 105 秒。
+	// 它必须比服务端上限更宽，否则 15 秒一到只得到"控制服务未在 15 秒内响应"的假失败，
+	// 而服务端其实还在跑（写操作已被 detachWriteContext 脱开）；用户据此以为没启动，
+	// 再点一次会撞 409（状态已变化）。
+	{ methods: ["POST"], pattern: /^\/api\/supervision\/[^/]+\/start$/, timeoutMs: supervisionStartTimeoutMs },
+	// 暂停/停止/继续要等进程收敛与工作区交还（本机实测 taskkill 需 15~17 秒）。
+	{ methods: ["POST"], pattern: /^\/api\/supervision\/[^/]+\/(control|instructions|manual-evidence|questions\/[^/]+\/answer)$/, timeoutMs: externalTaskTimeoutMs },
+	{ methods: ["PUT"], pattern: /^\/api\/supervision\/[^/]+\/(budget|roles)$/, timeoutMs: externalTaskTimeoutMs },
+	// 删除会话 / 清理产物：删会话在提交后同步逐个 os.RemoveAll 产物目录，清理产物每条记录
+	// 还要单独提交。两者都是写操作且已被 detachWriteContext 脱开 —— 15 秒被判失败时会话或
+	// 文件其实已经删掉，用户再点一次只会撞 404。
+	{ methods: ["DELETE"], pattern: /^\/api\/supervision\/[^/]+(\/artifacts)?$/, timeoutMs: externalTaskTimeoutMs },
 ];
 
 /**
@@ -225,10 +263,20 @@ export async function api<T>(path: string, init?: RequestInit, retries = retryCo
 /**
  * 显式给预算的那个入口（调用方知道得比表多时用它：整库清理 31 分钟、批量删会话 2 分钟）。
  *
+ * 参数顺序是 `(path, init, retries, timeoutMs)` —— 第三个是**重试次数**，第四个才是毫秒。
+ * 破坏性写操作必须传 `retries = 0`；即便忘传，非幂等方法也会被下面的兜底钳成 0。
+ *
  * 省略 `timeoutMs` 时**同样查表** —— 两个入口如果连默认值都不一样，就会长出
  * "为什么这个调用没有拿到长预算"这种只看调用点看不出来的差别。
  */
 export async function apiWithTimeout<T>(path: string, init?: RequestInit, retries = retryCountFor(init, path), timeoutMs = requestBudgetMs(path, requestMethod(init))): Promise<T> {
+  // 非幂等请求（POST/PUT/PATCH/DELETE）**永远不自动重试**：一次回退、合并或保存被重发，
+  // 等于把破坏性操作再执行一遍。`retries` 是调用方传进来的次数，它没有类型保护 ——
+  // 历史上回退调用把毫秒预算传在了这个位置（180_000），于是 5xx 会被反复重发。
+  // 这里按方法兜底，让任何调用点都改不坏；真正需要重试的只有幂等的读。
+  const method = requestMethod(init);
+  const idempotent = method === "GET" || method === "HEAD" || method === "OPTIONS";
+  if (!idempotent) retries = 0;
   let lastError: unknown;
   const signal = init?.signal;
   // 服务端忙（单 SQLite 连接被长事务占住、SSH/WSL 慢探测等）时，一次 15s 超时

@@ -109,7 +109,19 @@ type LocalFilesystem struct {
 	projectPath string // 项目根路径
 }
 
+// ensureHostAccessible 在真正访问磁盘的方法入口处拦下"本机未安装 WSL 的 WSL UNC 项目"。
+//
+// resolvePath 对 UNC 只做字符串校验（工作区保护等纯路径消费者需要它），所以门禁必须
+// 落在会下发 os.Stat / os.Open / os.ReadDir 的方法上：否则 Windows 的 9P 重定向服务
+// 会被 stat 触发，拉起 wsl.exe --update 并弹出安装提示（见 errWSLUncHostAccess）。
+func (fs *LocalFilesystem) ensureHostAccessible() error {
+	return guardWSLUncHostAccess(fs.projectPath)
+}
+
 func (fs *LocalFilesystem) ReadDir(ctx context.Context, path string) ([]FileEntry, error) {
+	if err := fs.ensureHostAccessible(); err != nil {
+		return nil, err
+	}
 	absPath, err := fs.resolvePath(path)
 	if err != nil {
 		return nil, err
@@ -143,6 +155,9 @@ func (fs *LocalFilesystem) ReadDir(ctx context.Context, path string) ([]FileEntr
 }
 
 func (fs *LocalFilesystem) ReadFile(ctx context.Context, path string) (*FileContent, error) {
+	if err := fs.ensureHostAccessible(); err != nil {
+		return nil, err
+	}
 	absPath, err := fs.resolvePath(path)
 	if err != nil {
 		return nil, err
@@ -197,6 +212,9 @@ func (fs *LocalFilesystem) OpenRead(ctx context.Context, path string) (io.ReadCl
 }
 
 func (fs *LocalFilesystem) Stat(ctx context.Context, path string) (FileInfo, error) {
+	if err := fs.ensureHostAccessible(); err != nil {
+		return FileInfo{}, err
+	}
 	absPath, err := fs.resolvePath(path)
 	if err != nil {
 		return FileInfo{}, err
@@ -220,6 +238,9 @@ func (fs *LocalFilesystem) Stat(ctx context.Context, path string) (FileInfo, err
 }
 
 func (fs *LocalFilesystem) Search(ctx context.Context, rootPath, query string) ([]FileEntry, error) {
+	if err := fs.ensureHostAccessible(); err != nil {
+		return nil, err
+	}
 	absRoot, err := fs.resolvePath(rootPath)
 	if err != nil {
 		return nil, err
@@ -277,6 +298,9 @@ func (fs *LocalFilesystem) Search(ctx context.Context, rootPath, query string) (
 }
 
 func (fs *LocalFilesystem) WriteFile(ctx context.Context, path string, content []byte, options fileWriteOptions) error {
+	if err := fs.ensureHostAccessible(); err != nil {
+		return err
+	}
 	absPath, err := fs.resolveMutationPath(path)
 	if err != nil {
 		return err
@@ -352,6 +376,9 @@ func (fs *LocalFilesystem) WriteFile(ctx context.Context, path string, content [
 }
 
 func (fs *LocalFilesystem) Mkdir(ctx context.Context, path string) error {
+	if err := fs.ensureHostAccessible(); err != nil {
+		return err
+	}
 	absPath, err := fs.resolvePath(path)
 	if err != nil {
 		return err
@@ -360,6 +387,9 @@ func (fs *LocalFilesystem) Mkdir(ctx context.Context, path string) error {
 }
 
 func (fs *LocalFilesystem) Remove(ctx context.Context, path string) error {
+	if err := fs.ensureHostAccessible(); err != nil {
+		return err
+	}
 	absPath, err := fs.resolveMutationPath(path)
 	if err != nil {
 		return err
@@ -371,6 +401,9 @@ func (fs *LocalFilesystem) Remove(ctx context.Context, path string) error {
 }
 
 func (fs *LocalFilesystem) Rename(ctx context.Context, oldPath, newPath string) error {
+	if err := fs.ensureHostAccessible(); err != nil {
+		return err
+	}
 	absOld, err := fs.resolveMutationPath(oldPath)
 	if err != nil {
 		return err
@@ -397,6 +430,9 @@ func (fs *LocalFilesystem) Rename(ctx context.Context, oldPath, newPath string) 
 // final one. Mutating the final component must operate on a symlink itself,
 // rather than silently following it to a different filesystem object.
 func (fs *LocalFilesystem) resolveMutationPath(path string) (string, error) {
+	if err := guardWSLUncHostAccess(path); err != nil {
+		return "", err
+	}
 	// WSL UNC 项目路径：走字符串前缀解析（写法操作不 follow symlink，见 resolvePathUNC）。
 	if isWSLUncPath(fs.projectPath) {
 		norm, err := fs.resolvePathUNC(path)
@@ -449,8 +485,17 @@ func pathWithin(root, candidate string) bool {
 
 // resolvePath 将相对路径解析为绝对路径并校验安全性。
 func (fs *LocalFilesystem) resolvePath(path string) (string, error) {
+	// 调用方可能传绝对路径。即便项目根是普通 Windows 目录，`\\wsl$\...` 这样的入参
+	// 也会在下面的 EvalSymlinks 里被 stat——未安装 WSL 时同样会弹安装提示，所以入参
+	// 也要过门禁（非 WSL UNC 直接放行）。
+	if err := guardWSLUncHostAccess(path); err != nil {
+		return "", err
+	}
 	// WSL UNC 项目路径（\\wsl$...）：filepath.EvalSymlinks 对 9P UNC 不可靠（Windows API
 	// 报 "system cannot find"），改用字符串前缀校验，否则 WSL 项目任何子路径都读写不了。
+	// ⚠️ 这里是纯字符串解析，本身不访问文件系统，因此不加 wslUncHostAccessible 门禁：
+	// 工作区保护等只需要规范路径的调用方在未安装 WSL 的机器上也要能工作。真正下发
+	// os.Stat/Open/ReadDir 的方法必须各自调用 ensureHostAccessible。
 	if isWSLUncPath(fs.projectPath) {
 		return fs.resolvePathUNC(path)
 	}

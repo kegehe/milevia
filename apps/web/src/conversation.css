@@ -3,6 +3,15 @@
    配色：绿色工作室主题
    ================================================================ */
 
+/* 【约定 · 字号】桌面端与手机端共用同一条可读性约定（手机端见
+   pages/mobile-remote.css 顶部）：辅助文字（时间戳 / 元信息 / 角标 / 计数 /
+   分组标签 / 提示）下限 11px；真正要逐字读的信息（命令与工具参数、子代理
+   日志正文、命令选择器条目、错误详情）用 12px 起；正文 12–14px。9–10px 在
+   1080p 与 125% 缩放的高 DPI 屏上只剩纹理 —— 别为了省一行高把字号降回去；
+   改字号时一并看所在容器（固定高度的标签 / 药丸 / 角标）是否还装得下。
+   唯一例外是 .ctx-ring b（22px 画布里的环形百分比读数）：它是图形标注，
+   放大到 11px 会压出环外；完整语义由 title / aria-label 承担，不属于辅助文本。 */
+
 /* ---- 权限菜单 ---------------------------------------------------------- */
 .permission-menu { position: relative; }
 .permission-trigger {
@@ -137,7 +146,7 @@
   border-radius: 4px;
   color: #f8f9ff;
   background: #485579;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
 }
 .message.user .message-avatar { color: #245d52; background: var(--accent-soft); }
@@ -210,7 +219,7 @@
   border-radius: 999px;
   background: #287a48;
   color: #fff;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
   box-shadow: 0 4px 12px #17362c30;
@@ -231,7 +240,7 @@
   border-radius: 7px;
   background: #22332c;
   color: #f2f7f4;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
   line-height: 1.45;
   text-align: left;
@@ -338,6 +347,8 @@
 .system-card > header > div { min-width: 0; }
 .system-card > header b { display: block; color: #3a465e; font-size: 13px; }
 .system-card > header small { display: block; color: #748198; font-size: 12px; overflow-wrap: anywhere; }
+.system-card .cli-output-summary small { white-space: pre-wrap; }
+.cli-output-details summary { cursor: pointer; font-size: 12px; }
 .system-card-time { color: #a0a8b5; font-size: 11px; flex: none; }
 
 /* ---- 错误卡片 ------------------------------------------------------------ */
@@ -530,15 +541,15 @@
 .command-picker-list { display: grid; max-height: 264px; gap: 10px; overflow-y: auto; border: 1px solid #dce9e1; border-radius: 8px; padding: 8px; background: #fbfefc; }
 .command-picker-empty { margin: 0; padding: 12px 4px; color: #7d9188; font-size: 12px; text-align: center; }
 .command-picker-group { display: grid; gap: 5px; }
-.command-picker-group-title { margin: 0; color: #6d8378; font: 700 10px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .06em; text-transform: uppercase; }
+.command-picker-group-title { margin: 0; color: #6d8378; font: 700 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .06em; text-transform: uppercase; }
 .command-picker-item { display: grid; gap: 2px; border: 1px solid #d3e4da; border-radius: 7px; padding: 8px 10px; color: #22483d; background: #fff; text-align: left; transition: border-color .16s ease, background .16s ease, transform .16s ease; }
 .command-picker-item:hover { border-color: #8fbcaa; background: #f2faf5; transform: translateX(2px); }
 .command-picker-item.selected { border-color: #46977f; background: #eef8f2; box-shadow: inset 0 0 0 1px #83baa766; }
 .command-picker-name { display: flex; align-items: baseline; gap: 6px; color: #1c5345; font: 700 12px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; }
-.command-picker-name code { color: #6f8a7e; font-size: 11px; font-weight: 700; }
+.command-picker-name code { color: #6f8a7e; font-size: 12px; font-weight: 700; }
 .command-picker-label { color: #2c5b4d; font-size: 12px; font-weight: 700; }
-.command-picker-flag { margin-left: 6px; border: 1px solid #e3d2bd; border-radius: 4px; padding: 0 4px; color: #9a7050; font-size: 10px; font-style: normal; font-weight: 700; }
-.command-picker-desc { color: #758c81; font-size: 11px; line-height: 1.45; }
+.command-picker-flag { margin-left: 6px; border: 1px solid #e3d2bd; border-radius: 4px; padding: 0 4px; color: #9a7050; font-size: 11px; font-style: normal; font-weight: 700; }
+.command-picker-desc { color: #758c81; font-size: 12px; line-height: 1.45; }
 .command-picker-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .command-picker-chosen { color: #46695d; font-size: 12px; }
 .command-picker-chosen code { color: #1c5345; font-weight: 700; }
@@ -578,7 +589,7 @@
 .new-conversation-section + .new-conversation-section { margin-top: 18px; }
 .new-conversation-section-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .new-conversation-section-heading > div { display: inline-flex; min-width: 0; align-items: center; gap: 8px; }
-.new-conversation-section-heading > div > span { color: #4b8d78; font: 700 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.new-conversation-section-heading > div > span { color: #4b8d78; font: 700 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .new-conversation-section-heading h3 { margin: 0; color: #294d42; font-size: 13px; font-weight: 700; line-height: 1.2; }
 .new-conversation-section-heading small { overflow: hidden; color: #7a9086; text-align: right; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
 /* ── 工具卡：方案 B（2026-09-24，与手机端新会话同一套语言）──────────────
@@ -624,8 +635,8 @@
 .new-conversation-agent-copy small { color: #738a80; font-size: 11px; line-height: 1.2; }
 .new-conversation-agent-check { position: absolute; top: 9px; right: 9px; width: 20px; height: 20px; border-radius: 50%;
   background: #2c7567; color: #fff; font-size: 12px; font-style: normal; display: grid; place-items: center; }
-.new-conversation-agent-card em.new-conversation-agent-default { position: absolute; top: 9px; left: 9px; border: 1px solid #c9dfd2; border-radius: 4px; padding: 2px 5px; color: #397560; background: #f7fcf8; font-size: 9.5px; font-style: normal; font-weight: 700; line-height: 1; }
-.new-conversation-agent-state { width: fit-content; margin-top: 1px; color: #31806a; font-size: 10.5px; font-weight: 700; line-height: 1; }
+.new-conversation-agent-card em.new-conversation-agent-default { position: absolute; top: 9px; left: 9px; border: 1px solid #c9dfd2; border-radius: 4px; padding: 2px 5px; color: #397560; background: #f7fcf8; font-size: 11px; font-style: normal; font-weight: 700; line-height: 1; }
+.new-conversation-agent-state { width: fit-content; margin-top: 1px; color: #31806a; font-size: 11px; font-weight: 700; line-height: 1; }
 .new-conversation-agent-state::before { display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: currentColor; content: ""; vertical-align: 1px; }
 .new-conversation-agent-state.unavailable { color: #9a7568; }
 /* ── 配置档案：胶囊行（方案 1，2026-09-24）────────────────────────────
@@ -633,7 +644,7 @@
    权限之后、创建按钮之前。 */
 .new-conversation-profile-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; margin-top: 16px; }
 .new-conversation-profile-chips-label { color: #4c6b60; font-size: 12px; font-weight: 700; }
-.new-conversation-profile-chips-label small { margin-left: 5px; color: #82958b; font-size: 10.5px; font-weight: 400; }
+.new-conversation-profile-chips-label small { margin-left: 5px; color: #82958b; font-size: 11px; font-weight: 400; }
 .new-conversation-profile-chip { display: inline-flex; align-items: center; gap: 8px; border: 1.5px solid #dfe9e3;
   border-radius: 11px; padding: 8px 13px; color: #19332c; background: #fbfdfc; cursor: pointer;
   transition: border-color .16s ease, background .16s ease, box-shadow .16s ease; }
@@ -643,7 +654,7 @@
 .new-conversation-profile-chip.selected .new-conversation-profile-dot { background: #2c7567; }
 .new-conversation-profile-chip b { font-size: 12.5px; font-weight: 600; }
 .new-conversation-profile-model { border-radius: 5px; background: #eef4f0; color: #4c6b60; padding: 2px 7px;
-  font-size: 10.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .new-conversation-permission-section { border-top: 1px solid #e0ebe5; padding-top: 17px; }
 /* 执行权限：分段控件（与手机端同语言）。档位少（2~3）时比逐档卡片更轻；
    每档的说明收敛成分段下方的一行提示，选中哪档念哪档。 */
@@ -891,7 +902,7 @@
 .agent-tree-row b,
 .agent-tree-row small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-tree-row b { color: #294f43; font-size: 12px; }
-.agent-tree-row small { color: #71887e; font-size: 10px; }
+.agent-tree-row small { color: #71887e; font-size: 11px; }
 .agent-status {
   display: inline-block;
   width: 8px;
@@ -924,7 +935,7 @@
   padding: 3px 6px;
   color: #5f766c;
   background: #eff6f1;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
 }
 .agent-log-panel > header .agent-status.running { color: #277566; background: #e5f4ea; box-shadow: none; animation: none; }
@@ -936,13 +947,13 @@
 .agent-log { margin-bottom: 9px; border: 1px solid #dce9e1; border-radius: 5px; background: #fff; }
 .agent-log.failed { border-color: #f0c4bb; }
 .agent-log > header { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 10px; }
-.agent-log b { min-width: 0; overflow: hidden; color: #4a5874; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
-.agent-log time { flex: none; color: #8a96aa; font-size: 10px; }
+.agent-log b { min-width: 0; overflow: hidden; color: #4a5874; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.agent-log time { flex: none; color: #8a96aa; font-size: 11px; }
 .log-kind-badge {
   flex: none;
   border-radius: 3px;
   padding: 2px 6px;
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 700;
 }
 .log-kind-badge.text { color: #277566; background: #e5f4ea; }
@@ -954,7 +965,7 @@
   overflow: hidden;
   padding: 8px 10px;
   color: #68758e;
-  font-size: 11px;
+  font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
   cursor: pointer;
@@ -967,7 +978,7 @@
   padding: 10px;
   color: #34425d;
   background: #f7f8fb;
-  font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -1157,7 +1168,7 @@
   border-bottom: 1px solid #cfe0d6;
   color: #648176;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: .04em;
 }
@@ -1285,9 +1296,9 @@
 .conversation-tab.archived .conversation-tab-state { background: #a8753e; }
 .conversation-tab-copy { display: grid; min-width: 0; flex: 1; gap: 4px; align-content: center; }
 .conversation-tab-label { overflow: hidden; color: #31594f; font-size: 12px; font-weight: 700; line-height: 1; text-overflow: ellipsis; white-space: nowrap; }
-.conversation-tab-workspace { overflow: hidden; color: #789186; font-size: 10px; font-weight: 700; line-height: 1; text-overflow: ellipsis; white-space: nowrap; }
+.conversation-tab-workspace { overflow: hidden; color: #789186; font-size: 11px; font-weight: 700; line-height: 1; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-tab-unread { width: 6px; height: 6px; flex: none; border-radius: 50%; background: #c65343; box-shadow: 0 0 0 2px #fde9e5; }
-.conversation-tab-agent { flex: none; border: 1px solid #cfe0d6; border-radius: 4px; padding: 2px 5px; color: #55756b; background: #f3f8f4; font-size: 10px; font-weight: 700; line-height: 1; white-space: nowrap; }
+.conversation-tab-agent { flex: none; border: 1px solid #cfe0d6; border-radius: 4px; padding: 2px 5px; color: #55756b; background: #f3f8f4; font-size: 11px; font-weight: 700; line-height: 1; white-space: nowrap; }
 .conversation-tab-close, .conversation-tab-add, .conversation-tab-history { display: inline-flex; align-items: center; justify-content: center; flex: none; border: 0; line-height: 1; }
 .conversation-tab-close { width: 30px; height: 100%; border-left: 1px solid transparent; color: #789186; background: transparent; font-size: 15px; font-weight: 700; }
 .conversation-tab-close:hover { border-left-color: #f0d5cf; color: #8b3327; background: #fff3f0; }
@@ -1548,7 +1559,7 @@ body.conversation-pane-dragging * {
     border-radius: 50%;
     color: #2c7567;
     background: #dff0e5;
-    font-size: 10px;
+    font-size: 11px;
   }
   .task-queue-rail .task-queue-panel { display: none; }
   .task-queue-rail .task-queue.mobile-open .task-queue-panel {
@@ -1683,9 +1694,9 @@ body.conversation-pane-dragging * {
 /* 超窄屏 */
 @media (max-width: 520px) {
   .quick-tag-rail { padding-top: 10px; }
-  .quick-actions-row .quick-tag-heading { font-size: 9px; }
+  .quick-actions-row .quick-tag-heading { font-size: 11px; }
   .quick-actions-row .quick-tag > button:first-child,
-  .quick-actions-row .quick-tag-empty { font-size: 10px; }
+  .quick-actions-row .quick-tag-empty { font-size: 11px; }
 }
 
 /* 小屏：history/usage 弹窗适配 */
@@ -1883,7 +1894,7 @@ body.conversation-pane-dragging * {
 }
 .message > header b { color: #294f43; font-weight: 700; }
 .message > header time,
-.tool-meta time { color: #83988f; font-size: 10px; }
+.tool-meta time { color: #83988f; font-size: 11px; }
 .message-avatar {
   width: 24px;
   height: 24px;
@@ -1892,7 +1903,7 @@ body.conversation-pane-dragging * {
   color: #f7fcf8;
   background: #315d50;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 9px;
+  font-size: 11px;
   letter-spacing: 0;
 }
 .message.user .message-avatar {
@@ -2006,10 +2017,10 @@ body.conversation-pane-dragging * {
   border-radius: 7px;
   color: #266b5b;
   background: #e9f6ee;
-  font: 700 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 700 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 .tool-card b { color: #274e42; font-size: 12px; font-weight: 700; }
-.tool-card header small { max-width: 460px; color: #71887e; font-size: 11px; line-height: 1.45; }
+.tool-card header small { max-width: 460px; color: #71887e; font-size: 12px; line-height: 1.45; }
 .tool-meta { gap: 7px; }
 .tool-status {
   border: 1px solid #d6e5dc;
@@ -2017,7 +2028,7 @@ body.conversation-pane-dragging * {
   padding: 3px 7px;
   color: #527167;
   background: #f2f8f4;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
 }
 .tool-status.pending { border-color: #ead39b; color: #85671c; background: #fff8e5; }
@@ -2039,7 +2050,7 @@ body.conversation-pane-dragging * {
   padding: 10px 13px;
   color: #41675b;
   background: #f5faf7;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
 }
 .tool-card details summary:hover { background: #edf7f1; }
@@ -2099,7 +2110,7 @@ body.conversation-pane-dragging * {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.error-card__heading time { flex: none; color: #8c7a76; font-size: 10px; }
+.error-card__heading time { flex: none; color: #8c7a76; font-size: 11px; }
 .error-card__body {
   min-width: 0;
   border-top: 1px solid #eee6e4;
@@ -2123,7 +2134,7 @@ body.conversation-pane-dragging * {
 @media (max-width: 520px) {
   .error-card__header { align-items: flex-start; }
   .error-card__heading { align-items: flex-start; flex-direction: column; gap: 2px; }
-  .error-card__body pre { max-height: 220px; padding-right: 12px; font-size: 11px; }
+  .error-card__body pre { max-height: 220px; padding-right: 12px; font-size: 12px; }
 }
 
 .agent-execution-card {
@@ -2197,12 +2208,36 @@ body.conversation-pane-dragging * {
 
 /* ── 浮岛卡：文本区与工具坞合在一张白卡里，卡是唯一的边框；焦点态由卡片接管 ── */
 .composer-card {
+  position: relative;
   border: 1px solid #bdd8ca;
   border-radius: 12px;
   background: #fff;
   box-shadow: inset 0 1px 1px #17362c08, 0 1px 2px #17362c0a, 0 12px 30px #17362c0f;
   transition: border-color .16s ease, box-shadow .16s ease;
 }
+/* 拖文件悬停：绿框接住视觉，drop 由卡片本体接住（浮层 pointer-events:none）。 */
+.composer-card.dragging {
+  border-color: #55a697;
+  box-shadow: 0 0 0 3px #dff1e7, inset 0 1px 1px #17362c08, 0 12px 30px #17362c0f;
+}
+.composer-att-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 22;
+  display: none;
+  border: 2px dashed #55a697;
+  border-radius: 10px;
+  background: #eef6f1f0;
+  place-items: center;
+  align-content: center;
+  gap: 2px;
+  justify-items: center;
+  text-align: center;
+  pointer-events: none;
+}
+.composer-card.dragging .composer-att-overlay { display: grid; }
+.composer-att-overlay b { color: #1f5c50; font-size: 14px; font-weight: 700; }
+.composer-att-overlay small { color: #4c6b60; font-size: 11.5px; }
 .composer-card:focus-within {
   border-color: #55a697;
   box-shadow: 0 0 0 3px #dff1e7, inset 0 1px 1px #17362c08, 0 12px 30px #17362c0f;
@@ -2257,7 +2292,7 @@ body.conversation-pane-dragging * {
   background: #fdf1ee;
   color: #ad4835;
   font: inherit;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1;
   cursor: pointer;
 }
@@ -2265,6 +2300,82 @@ body.conversation-pane-dragging * {
 /* 禁用态（只读会话/发送中…）编辑器里的卡片不许删：JS 侧有 closest("[data-disabled]") 守卫，
    这里把指针事件一并关掉做视觉与触控双兜底。悬浮看原文不受影响。 */
 .composer .composer-edit[data-disabled] .paste-card-x { pointer-events: none; opacity: .5; }
+
+/* ── 附件引用胶囊（「内联胶囊」方案）──
+   数据在消息的 attachments 字段里，胶囊只是它在该编辑器里的投影（lib/attachment-pills.ts）；
+   serializeComposer 对胶囊贡献空串 —— 文本草稿不含文件名/路径，显示与发送不分家。
+   色板全部取本页既有值（与 paste-card 同源）：胶囊 #f2f5f3 / 分隔 #e3ece7 /
+   主绿 #2c7567 / 次文字 #31594f / 安静 #748b81 / 移除键 #ad4835 系。 */
+.composer .att-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
+  margin: 0 5px;
+  padding: 2px 9px;
+  border: 1px solid #e3ece7;
+  border-radius: 8px;
+  background: #f2f5f3;
+  color: #31594f;
+  font-size: 12px;
+  line-height: 1.6;
+  vertical-align: middle;
+  cursor: default;
+  user-select: none;
+  transition: border-color .15s ease, background .15s ease;
+}
+.composer .att-pill:hover { border-color: #55a697; background: #ecf3ee; }
+.composer .att-pill b { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 600; color: #19332c; }
+.composer .att-pill small { flex: none; color: #748b81; font-size: 11px; }
+.composer .att-pill-ico { flex: none; width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; color: #2c7567; }
+.composer .att-pill-x {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: #fdf1ee;
+  color: #ad4835;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+.composer .att-pill-x:hover { background: #f9e0da; }
+.composer .composer-edit[data-disabled] .att-pill-x { pointer-events: none; opacity: .5; }
+
+/* 附件操作提示（添加/撤回引用的绿色细条，自动消失），与 .composer-stop-note 同位置同骨架。 */
+.composer-att-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 2px 0;
+  padding: 7px 10px;
+  border: 1px solid #cfe3d8;
+  border-radius: 8px;
+  background: #eef6f1;
+  color: #1f5c50;
+  font-size: 12px;
+}
+.composer-att-note span { flex: 1; min-width: 0; }
+.composer-att-note button {
+  flex: none;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #4c6b60;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.composer-att-note button:hover { color: #1f5c50; }
+/* qoder/cursor 的路径引用限制说明（胶囊承载不下这半句限定语）。 */
+.composer-att-cli-note { display: block; padding: 0 2px 6px; color: #748b81; font-size: 11px; }
 
 /* 悬浮原文浮层：由 lib/composer-paste.ts 挂到 body 上（fixed 定位）——
    编辑区是 overflow:auto 的滚动容器，卡片内的 absolute 浮层会被裁掉，所以不能作用域在 .composer 里。
@@ -2312,6 +2423,17 @@ body.conversation-pane-dragging * {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* 附件胶囊的悬浮预览：复用 .paste-pop 的浮层骨架（同一套定位/动画/关闭纪律），
+   这里只补缩略图与元信息的排版。图片字节口径在 features/files/fs-resource.ts。 */
+.att-pop .att-pop-body { padding: 10px 12px 12px; }
+.att-pop .att-pop-thumb { display: grid; place-items: center; min-height: 96px; background: #f2f5f3; border: 1px solid #e3ece7; border-radius: 10px; overflow: hidden; }
+.att-pop .att-pop-thumb img { max-width: 320px; max-height: 240px; display: block; }
+/* 加载圆环自带样式：files.css（spinner 定义处）只在文件面板开过之后才加载，不能依赖。 */
+.att-pop .att-pop-loading { width: 20px; height: 20px; border: 2px solid #cfe0d6; border-top-color: #2c7567; border-radius: 50%; animation: att-pop-spin .8s linear infinite; }
+@keyframes att-pop-spin { to { transform: rotate(360deg); } }
+.att-pop .att-pop-meta { margin-top: 8px; color: #4c6b60; font-size: 11.5px; line-height: 1.7; overflow-wrap: anywhere; }
+.att-pop .att-pop-error { padding: 10px 12px; border-radius: 10px; background: #fdf1ee; color: #ad4835; font-size: 12px; }
 
 /* flex-wrap 必须在基类、不能只放 ≤820px 那条 media query：视口宽度不是工具坞宽度的可靠代理 ——
    右侧任务栏在 1200px 变成栅格第三列（对话区骤降到 510px）、821–905px 这一段又是一个窄档，
@@ -2408,7 +2530,7 @@ button.mcp-tile:hover { transform: translateY(-1px); box-shadow: 0 0 0 3px #2c75
   box-shadow: 7px 7px 0 #d8e8de, 0 18px 40px #17362c14;
 }
 .mcp-menu header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 4px 8px; }
-.mcp-menu header label { display: block; color: #7a9187; font-size: 9px; font-weight: 700; letter-spacing: .08em; }
+.mcp-menu header label { display: block; color: #7a9187; font-size: 11px; font-weight: 700; letter-spacing: .08em; }
 .mcp-menu header b { color: #19332c; font-size: 12px; }
 .mcp-menu-manage { border: 0; padding: 0; color: #2c7567; background: transparent; font-size: 11px; font-weight: 700; cursor: pointer; }
 .mcp-menu-manage:hover { text-decoration: underline; }
@@ -2418,11 +2540,11 @@ button.mcp-tile:hover { transform: translateY(-1px); box-shadow: 0 0 0 3px #2c75
 .mcp-menu-item .mcp-tile { background: #fff; }
 .mcp-menu-copy { display: flex; min-width: 0; flex-direction: column; gap: 1px; }
 .mcp-menu-copy b { color: #19332c; font-size: 12px; }
-.mcp-menu-copy small { overflow: hidden; color: #809188; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
-.mcp-menu-origin { flex: none; margin-left: auto; border-radius: 4px; padding: 1px 5px; color: #416b5e; background: #e2f0e8; font-size: 9px; font-weight: 700; }
+.mcp-menu-copy small { overflow: hidden; color: #809188; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.mcp-menu-origin { flex: none; margin-left: auto; border-radius: 4px; padding: 1px 5px; color: #416b5e; background: #e2f0e8; font-size: 11px; font-weight: 700; }
 .mcp-menu-note { margin: 0; padding: 6px 4px; color: #7a9187; font-size: 11px; line-height: 1.6; }
 .mcp-menu-note button { border: 0; padding: 0; color: #2c7567; background: transparent; font-size: 11px; font-weight: 700; cursor: pointer; text-decoration: underline; }
-.mcp-menu-foot { margin: 0; padding: 7px 4px 0; border-top: 1px solid #e2efe7; color: #7a9187; font-size: 10px; }
+.mcp-menu-foot { margin: 0; padding: 7px 4px 0; border-top: 1px solid #e2efe7; color: #7a9187; font-size: 11px; }
 
 /* ── 上下文进度环：有「窗口+读数」两个可信值才画弧，读不到显示 "--" ── */
 .ctx-ring { position: relative; display: inline-grid; place-items: center; width: 22px; height: 22px; flex: none; }
@@ -2498,16 +2620,16 @@ button.mcp-tile:hover { transform: translateY(-1px); box-shadow: 0 0 0 3px #2c75
    上半是当前分支详情（短 SHA / ↑↓ / 未提交改动，全是服务端算好的读数）+「查看改动」直达
    Git 工作台；分隔线以下才是切换列表。状态类的悬停/禁用逐条显式写，别靠继承。 ── */
 .branch-card { position: absolute; z-index: 20; bottom: calc(100% + 8px); left: 0; width: 300px; max-width: calc(100vw - 40px); padding: 12px; border: 1px solid #cbe1d5; border-radius: 10px; background: #fff; box-shadow: 0 -10px 28px #24483a17, 0 12px 30px #24483a24; }
-.bc-label { margin-bottom: 7px; color: #748b81; font-size: 10px; font-weight: 700; letter-spacing: .05em; }
+.bc-label { margin-bottom: 7px; color: #748b81; font-size: 11px; font-weight: 700; letter-spacing: .05em; }
 .bc-head { display: flex; min-width: 0; align-items: center; gap: 8px; }
 .bc-head svg { width: 14px; height: 14px; flex: none; fill: none; stroke: #2c7567; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .bc-branch { overflow: hidden; color: #23463b; font-size: 14px; font-weight: 800; text-overflow: ellipsis; white-space: nowrap; }
-.bc-sha { flex: none; padding: 2px 5px; border-radius: 4px; background: #f2f5f3; color: #809188; font-family: Consolas, monospace; font-size: 10.5px; }
+.bc-sha { flex: none; padding: 2px 5px; border-radius: 4px; background: #f2f5f3; color: #809188; font-family: Consolas, monospace; font-size: 11px; }
 .bc-stats { display: flex; flex-wrap: wrap; gap: 6px; margin: 9px 0 10px; }
-.bc-stats .stat { display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 10px; background: #f2f5f3; color: #4c6b60; font-size: 10.5px; font-weight: 700; white-space: nowrap; }
+.bc-stats .stat { display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 10px; background: #f2f5f3; color: #4c6b60; font-size: 11px; font-weight: 700; white-space: nowrap; }
 .bc-stats .stat.amber { background: #fdf0d4; color: #8a5a22; }
 .bc-actions { display: flex; margin-bottom: 10px; }
-.bc-btn { display: inline-flex; align-items: center; gap: 5px; border: 1px solid #bcd9cb; border-radius: 6px; padding: 5px 10px; color: #286756; background: #edf7f1; font: inherit; font-size: 10.5px; font-weight: 700; cursor: pointer; transition: background 160ms ease; }
+.bc-btn { display: inline-flex; align-items: center; gap: 5px; border: 1px solid #bcd9cb; border-radius: 6px; padding: 5px 10px; color: #286756; background: #edf7f1; font: inherit; font-size: 11px; font-weight: 700; cursor: pointer; transition: background 160ms ease; }
 .bc-btn:hover { background: #ddf1e5; }
 .bc-btn svg { width: 11px; height: 11px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .bc-div { margin: 0 -12px 8px; border: 0; border-top: 1px solid #e3ece7; }
@@ -2517,15 +2639,15 @@ button.mcp-tile:hover { transform: translateY(-1px); box-shadow: 0 0 0 3px #2c75
 .bc-row:disabled { cursor: default; opacity: .65; }
 .bc-row .name { display: inline-flex; min-width: 0; overflow: hidden; align-items: center; gap: 7px; }
 .bc-check { flex: none; color: #2c7567; font-weight: 800; }
-.bc-row small { flex: none; color: #748b81; font-size: 10px; }
+.bc-row small { flex: none; color: #748b81; font-size: 11px; }
 .bc-empty { padding: 8px; color: #8a8a84; font-size: 11px; }
 /* 指针与悬停只给**可点的**那颗：读取中那一档是 <span>（没有 onClick），
    给它 pointer + 悬停换色等于许诺一个点不动的按钮。 */
 button.branch-pill { cursor: pointer; }
 .branch-pill .branch-name { overflow: hidden; text-overflow: ellipsis; }
 .branch-pill svg { width: 12px; height: 12px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-.branch-pill .sync { flex: none; color: #748b81; font-size: 10px; font-weight: 700; }
-.branch-pill .dirty { flex: none; color: #b4703a; font-size: 10px; font-weight: 700; }
+.branch-pill .sync { flex: none; color: #748b81; font-size: 11px; font-weight: 700; }
+.branch-pill .dirty { flex: none; color: #b4703a; font-size: 11px; font-weight: 700; }
 button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e2f4ea; }
 .branch-pill.detached { border-color: #ead4a8; color: #85671c; background: #fff8e8; }
 /* 每个**状态**的悬停都得显式写：状态类 (0,2,0) 与上面的通用 hover 平级、又排在后面，
@@ -2656,14 +2778,14 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
 }
 .update-confirm-icon svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.7; }
 .update-confirm-heading { display: grid; min-width: 0; flex: 1; gap: 1px; }
-.update-confirm-dialog .update-confirm-heading label { overflow: hidden; color: #789188; font: 700 10px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.06em; text-overflow: ellipsis; white-space: nowrap; }
+.update-confirm-dialog .update-confirm-heading label { overflow: hidden; color: #789188; font: 700 11px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: 0.06em; text-overflow: ellipsis; white-space: nowrap; }
 .update-confirm-dialog .update-confirm-heading h2 { margin: 0; color: #19332c; font-size: 15px; }
 .modal.update-confirm-dialog header .update-confirm-close { display: grid; width: 28px; height: 28px; min-width: 28px; flex: none; place-items: center; border: 1px solid #d0e1d8; border-radius: 6px; padding: 0; color: #668176; background: #fcfefc; font-size: 14px; line-height: 1; transition: border-color 0.16s ease, color 0.16s ease, background 0.16s ease; }
 .modal.update-confirm-dialog header .update-confirm-close:hover { border-color: #a3c9b7; color: #225f50; background: #eaf6ee; }
 .update-confirm-body { display: grid; gap: 12px; padding: 16px; }
 .update-confirm-versions { display: flex; align-items: stretch; gap: 10px; border: 1px solid #dbe8e0; border-radius: 9px; padding: 12px; background: #f4faf6; }
 .update-confirm-version { display: grid; min-width: 0; flex: 1; align-content: center; gap: 2px; border-radius: 7px; padding: 9px 12px; }
-.update-confirm-version small { color: #8aa39a; font-size: 9.5px; font-weight: 700; letter-spacing: 0.05em; }
+.update-confirm-version small { color: #8aa39a; font-size: 11px; font-weight: 700; letter-spacing: 0.05em; }
 .update-confirm-version code { overflow: hidden; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 15px; line-height: 1.2; text-overflow: ellipsis; white-space: nowrap; }
 .update-confirm-version.is-current { border: 1px solid #d7e6dd; color: #547369; background: #ffffff; }
 .update-confirm-version.is-latest { border: 1px solid #7ab5a6; background: #e3f1ea; }
@@ -2674,6 +2796,14 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
 .update-confirm-note svg { width: 15px; height: 15px; flex: none; fill: none; stroke: #a47720; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
 .modal.update-confirm-dialog > footer { border-top: 1px solid #dcebe1; background: #f8fcf9; }
 
+/* 运行器更新状态（发现新版本 / 已是最新 / 检查失败）的样式定义在 style.css，仍是
+   10px；对话页 composer 元信息按 11px 下限，且用 .composer-meta 提高特异性，
+   避免受 CSS 载入顺序影响。 */
+.composer-meta .runner-inline-btn,
+.composer-meta .runner-inline-manual,
+.composer-meta .runner-inline-uptodate,
+.composer-meta .runner-inline-error { font-size: 11px; }
+
 .runner-inline-btn {
   min-height: 27px;
   border-color: #c5dcd0;
@@ -2681,7 +2811,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   padding: 4px 8px;
   color: #416b5e;
   background: #fbfefb;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1;
   transition: border-color .16s ease, color .16s ease, background .16s ease;
@@ -2701,7 +2831,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   padding: 4px 7px;
   color: #416b5e;
   background: transparent;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1;
   cursor: pointer;
@@ -2737,7 +2867,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   box-shadow: 7px 7px 0 #d8e8de;
 }
 .model-menu header { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
-.model-menu header label { display: block; color: #7a9187; font-size: 9px; font-weight: 700; letter-spacing: .08em; }
+.model-menu header label { display: block; color: #7a9187; font-size: 11px; font-weight: 700; letter-spacing: .08em; }
 .model-menu header b { color: #19332c; font-size: 12px; }
 .model-menu-close { border: 0; padding: 0 2px; color: #7a9187; background: transparent; font-size: 15px; line-height: 1; cursor: pointer; }
 .model-menu-close:hover { color: #19332c; }
@@ -2761,24 +2891,24 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
 .model-menu-item:disabled { cursor: default; opacity: .6; }
 .model-menu-item > span { display: flex; min-width: 0; flex-direction: column; gap: 1px; }
 .model-menu-item b { color: #19332c; font-size: 12px; font-weight: 700; }
-.model-menu-item small { overflow: hidden; color: #7a9187; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
-.model-menu-alias { margin-left: 5px; border-radius: 4px; padding: 1px 4px; color: #416b5e; background: #e2f0e8; font-size: 9px; font-style: normal; font-weight: 700; }
+.model-menu-item small { overflow: hidden; color: #7a9187; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.model-menu-alias { margin-left: 5px; border-radius: 4px; padding: 1px 4px; color: #416b5e; background: #e2f0e8; font-size: 11px; font-style: normal; font-weight: 700; }
 .model-menu-loading,
 .model-menu-empty { margin: 0; padding: 6px 2px; color: #7a9187; font-size: 11px; }
 .model-menu-custom { display: flex; flex-direction: column; gap: 4px; border-top: 1px solid #e2efe7; padding-top: 7px; }
-.model-menu-custom label { color: #597268; font-size: 10px; font-weight: 700; }
+.model-menu-custom label { color: #597268; font-size: 11px; font-weight: 700; }
 .model-menu-custom > div { display: flex; gap: 6px; }
 .model-menu-custom input { min-width: 0; flex: 1; border: 1px solid #c5dcd0; border-radius: 5px; padding: 5px 7px; color: #19332c; background: #fff; font-size: 11px; }
 .model-menu-custom input:focus { border-color: #7fae9d; outline: none; }
 .model-menu-custom button { min-height: 28px; border: 1px solid #1f6055; border-radius: 5px; padding: 4px 10px; color: #fff; background: #1f6055; font-size: 11px; font-weight: 700; cursor: pointer; }
 .model-menu-custom button:disabled { cursor: default; opacity: .45; }
-.model-menu-current { margin: 0; color: #597268; font-size: 10px; }
+.model-menu-current { margin: 0; color: #597268; font-size: 11px; }
 .model-menu-current { display: none; }
 .model-menu-effort { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 10px 0; color: #597268; font-size: 11px; }
 .model-menu-effort select { min-width: 130px; padding: 5px 8px; border: 1px solid #cbd8d2; border-radius: 5px; background: #fff; color: #19332c; }
 .model-menu-current b { color: #19332c; }
-.model-menu-note { margin: 0; color: #7a9187; font-size: 10px; line-height: 1.5; }
-.model-menu-hint { margin: 0; border-top: 1px solid #e2efe7; padding-top: 6px; color: #8ba398; font-size: 10px; line-height: 1.5; }
+.model-menu-note { margin: 0; color: #7a9187; font-size: 11px; line-height: 1.5; }
+.model-menu-hint { margin: 0; border-top: 1px solid #e2efe7; padding-top: 6px; color: #8ba398; font-size: 11px; line-height: 1.5; }
 .composer-action {
   display: inline-flex;
   min-height: 34px;
@@ -2979,7 +3109,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   border-radius: 5px;
   color: #2a6a5a;
   background: #e6f2ea;
-  font: 700 9px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 700 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 /* 桌面左栏两列较窄（约 106px），标题内收紧图标到文字/角标的间距，
    让数量角标与右侧新增按钮都能完整放下；移动端展开面板不受影响。 */
@@ -3135,7 +3265,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   flex: none;
   color: inherit;
   opacity: .7;
-  font: 700 9px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 700 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 .quick-block-add {
   display: grid;
@@ -3264,7 +3394,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   /* 与同级标题的数量角标(.quick-tag-count)同一套等宽字体，
      避免“N 个”计数与页面其它数字字样的字体观感不一致。 */
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1;
 }
@@ -3338,7 +3468,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   padding: 0;
   color: #4c6b60;
   background: transparent;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   font-style: normal;
   letter-spacing: .02em;
@@ -3359,7 +3489,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
 .skill-source-count {
   flex: none;
   color: #7b9489;
-  font: 700 9px ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 /* 分隔线，占满标题剩余宽度。 */
 .skill-source-heading::after {
@@ -3431,13 +3561,13 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   flex: none;
   margin-left: auto;
   color: #7b9489;
-  font: 600 9px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 /* 折叠态组头的健康度摘要：等宽字体与 .skill-source-count 同套；展开后隐藏。 */
 .plugin-package-glimpse {
   flex: none;
   color: #7b9489;
-  font: 700 9px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 700 11px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
   white-space: nowrap;
 }
 .plugin-package-group:not(.collapsed) .plugin-package-glimpse { display: none; }
@@ -3458,7 +3588,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   text-overflow: ellipsis;
   white-space: nowrap;
   color: #6f8f83;
-  font-size: 10px;
+  font-size: 11px;
 }
 .plugin-package-manage {
   flex: none;
@@ -3467,7 +3597,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   color: #2b7b68;
   background: transparent;
   font: inherit;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   cursor: pointer;
 }
@@ -3538,7 +3668,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   display: block;
   margin-bottom: 3px;
   color: #638074;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: .04em;
 }
@@ -3582,7 +3712,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   font-size: 12px;
   font-weight: 700;
 }
-.shortcut-editor-field small { color: #84998f; font-size: 10px; font-weight: 700; }
+.shortcut-editor-field small { color: #84998f; font-size: 11px; font-weight: 700; }
 .shortcut-editor-body input,
 .shortcut-editor-body textarea {
   border-color: #bdd8ca;
@@ -3875,7 +4005,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
 .usage-arc.pending .usage-arc-fill { stroke: #a8bdb3; }
 .usage-arc-center { position: absolute; left: 0; right: 0; bottom: 0; text-align: center; }
 .usage-arc-center b { color: #1e5548; font: 700 25px/1 ui-monospace, SFMono-Regular, Menlo, monospace; }
-.usage-arc-center span { display: block; margin-top: 3px; color: #6c887d; font-size: 10px; font-weight: 700; }
+.usage-arc-center span { display: block; margin-top: 3px; color: #6c887d; font-size: 11px; font-weight: 700; }
 .usage-arc-meta { display: grid; min-width: 0; gap: 6px; }
 .usage-arc-row { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; border-bottom: 1px dashed #dbe9e0; padding-bottom: 5px; }
 .usage-arc-row:last-child { border-bottom: 0; padding-bottom: 0; }
@@ -3889,7 +4019,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   padding: 4px 9px;
   color: #277566;
   background: #e8f5ed;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1.2;
   white-space: nowrap;
@@ -3900,13 +4030,13 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
 /* 当前任务标题行：状态徽章与模型名留在这层，指标条只放读数。 */
 .usage-task-head { display: flex; min-width: 0; align-items: center; gap: 9px; }
 .usage-task-head h3 { margin: 0; color: #193d32; font-size: 13.5px; font-weight: 700; }
-.usage-run-badge { display: inline-flex; align-items: center; gap: 5px; border: 1px solid #d5e2db; border-radius: 99px; padding: 3px 9px; color: #728a80; background: #f4f8f5; font-size: 10px; font-weight: 700; line-height: 1.2; white-space: nowrap; }
+.usage-run-badge { display: inline-flex; align-items: center; gap: 5px; border: 1px solid #d5e2db; border-radius: 99px; padding: 3px 9px; color: #728a80; background: #f4f8f5; font-size: 11px; font-weight: 700; line-height: 1.2; white-space: nowrap; }
 .usage-run-badge i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .usage-run-badge.running { border-color: #b9d9ca; color: #1e715d; background: #e8f5ed; }
 .usage-run-badge.running i { background: #3ea585; animation: usage-live-blink 1.4s infinite; }
 .usage-run-badge.failed { border-color: #ebc2b7; color: #aa4936; background: #fff3ef; }
 @keyframes usage-live-blink { 50% { opacity: .35; } }
-.usage-task-model { overflow: hidden; margin-left: auto; color: #4c6b60; font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
+.usage-task-model { overflow: hidden; margin-left: auto; color: #4c6b60; font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 图表卡双栏：Token 构成 + 模型费用。模型卡缺失时单卡自动占满整行。 */
 .usage-chart-cols { display: grid; grid-template-columns: 1.2fr 1fr; gap: 10px; }
@@ -3914,7 +4044,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
 .usage-chart-card { min-width: 0; border: 1px solid #d6e5dc; border-radius: 8px; padding: 12px 14px 13px; background: #fff; }
 .usage-chart-card h4 { display: flex; align-items: center; gap: 6px; margin: 0 0 11px; color: #193d32; font-size: 12.5px; font-weight: 700; }
 .usage-card-icon { width: 14px; height: 14px; flex: none; fill: none; stroke: #3e7c6c; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
-.usage-chart-card h4 span { overflow: hidden; margin-left: auto; color: #748b81; font-size: 10.5px; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
+.usage-chart-card h4 span { overflow: hidden; margin-left: auto; color: #748b81; font-size: 11px; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Token 构成：堆叠条 + 图例。分段色沿用仪表的绿 / 琥珀家族。
    段宽走 flex-grow 比例（basis 0），多段取整不会加出超过 100% 的总宽把末段裁掉；
@@ -3926,9 +4056,9 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
 .seg-cache-create { background: #c9b27e; }
 .seg-output { background: #d3a148; }
 .usage-token-legend { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 12px; margin-top: 10px; }
-.usage-token-legend div { display: flex; align-items: center; gap: 6px; color: #4c6b60; font-size: 10.5px; }
+.usage-token-legend div { display: flex; align-items: center; gap: 6px; color: #4c6b60; font-size: 11px; }
 .usage-token-legend i { width: 8px; height: 8px; flex: none; border-radius: 2px; }
-.usage-token-legend b { margin-left: auto; color: #1e5548; font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.usage-token-legend b { margin-left: auto; color: #1e5548; font: 600 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
 
 /* 模型费用：按费用占比的琥珀条，越贵越长。 */
 .usage-model-bars { display: grid; gap: 10px; }
@@ -3938,7 +4068,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
 .usage-model-line em { color: #926125; font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; font-style: normal; }
 .usage-model-lane { height: 7px; border-radius: 99px; background: #f4efe2; overflow: hidden; }
 .usage-model-lane i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #d3a148, #b9862f); }
-.usage-model-detail { color: #748b81; font-size: 10px; }
+.usage-model-detail { color: #748b81; font-size: 11px; }
 
 /* 图标指标条：本次任务的计数读数。 */
 .usage-metric-strip { display: flex; align-items: stretch; border: 1px solid #d6e5dc; border-radius: 8px; background: #fff; overflow: hidden; }
@@ -3947,10 +4077,10 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
 .usage-metric.live { background: #f2faf5; }
 .usage-metric-icon { width: 15px; height: 15px; fill: none; stroke: #3e7c6c; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.7; }
 .usage-metric b { max-width: 100%; overflow: hidden; color: #1e5548; font: 700 13.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
-.usage-metric span { color: #748b81; font-size: 9.5px; white-space: nowrap; }
+.usage-metric span { color: #748b81; font-size: 11px; white-space: nowrap; }
 
 .usage-note { margin: 0; border-left: 2px solid #a8cdbc; padding: 9px 10px; color: #658077; background: #f5faf7; font-size: 12px; line-height: 1.5; }
-.usage-disclaimer { margin: 0; padding-top: 2px; color: #7d9289; font-size: 10px; }
+.usage-disclaimer { margin: 0; padding-top: 2px; color: #7d9289; font-size: 11px; }
 .usage-dialog > footer {
   min-height: 58px;
   border-top-color: #d6e5dc;
@@ -4016,7 +4146,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   display: block;
   margin-bottom: 3px;
   color: #638074;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: .04em;
 }
@@ -4075,7 +4205,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
 .history-toolbar > span {
   flex: none;
   color: #728a80;
-  font: 700 10px ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace;
   white-space: nowrap;
 }
 .history-list {
@@ -4134,7 +4264,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   padding: 2px 5px;
   color: #416f61;
   background: #f2f8f4;
-  font: 700 9px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 700 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 .history-item-agent.codex { border-color: #d5e2b7; color: #61782d; background: #f5f8ea; }
 /* 同上：新增工具给中性色，不要继承 Claude 的绿。 */
@@ -4146,7 +4276,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   padding: 2px 5px;
   color: #6b4fb8;
   background: #f3eefb;
-  font: 700 9px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 700 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
   white-space: nowrap;
 }
 .history-item small { color: #71897f; font-size: 11px; }
@@ -4163,14 +4293,14 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   padding: 3px 6px;
   color: #277566;
   background: #e8f5ed;
-  font-size: 9px;
+  font-size: 11px;
   font-style: normal;
   font-weight: 700;
   line-height: 1.15;
   white-space: nowrap;
 }
 .history-item.running .history-item-meta em { border-color: #ead2a0; color: #946521; background: #fff5dc; }
-.history-item-meta time { color: #80948b; font-size: 10px; white-space: nowrap; }
+.history-item-meta time { color: #80948b; font-size: 11px; white-space: nowrap; }
 .conversation-history .history-item-delete {
   display: grid;
   width: 28px;
@@ -4249,7 +4379,7 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   top: 8px;
   right: 11px;
   color: #78958a;
-  font: 600 10px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
   pointer-events: none;
   user-select: none;
 }

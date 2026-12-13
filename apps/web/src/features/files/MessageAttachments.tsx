@@ -46,7 +46,6 @@ export async function uploadMessageFiles(files: File[], projectID: string, reque
 }
 
 export function MessageAttachmentPicker({ projectID, disabled, attachments, request, onAdd, onFail, onBusy, onRemove, mobile = false, sheetOpen, onSheetOpenChange }: Props) {
-  const input = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const controller = useRef(new AbortController());
@@ -139,15 +138,9 @@ export function MessageAttachmentPicker({ projectID, disabled, attachments, requ
       </div>}
     </span>;
   }
-  return <span className="message-attachment-picker">
-    <button type="button" className="composer-icon-btn" title="添加图片或文件附件" aria-label="添加附件" disabled={disabled || busy} onClick={() => setOpen(!open)}><svg className="composer-action-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 12 6-6a3 3 0 0 1 4 4l-8 8a5 5 0 0 1-7-7l8-8" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" /></svg></button>
-    <input ref={input} type="file" multiple hidden disabled={disabled || busy} onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ""; void addFiles(files); }} />
-    {open && <span className="message-attachment-menu" role="group" aria-label="添加附件">
-      <button type="button" disabled={disabled || busy} onClick={() => input.current?.click()}>{busy ? "上传中…" : "上传图片 / 文件"}</button>
-      <label>或填写工作区相对路径<input aria-label="附件路径" disabled={disabled || busy} value={path} onChange={(event) => setPath(event.target.value)} placeholder="例如 docs/design.png" onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void addPath(); } }} /></label>
-      <button type="button" disabled={disabled || busy || !path.trim()} onClick={() => void addPath()}>引用文件</button>
-      <small>上传的附件保存在当前工作区，可在文件页管理。</small>
-      <small>单个最多 10 MiB，总计 20 MiB；Claude / CodeBuddy 对不超过 5 MiB 的 PNG、JPEG、GIF、WebP 使用图片输入，其他文件通过路径引用。</small>
-    </span>}
-  </span>;
+  // 桌面端不再有任何附件入口 UI：回形针按钮与锚定弹窗已删除（「内联胶囊」方案）。
+  // 桌面的三个入口全部长在输入框上，由 ConversationPage 分流：
+  // 拖文件 → 上传；Ctrl+V 粘贴文件 → 上传；粘贴工作区路径 → fs/stat 校验后收引用。
+  // 本组件只保留手机端底部面板（mobile=true，MobileRemotePage 使用）。
+  return null;
 }

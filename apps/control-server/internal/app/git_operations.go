@@ -1816,6 +1816,13 @@ func (s *Server) gitRunnerForResolvedWorkspace(ctx context.Context, w http.Respo
 		return newWSLGitRunner(wslRunner.distro), workspace.Workspace.Path, true
 	}
 	if isLocalRunnerID(project.Runner) || project.Runner == "wsl-local" {
+		// 历史数据可能把 WSL UNC 路径挂在普通 local runner 下（项目 runner 被改过、
+		// 或从旧库导入）。本机未安装 WSL 时不能把该路径交给本机 git——git 的 stat 同样
+		// 会触发 Windows 拉起 wsl.exe 安装提示（见 errWSLUncHostAccess）。
+		if err := guardWSLUncHostAccess(workspace.Workspace.Path); err != nil {
+			writeError(w, http.StatusServiceUnavailable, err)
+			return nil, "", false
+		}
 		return newGitRunner(), workspace.Workspace.Path, true
 	}
 	runner, ok := s.runnerRegistry.get(project.Runner)
@@ -1857,6 +1864,11 @@ func (s *Server) gitRunnerForProject(ctx context.Context, projectID string) (Git
 		return newWSLGitRunner(wslRunner.distro), project.Path, nil
 	}
 	if isLocalRunnerID(project.Runner) || project.Runner == "wsl-local" {
+		// 同 gitRunnerForResolvedWorkspace：历史数据里的 WSL UNC 路径不能被本机 git
+		// stat（未安装 WSL 时会弹安装提示）。
+		if err := guardWSLUncHostAccess(project.Path); err != nil {
+			return nil, "", err
+		}
 		return newGitRunner(), project.Path, nil
 	}
 	runner, ok := s.runnerRegistry.get(project.Runner)

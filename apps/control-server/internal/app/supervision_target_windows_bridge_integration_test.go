@@ -96,7 +96,7 @@ func TestSupervisionTargetWindowsBridgeDeploymentRealChecksAndIdentity(t *testin
 		if json.Unmarshal(call(targetRequest(control, "snapshot")).Data, &capture) != nil || capture.Manifest.TargetOS != "windows" {
 			t.Fatal("Windows source capture failed")
 		}
-		collected, err := collectSupervisionTargetWorkspace(ctx, link, control)
+		collected, err := collectSupervisionTargetWorkspace(ctx, link, control, nil, nil)
 		if err != nil || collected.RevisionID != capture.RevisionID || string(collected.Blobs[supervisionSHA256(largeSource)]) != string(largeSource) {
 			t.Fatal("large UTF-8 blob did not survive reverse pipe", err)
 		}
