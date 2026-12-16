@@ -50,7 +50,7 @@ test("types: 新增 RunStatus/ProjectProcessStatus/RunStatusEvent，ProjectStatu
   assert.match(types, /export type RunStatus = "stopped" \| "starting" \| "running" \| "stopping" \| "failed"/);
   assert.match(types, /export type ProjectProcessStatusMap = Record<string, ProjectProcessStatus>/);
   assert.match(types, /export type RunStatusEvent = \{ projectId: string; status: RunStatus/);
-  assert.match(types, /export type ProjectStatus = \{ running: boolean; conversationCount: number; activeTitle: string; insightsRunning: boolean; insightsMessage: string \};/);
+  assert.match(types, /export type ProjectStatus = \{ running: boolean; conversationCount: number; activeTitle: string; insightsRunning: boolean; insightsMessage: string; supervisionState\?: string \};/);
 });
 
 // App 根部挂载：Provider 树位于 NotificationProvider 与 ProjectProvider 之间

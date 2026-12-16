@@ -1238,6 +1238,9 @@ func (s *Server) revokeAgentProfileRevision(w http.ResponseWriter, r *http.Reque
 		writeError(w, 500, err)
 		return
 	}
+	if len(supervisionIDs) != 0 {
+		s.broadcastStateEvent(stEvProjects, "")
+	}
 	s.mu.Lock()
 	cancels := make([]context.CancelFunc, 0, len(s.profileRunCancels[revisionID]))
 	for _, cancel := range s.profileRunCancels[revisionID] {

@@ -137,6 +137,9 @@ func (s *Server) remoteOperations() map[string]remoteOperation {
 	for name, operation := range s.remoteInsightOperations() {
 		operations[name] = operation
 	}
+	for name, operation := range s.remoteSupervisionOperations() {
+		operations[name] = operation
+	}
 	return operations
 }
 
@@ -442,9 +445,11 @@ var relayPathParamValidators = map[string]func(string) error{
 		}
 		return nil
 	},
-	"askID":      relayUUIDParam("askID"),
-	"approvalID": relayUUIDParam("approvalID"),
-	"handoffID":  relayUUIDParam("handoffID"),
+	"askID":         relayUUIDParam("askID"),
+	"approvalID":    relayUUIDParam("approvalID"),
+	"handoffID":     relayUUIDParam("handoffID"),
+	"supervisionID": relayUUIDParam("supervisionID"),
+	"questionID":    relayUUIDParam("questionID"),
 	"runnerID": func(value string) error {
 		// 本机是 windows-local / wsl-local，远端是 ssh- 前缀或登记时的名字。
 		// 只挡路径分隔符和空白，避免把 runner id 拼进 URL 时指到别的路由。

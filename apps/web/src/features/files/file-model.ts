@@ -217,18 +217,6 @@ export function getFileIcon(entry: FileEntry): string {
 }
 
 /**
- * 格式化文件大小
- */
-export function formatSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return "—";
-  if (bytes === 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
-  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  const value = bytes / Math.pow(1024, i);
-  return value.toFixed(i === 0 ? 0 : 1) + " " + units[i];
-}
-
-/**
  * 把文件的修改时间转成给界面的一句话。同一事实只有这一个格式化出口：
  * 今天 → 「今天 HH:mm」；今年 → 「M月D日 HH:mm」；更早带上年份。
  * 解析不了就返回空串，由调用方决定要不要把这段省掉（不许显示成 "Invalid Date"）。

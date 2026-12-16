@@ -232,7 +232,12 @@ func recordSupervisionObservationProgressTx(ctx context.Context, tx *sql.Tx, ss 
 	}
 	resources := []string{fmt.Sprintf("manifest:%d", a.ManifestOffset)}
 	for _, name := range a.Paths {
-		resources = append(resources, "source:"+name)
+		name = supervisionPathKey(pc.Manifest, name)
+		resource := "source:" + name
+		if a.SourceOffset > 0 {
+			resource = fmt.Sprintf("source_page:%d:%s", a.SourceOffset, name)
+		}
+		resources = append(resources, resource)
 	}
 	if a.TaskID != "" {
 		resources = append(resources, "task:"+a.TaskID)
@@ -291,14 +296,18 @@ func supervisionDuplicateCheckTx(ctx context.Context, tx *sql.Tx, ss *supervisio
 		if err := json.Unmarshal([]byte(raw), &result); err != nil {
 			return false, err
 		}
-		if result.Interrupted || result.NotExecuted || result.ExitCode < 0 {
+		if result.Interrupted || supervisionCheckSemanticHash(result.Check) != want {
 			continue
 		}
-		if supervisionCheckSemanticHash(result.Check) == want {
-			attempts++
-			if !supervisionTransientError(result.Error) || attempts > ss.Budget.MaxTransientRetries {
-				return true, nil
-			}
+		transient := supervisionTransientError(result.Error)
+		// 超时可能发生在取到环境指纹或退出码之前，仍需计入重试预算。
+		// 环境未确定的普通预检失败可在修复工具链后重新派发。
+		if !transient && (result.NotExecuted && result.Environment == "" || !result.NotExecuted && result.ExitCode < 0) {
+			continue
+		}
+		attempts++
+		if !transient || attempts > ss.Budget.MaxTransientRetries {
+			return true, nil
 		}
 	}
 	return false, rows.Err()

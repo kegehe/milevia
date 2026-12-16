@@ -35,6 +35,10 @@
 .markdown img { max-width: 100%; height: auto; }
 .markdown pre { box-sizing: border-box; width: 100%; margin: 14px 0; padding: 13px 14px; overflow-x: auto; overflow-y: hidden; max-width: 100%; color: #e3efe8; background: #17362d; border-radius: 6px; white-space: pre; font: 12px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace; -webkit-overflow-scrolling: touch; }
 .markdown pre code { padding: 0; color: inherit; background: transparent; border: 0; font: inherit; }
+/* 超长消息的纯文本兜底（不走 Markdown 解析，见 LargeMessageText.tsx）。折叠时只显示一行摘要。 */
+.large-message-text { max-width: 100%; }
+.large-message-text > summary { cursor: pointer; color: #285d4e; font-size: 13px; line-height: 1.6; padding: 4px 0; }
+.large-message-text > pre { box-sizing: border-box; width: 100%; max-width: 100%; max-height: 60vh; margin: 8px 0 0; padding: 12px 14px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; color: #e3efe8; background: #17362d; border-radius: 6px; font: 12px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace; }
 /* 代码块复制按钮：pre 外层加定位容器，按钮浮在右上角，不参与 pre 的横向滚动。 */
 .markdown-code-block { position: relative; margin: 14px 0; }
 .markdown-code-block > pre { margin: 0; }

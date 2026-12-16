@@ -5,12 +5,39 @@ package app
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestSupervisionMissingImplementationContextDoesNotMarkTaskImplemented(t *testing.T) {
+	s, _, taskID, ss, pc := supervisionPlanFixture(t)
+	ctx := context.Background()
+	applyWorkflowActionForTest(t, s, ss.ID, validSupervisionPlanActionForTest(ss, taskID, pc))
+	applyWorkflowActionForTest(t, s, ss.ID, supervisionWorkflowAction{Type: "dispatch_implementation", SessionID: ss.ID, TaskID: taskID, RequirementsRevision: 1, PlanRevision: 1, ContextID: pc.ID, Instruction: "核对指定文件"})
+	permit, _ := workflowPermitForTest(t, s, ss.ID)
+	if err := s.finishSupervisionExecution(ctx, permit, supervisionSchedulerCLIReceipt{ContainerQuiet: true}, nil, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	const raw = `{"summary":"需要 src/main.go 的剩余正文","edits":[],"needsContext":true}`
+	if err := s.completeSupervisionRole(ctx, permit, raw, nil); err != nil {
+		t.Fatal(err)
+	}
+	job, err := loadSupervisionRoleJob(ctx, s.db, permit.Decision.ExecutionID)
+	var result struct {
+		NeedsContext bool `json:"needsContext"`
+	}
+	if err != nil || job.State != "failed" || json.Unmarshal(job.Result, &result) != nil || !result.NeedsContext {
+		t.Fatalf("missing context did not remain actionable: state=%q result=%s error=%q (%v)", job.State, job.Result, job.Error, err)
+	}
+	var phase string
+	if err := s.db.QueryRow("select phase from supervision_tasks where session_id=? and task_id=?", ss.ID, taskID).Scan(&phase); err != nil || phase != "needs_repair" {
+		t.Fatalf("unexpected task phase %s (%v)", phase, err)
+	}
+}
 
 func failSupervisionOutputProjectionForTest(t *testing.T, s *Server) {
 	t.Helper()

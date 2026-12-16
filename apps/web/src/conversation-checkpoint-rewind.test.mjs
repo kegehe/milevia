@@ -18,6 +18,7 @@ import test from "node:test";
 //   - 确认框的文案与"默认发哪个 mode"两端**共用一份**（lib/conversation-rewind），
 //     回退不可撤销，两端说岔了就是同一件事两种说法。
 const conversationPage = await readFile(new URL("./pages/ConversationPage.tsx", import.meta.url), "utf8");
+const conversationMessage = await readFile(new URL("./components/ConversationMessage.tsx", import.meta.url), "utf8");
 const mobilePage = await readFile(new URL("./pages/MobileRemotePage.tsx", import.meta.url), "utf8");
 const stylesheet = await readFile(new URL("./conversation.css", import.meta.url), "utf8");
 const rewindLib = await readFile(new URL("./lib/conversation-rewind.ts", import.meta.url), "utf8");
@@ -35,7 +36,8 @@ test("回退主入口在消息卡片的动作行上，按 run 挂到产生它的
   // 无障碍名显式给出，代价说明走 data-tip 提示卡（替代原生 title）。
   assert.match(conversationPage, /className="message-rewind" disabled=\{rewindDisabled \|\| checkpointBusy\} data-tip=\{rewindTitle\} aria-label="回退到此处" onClick=\{\(\) => rewind\(checkpoint\)\}><RewindInlineIcon \/><\/button>/);
   // 玻璃动作条常驻：没有显形策略，也就不需要 data-keep / persistent 这套兜底。
-  assert.match(conversationPage, /<div className="message-actions glass">/);
+  assert.match(conversationPage, /action=\{action\}/);
+  assert.match(conversationMessage, /<div className="message-actions glass">[\s\S]*?\{action\}/);
   assert.doesNotMatch(conversationPage, /data-keep|persistentUserID/);
 });
 

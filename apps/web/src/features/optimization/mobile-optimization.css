@@ -1,10 +1,18 @@
 .mobile-optimization { position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: column; overflow: hidden; background: #f7fbf8; color: #183a30; }
 .mobile-optimization-header { display: flex; align-items: center; justify-content: space-between; flex: none; padding: max(14px, env(safe-area-inset-top)) 16px 13px; border-bottom: 1px solid #dceae2; background: #fbfefc; }
-/* 这条与 pages/mobile-remote.css 的同名规则重复（面板整体样式在那份里，这里只是
-   基础骨架）。两处都定义、靠引入顺序决定胜负，所以颜色/字号必须同步改。 */
+/* 面板整体样式只在这里定义（pages/mobile-remote.css 里旧的重复块已删除）。
+   标题、关闭键与热区规则同在这一份，改颜色/字号/尺寸只动这里。 */
 .mobile-optimization-header small { color: #357a64; font-size: 11px; font-weight: 800; letter-spacing: .07em; text-transform: uppercase; }
 .mobile-optimization-header h2 { margin: 3px 0 0; font-size: 18px; }
-.mobile-optimization-header > button { width: 32px; height: 32px; border: 0; border-radius: 50%; color: #5b756b; background: #edf5f0; font-size: 22px; line-height: 1; }
+.mobile-optimization-header > button { position: relative; width: 32px; height: 32px; flex: none; margin-left: 6px; border: 0; border-radius: 50%; color: #5b756b; background: #edf5f0; font-size: 22px; line-height: 1; }
+/* 视觉仍是 32px（与顶栏其它图标同档），热区必须回到 44px：::after 外扩 6px
+   （32 + 6 + 6 = 44）。这颗按钮 `border: 0`，::after 的 inset 以 padding box 为参照，
+   没有边框吃掉那 1px，所以 -6px 就够，不用像带边框的按钮那样写 -7px。
+   `margin-left: 6px` 与左扩量等值：项目名很长时标题会折行占满剩余宽度，space-between
+   的间隙归零，不留这 6px 的话热区会伸进标题最后一行右端（点标题边缘就关了浮层）。
+   `flex: none` 同理：标题里有超长不可断词时容器溢出，默认 flex-shrink 会把按钮压到
+   32px 以下，44px 热区跟着缩水。 */
+.mobile-optimization-header > button::after { position: absolute; inset: -6px; content: ""; border-radius: inherit; }
 .mobile-optimization-content { width: min(100%, 760px); margin: 0 auto; min-height: 0; flex: 1; overflow: auto; padding-bottom: env(safe-area-inset-bottom); }
 .mobile-optimization-content .insights { min-height: 100%; padding: 12px; background: transparent; }
 .mobile-optimization-content .insights-banner { border-radius: 10px; }

@@ -96,7 +96,7 @@ export default function DashboardPage() {
   // 状态判定必须与筛选共用同一个函数：先前标签数用 agentReady 单独统计，
   // 会把"正在跑任务但工具暂时不可用"的项目同时算进「不可用」，
   // 而点进去却按「进行中」归类，导致标签数字比列表实际条目多。
-  const projectState = (project: Project): ProjectState => projectStatuses[project.id]?.running ? "running" : project.agentReady ? "ready" : "offline";
+  const projectState = (project: Project): ProjectState => projectIsRunning(projectStatuses[project.id]) ? "running" : project.agentReady ? "ready" : "offline";
   const countByState = (state: ProjectState) => projects.filter((project) => projectState(project) === state).length;
   const runningCount = countByState("running");
   const readyCount = countByState("ready");
@@ -349,6 +349,20 @@ function ProjectGridSkeleton() {
   </div>;
 }
 
+const supervisionStatusLabels: Record<string, string> = {
+  running: "任务托管中",
+  finalizing: "托管验收中",
+  pausing: "托管暂停中",
+  paused: "托管已暂停",
+  needs_input: "托管需要处理",
+  stopping: "托管停止中",
+};
+const activeSupervisionStates = new Set(["running", "finalizing", "pausing", "paused", "needs_input", "stopping"]);
+
+function projectIsRunning(status?: ProjectStatus) {
+  return status?.running === true || activeSupervisionStates.has(status?.supervisionState ?? "");
+}
+
 function ProjectCard({ project, status, runStatus, runStartedAt, open, onDelete, onDragStart, onDragOver, onDrop, onDragEnd, isDragging, isDropTarget }: {
   project: Project;
   status?: ProjectStatus;
@@ -363,8 +377,15 @@ function ProjectCard({ project, status, runStatus, runStartedAt, open, onDelete,
   isDragging: boolean;
   isDropTarget: boolean;
 }) {
-  const state = status?.running ? "正在执行" : project.agentReady ? "已就绪" : "工具不可用";
-  const stateClass = status?.running ? "running" : project.agentReady ? "ready" : "offline";
+  const supervisionStatus = status?.supervisionState ? supervisionStatusLabels[status.supervisionState] ?? "任务托管中" : undefined;
+  const state = supervisionStatus ?? (status?.running ? "正在执行" : project.agentReady ? "已就绪" : "工具不可用");
+  const supervisionState = status?.supervisionState ?? "";
+  const supervisionTone = supervisionState === "needs_input" ? "attention" : ["paused", "pausing", "stopping"].includes(supervisionState) ? "muted" : "active";
+  // 任务托管与普通项目执行使用不同色系，避免卡片上两种"运行中"看起来完全一样：
+  // 普通对话执行 = 绿色；托管运行/验收 = 靛蓝；托管需要处理 = 橙色；托管暂停/停止中 = 蓝灰；就绪/不可用仍为浅色带。
+  const stateClass = activeSupervisionStates.has(supervisionState)
+    ? `supervision-${supervisionTone}`
+    : status?.running ? "running" : project.agentReady ? "ready" : "offline";
   // 优化建议分析中：项目总览卡片上的闪烁状态（与对话执行状态相互独立）。
   const analyzing = status?.insightsRunning === true;
   const analysisTitle = status?.insightsMessage || "正在优化建议分析…";
@@ -372,7 +393,7 @@ function ProjectCard({ project, status, runStatus, runStartedAt, open, onDelete,
     ? status.activeTitle
     : analyzing
       ? `优化建议分析：${analysisTitle}`
-      : "等待新的任务";
+      : supervisionStatus ? "" : "等待新的任务";
   const dragClass = isDragging ? " dragging" : isDropTarget ? " drop-target" : "";
   // 目录名含下划线：标题改等宽渲染，避免 `_` 被正文无衬线字体弱化成“看起来像空格”。
   const nameLiteral = literalNameClass(project.name);
@@ -380,6 +401,7 @@ function ProjectCard({ project, status, runStatus, runStartedAt, open, onDelete,
   // 其余情况（启动中/停止中/失败/时长算不出）回退终端小徽标——运行中的事实不许双双消失。
   const runDuration = runStatus === "running" && runStartedAt ? runDurationLabel(runStartedAt) : "";
   const runBadgeVisible = runStatus !== "stopped" && !runDuration;
+  const runDotColor = runStatus === "running" ? "#0891b2" : statusColors[runStatus];
   // WSL 项目挂在 \\wsl$\<发行版> 下，卡片上方已有企鹅图标标明环境，这里只显示 Linux 侧路径。
   const workspacePath = workspacePathForDisplay(project.fullPath);
   // data-project-id 是拖拽时「指针底下是哪张卡」的唯一判据：自动滚动时浏览器不再派发 dragover，
@@ -404,9 +426,9 @@ function ProjectCard({ project, status, runStatus, runStartedAt, open, onDelete,
         <div className="project-card-heading">
           <h2 title={nameLiteral ? project.name : undefined} className={nameLiteral}>{project.name}</h2>
           {analyzing && <span className="project-analysis-badge" title={analysisTitle}><i></i>优化建议分析中</span>}
-          {runBadgeVisible && <span className={`project-run-state run-state-${runStatus}`} title={`开发进程: ${statusLabels[runStatus]}`}><svg className="project-run-state-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 3.5 6 8l-4.5 4.5M7.5 12.5h7" /></svg><i style={{ background: statusColors[runStatus] }}></i>{statusLabels[runStatus]}</span>}
+          {runBadgeVisible && <span className={`project-run-state run-state-${runStatus}`} title={`开发进程: ${statusLabels[runStatus]}`}><svg className="project-run-state-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 3.5 6 8l-4.5 4.5M7.5 12.5h7" /></svg><i style={{ background: runDotColor }}></i>{statusLabels[runStatus]}</span>}
         </div>
-        <p>{taskTitle}</p>
+        {taskTitle && <p>{taskTitle}</p>}
       </div>
       <div className="project-card-meta"><span><small>会话数</small><b>{status ? status.conversationCount : "--"}</b></span><span title={project.fullPath}><small>工作目录</small><b className={literalNameClass(workspacePath)}>{workspacePath}</b></span></div>
       <footer><span>{project.gitBranch || "非 Git 项目"}</span><b aria-hidden="true">打开对话<i>→</i></b></footer>

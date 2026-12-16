@@ -8,15 +8,19 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const supervisionSourceBudget = 320 << 10
 
 type supervisionSource struct {
-	Path      string `json:"path"`
-	SHA256    string `json:"sha256"`
-	Content   string `json:"content"`
-	Truncated bool   `json:"truncated,omitempty"`
+	Path       string `json:"path"`
+	SHA256     string `json:"sha256"`
+	Content    string `json:"content"`
+	Truncated  bool   `json:"truncated,omitempty"`
+	Offset     int    `json:"offset,omitempty"`
+	NextOffset int    `json:"nextOffset,omitempty"`
+	Size       int    `json:"size,omitempty"`
 }
 
 type supervisionCheck struct {
@@ -57,6 +61,7 @@ type supervisionWorkflowAction struct {
 	Condition            string             `json:"condition,omitempty"`
 	Question             string             `json:"question,omitempty"`
 	ManifestOffset       int                `json:"manifestOffset,omitempty"`
+	SourceOffset         int                `json:"sourceOffset,omitempty"`
 }
 
 type supervisionRoleJob struct {
@@ -83,6 +88,7 @@ type supervisionEvidence struct {
 	RequirementsRevision int64           `json:"requirementsRevision"`
 	PlanRevision         int64           `json:"planRevision"`
 	Passed               bool            `json:"passed"`
+	Invalidated          bool            `json:"invalidated,omitempty"`
 	Details              json.RawMessage `json:"details"`
 	CreatedAt            time.Time       `json:"createdAt"`
 }
@@ -129,7 +135,8 @@ func (s *Server) migrateSupervisionWorkflow(ctx context.Context) error {
 	);
 	create index if not exists supervision_evidence_task on supervision_evidence(session_id,task_id,created_at);
 	create table if not exists supervision_source_requests (
-	 session_id text primary key references supervision_sessions(id) on delete cascade, paths text not null
+	 session_id text primary key references supervision_sessions(id) on delete cascade, paths text not null,
+	 delivery integer not null default 2, delivered_decision text not null default ''
 	);
 	create table if not exists supervision_mutations (
 	 execution_id text primary key references supervision_role_jobs(execution_id) on delete cascade,
@@ -204,7 +211,16 @@ func (s *Server) migrateSupervisionWorkflow(ctx context.Context) error {
 	if err := ensureColumn(ctx, s.db, "supervision_questions", "requirements_snapshot", "text not null default ''"); err != nil {
 		return err
 	}
-	return ensureColumn(ctx, s.db, "supervision_questions", "expired", "integer not null default 0")
+	if err := ensureColumn(ctx, s.db, "supervision_questions", "expired", "integer not null default 0"); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, s.db, "supervision_source_requests", "delivery", "integer not null default 2"); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, s.db, "supervision_source_requests", "delivered_decision", "text not null default ''"); err != nil {
+		return err
+	}
+	return ensureColumn(ctx, s.db, "supervision_source_requests", "source_offset", "integer not null default 0")
 }
 
 func loadSupervisionRoleJob(ctx context.Context, q sqlQueryer, executionID string) (supervisionRoleJob, error) {
@@ -220,7 +236,9 @@ func supervisionEvidenceTx(ctx context.Context, tx *sql.Tx, sessionID string, ta
 	if len(taskIDs) > 0 {
 		taskID = taskIDs[0]
 	}
-	rows, err := tx.QueryContext(ctx, `select id,task_id,execution_id,kind,revision_id,requirements_revision,plan_revision,passed,details,created_at from supervision_evidence where session_id=? and (?='' or task_id=?) order by rowid desc limit 100`, sessionID, taskID, taskID)
+	rows, err := tx.QueryContext(ctx, `select id,task_id,execution_id,kind,revision_id,requirements_revision,plan_revision,passed,details,created_at,
+		rowid<=coalesce((select evidence_rowid from supervision_dependency_cutoff where session_id=?),0)
+		from supervision_evidence where session_id=? and (?='' or task_id=?) order by rowid desc limit 100`, sessionID, sessionID, taskID, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +247,7 @@ func supervisionEvidenceTx(ctx context.Context, tx *sql.Tx, sessionID string, ta
 	for rows.Next() {
 		var e supervisionEvidence
 		var raw string
-		if err := rows.Scan(&e.ID, &e.TaskID, &e.ExecutionID, &e.Kind, &e.RevisionID, &e.RequirementsRevision, &e.PlanRevision, &e.Passed, &raw, &e.CreatedAt); err != nil {
+		if err := rows.Scan(&e.ID, &e.TaskID, &e.ExecutionID, &e.Kind, &e.RevisionID, &e.RequirementsRevision, &e.PlanRevision, &e.Passed, &raw, &e.CreatedAt, &e.Invalidated); err != nil {
 			return nil, err
 		}
 		e.Details = json.RawMessage(raw)
@@ -239,23 +257,43 @@ func supervisionEvidenceTx(ctx context.Context, tx *sql.Tx, sessionID string, ta
 }
 
 func supervisionSourcesTx(ctx context.Context, tx *sql.Tx, pc supervisionProjectContext, paths []string, limit int) ([]supervisionSource, error) {
+	return supervisionSourcesAtOffsetTx(ctx, tx, pc, paths, limit, 0)
+}
+
+func supervisionSourcesAtOffsetTx(ctx context.Context, tx *sql.Tx, pc supervisionProjectContext, paths []string, limit, offset int) ([]supervisionSource, error) {
 	out := []supervisionSource{}
 	requested := map[string]bool{}
+	entries := pc.Manifest.Entries
 	for _, p := range paths {
-		requested[p] = true
+		requested[supervisionPathKey(pc.Manifest, p)] = true
+	}
+	if len(paths) > 0 {
+		byPath := make(map[string]supervisionSnapshotEntry, len(requested))
+		for _, entry := range entries {
+			key := supervisionPathKey(pc.Manifest, entry.Path)
+			if requested[key] && entry.Kind == "file" && entry.Gap == "" {
+				byPath[key] = entry
+			}
+		}
+		entries = make([]supervisionSnapshotEntry, 0, len(byPath))
+		for _, name := range paths {
+			key := supervisionPathKey(pc.Manifest, name)
+			if entry, ok := byPath[key]; ok {
+				entries = append(entries, entry)
+				delete(byPath, key)
+			}
+		}
 	}
 	used := 0
-	for _, e := range pc.Manifest.Entries {
+	for _, e := range entries {
 		if e.Kind != "file" || e.Gap != "" {
 			continue
 		}
-		if len(paths) > 0 && !requested[e.Path] {
+		if len(paths) == 0 && e.Size > int64(limit-used) {
 			continue
 		}
-		if e.Size > int64(limit-used) {
-			if requested[e.Path] {
-				out = append(out, supervisionSource{Path: e.Path, SHA256: e.SHA256, Truncated: true})
-			}
+		if limit-used < utf8.UTFMax && e.Size > int64(limit-used) {
+			out = append(out, supervisionSource{Path: e.Path, SHA256: e.SHA256, Truncated: true, Size: int(e.Size)})
 			continue
 		}
 		var data []byte
@@ -265,10 +303,50 @@ func supervisionSourcesTx(ctx context.Context, tx *sql.Tx, pc supervisionProject
 		if supervisionSHA256(data) != e.SHA256 {
 			return nil, errors.New("源码正文校验失败")
 		}
-		out = append(out, supervisionSource{Path: e.Path, SHA256: e.SHA256, Content: string(data)})
-		used += len(data)
+		start := min(offset, len(data))
+		// A reused offset on a shorter baseline may fall within a rune. Move
+		// forward to its next boundary to keep the returned bytes valid UTF-8.
+		for start < len(data) && !utf8.RuneStart(data[start]) {
+			start++
+		}
+		available := limit - used
+		if len(entries) > 1 && len(data) > available {
+			available = min(available, 64<<10)
+		}
+		end, encoded := supervisionSourcePageEnd(data, start, available)
+		item := supervisionSource{Path: e.Path, SHA256: e.SHA256, Content: string(data[start:end]), Truncated: start != 0 || end < len(data)}
+		if item.Truncated {
+			item.Offset, item.Size = start, len(data)
+			if end > start && end < len(data) {
+				item.NextOffset = end
+			}
+		}
+		out = append(out, item)
+		used += encoded
 	}
 	return out, nil
+}
+
+// Source budgets apply to the observation payload. Quotes, line endings and
+// HTML-sensitive characters can expand when json.Marshal serializes a page.
+func supervisionSourcePageEnd(data []byte, start, available int) (end, encoded int) {
+	end = start
+	for end < len(data) {
+		r, width := utf8.DecodeRune(data[end:])
+		cost := width
+		switch {
+		case strings.ContainsRune("\\\"\b\f\n\r\t", r):
+			cost = 2
+		case r < 0x20 || strings.ContainsRune("<>&\u2028\u2029", r):
+			cost = 6
+		}
+		if encoded+cost > available {
+			break
+		}
+		end += width
+		encoded += cost
+	}
+	return end, encoded
 }
 
 func supervisionTaskPlanTx(ctx context.Context, tx *sql.Tx, sessionID, taskID string) (supervisionPlanVersion, error) {

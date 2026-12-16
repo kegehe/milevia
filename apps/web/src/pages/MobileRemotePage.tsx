@@ -21,6 +21,7 @@ import { ExternalLink } from "../components/ExternalLink";
 import { MOBILE_AGENTS } from "../lib/mobile-agent-catalog";
 import { permissionCopy } from "../lib/agent-registry";
 import { markdownCodeComponents } from "../components/MarkdownCodeBlock";
+import { isOversizedPlainTextMessage, LargeMessageText } from "../components/LargeMessageText";
 import { priorityLabels, statusLabels, type Priority } from "../features/tasks/task-model";
 // 电脑端那一屏的纯逻辑（五个服务档位 / 心跳措辞 / 实例 ID 缩写 / 刷新的结果文案）。
 // 抽成模块的理由见文件头：那是一条**优先级级联**，扫源码正则验不出"哪一档赢"
@@ -76,6 +77,7 @@ import { MobileGitPanel, type MobileGitPanelHandle } from "../features/git/Mobil
 // 优化建议：面板整块复用桌面端 InsightsPanel，错误经 toast 落地（`.mobile-error` 在
 // 这张 inset:0 的面板遮罩之下，用户看不到 —— 与 MobileGitPanel 头注同一个成因）。
 import { MobileOptimizationPanel } from "../features/optimization/MobileOptimizationPanel";
+import { MobileSupervisionPanel } from "../features/supervision/MobileSupervisionPanel";
 import { toast } from "sonner";
 import { projectFileReference } from "../lib/project-path";
 import type { NavigationGuard } from "../components/ProjectLayout";
@@ -960,11 +962,13 @@ function MobileInlineCode({ className, children, onOpenFile }: { className?: str
 }
 
 const MobileMessageMarkdown = memo(function MobileMessageMarkdown({ message, onOpenFile }: { message: Message; onOpenFile: (path: string) => void }) {
+  const body = mobileMessageBody(message);
+  if (isOversizedPlainTextMessage(body)) return <LargeMessageText content={body} />;
   return <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{
     ...markdownCodeComponents,
     a: ({ href, children }) => <MobileMarkdownLink href={href}>{children}</MobileMarkdownLink>,
     code: ({ className, children }) => <MobileInlineCode className={className} onOpenFile={onOpenFile}>{children}</MobileInlineCode>,
-  }}>{mobileMessageBody(message)}</ReactMarkdown>;
+  }}>{body}</ReactMarkdown>;
 });
 
 function localizeCloudError(raw: string, status: number): string {
@@ -1146,6 +1150,7 @@ export default function MobileRemotePage() {
   // 优化建议是 inset:0 的整页浮层（z-index 60），与任务队列同一形态：不是会话视图的
   // 子态槽位（sessionSub），不参与顶栏子标题，返回键直接收掉整层。
   const [optimizationOpen, setOptimizationOpen] = useState(false);
+  const [supervisionScope, setSupervisionScope] = useState("");
   // 扫描工具的用户选择。null = 还没选过，回落到当前会话的工具。
   const [optimizationAgent, setOptimizationAgent] = useState<AgentID | null>(null);
   // 会话视图的顶栏：返回 + 会话名 + 刷新 + 新会话 + ⋯。刷新和新会话是高频入口，
@@ -2334,6 +2339,8 @@ export default function MobileRemotePage() {
     // 依赖只写 snapshot：待确认表在 ref 里，快照每前进一次就重新对一遍账。
   }, [snapshot]);
   const project = projects.find((item) => item.id === selectedProject);
+  const supervisionProjectKey = JSON.stringify([instanceID, project?.id]);
+  const supervisionOpen = supervisionScope === supervisionProjectKey;
   // Keep the agent visible wherever the mobile conversation title is shown.
   // The API title remains untouched; this is presentation-only decoration.
   const snapshotConversations = project?.conversations || [];
@@ -2385,16 +2392,17 @@ export default function MobileRemotePage() {
   //
   // 会话还是"本地已建好、电脑端没分配真 id"时**不能**把它的 id 传下去：
   // 服务端要按这个 id 去查工作区，查不到会让整个子视图报错。这时退回项目共享工作区。
+  const projectRPC = useCallback((op: string, params: unknown, timeoutMs?: number, signal?: AbortSignal, conversationID?: string) =>
+    cloud<MobileRpcReply>(`/v1/instances/${encodeURIComponent(instanceID)}/rpc`, {
+      method: "POST",
+      body: JSON.stringify({ op, projectId: project?.id ?? "", conversationId: conversationID || undefined, params, timeoutMs }),
+      signal,
+    }, undefined, timeoutMs).then(localizeRpcReply), [instanceID, project?.id]);
   const rpcTransport = useMemo(() => {
-    const projectID = project?.id ?? "";
     const conversationID = conversation && !conversationPending ? conversation.id : "";
     return (op: string, params: unknown, timeoutMs?: number, signal?: AbortSignal) =>
-      cloud<MobileRpcReply>(`/v1/instances/${encodeURIComponent(instanceID)}/rpc`, {
-        method: "POST",
-        body: JSON.stringify({ op, projectId: projectID, conversationId: conversationID || undefined, params, timeoutMs }),
-        signal,
-      }, undefined, timeoutMs).then(localizeRpcReply);
-  }, [instanceID, project?.id, conversation?.id, conversationPending]);
+      projectRPC(op, params, timeoutMs, signal, conversationID);
+  }, [projectRPC, conversation?.id, conversationPending]);
 
   // ── 会话回退（节点）───────────────────────────────────────────────────────
   // 节点列表由电脑端算，手机端只读；回退也走电脑端那条服务端路径（中继上的
@@ -2823,6 +2831,7 @@ export default function MobileRemotePage() {
       if (tasksOpen) { setTasksOpen(false); return true; }
       // 优化建议同样是整页 fixed 浮层，排在 tasksOpen 之后（两者同层，先收先开的语义不受影响）。
       if (optimizationOpen) { setOptimizationOpen(false); return true; }
+      if (supervisionOpen) { setSupervisionScope(""); return true; }
       // 展开着的消息图标行虽然不是浮层（它就在气泡里、不遮任何东西），返回键也先收它：
       // 返回的语义是"收掉当前这一层动作"，直接退出会话视图等于把用户刚展开的状态丢掉。
       // ⚠️ 判据用 `messageActionOpen`（**界面上真的有这一排**），不能用 `messageActionId`：
@@ -5129,6 +5138,7 @@ export default function MobileRemotePage() {
   function leaveConversationView() {
     setMobileView("projects");
     setTasksOpen(false);
+    setSupervisionScope("");
     // 优化建议浮层的渲染条件含 mobileView === "conversation"，但状态要在这里一起收：
     // 换项目 / 侧滑回列表后留着它，下次进任何一个项目它又会自己冒出来（与文件面板同一条纪律）。
     setOptimizationOpen(false);
@@ -5471,7 +5481,7 @@ export default function MobileRemotePage() {
           {/* 交接上下文与旧药丸行同条件：只有 codex 会话出现（其它 CLI 没有这条能力）。 */}
           {conversation.agentId === "codex" && <button type="button" role="menuitem" disabled={conversationPending || conversationProcessing || handingOff || Boolean(conversation.isOrchestration)} onClick={() => { setHeaderMenuOpen(false); void startContextHandoff(); }}><HeaderMenuItemIcon kind="handoff" /><span>{handingOff ? "交接中…" : "交接上下文"}</span><span className="mobile-header-menu-aside"><small>接续到新会话</small></span></button>}
         </>}
-        <button type="button" role="menuitem" onClick={() => { setHeaderMenuOpen(false); setOptimizationOpen(true); }}><HeaderMenuItemIcon kind="spark" /><span>优化建议</span><span className="mobile-header-menu-aside"><small>分析与建议</small><HeaderMenuItemIcon kind="chevron" /></span></button></div>}</div></>}</div></header> : <header className="desktop-remote-header">
+        <button type="button" role="menuitem" onClick={() => { setHeaderMenuOpen(false); setSupervisionScope(supervisionProjectKey); }}><HeaderMenuItemIcon kind="queue" /><span>任务托管</span></button><button type="button" role="menuitem" onClick={() => { setHeaderMenuOpen(false); setOptimizationOpen(true); }}><HeaderMenuItemIcon kind="spark" /><span>优化建议</span><span className="mobile-header-menu-aside"><small>分析与建议</small><HeaderMenuItemIcon kind="chevron" /></span></button></div>}</div></>}</div></header> : <header className="desktop-remote-header">
       <div className="desktop-remote-head-main">
         <button className="desktop-remote-back" type="button" onClick={goBack} aria-label="返回项目总览" title="返回项目总览"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M19 12H5" /><path d="M11 18l-6-6 6-6" /></svg></button>
         <div className="desktop-remote-head-text">
@@ -5910,6 +5920,7 @@ export default function MobileRemotePage() {
     {/* 优化建议入口在顶栏 ⋯ 菜单的「会话设置」分组里（2026-11-18 方案F）。
         原先悬浮在输入条右上方的胶囊已删：它压在消息流最后一行上，且是全页唯一的
         绿色悬浮物。面板本身仍是会话视图上的整页浮层，开关走同一个 optimizationOpen。 */}
+    {mobileApp && mobileView === "conversation" && project && supervisionOpen && <MobileSupervisionPanel key={supervisionProjectKey} instanceId={instanceID} projectId={project.id} projectName={project.name} tasks={project.tasks} transport={projectRPC} onClose={() => setSupervisionScope("")} />}
     {mobileApp && mobileView === "conversation" && project && optimizationOpen && optimizationProject && <MobileOptimizationPanel
       project={optimizationProject}
       // 默认工具 = 用户上次在面板里选的 > 当前会话的 > claude-code。**不能**过

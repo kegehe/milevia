@@ -131,6 +131,11 @@ func (s *supervisionOpenCodeStream) line(raw []byte) {
 			}
 			s.textIDs[event.Part.ID] = true
 			if event.Type == "text" {
+				if !supervisionCandidateUnchanged(raw, event.Part.Text, "part", "text") {
+					s.output = ""
+					s.fail(supervisionRedactedCandidateError)
+					return
+				}
 				s.output += event.Part.Text
 				s.sink.AssistantText(event.Part.Text, "")
 			}

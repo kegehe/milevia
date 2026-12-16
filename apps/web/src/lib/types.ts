@@ -11,7 +11,7 @@ export type Project = { id: string; name: string; pathDisplay: string; fullPath:
 // /api/projects/availability 的单项：项目连通性探测结果（远端 / 跨端 codex 就绪）。
 // 列表接口不再同步探活，这份结果由前端单独拉取后按项目 id 合并。
 export type ProjectAvailability = { id: string; claudeReady: boolean; codexReady: boolean; agentReady: boolean };
-export type ProjectStatus = { running: boolean; conversationCount: number; activeTitle: string; insightsRunning: boolean; insightsMessage: string };
+export type ProjectStatus = { running: boolean; conversationCount: number; activeTitle: string; insightsRunning: boolean; insightsMessage: string; supervisionState?: string };
 // 开发进程运行状态（/api/projects/processes/statuses + /ws/processes）。
 // 与会话状态 ProjectStatus 语义独立，由 ProcessStatusProvider 单独拥有。
 export type RunStatus = "stopped" | "starting" | "running" | "stopping" | "failed";

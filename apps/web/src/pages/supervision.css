@@ -102,13 +102,15 @@
 /* ===== 运行状态条 ===== */
 .supervision-status { background:#fff; border:1px solid #cfe0d6; border-radius:12px; padding:14px 20px; margin-bottom:14px; box-shadow:0 1px 3px #19332c10 }
 .supervision-status-main { display:flex; align-items:center; gap:20px; flex:1; min-width:0; flex-wrap:wrap }
+.supervision-budget-ring { display:grid; justify-items:center; gap:3px; color:#41564e }
+.supervision-budget-ring small { font-size:11px }
 .supervision-ring { position:relative; width:46px; height:46px; flex:none }
 .supervision-ring svg { transform:rotate(-90deg) }
 .supervision-ring circle { fill:none; stroke-width:5 }
 .supervision-ring .bg { stroke:#e3ede7 }
 .supervision-ring .fg { stroke:#2c7567; stroke-linecap:round; transition:stroke-dasharray .4s }
 .supervision-ring b { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; font-size:11px; color:#19332c }
-.supervision-meters { display:grid; gap:7px; flex:1; min-width:260px }
+.supervision-meters { display:grid; grid-template-columns:minmax(0,1fr); gap:7px; flex:1; min-width:0 }
 .supervision-state-line { display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-size:13px }
 .supervision-state-line strong { font-size:14px }
 /* 实时进度：只显示当前步骤的耗时，不显示累计墙钟（暂停/续跑会把累计工时变得没有意义）。
@@ -116,7 +118,7 @@
 .supervision-page .supervision-live { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin:0; font-size:12px; color:#41564e }
 .supervision-page .supervision-live-hint { color:#8a6a24; background:#fdf5e2; border:1px solid #f0dfb5; border-radius:6px; padding:1px 7px }
 /* 任务名可能很长：单行省略，不把整行进度挤到换行。 */
-.supervision-page .supervision-live-task { max-width:min(46ch,100%); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#62766e }
+.supervision-page .supervision-live-task { min-width:0; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#62766e }
 .supervision-status code { font-size:12px }
 .supervision-meter { display:grid; gap:3px }
 .supervision-meter span { font-size:11.5px; color:#62766e }
@@ -145,44 +147,18 @@
 .supervision-transcript { max-height:65vh; min-height:320px; overflow:auto; flex:1; overflow-wrap:anywhere }
 /* 浮在过程区右下角的回程入口：负上边距让它覆盖在日志底部，不挤压布局。 */
 .supervision-jump-latest { align-self:flex-end; position:relative; z-index:2; margin:-42px 14px 10px auto; padding:4px 12px; font-size:11px; box-shadow:0 3px 10px #17362c26 }
-.supervision-raw-toggle { align-self:flex-end; display:flex; align-items:center; gap:6px; margin:6px 0 0; font-size:11px; color:#62766e }
-.supervision-raw-toggle input { width:13px; height:13px; margin:0; padding:0; accent-color:#2c7567 }
-.supervision-transcript article { padding:14px 0; border-bottom:1px solid #e1ebe5 }
-.supervision-transcript time { color:#76857e; font-size:11px }
-/* 托管过程复用对话页的消息卡片结构（.message / .markdown / .message-avatar），
-   这里只补角色配色与“下发”标记；正文排版、代码块与复制按钮都走 markdown.css。 */
-.supervision-transcript .supervision-message { width:100%; max-width:100% }
-/* 手机宽度下「角色名 + 下发标记 + 时间」挤在一行会撑出横向滚动，允许换行。 */
-.supervision-transcript .supervision-message > header { flex-wrap:wrap; row-gap:2px }
-/* 页面级的 p/h 规则不能渗进消息正文：否则段落间距和标题节奏会和对话页不一致。
-   这里显式还原 markdown.css 的取值（导入顺序上 supervision.css 在后）。 */
-.supervision-transcript .markdown p { margin:0 0 12px }
-.supervision-transcript .markdown h2,
-.supervision-transcript .markdown h3,
-.supervision-transcript .markdown h4 { margin:22px 0 9px }
-.supervision-message.input { background:#f6f9f7; border-radius:10px; padding:14px 16px; color:#5b6d64 }
-.supervision-message header b { font-size:12px }
-.supervision-message.role-scheduler header b { color:#2c7567 }
-.supervision-message.role-implementation header b { color:#3b7fc4 }
-.supervision-message.role-test header b { color:#c98a2b }
-.supervision-message.role-review header b { color:#7d5fc0 }
-.supervision-message.role-scheduler .message-avatar { background:#2c7567 }
-.supervision-message.role-implementation .message-avatar { background:#3b7fc4 }
-.supervision-message.role-test .message-avatar { background:#c98a2b }
-.supervision-message.role-review .message-avatar { background:#7d5fc0 }
-.supervision-input-tag { padding:0 6px; border-radius:4px; background:#e3ede7; color:#4d6359; font-size:10px; font-weight:600 }
-.supervision-entry-task { display:block; margin:0 0 6px; color:#62766e; font-size:11.5px }
-.supervision-origin-link { margin-top:8px; font-size:11.5px; color:#2c7567 }
+.supervision-transcript .timeline { padding:16px 10px 0 0 }
+.supervision-transcript .message-plain-text { white-space:pre-wrap; overflow-wrap:anywhere }
 /* 只给折叠区里的诊断原文上浅色底；.markdown 里的代码块必须留给 markdown.css 的深色主题。 */
 .supervision-page details pre { white-space:pre-wrap; overflow-wrap:anywhere; max-height:500px; overflow:auto; background:#f0f5f2; border-radius:6px; padding:10px; font-size:12px }
 .supervision-page details { margin:10px 0 }
 .supervision-page details.supervision-advanced { margin:16px 0 0 }
 .supervision-page summary { cursor:pointer; font-size:12px; color:#2c7567 }
-.supervision-message table { display:block; overflow:auto }
 .supervision-inspector { max-height:85vh; overflow:auto }
 .supervision-inspector h4 { margin-top:20px }
 .supervision-point,.supervision-evidence { border-bottom:1px solid #dbe6df; padding:12px 0; font-size:13px }
 .supervision-evidence small { display:block; margin-top:6px }
+.supervision-evidence-note { overflow-wrap:anywhere }
 .supervision-instruction { border-top:1px solid #dbe6df; margin-top:14px; padding-top:14px }
 .supervision-instruction>label { flex-direction:column; align-items:flex-start }
 .supervision-instruction .supervision-actions { margin-top:8px; font-size:12px }
@@ -191,7 +167,9 @@
 .supervision-empty { padding:30px; color:#62766e }
 .supervision-drift { font-size:13px; margin:12px 0 }
 .supervision-budget-edit { max-width:700px; padding:16px; border:1px solid #cfe0d6; margin-bottom:16px; border-radius:12px; background:#fff }
-.supervision-report { padding:20px; border:1px solid #cfe0d6; background:#edf6f0; margin-top:16px; border-radius:10px }
+.supervision-report { padding:20px; border:1px solid #cfe0d6; background:#edf6f0; margin-bottom:14px; border-radius:10px }
+.supervision-result-issues { padding-inline-start:1.25em; overflow-wrap:anywhere }
+.supervision-result-issues li + li { margin-top:8px }
 .supervision-artifact { position:fixed; inset:5vh 5vw; z-index:1000; width:90vw; height:90vh; box-sizing:border-box; background:white; border:1px solid #cfe0d6; border-radius:10px; box-shadow:0 0 0 100vmax #142a2366; overflow:auto }
 .supervision-artifact img { display:block; max-width:100%; margin-top:16px }
 .supervision-artifact iframe { width:100%; height:90%; border:0 }
@@ -221,3 +199,70 @@
 .supervision-diff .diff-no { color:#94a39b; text-align:right; user-select:none }
 .supervision-diff .diff-skip { padding:3px 10px; color:#7a8a82; background:#f4f8f6; border-top:1px dashed #dbe6df; border-bottom:1px dashed #dbe6df; font-size:11px }
 .supervision-diff-stat { color:#62766e; font-weight:400 }
+
+/* ===== 交互控件与布局细节统一 ===== */
+.supervision-page button { min-height:36px; transition:border-color .15s ease, background-color .15s ease, color .15s ease, box-shadow .15s ease }
+.supervision-page button:hover:not(:disabled) { border-color:#9fc4b5; background-color:#f5faf7 }
+.supervision-page button:active:not(:disabled) { background-color:#eef6f1 }
+.supervision-page button.primary { background:#2c7567; border-color:#2c7567; color:#fff; font-weight:600 }
+.supervision-page button.primary:hover:not(:disabled) { border-color:#235f53; background-color:#235f53; color:#fff }
+.supervision-page button.primary:active:not(:disabled) { background-color:#1d5147 }
+.supervision-page .supervision-preset-chip.on:hover:not(:disabled) { border-color:#2c7567; background-color:#e5f4ea }
+.supervision-page .supervision-tasks button.selected:hover:not(:disabled) { border-color:#2c7567; background-color:#e6f3eb }
+.supervision-page .supervision-process-tabs button[aria-selected=true]:hover:not(:disabled) { border-color:#2c7567; background-color:#2c7567; color:#fff }
+.supervision-page select { appearance:none; -webkit-appearance:none; min-height:36px; max-width:100%; padding:8px 34px 8px 12px; background-color:#fff; background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1.5 1.75 6 6.25l4.5-4.5' fill='none' stroke='%23567a6e' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); background-repeat:no-repeat; background-position:right 11px center; background-size:12px 8px; cursor:pointer }
+.supervision-page select:hover:not(:disabled) { border-color:#9fc4b5; background-color:#f8fbf9 }
+.supervision-page select:disabled { opacity:.55; cursor:not-allowed; background-color:#f4f7f5 }
+.supervision-page input[type=text],.supervision-page input[type=url],.supervision-page input[type=search],.supervision-page input:not([type]) { min-height:36px; border:1px solid #cfe0d6; border-radius:8px; background:#fff; color:inherit; padding:8px 11px; font:inherit; transition:border-color .15s ease, background-color .15s ease, box-shadow .15s ease }
+.supervision-page input[type=text]:hover:not(:disabled),.supervision-page input[type=url]:hover:not(:disabled),.supervision-page input[type=search]:hover:not(:disabled),.supervision-page input:not([type]):hover:not(:disabled),.supervision-page input[type=number]:hover:not(:disabled),.supervision-page textarea:hover:not(:disabled) { border-color:#9fc4b5 }
+.supervision-page textarea::placeholder,.supervision-page input::placeholder { color:#8a9c94 }
+.supervision-page input[type=checkbox] { width:15px; height:15px; margin:0; flex:none }
+.supervision-page .supervision-heading select { min-width:220px; max-width:min(520px,100%) }
+.supervision-page .supervision-heading .supervision-actions { gap:10px }
+.supervision-page .supervision-task-picker label { line-height:1.5 }
+
+/* 托管页复用了对话消息组件：通用按钮样式不能覆盖消息复制/代码块复制按钮，
+   否则会变成巨大的白底方块并遮挡代码内容。 */
+.supervision-page .supervision-transcript .markdown-code-copy { display:none }
+.supervision-page .supervision-transcript .markdown-code-block > pre { padding-top:13px }
+.supervision-page .supervision-transcript .message-copy { width:26px; height:26px; min-height:0; padding:0; border:0; border-radius:7px; background:transparent; color:#52705f; font-weight:400; opacity:.82 }
+.supervision-page .supervision-transcript .message-copy:hover:not(:disabled) { background:rgba(44,117,103,.08); color:#1e6657 }
+.supervision-page .supervision-transcript .message-copy.copied { color:#287a48; opacity:1 }
+.supervision-page .supervision-transcript .message-actions { margin-top:6px; padding:2px 4px; border:1px solid #dde9e2; border-radius:8px; background:rgba(255,255,255,.72); box-shadow:none; backdrop-filter:none; -webkit-backdrop-filter:none }
+.supervision-page .supervision-transcript .timeline-entry.message-entry { margin-bottom:20px; content-visibility:auto; contain-intrinsic-size:auto 100px }
+
+/* 高级折叠摘要：标题占满剩余空间，箭头/标题/摘要不再被 space-between 挤到居中。 */
+.supervision-page .supervision-advanced summary { justify-content:flex-start; gap:8px }
+.supervision-page .supervision-advanced summary::before { margin-right:0; flex:none }
+.supervision-advanced-title { flex:1; min-width:0 }
+.supervision-advanced-sum { flex:none; margin-left:auto; text-align:right }
+
+/* 角色配置：说明文字与字段分组对齐。 */
+.supervision-page .supervision-role-fields fieldset { padding:10px 12px 12px; border-color:#dbe6df; background:#fbfdfc }
+.supervision-role-fields legend { padding:0 6px; color:#31594f; font-size:12.5px; font-weight:700 }
+.supervision-role-fields label { color:#4f685f; font-size:12px }
+.supervision-role-fields fieldset > p { margin:0; align-self:center; color:#62766e; font-size:12px; line-height:1.5 }
+
+/* 状态提示、问题卡片与结果区。 */
+.supervision-page .supervision-state-line code { border:1px solid #ecdab0; border-radius:5px; padding:1px 6px; background:#fdf5e2; color:#8a6a24 }
+.supervision-page .supervision-wait { margin:0 0 14px; padding:10px 14px; border:1px solid #eadbb8; border-radius:10px; background:#fdf8ea; color:#6f5722; font-size:12.5px; line-height:1.55 }
+.supervision-page .supervision-protection { margin:12px 0; padding:10px 14px; border:1px solid #d9e6df; border-radius:10px; background:#f5f9f7; color:#4f685f; font-size:12.5px; line-height:1.55 }
+.supervision-page .supervision-drift { display:flex; align-items:flex-start; gap:8px; margin:0 0 14px; padding:9px 12px; border:1px solid #e1ebe5; border-radius:10px; background:#fbfdfc; color:#41564e; font-size:12.5px; line-height:1.5 }
+.supervision-load-older { display:flex; justify-content:center; padding:8px 0 12px }
+.supervision-load-older button { padding:6px 14px; font-size:12px }
+.supervision-question { display:grid; gap:8px; border-radius:10px }
+.supervision-question p { margin:0 }
+.supervision-question button { justify-self:flex-start }
+.supervision-page .supervision-report button { margin:4px 8px 6px 0 }
+@media(max-width:700px) {
+  .supervision-page .supervision-heading .supervision-actions { width:100% }
+  .supervision-page .supervision-heading select { flex:1; min-width:0 }
+  .supervision-page .supervision-status > .supervision-actions { width:100% }
+  .supervision-page .supervision-role-fields fieldset > p { grid-column:1/-1; align-self:start }
+}
+.supervision-page .supervision-ignore-list button { min-height:0; padding:2px 9px; font-size:11px; line-height:1.4 }
+.supervision-page a { color:#1f6f5d; text-underline-offset:2px }
+.supervision-page .supervision-question textarea { min-height:72px }
+
+/* 超长消息折叠区复用 LargeMessageText；页面级 details pre 规则不能把深色代码底板染回浅色。 */
+.supervision-page .markdown details.large-message-text > pre { max-height:60vh; margin:8px 0 0; padding:12px 14px; background:#17362d; color:#e3efe8; border-radius:6px; font:12px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace; }

@@ -60,6 +60,14 @@ func supervisionPlanFixture(t *testing.T) (*Server, Project, string, supervision
 	return s, p, taskID, supervisionSessionForTest(t, s, ss.ID), projectContext
 }
 
+func TestSupervisionPlanReportsMalformedReviewField(t *testing.T) {
+	var action supervisionRecordPlanAction
+	err := decodeSupervisionAction(json.RawMessage(`{"type":"record_plan","plan":{"review":"核对代码和验收证据"}}`), &action)
+	if err == nil || !strings.Contains(err.Error(), "plan.review") || !strings.Contains(err.Error(), "JSON 数组") {
+		t.Fatalf("review format error did not identify the field and expected type: %v", err)
+	}
+}
+
 func validSupervisionPlanActionForTest(ss supervisionSession, taskID string, pc supervisionProjectContext) supervisionRecordPlanAction {
 	return supervisionRecordPlanAction{Type: "record_plan", SessionID: ss.ID, TaskID: taskID, RequirementsRevision: 1, ContextID: pc.ID, RevisionID: pc.RevisionID, RulesHash: pc.RulesHash,
 		Plan: supervisionTaskPlan{Goal: "Complete the selected task", Scope: []string{"src"}, DependsOn: []string{},
@@ -274,6 +282,54 @@ func TestSupervisionPlanCanonicalFieldsAndDependencyCycleAreRejected(t *testing.
 	}
 	if err := validateSupervisionPlanDependenciesTx(context.Background(), tx, ss.ID, first, []string{second}); !errors.Is(err, errSupervisionPlanInvalid) {
 		t.Fatalf("cycle accepted: %v", err)
+	}
+}
+
+func TestSupervisionPlanUsesCurrentAcceptedDependency(t *testing.T) {
+	ctx := context.Background()
+	for _, fresh := range []bool{true, false} {
+		t.Run(fmt.Sprintf("fresh_%t", fresh), func(t *testing.T) {
+			s, p, predecessor, ss, now := supervisionFixture(t, defaultSupervisionBudget())
+			task := createTaskForTest(t, s.routes(), p.ID, "dependent task")
+			if _, err := s.db.Exec(`insert into supervision_tasks(session_id,task_id,position) values (?,?,1)`, ss.ID, task); err != nil {
+				t.Fatal(err)
+			}
+			writeSupervisionSourceForTest(t, p.Path, "src/main.go", "package baseline\n")
+			ss = startSupervisionForTest(t, s, ss.ID, now)
+			pc, err := s.captureSupervisionProjectContext(ctx, ss.ID, ss.StateVersion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, freshness := "blocked", "stale"
+			if fresh {
+				want, freshness = "ready", "fresh"
+			}
+			if _, err := s.db.Exec(`update tasks set status='awaiting_review' where id=?;
+				update supervision_tasks set phase='accepted',plan_revision=1,evidence_freshness=? where session_id=? and task_id=?;
+				insert into supervision_decisions(id,session_id,expected_state_version,basis_seq,lease_epoch,state,created_at)
+				values ('review-decision',?,0,0,0,'applied',?);
+				insert into supervision_work_items(id,session_id,decision_id,task_id,role,execution_id,state,lease_epoch,admission_epoch,budget_class,turn_state,created_at)
+				values ('review-item',?,'review-decision',?,'review','review','quiescent',0,0,'work','consumed',?);
+				insert into supervision_role_jobs(execution_id,session_id,task_id,kind,requirements_revision,plan_revision,input_revision,spec,state,created_at)
+				values ('review',?,?,'review',1,1,?,'{}','completed',?);
+				insert into supervision_evidence(id,session_id,task_id,execution_id,kind,revision_id,requirements_revision,plan_revision,passed,details,created_at)
+				values ('candidate',?,?,'review','acceptance',?,1,1,1,'{}',?)`, predecessor, freshness, ss.ID, predecessor,
+				ss.ID, now, ss.ID, predecessor, now, ss.ID, predecessor, pc.RevisionID, now, ss.ID, predecessor, pc.RevisionID, now); err != nil {
+				t.Fatal(err)
+			}
+			action := validSupervisionPlanActionForTest(ss, task, pc)
+			action.Plan.DependsOn = []string{predecessor}
+			lease, decision := proposeSupervisionPlanForTest(t, s, ss.ID, action)
+			if handled, err := s.applySupervisionPlanDecision(ctx, decision.ID, lease); err != nil || !handled {
+				t.Fatalf("handled=%v err=%v", handled, err)
+			}
+			var planStatus, taskPhase string
+			if err := s.db.QueryRow(`select p.status,t.phase from supervision_plan_versions p
+				join supervision_tasks t on t.session_id=p.session_id and t.task_id=p.task_id
+				where p.session_id=? and p.task_id=?`, ss.ID, task).Scan(&planStatus, &taskPhase); err != nil || planStatus != want || taskPhase != want {
+				t.Fatalf("plan=%s task=%s want=%s err=%v", planStatus, taskPhase, want, err)
+			}
+		})
 	}
 }
 

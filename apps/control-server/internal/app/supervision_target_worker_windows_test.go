@@ -179,22 +179,31 @@ func TestSupervisionTargetWorkerRoutesSchedulerToExistingDecisionCallback(t *tes
 }
 
 func TestSupervisionTargetWorkerCompletesImplementationThroughRealTargetMutation(t *testing.T) {
-	s, project, taskID, ss, pc := supervisionPlanFixture(t)
+	s, project, taskID, ss, now := supervisionFixture(t, defaultSupervisionBudget())
+	suffix := "\n//" + strings.Repeat("x", 2<<20) + "\n"
+	before := "package baseline" + suffix
+	writeSupervisionSourceForTest(t, project.Path, "src/main.go", before)
+	ss = startSupervisionForTest(t, s, ss.ID, now)
+	pc, err := s.captureSupervisionProjectContext(context.Background(), ss.ID, ss.StateVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.db.Exec(`update supervision_sessions set scheduler_agent_id='claude-code' where id=?`, ss.ID); err != nil {
 		t.Fatal(err)
 	}
 	applyWorkflowActionForTest(t, s, ss.ID, validSupervisionPlanActionForTest(ss, taskID, pc))
 	applyWorkflowActionForTest(t, s, ss.ID, supervisionWorkflowAction{Type: "dispatch_implementation", SessionID: ss.ID, TaskID: taskID, RequirementsRevision: 1, PlanRevision: 1, ContextID: pc.ID, Instruction: "Update selected file"})
 	permit, deadline := workflowPermitForTest(t, s, ss.ID)
-	output := string(mustJSON(supervisionImplementationResult{Summary: "fixture implementation", Edits: []supervisionEdit{{Path: "src/main.go", BaseSHA256: supervisionSHA256([]byte("package baseline\n")), Content: "package targetworker\n"}}}))
+	replacements := []supervisionTextReplacement{{Find: "package baseline", Replace: "package targetworker"}}
+	output := string(mustJSON(supervisionImplementationResult{Summary: "fixture implementation", Edits: []supervisionEdit{{Path: "src/main.go", BaseSHA256: supervisionSHA256([]byte(before)), Replacements: &replacements}}}))
 	_, executor := supervisionTargetWorkerPreparedFixture(t, s, permit, output)
 	if err := s.executeSupervisionPreparedWork(context.Background(), permit, deadline); err != nil {
 		t.Fatal(err)
 	}
 	actual, err := os.ReadFile(filepath.Join(project.Path, "src", "main.go"))
 	job, jobErr := loadSupervisionRoleJob(context.Background(), s.db, permit.Decision.ExecutionID)
-	if err != nil || string(actual) != "package targetworker\n" || jobErr != nil || job.State != "completed" || job.OutputRevision == "" || executor.starts.Load() != 1 {
-		t.Fatal("target worker did not complete real mutation", string(actual), job.State, err, jobErr)
+	if err != nil || string(actual) != "package targetworker"+suffix || jobErr != nil || job.State != "completed" || job.OutputRevision == "" || executor.starts.Load() != 1 {
+		t.Fatal("target worker did not complete real mutation", len(actual), job.State, job.Error, err, jobErr)
 	}
 }
 

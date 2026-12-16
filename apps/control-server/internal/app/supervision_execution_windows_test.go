@@ -98,6 +98,27 @@ func supervisionExecutionForTest(t *testing.T) (*Server, string, supervisionExec
 	return s, taskID, permit, now, deadline
 }
 
+func TestSupervisionConversationProcessPrioritizesVerificationOutput(t *testing.T) {
+	s, _, permit, now, _ := supervisionExecutionForTest(t)
+	for _, kind := range []string{"verification.output", "supervision.runtime", "supervision.progress"} {
+		if _, err := s.db.Exec(`insert into events(id,conversation_id,run_id,type,payload,created_at) values (?,?,?,?,?,?)`, kind, permit.ConversationID, permit.RunID, kind, "{}", now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := "/api/supervision/" + permit.Decision.SessionID + "/process?tail=1"
+	full := supervisionHTTPForTest(t, s, "GET", base, nil, 200)
+	conversation := supervisionHTTPForTest(t, s, "GET", base+"&outputOnly=1", nil, 200)
+	if !strings.Contains(full.Body.String(), `"type":"supervision.runtime"`) || strings.Contains(conversation.Body.String(), `"type":"supervision.runtime"`) {
+		t.Fatalf("unexpected filtering: full=%s conversation=%s", full.Body, conversation.Body)
+	}
+	if !strings.Contains(conversation.Body.String(), `"type":"verification.output"`) {
+		t.Fatal("conversation feed dropped verification output", conversation.Body)
+	}
+	if !strings.Contains(conversation.Body.String(), `"type":"supervision.progress"`) {
+		t.Fatal("conversation feed dropped lifecycle progress", conversation.Body)
+	}
+}
+
 func TestSupervisionExecutionUsesIndependentFrozenRoleProfileAndModel(t *testing.T) {
 	for _, role := range []string{"scheduler", "implementation", "review", "test"} {
 		t.Run(role, func(t *testing.T) {

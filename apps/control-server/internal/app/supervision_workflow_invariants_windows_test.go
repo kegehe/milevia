@@ -130,6 +130,34 @@ func TestSupervisionWorkflowAcceptanceRequiresLatestIndependentCompleteEvidence(
 	}
 }
 
+func TestSupervisionCandidateReferencesCurrentReviewAfterEnvironmentChange(t *testing.T) {
+	s, _, taskID, ss, pc, oldExecution := implementedWorkflowForTest(t)
+	ctx := context.Background()
+	addWorkflowEvidenceForTest(t, s, ss.ID, taskID, oldExecution, "review", pc.RevisionID, true, map[string]any{})
+	if _, err := s.db.Exec(`update supervision_evidence set created_at=? where execution_id=?;
+		insert into supervision_dependency_cutoff(session_id,evidence_rowid)
+		select ?,max(rowid) from supervision_evidence where session_id=?`, time.Now().UTC().Add(time.Hour), oldExecution, ss.ID, ss.ID); err != nil {
+		t.Fatal(err)
+	}
+	check := supervisionCheck{ID: "fresh-check", AcceptanceIDs: []string{"behavior"}, Program: "node", Args: []string{"--version"}, Directory: ".", TimeoutMillis: 30000}
+	addWorkflowEvidenceForTest(t, s, ss.ID, taskID, oldExecution, "command", pc.RevisionID, true, supervisionCheckResult{Check: check, ExitCode: 0})
+	action := supervisionWorkflowAction{Type: "request_review", SessionID: ss.ID, TaskID: taskID, RequirementsRevision: 1, PlanRevision: 1, ContextID: pc.ID, Instruction: "审查当前环境的真实检查"}
+	applyWorkflowActionForTest(t, s, ss.ID, action)
+	permit, _ := workflowPermitForTest(t, s, ss.ID)
+	if err := s.finishSupervisionExecution(ctx, permit, supervisionSchedulerCLIReceipt{ContainerQuiet: true}, nil, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.completeSupervisionRole(ctx, permit, `{"verdict":"pass","summary":"核对当前结果","points":[{"id":"behavior","passed":true,"reason":"当前检查通过"}]}`, nil); err != nil {
+		t.Fatal(err)
+	}
+	action.Type, action.Instruction = "record_acceptance", ""
+	applyWorkflowActionForTest(t, s, ss.ID, action)
+	var execution string
+	if err := s.db.QueryRow(`select execution_id from supervision_evidence where session_id=? and task_id=? and kind='acceptance'`, ss.ID, taskID).Scan(&execution); err != nil || execution != permit.Decision.ExecutionID {
+		t.Fatalf("acceptance referenced %q, expected current independent review %q (%v)", execution, permit.Decision.ExecutionID, err)
+	}
+}
+
 func TestSupervisionWorkflowEnvironmentChangeAfterTestingInvalidatesAcceptance(t *testing.T) {
 	s, p, taskID, ss, pc, execution := implementedWorkflowForTest(t)
 	writeSupervisionSourceForTest(t, p.Path, "node_modules/pkg/dist/main.js", "module.exports=1;\n")

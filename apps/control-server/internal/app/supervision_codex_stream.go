@@ -162,6 +162,10 @@ func (s *supervisionCodexStream) line(raw []byte) {
 				s.fail("Codex 托管候选结果重复或超过协议上限")
 				return
 			}
+			if !supervisionCandidateUnchanged(raw, event.Item.Text, "item", "text") {
+				s.fail(supervisionRedactedCandidateError)
+				return
+			}
 			s.messageID, s.output = event.Item.ID, event.Item.Text
 			s.sink.AssistantText(event.Item.Text, "")
 		}

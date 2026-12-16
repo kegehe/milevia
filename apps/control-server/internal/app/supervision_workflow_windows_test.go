@@ -63,6 +63,17 @@ func TestSupervisionWorkflowAppliesFilesRunsRealCheckReviewsAndReleases(t *testi
 			}
 			raw := ""
 			if role == "implementation" {
+				input, _, err := s.supervisionSchedulerInput(ctx, d.ExecutionID)
+				if err != nil {
+					return err
+				}
+				var implementationInput supervisionRoleInput
+				if err := json.Unmarshal(input, &implementationInput); err != nil {
+					return err
+				}
+				if len(implementationInput.BaselineSources) != 0 {
+					return fmt.Errorf("implementation input carries unused baseline sources: %d", len(implementationInput.BaselineSources))
+				}
 				raw = string(mustJSON(supervisionImplementationResult{Summary: "修复加法", Edits: []supervisionEdit{{Path: "src/math.cjs", BaseSHA256: supervisionSHA256([]byte("module.exports=(a,b)=>a-b;\n")), Content: "module.exports=(a,b)=>a+b;\n"}}}))
 			} else {
 				input, _, err := s.supervisionSchedulerInput(ctx, d.ExecutionID)

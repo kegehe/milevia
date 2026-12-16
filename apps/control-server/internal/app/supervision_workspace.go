@@ -151,8 +151,12 @@ func (source supervisionWorkspaceSource) connect(ctx context.Context, s *Server)
 }
 
 func (source supervisionWorkspaceSource) collect(ctx context.Context, s *Server) (supervisionCollectedContext, error) {
+	return source.collectMode(ctx, s, false)
+}
+
+func (source supervisionWorkspaceSource) collectMode(ctx context.Context, s *Server, manifestOnly bool) (supervisionCollectedContext, error) {
 	if source.Control == nil {
-		return collectSupervisionWorkspaceSticky(ctx, source.Admission, s.checkpointStorageRoot(), source.Ignores, source.Sticky)
+		return collectSupervisionWorkspaceMode(ctx, source.Admission, s.checkpointStorageRoot(), source.Ignores, source.Sticky, !manifestOnly)
 	}
 	link, err := source.connect(ctx, s)
 	if err != nil {
@@ -160,9 +164,31 @@ func (source supervisionWorkspaceSource) collect(ctx context.Context, s *Server)
 	}
 	defer link.Close()
 	if source.Reconcile {
-		return collectSupervisionTargetWorkspaceMode(ctx, link, *source.Control, true, source.Ignores, source.Sticky)
+		return captureSupervisionTargetWorkspace(ctx, link, *source.Control, true, manifestOnly, source.Ignores, source.Sticky)
 	}
-	return collectSupervisionTargetWorkspace(ctx, link, *source.Control, source.Ignores, source.Sticky, func(ctx context.Context) error {
+	return captureSupervisionTargetWorkspace(ctx, link, *source.Control, false, manifestOnly, source.Ignores, source.Sticky, func(ctx context.Context) error {
+		// A source transfer is still protected work after the model process
+		// has exited. Keep its existing authority live between bounded RPCs.
+		if err := s.withWorkspaceAdmissionTx(ctx, func(tx *sql.Tx, admissions map[string]WorkspaceAdmission) error {
+			ss, err := loadSupervisionSession(ctx, tx, source.Control.SessionID)
+			if err != nil {
+				return err
+			}
+			if err := source.verifyTx(ctx, s, tx, &ss, admissions[ss.AdmissionID]); err != nil {
+				return err
+			}
+			if err := requireSupervisionNoPendingDrift(ctx, tx, ss.ID); err != nil {
+				return err
+			}
+			now := time.Now().UTC()
+			if _, err := supervisionTargetGrantTTL(&ss, now); err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `update supervision_sessions set lease_expires_at=? where id=?`, now.Add(30*time.Second), ss.ID)
+			return err
+		}); err != nil {
+			return err
+		}
 		return s.renewSupervisionTargetControl(ctx, link, source.Control.SessionID, "")
 	})
 }

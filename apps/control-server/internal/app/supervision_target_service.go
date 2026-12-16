@@ -63,6 +63,10 @@ type supervisionTargetRuntime struct {
 	storage string
 	config  Config
 	paths   *agentPathResolver
+
+	snapshotTransferMu sync.Mutex
+	snapshotTransfers  map[supervisionTargetTransferKey]*supervisionTargetSnapshotTransfer
+	snapshotBytes      int
 }
 
 func (r *supervisionTargetRuntime) adapter(agentID string) (supervisionCLIAdapter, error) {

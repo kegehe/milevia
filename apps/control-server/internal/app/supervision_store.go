@@ -60,6 +60,7 @@ type supervisionSession struct {
 	RouteSnapshot    json.RawMessage        `json:"routeSnapshot"`
 	AdmissionID      string                 `json:"admissionId,omitempty"`
 	AdmissionEpoch   int64                  `json:"admissionEpoch"`
+	WorkspaceHeld    bool                   `json:"workspaceHeld,omitempty"`
 	RecoveryState    string                 `json:"recoveryState"`
 	Reason           string                 `json:"reason,omitempty"`
 	Control          string                 `json:"control,omitempty"`
@@ -224,16 +225,21 @@ func (s *Server) migrateSupervision(ctx context.Context) error {
 	return s.migrateSupervisionContext(ctx)
 }
 
-const supervisionSessionColumns = `id,project_id,state,state_version,event_seq,scheduler_agent_id,route_snapshot,admission_id,admission_epoch,recovery_state,reason,control,budget,active_millis,used_turns,reserved_turns,clock_at,lease_owner,lease_epoch,lease_expires_at,created_at,updated_at,role_config,run_phase`
+const supervisionSessionWorkspaceHeld = `exists(select 1 from workspace_admissions a where a.id=supervision_sessions.admission_id and a.owner_id=supervision_sessions.id and a.epoch=supervision_sessions.admission_epoch)`
+const supervisionSessionColumns = `id,project_id,state,state_version,event_seq,scheduler_agent_id,route_snapshot,admission_id,admission_epoch,recovery_state,reason,control,budget,active_millis,used_turns,reserved_turns,clock_at,lease_owner,lease_epoch,lease_expires_at,created_at,updated_at,role_config,run_phase,` + supervisionSessionWorkspaceHeld
 
 func loadSupervisionSession(ctx context.Context, q sqlQueryer, id string) (supervisionSession, error) {
+	return scanSupervisionSession(q.QueryRowContext(ctx, `select `+supervisionSessionColumns+` from supervision_sessions where id=?`, id))
+}
+
+func scanSupervisionSession(row interface{ Scan(...any) error }) (supervisionSession, error) {
 	var ss supervisionSession
 	var route, budget, roles string
 	var clock, lease sql.NullTime
-	err := q.QueryRowContext(ctx, `select `+supervisionSessionColumns+` from supervision_sessions where id=?`, id).Scan(
+	err := row.Scan(
 		&ss.ID, &ss.ProjectID, &ss.State, &ss.StateVersion, &ss.EventSeq, &ss.SchedulerAgentID, &route,
 		&ss.AdmissionID, &ss.AdmissionEpoch, &ss.RecoveryState, &ss.Reason, &ss.Control, &budget, &ss.ActiveMillis,
-		&ss.UsedTurns, &ss.ReservedTurns, &clock, &ss.LeaseOwner, &ss.LeaseEpoch, &lease, &ss.CreatedAt, &ss.UpdatedAt, &roles, &ss.RunPhase)
+		&ss.UsedTurns, &ss.ReservedTurns, &clock, &ss.LeaseOwner, &ss.LeaseEpoch, &lease, &ss.CreatedAt, &ss.UpdatedAt, &roles, &ss.RunPhase, &ss.WorkspaceHeld)
 	if err != nil {
 		return ss, err
 	}
@@ -302,24 +308,46 @@ func accountSupervisionTime(ss *supervisionSession, now time.Time) {
 
 // 用注入时间做领域计算，生产调用方传 time.Now；测试不必靠 sleep 耗尽预算。
 func (s *Server) withSupervisionTx(ctx context.Context, id string, now time.Time, fn func(*sql.Tx, map[string]WorkspaceAdmission, *supervisionSession) error) error {
+	return s.withSupervisionTxAccounting(ctx, id, now, true, fn)
+}
+
+// withSupervisionRuntimeTx 用于执行期间的高频流式写入（逐块事件、助手正文、会话标识）。
+// 这些写入不再逐条做全量存储统计：supervisionAdmittedBytes 要扫描本会话所有大表，
+// 一次验证输出会触发数百次写入，每次两遍全扫会让唯一 SQLite 连接长期被占满，
+// 进而拖慢测试并让监测探测超时。存储预算由每秒的 checkSupervisionStorage 和回合收尾核对。
+func (s *Server) withSupervisionRuntimeTx(ctx context.Context, id string, now time.Time, fn func(*sql.Tx, map[string]WorkspaceAdmission, *supervisionSession) error) error {
+	return s.withSupervisionTxAccounting(ctx, id, now, false, fn)
+}
+
+func (s *Server) withSupervisionTxAccounting(ctx context.Context, id string, now time.Time, accountStorage bool, fn func(*sql.Tx, map[string]WorkspaceAdmission, *supervisionSession) error) error {
 	changed := false
+	var projectStatusChanged string
 	err := s.withWorkspaceAdmissionTx(ctx, func(tx *sql.Tx, next map[string]WorkspaceAdmission) error {
 		ss, err := loadSupervisionSession(ctx, tx, id)
 		if err != nil {
 			return err
 		}
-		beforeBytes, err := supervisionAdmittedBytes(ctx, tx, id)
-		if err != nil {
-			return err
+		beforeBytes := int64(0)
+		if accountStorage {
+			beforeBytes, err = supervisionAdmittedBytes(ctx, tx, id)
+			if err != nil {
+				return err
+			}
 		}
-		version, seq := ss.StateVersion, ss.EventSeq
+		version, seq, state := ss.StateVersion, ss.EventSeq, ss.State
 		accountSupervisionTime(&ss, now)
 		if err := fn(tx, next, &ss); err != nil {
 			return err
 		}
 		changed = ss.StateVersion != version || ss.EventSeq != seq
+		if ss.State != state {
+			projectStatusChanged = ss.ProjectID
+		}
 		if err := saveSupervisionSessionTx(ctx, tx, &ss); err != nil {
 			return err
+		}
+		if !accountStorage {
+			return nil
 		}
 		afterBytes, err := supervisionAdmittedBytes(ctx, tx, id)
 		if err != nil {
@@ -355,6 +383,9 @@ func (s *Server) withSupervisionTx(ctx context.Context, id string, now time.Time
 	}
 	if err == nil && changed {
 		s.wakeSupervisionWorker(id)
+	}
+	if err == nil && projectStatusChanged != "" {
+		s.broadcastStateEvent(stEvProjects, projectStatusChanged)
 	}
 	return err
 }

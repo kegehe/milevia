@@ -5,9 +5,23 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestSupervisionStreamOutputPreservesSplitUTF8(t *testing.T) {
+	const want = "开始\n\n通过 ✓\n结果 😀"
+	var stream supervisionOutputText
+	var output strings.Builder
+	for _, b := range []byte(want) {
+		output.WriteString(stream.take([]byte{b}, false))
+	}
+	output.WriteString(stream.take(nil, true))
+	if output.String() != want || len(stream.pending) != 0 {
+		t.Fatalf("stream output changed: %q", output.String())
+	}
+}
 
 func TestSupervisionBrowserCheckRequiresIndependentServerBeforeDispatch(t *testing.T) {
 	plan := supervisionTaskPlan{Acceptance: []supervisionAcceptancePoint{{ID: "behavior", Kind: "browser", Critical: true}}}

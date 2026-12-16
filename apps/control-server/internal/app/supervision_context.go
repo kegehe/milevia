@@ -52,12 +52,36 @@ func (s *Server) migrateSupervisionContext(ctx context.Context) error {
 	create table if not exists supervision_revisions (
 		id text primary key, manifest text not null, created_at datetime not null
 	);
+	create table if not exists supervision_revision_members (
+		revision_id text not null references supervision_revisions(id) on delete cascade,
+		sha256 text not null, primary key (revision_id,sha256)
+	) without rowid;
+	create index if not exists supervision_revision_members_sha on supervision_revision_members(sha256);
+	create index if not exists supervision_events_latest_capture_error on supervision_events(session_id,seq) where type='context.capture_failed';
+	create trigger if not exists supervision_revision_members_insert after insert on supervision_revisions begin
+		insert or ignore into supervision_revision_members(revision_id,sha256)
+		select new.id,json_extract(value,'$.sha256') from json_each(new.manifest,'$.entries')
+		where coalesce(json_extract(value,'$.gap'),'')='' and json_extract(value,'$.sha256') is not null;
+	end;
+	create trigger if not exists supervision_revision_members_update after update of manifest on supervision_revisions begin
+		delete from supervision_revision_members where revision_id=new.id;
+		insert or ignore into supervision_revision_members(revision_id,sha256)
+		select new.id,json_extract(value,'$.sha256') from json_each(new.manifest,'$.entries')
+		where coalesce(json_extract(value,'$.gap'),'')='' and json_extract(value,'$.sha256') is not null;
+	end;
+	insert or ignore into supervision_revision_members(revision_id,sha256)
+	select r.id,json_extract(e.value,'$.sha256') from supervision_revisions r,json_each(r.manifest,'$.entries') e
+	where not exists(select 1 from supervision_revision_members m where m.revision_id=r.id)
+	and coalesce(json_extract(e.value,'$.gap'),'')='' and json_extract(e.value,'$.sha256') is not null;
+	create index if not exists messages_supervision_run on messages(run_id) where run_id<>'';
 	create table if not exists supervision_project_contexts (
 		id text primary key, session_id text not null references supervision_sessions(id) on delete cascade,
 		revision_id text not null references supervision_revisions(id), rules_hash text not null, rules_json text not null,
 		admission_epoch integer not null, created_at datetime not null,
 		unique(session_id,id)
 	);
+	create index if not exists supervision_project_contexts_session_revision on supervision_project_contexts(session_id,revision_id);
+	create index if not exists supervision_project_contexts_revision on supervision_project_contexts(revision_id);
 	create table if not exists supervision_context_state (
 		session_id text primary key references supervision_sessions(id) on delete cascade,
 		baseline_id text not null, current_id text not null,
@@ -314,7 +338,7 @@ func (s *Server) supervisionRevisionContent(ctx context.Context, sessionID, revi
 		return nil, err
 	}
 	for _, entry := range parsed.Entries {
-		if entry.Path != name || entry.Kind != "file" || entry.Gap != "" {
+		if supervisionPathKey(parsed, entry.Path) != supervisionPathKey(parsed, name) || entry.Kind != "file" || entry.Gap != "" {
 			continue
 		}
 		var data []byte

@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/go-chi/chi/v5"
 )
 
 func supervisionRequestForTest(s *Server, method, path, key, body string) *httptest.ResponseRecorder {
@@ -98,6 +101,48 @@ func TestSupervisionRequestStopReplayDoesNotChangeVersion(t *testing.T) {
 	}
 }
 
+func TestSupervisionRequestReplayBetweenMiddlewareAndPreflight(t *testing.T) {
+	for _, operation := range []string{"start", "roles"} {
+		t.Run(operation, func(t *testing.T) {
+			s, _, _, ss, _ := supervisionFixture(t, defaultSupervisionBudget())
+			router := chi.NewRouter()
+			method, body, wantStatus := http.MethodPost, `{"stateVersion":1}`, http.StatusAccepted
+			if operation == "roles" {
+				method, body, wantStatus = http.MethodPut, `{"stateVersion":1,"roles":{"review":{"model":"sonnet"}}}`, http.StatusNoContent
+			}
+			router.With(s.supervisionRequestMiddleware).MethodFunc(method, "/api/supervision/{supervisionID}/"+operation, func(w http.ResponseWriter, r *http.Request) {
+				// The matching request commits after the replay middleware lookup,
+				// just before this copy performs its state/version check.
+				ctx := r.Context()
+				var err error
+				if operation == "start" {
+					err = s.startSupervisionSession(ctx, ss.ID, 1, time.Now().UTC())
+				} else {
+					err = s.updateSupervisionRoles(ctx, ss.ID, 1, supervisionRoleConfigs{"review": {Model: "sonnet"}})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if operation == "start" {
+					s.startSupervisionHTTP(w, r)
+				} else {
+					s.supervisionRolesHTTP(w, r)
+				}
+			})
+			r := httptest.NewRequest(method, "/api/supervision/"+ss.ID+"/"+operation, strings.NewReader(body))
+			r.Header.Set(supervisionIdempotencyHeader, "concurrent-copy")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, r)
+			if w.Code != wantStatus {
+				t.Fatalf("concurrent replay received %d, want %d: %s", w.Code, wantStatus, w.Body.String())
+			}
+			if got := supervisionSessionForTest(t, s, ss.ID); got.StateVersion != 2 {
+				t.Fatalf("duplicate changed session version: %d", got.StateVersion)
+			}
+		})
+	}
+}
+
 func TestSupervisionQuestionLateAnswersRemainHistoryAndNeverResume(t *testing.T) {
 	for _, scenario := range []string{"paused", "stopped", "requirements_changed", "pending_instruction"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -131,9 +176,16 @@ func TestSupervisionQuestionLateAnswersRemainHistoryAndNeverResume(t *testing.T)
 				}
 			}
 			before := supervisionSessionForTest(t, s, ss.ID)
-			response := supervisionRequestForTest(s, "POST", "/api/supervision/"+ss.ID+"/questions/versioned/answer", "answer-once", `{"answer":"确认"}`)
-			if response.Code != 202 {
-				t.Fatal(response.Code, response.Body.String())
+			path := "/api/supervision/" + ss.ID + "/questions/versioned/answer"
+			for replay := range 2 {
+				response := supervisionRequestForTest(s, "POST", path, "answer-once", `{"answer":"确认"}`)
+				var receipt struct {
+					Accepted bool `json:"accepted"`
+					Late     bool `json:"late"`
+				}
+				if response.Code != 202 || json.Unmarshal(response.Body.Bytes(), &receipt) != nil || !receipt.Accepted || receipt.Late != (scenario != "paused") {
+					t.Fatalf("attempt %d returned no usable answer outcome: %d %s", replay, response.Code, response.Body.String())
+				}
 			}
 			after := supervisionSessionForTest(t, s, ss.ID)
 			if after.State != before.State || after.Control != before.Control {

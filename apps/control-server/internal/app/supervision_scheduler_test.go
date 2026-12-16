@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -30,8 +31,8 @@ func TestSupervisionSchedulerInputIsAtomicImmutableAndBoundToDecision(t *testing
 		t.Fatalf("incorrect observation: %+v", input)
 	}
 	for _, event := range input.RecentEvents {
-		if event.Seq > d.BasisSeq || event.Type == "decision.requested" {
-			t.Fatal("observation includes future events")
+		if event.Seq > d.BasisSeq || event.Type == "decision.requested" || event.Type == "scheduler.lease" {
+			t.Fatalf("observation includes a future or internal event: %s", event.Type)
 		}
 	}
 	repeated, err := s.prepareSupervisionDecision(context.Background(), ss.ID, d.ExpectedStateVersion, lease, "", now)
@@ -88,10 +89,13 @@ func TestSupervisionSchedulerInputMarksBoundedEventHistory(t *testing.T) {
 	s, _, _, ss, now := supervisionFixture(t, defaultSupervisionBudget())
 	startSupervisionForTest(t, s, ss.ID, now)
 	for i := 0; i < 105; i++ {
-		if _, err := s.acquireSupervisionLease(context.Background(), ss.ID, "worker", now); err != nil {
+		if err := s.withSupervisionTx(context.Background(), ss.ID, now, func(tx *sql.Tx, _ map[string]WorkspaceAdmission, current *supervisionSession) error {
+			return appendSupervisionEventTx(context.Background(), tx, current, "context.captured", map[string]int{"revision": i}, now)
+		}); err != nil {
 			t.Fatal(err)
 		}
 	}
+	lastContextEvent := supervisionSessionForTest(t, s, ss.ID).EventSeq
 	_, d := decisionForTest(t, s, ss.ID, now)
 	raw, _, err := s.supervisionSchedulerInput(context.Background(), d.ExecutionID)
 	if err != nil {
@@ -101,7 +105,7 @@ func TestSupervisionSchedulerInputMarksBoundedEventHistory(t *testing.T) {
 	if err := json.Unmarshal(raw, &input); err != nil {
 		t.Fatal(err)
 	}
-	if !input.EventsTruncated || len(input.RecentEvents) != 100 || input.RecentEvents[99].Seq != d.BasisSeq {
+	if !input.EventsTruncated || len(input.RecentEvents) != 100 || input.RecentEvents[99].Seq != lastContextEvent {
 		t.Fatal("bounded history was not explicitly marked")
 	}
 }
@@ -169,6 +173,55 @@ func TestSupervisionSchedulerStreamChecksCapabilitiesOrderAndOutputBounds(t *tes
 				t.Fatalf("ok=%v err=%v cancelled=%v", tc.ok, stream.err, ctx.Err())
 			}
 		})
+	}
+}
+
+func TestSupervisionSchedulerStreamLimitsLinesIndependentlyOfWriteChunks(t *testing.T) {
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream := &supervisionSchedulerStream{sink: &claudeOutputTestSink{}, cancel: cancel}
+	line := mustJSON(map[string]string{"type": "system", "padding": strings.Repeat("x", (1<<20)-96)})
+	if _, err := stream.Write([]byte(schedulerInitForTest + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Write(line); err != nil {
+		t.Fatal(err)
+	}
+	// The next pipe read ends this line and contains another event.
+	if _, err := stream.Write([]byte("\n" + schedulerResultForTest() + "\n")); err != nil || !stream.completed {
+		t.Fatalf("valid output split across pipe reads rejected: %v", err)
+	}
+}
+
+func TestSupervisionImplementationOutputPreservesNumericTokenCounters(t *testing.T) {
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream := &supervisionSchedulerStream{sink: &claudeOutputTestSink{}, cancel: cancel}
+	const content = "const usage = { inTokens: 12, outTokens: 7 };"
+	implementation := supervisionImplementationResult{Summary: "add test fixture", Edits: []supervisionEdit{{Path: "usage.test.ts", Content: content}}}
+	line := mustJSON(map[string]any{"type": "result", "subtype": "success", "result": string(mustJSON(implementation))})
+	if _, err := stream.Write([]byte(schedulerInitForTest + "\n" + string(line) + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	var actual supervisionImplementationResult
+	if err := decodeSupervisionRoleResult(stream.output, &actual); err != nil || len(actual.Edits) != 1 || actual.Edits[0].Content != content {
+		t.Fatalf("numeric counters were changed in the applied output: %s (%v)", stream.output, err)
+	}
+	const secrets = "accessToken: 123456, inTokens: secret-value"
+	if got := redactAgentText(secrets); got != "accessToken:[REDACTED], inTokens:[REDACTED]" {
+		t.Fatalf("credential assignments were not redacted: %s", got)
+	}
+}
+
+func TestSupervisionRejectsCandidateAlteredByRedaction(t *testing.T) {
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream := &supervisionSchedulerStream{sink: &claudeOutputTestSink{}, cancel: cancel}
+	const candidate = `{"summary":"修改夹具","edits":[{"path":"usage.test.ts","content":"const usage = { tokenCount: 12 };"}]}`
+	line := mustJSON(map[string]any{"type": "result", "subtype": "success", "result": candidate})
+	_, err := stream.Write([]byte(schedulerInitForTest + "\n" + string(line) + "\n"))
+	if err == nil || stream.output != "" {
+		t.Fatal("redacted candidate reached the implementation result")
 	}
 }
 

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -50,7 +51,7 @@ type supervisionSchedulerCorrection struct {
 func saveSupervisionSchedulerInputTx(ctx context.Context, tx *sql.Tx, ss *supervisionSession, d supervisionDecision, now time.Time) error {
 	input := supervisionSchedulerInput{SchemaVersion: 1, Decision: d, State: ss.State, Budget: ss.Budget,
 		ActiveMillis: ss.ActiveMillis, UsedTurns: ss.UsedTurns, ReservedTurns: ss.ReservedTurns,
-		Tasks: []supervisionTask{}, RecentEvents: []supervisionEvent{}}
+		Tasks: []supervisionTask{}, RecentEvents: []supervisionEvent{}, Sources: []supervisionSource{}}
 	projectContext, err := loadSupervisionProjectContext(ctx, tx, ss.ID, "current")
 	if err == nil {
 		projectContext.Excluded = supervisionExcludedPaths(projectContext.Manifest)
@@ -66,15 +67,32 @@ func saveSupervisionSchedulerInputTx(ctx context.Context, tx *sql.Tx, ss *superv
 	if input.ProjectContext != nil {
 		var paths []string
 		var rawPaths string
-		if err := tx.QueryRowContext(ctx, `select paths from supervision_source_requests where session_id=?`, ss.ID).Scan(&rawPaths); err == nil {
+		var delivery, sourceOffset int
+		var deliveredDecision string
+		if err := tx.QueryRowContext(ctx, `select paths,source_offset,delivery,delivered_decision from supervision_source_requests where session_id=?`, ss.ID).Scan(&rawPaths, &sourceOffset, &delivery, &deliveredDecision); err == nil {
 			if err := json.Unmarshal([]byte(rawPaths), &paths); err != nil {
 				return err
 			}
+			// 源码只在 read_context 后的下一次调度观察中送达一次；后续决策不再重复打包，
+			// 需要时由调度再次显式读取。同一决策的纠正重试沿用它自己的观察内容。
+			if delivery == 0 || (delivery == 1 && deliveredDecision == d.ID) {
+				if len(paths) > 0 {
+					input.Sources, err = supervisionSourcesAtOffsetTx(ctx, tx, *input.ProjectContext, paths, supervisionSourceBudget, sourceOffset)
+					if err != nil {
+						return err
+					}
+				}
+				if delivery == 0 {
+					if _, err := tx.ExecContext(ctx, `update supervision_source_requests set delivery=1,delivered_decision=? where session_id=?`, d.ID, ss.ID); err != nil {
+						return err
+					}
+				}
+			} else if delivery == 1 {
+				if _, err := tx.ExecContext(ctx, `update supervision_source_requests set delivery=2 where session_id=?`, ss.ID); err != nil {
+					return err
+				}
+			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		input.Sources, err = supervisionSourcesTx(ctx, tx, *input.ProjectContext, paths, supervisionSourceBudget)
-		if err != nil {
 			return err
 		}
 	}
@@ -82,8 +100,13 @@ func saveSupervisionSchedulerInputTx(ctx context.Context, tx *sql.Tx, ss *superv
 	if err != nil {
 		return err
 	}
+	checkResults := make(map[string]json.RawMessage)
 	for i := range input.Evidence {
-		input.Evidence[i].Details = supervisionModelJSON(input.Evidence[i].Details)
+		evidence := &input.Evidence[i]
+		evidence.Details = supervisionModelJSON(evidence.Details)
+		if evidence.Kind == "command" || evidence.Kind == "browser" {
+			checkResults[evidence.ExecutionID] = evidence.Details
+		}
 	}
 	var requestedTask string
 	if err := tx.QueryRowContext(ctx, `select task_id,manifest_offset from supervision_context_window where session_id=?`, ss.ID).Scan(&requestedTask, &input.ManifestOffset); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -93,7 +116,14 @@ func saveSupervisionSchedulerInputTx(ctx context.Context, tx *sql.Tx, ss *superv
 		input.ManifestTotal = len(input.ProjectContext.Manifest.Entries)
 		start := min(input.ManifestOffset, input.ManifestTotal)
 		end := min(start+1000, input.ManifestTotal)
-		input.ProjectContext.Manifest.Entries = input.ProjectContext.Manifest.Entries[start:end]
+		entries := input.ProjectContext.Manifest.Entries[start:end]
+		// 调度只需要路径/类型/大小/缺口来判断可读范围；逐项 mode 与内容哈希既不由
+		// 调度输出携带，也会在每次观察里重复几十 KB，交给模型前去掉。
+		for i := range entries {
+			entries[i].Mode = 0
+			entries[i].SHA256 = ""
+		}
+		input.ProjectContext.Manifest.Entries = entries
 		input.ManifestTruncated = start > 0 || end < input.ManifestTotal
 	}
 	var external string
@@ -126,8 +156,12 @@ func saveSupervisionSchedulerInputTx(ctx context.Context, tx *sql.Tx, ss *superv
 		if err != nil {
 			return err
 		}
+		j.Result = supervisionModelRoleResult(j.Kind, j.Result)
+		// 命令和浏览器结果已随 evidence 提供；超限时也会先裁去作业，再裁证据。
+		if j.Kind == "verification" && bytes.Equal(j.Result, checkResults[id]) {
+			j.Result = nil
+		}
 		input.RoleJobs = append(input.RoleJobs, j)
-		input.RoleJobs[len(input.RoleJobs)-1].Result = supervisionModelJSON(j.Result)
 	}
 	amendRows, err := tx.QueryContext(ctx, `select id,task_id,content,state,created_at from supervision_amendments where session_id=? order by created_at,id`, ss.ID)
 	if err != nil {
@@ -166,9 +200,6 @@ func saveSupervisionSchedulerInputTx(ctx context.Context, tx *sql.Tx, ss *superv
 			return err
 		}
 		task.TaskSnapshot, task.DependencySnapshot = json.RawMessage(snapshot), json.RawMessage(dependencies)
-		if task.TaskID != requestedTask {
-			task.TaskSnapshot = supervisionTaskSummary(task.TaskSnapshot)
-		}
 		input.Tasks = append(input.Tasks, task)
 	}
 	if err := rows.Err(); err != nil {
@@ -176,8 +207,21 @@ func saveSupervisionSchedulerInputTx(ctx context.Context, tx *sql.Tx, ss *superv
 		return err
 	}
 	rows.Close()
-	// 事件严格截至决策依据；不把 decision.requested 或随后的控制事件混入旧观察。
-	rows, err = tx.QueryContext(ctx, `select seq,type,payload,created_at from supervision_events where session_id=? and seq<=? order by seq desc limit 100`, ss.ID, d.BasisSeq)
+	descriptionLimit := 512
+	if len(input.Tasks) == 1 {
+		descriptionLimit = 4096
+	}
+	for i := range input.Tasks {
+		if task := &input.Tasks[i]; task.TaskID != requestedTask {
+			task.TaskSnapshot = supervisionTaskSummary(task.TaskSnapshot, descriptionLimit)
+		}
+	}
+	// 作业已由 decisions、roleJobs 和 evidence 提供。略过由它们衍生的启动流水与续租。
+	const eventLimit = 100
+	rows, err = tx.QueryContext(ctx, `select seq,type,payload,created_at from supervision_events
+		where session_id=? and seq<=? and type not in ('scheduler.lease','decision.requested',
+			'work_item.launching','execution.prepared','execution.spec_resolved','execution.running')
+		order by seq desc limit ?`, ss.ID, d.BasisSeq, eventLimit+1)
 	if err != nil {
 		return err
 	}
@@ -188,7 +232,7 @@ func saveSupervisionSchedulerInputTx(ctx context.Context, tx *sql.Tx, ss *superv
 			rows.Close()
 			return err
 		}
-		event.Payload = supervisionModelJSON(json.RawMessage(payload))
+		event.Payload = supervisionModelEventPayload(event.Type, json.RawMessage(payload), checkResults)
 		input.RecentEvents = append(input.RecentEvents, event)
 	}
 	if err := rows.Err(); err != nil {
@@ -196,10 +240,13 @@ func saveSupervisionSchedulerInputTx(ctx context.Context, tx *sql.Tx, ss *superv
 		return err
 	}
 	rows.Close()
+	if len(input.RecentEvents) > eventLimit {
+		input.RecentEvents = input.RecentEvents[:eventLimit]
+		input.EventsTruncated = true
+	}
 	for left, right := 0, len(input.RecentEvents)-1; left < right; left, right = left+1, right-1 {
 		input.RecentEvents[left], input.RecentEvents[right] = input.RecentEvents[right], input.RecentEvents[left]
 	}
-	input.EventsTruncated = len(input.RecentEvents) > 0 && input.RecentEvents[0].Seq > 1
 	raw, err := json.Marshal(input)
 	if err != nil {
 		return err

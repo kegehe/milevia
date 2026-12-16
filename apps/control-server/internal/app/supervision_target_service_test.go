@@ -17,7 +17,11 @@ import (
 
 func targetRuntimeFixture(t *testing.T) (*supervisionTargetRuntime, targetexec.Control, string) {
 	t.Helper()
-	root := t.TempDir()
+	return targetRuntimeFixtureForRoot(t, t.TempDir())
+}
+
+func targetRuntimeFixtureForRoot(t *testing.T, root string) (*supervisionTargetRuntime, targetexec.Control, string) {
+	t.Helper()
 	data := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "entry.js"), []byte("before"), 0600); err != nil {
 		t.Fatal(err)
@@ -267,6 +271,16 @@ func TestSupervisionTargetServiceStdioProtocolHasNoHTTPDependency(t *testing.T) 
 }
 
 func TestSupervisionTargetActuallyRunsNodeCheckThroughDurableSupervisor(t *testing.T) {
+	for _, scenario := range []struct {
+		name    string
+		timeout bool
+	}{{name: "completed"}, {name: "deadline", timeout: true}} {
+		t.Run(scenario.name, func(t *testing.T) { testSupervisionTargetNodeCheck(t, scenario.timeout) })
+	}
+}
+
+func testSupervisionTargetNodeCheck(t *testing.T, timeout bool) {
+	t.Helper()
 	if runtime.GOOS == "linux" && os.Getenv("MILEVIA_RUN_SUPERVISION_LINUX_PROCESS") != "1" {
 		t.Skip("explicit real Linux process experiment")
 	}
@@ -274,7 +288,11 @@ func TestSupervisionTargetActuallyRunsNodeCheckThroughDurableSupervisor(t *testi
 		t.Fatal(err)
 	}
 	target, control, root := targetRuntimeFixture(t)
-	if err := os.WriteFile(filepath.Join(root, "check.cjs"), []byte(`const assert=require('node:assert/strict');const fs=require('node:fs');assert.equal(fs.readFileSync('entry.js','utf8'),'before');console.log('real check passed');`), 0600); err != nil {
+	script := `const assert=require('node:assert/strict');const fs=require('node:fs');assert.equal(fs.readFileSync('entry.js','utf8'),'before');console.log('real check passed');`
+	if timeout {
+		script += `setInterval(() => {}, 100);`
+	}
+	if err := os.WriteFile(filepath.Join(root, "check.cjs"), []byte(script), 0600); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := target.handle(context.Background(), targetRequest(control, "snapshot"))
@@ -286,6 +304,9 @@ func TestSupervisionTargetActuallyRunsNodeCheckThroughDurableSupervisor(t *testi
 		t.Fatal(string(raw))
 	}
 	payload := supervisionTargetCheckInput{RevisionID: capture.RevisionID, RulesHash: capture.RulesHash, Plan: supervisionTaskPlan{Goal: "check original content", Scope: []string{"entry.js"}, Acceptance: []supervisionAcceptancePoint{{ID: "contents", Kind: "command", Requirement: "contents are before", Verification: "node check.cjs", Critical: true}}, Environment: []string{"node"}, Review: []string{"contents match"}}, Check: supervisionCheck{ID: "node-check", AcceptanceIDs: []string{"contents"}, Program: "node", Args: []string{"check.cjs"}, Directory: ".", TimeoutMillis: 10000}}
+	if timeout {
+		payload.Check.TimeoutMillis = 1500
+	}
 	input := targetexec.Input{Observation: mustJSON(payload), Instructions: supervisionTargetVerificationContract}
 	now := time.Now().UTC()
 	execution := targetexec.ExecutionSpec{Protocol: 1, TargetID: control.TargetID, SessionID: control.SessionID, ExecutionID: "node-verification", WorkItemID: "node-work", Attempt: 1, OwnerEpoch: 1, AuthorizationVersion: 1, WorkspaceID: control.WorkspaceID, Role: "test", AgentID: "milevia", Contract: supervisionTargetVerificationContract, InputSHA256: supervisionSHA256(input.Observation), InstructionsSHA256: supervisionSHA256([]byte(input.Instructions)), PreparedAt: now, TurnDeadline: now.Add(15 * time.Second)}
@@ -306,8 +327,8 @@ func TestSupervisionTargetActuallyRunsNodeCheckThroughDurableSupervisor(t *testi
 			t.Fatal(err)
 		}
 		if session.Executions[execution.ExecutionID].State == "quiescent" {
-			if session.Executions[execution.ExecutionID].Interrupted {
-				t.Fatal("real check failed")
+			if session.Executions[execution.ExecutionID].Interrupted != timeout {
+				t.Fatal("unexpected target execution outcome")
 			}
 			break
 		}
@@ -327,8 +348,11 @@ func TestSupervisionTargetActuallyRunsNodeCheckThroughDurableSupervisor(t *testi
 		}
 		results++
 		var result supervisionCheckResult
-		if json.Unmarshal(event.Payload, &result) != nil || result.ExitCode != 0 || result.NotExecuted || result.Interrupted || result.Environment == "" || !strings.Contains(result.Stdout, "real check passed") {
+		if json.Unmarshal(event.Payload, &result) != nil || result.NotExecuted || result.Interrupted || result.Environment == "" || !strings.Contains(result.Stdout, "real check passed") {
 			t.Fatal(string(event.Payload))
+		}
+		if timeout && !strings.Contains(result.Error, context.DeadlineExceeded.Error()) || !timeout && (result.ExitCode != 0 || result.Error != "") {
+			t.Fatal("unexpected verification result", result.ExitCode, result.Error)
 		}
 	}
 	if results != 1 {

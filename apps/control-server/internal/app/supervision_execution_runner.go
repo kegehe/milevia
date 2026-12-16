@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,6 +68,7 @@ func (s *Server) executeSupervisionScheduler(ctx context.Context, permit supervi
 		defer s.unregisterProfileRunCancel(permit.RunID)
 	}
 	sink := &supervisionRoleSink{server: s, permit: permit, cancel: cancel}
+	sink.Progress("execution_preparing")
 	s.beginRunUsage(permit.RunID, permit.ConversationID)
 	s.seedRunUsageModel(permit.RunID, permit.AgentID, runModel(permit.Model, permit.Profile), runner)
 	monitorDone, monitorStopped := make(chan struct{}), make(chan struct{})
@@ -93,7 +95,11 @@ func (s *Server) executeSupervisionScheduler(ctx context.Context, permit supervi
 			if err := s.registerSupervisionProcess(runCtx, permit, id, time.Now().UTC()); err != nil {
 				return err
 			}
-			return s.resumeSupervisionProcess(runCtx, permit, resume, time.Now().UTC())
+			if err := s.resumeSupervisionProcess(runCtx, permit, resume, time.Now().UTC()); err != nil {
+				return err
+			}
+			sink.Progress("execution_started")
+			return sink.failure()
 		},
 	}, sink)
 	if runErr == nil && !specRecorded.Load() {
@@ -230,11 +236,12 @@ func (s *Server) renewSupervisionExecutionLease(ctx context.Context, permit supe
 
 // 专用 sink 持久化失败时取消执行；不能像普通展示事件那样仅记日志继续推进验收。
 type supervisionRoleSink struct {
-	server *Server
-	permit supervisionExecutionPermit
-	cancel context.CancelFunc
-	mu     sync.Mutex
-	err    error
+	server    *Server
+	permit    supervisionExecutionPermit
+	cancel    context.CancelFunc
+	mu        sync.Mutex
+	err       error
+	firstText sync.Once
 }
 
 func (sink *supervisionRoleSink) failure() error {
@@ -249,12 +256,12 @@ func (sink *supervisionRoleSink) persist(fn func(context.Context, *sql.Tx, *supe
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := sink.server.withSupervisionTx(ctx, sink.permit.Decision.SessionID, time.Now().UTC(), func(tx *sql.Tx, _ map[string]WorkspaceAdmission, ss *supervisionSession) error {
+	err := sink.server.withSupervisionRuntimeTx(ctx, sink.permit.Decision.SessionID, time.Now().UTC(), func(tx *sql.Tx, _ map[string]WorkspaceAdmission, ss *supervisionSession) error {
 		state, err := checkSupervisionExecutionTx(ctx, tx, ss, sink.permit)
 		if err != nil {
 			return err
 		}
-		if state != "created" && state != "running" {
+		if state != "starting" && state != "created" && state != "running" {
 			return errSupervisionState
 		}
 		return fn(ctx, tx, ss)
@@ -304,6 +311,9 @@ func (sink *supervisionRoleSink) Event(typ string, payload json.RawMessage) {
 }
 
 func (sink *supervisionRoleSink) AssistantText(content, parent string) {
+	if strings.TrimSpace(content) != "" {
+		sink.firstText.Do(func() { sink.Progress("response_received") })
+	}
 	var message Message
 	sink.persist(func(ctx context.Context, tx *sql.Tx, ss *supervisionSession) error {
 		message = Message{ID: uuid.NewString(), ConversationID: sink.permit.ConversationID, RunID: sink.permit.RunID, Role: "assistant", Content: content, ParentToolUseID: parent, CreatedAt: time.Now().UTC()}
@@ -313,6 +323,10 @@ func (sink *supervisionRoleSink) AssistantText(content, parent string) {
 	if sink.failure() == nil {
 		sink.Event("assistant.message", mustJSON(message))
 	}
+}
+
+func (sink *supervisionRoleSink) Progress(stage string) {
+	sink.Event("supervision.progress", mustJSON(map[string]string{"stage": stage}))
 }
 
 func (sink *supervisionRoleSink) SessionIdentified(id string) {

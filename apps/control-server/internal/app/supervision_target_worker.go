@@ -46,7 +46,13 @@ func (s *Server) executeSupervisionTargetDecision(ctx context.Context, permit su
 			err = fmt.Errorf("执行目标工作项: %w", err)
 		}
 	}
-	settleCtx, settleCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	settleTimeout := 30 * time.Second
+	if err == nil && permit.Role == "implementation" {
+		// Applying a result and recording its revision require several
+		// independently authorized snapshots, not another model turn.
+		settleTimeout = 90 * time.Second
+	}
+	settleCtx, settleCancel := context.WithTimeout(context.Background(), settleTimeout)
 	defer settleCancel()
 	if err != nil {
 		return errors.Join(err, s.settleSupervisionTargetPreparationFailure(settleCtx, permit, err))

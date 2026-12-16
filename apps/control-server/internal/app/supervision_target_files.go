@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,11 +15,110 @@ import (
 )
 
 type supervisionTargetCapture struct {
-	RevisionID string                       `json:"revisionId"`
-	RulesHash  string                       `json:"rulesHash"`
-	Manifest   supervisionWorkspaceManifest `json:"manifest"`
-	Rules      []supervisionSourceRule      `json:"rules"`
+	RevisionID       string                       `json:"revisionId"`
+	RulesHash        string                       `json:"rulesHash"`
+	Manifest         supervisionWorkspaceManifest `json:"manifest"`
+	Rules            []supervisionSourceRule      `json:"rules"`
+	BlobBatch        bool                         `json:"blobBatch,omitempty"`
+	CaptureSize      int                          `json:"captureSize,omitempty"`
+	TextReplacements bool                         `json:"textReplacements,omitempty"`
 }
+
+type supervisionTargetSnapshotRequest struct {
+	Ignores      []string `json:"ignores"`
+	OverBudget   []string `json:"overBudget"`
+	TransferID   string   `json:"transferId,omitempty"`
+	RetainBlobs  bool     `json:"retainBlobs,omitempty"`
+	Paged        bool     `json:"paged,omitempty"`
+	ManifestOnly bool     `json:"manifestOnly,omitempty"`
+}
+
+type supervisionTargetTransferKey struct {
+	id, sessionID, workspaceID       string
+	ownerEpoch, authorizationVersion int64
+	reconcile                        bool
+}
+
+func supervisionTargetSnapshotKey(request targetexec.Request, transferID string) supervisionTargetTransferKey {
+	return supervisionTargetTransferKey{
+		id: transferID, sessionID: request.SessionID, workspaceID: request.WorkspaceID,
+		ownerEpoch: request.OwnerEpoch, authorizationVersion: request.AuthorizationVersion,
+		reconcile: strings.HasSuffix(request.Method, ".reconcile"),
+	}
+}
+
+const (
+	supervisionTargetSnapshotIdle      = time.Minute
+	supervisionTargetSnapshotTransfers = 8
+	supervisionTargetSnapshotBytes     = 320 << 20
+)
+
+type supervisionTargetSnapshotTransfer struct {
+	key             supervisionTargetTransferKey
+	ignores, sticky []string
+	collected       supervisionCollectedContext
+	captureBody     []byte
+	size            int
+	expiresAt       time.Time
+	timer           *time.Timer
+}
+
+func (r *supervisionTargetRuntime) retainSnapshotTransfer(transfer *supervisionTargetSnapshotTransfer) bool {
+	transfer.size = len(transfer.captureBody)
+	for _, body := range transfer.collected.Blobs {
+		transfer.size += len(body)
+	}
+	r.snapshotTransferMu.Lock()
+	defer r.snapshotTransferMu.Unlock()
+	if r.snapshotTransfers == nil {
+		r.snapshotTransfers = make(map[supervisionTargetTransferKey]*supervisionTargetSnapshotTransfer)
+	}
+	r.removeSnapshotTransferLocked(transfer.key)
+	if len(r.snapshotTransfers) >= supervisionTargetSnapshotTransfers || r.snapshotBytes+transfer.size > supervisionTargetSnapshotBytes {
+		return false
+	}
+	transfer.expiresAt = time.Now().Add(supervisionTargetSnapshotIdle)
+	transfer.timer = time.AfterFunc(supervisionTargetSnapshotIdle, func() {
+		r.snapshotTransferMu.Lock()
+		defer r.snapshotTransferMu.Unlock()
+		if r.snapshotTransfers[transfer.key] != transfer {
+			return
+		}
+		if remaining := time.Until(transfer.expiresAt); remaining > 0 {
+			transfer.timer.Reset(remaining)
+			return
+		}
+		r.removeSnapshotTransferLocked(transfer.key)
+	})
+	r.snapshotTransfers[transfer.key] = transfer
+	r.snapshotBytes += transfer.size
+	return true
+}
+
+func (r *supervisionTargetRuntime) clearSnapshotTransfer(key supervisionTargetTransferKey) {
+	r.snapshotTransferMu.Lock()
+	defer r.snapshotTransferMu.Unlock()
+	r.removeSnapshotTransferLocked(key)
+}
+
+func (r *supervisionTargetRuntime) removeSnapshotTransferLocked(key supervisionTargetTransferKey) {
+	if transfer := r.snapshotTransfers[key]; transfer != nil {
+		transfer.timer.Stop()
+		r.snapshotBytes -= transfer.size
+		delete(r.snapshotTransfers, key)
+	}
+}
+
+func (r *supervisionTargetRuntime) snapshotForTransfer(key supervisionTargetTransferKey, ignores, sticky []string) (*supervisionTargetSnapshotTransfer, bool) {
+	r.snapshotTransferMu.Lock()
+	defer r.snapshotTransferMu.Unlock()
+	if transfer := r.snapshotTransfers[key]; transfer != nil && slices.Equal(transfer.ignores, ignores) && slices.Equal(transfer.sticky, sticky) {
+		transfer.expiresAt = time.Now().Add(supervisionTargetSnapshotIdle)
+		return transfer, true
+	}
+	return nil, false
+}
+
 type supervisionTargetRead struct {
 	RevisionID string   `json:"revisionId"`
 	RulesHash  string   `json:"rulesHash"`
@@ -29,13 +130,27 @@ type supervisionTargetRead struct {
 }
 
 type supervisionTargetBlobRequest struct {
-	RevisionID string   `json:"revisionId"`
-	RulesHash  string   `json:"rulesHash"`
-	SHA256     string   `json:"sha256"`
-	Offset     int64    `json:"offset"`
-	Limit      int      `json:"limit"`
-	Ignores    []string `json:"ignores,omitempty"`
-	OverBudget []string `json:"overBudget,omitempty"`
+	RevisionID    string                       `json:"revisionId"`
+	RulesHash     string                       `json:"rulesHash"`
+	SHA256        string                       `json:"sha256"`
+	Offset        int64                        `json:"offset"`
+	Limit         int                          `json:"limit"`
+	Ignores       []string                     `json:"ignores,omitempty"`
+	OverBudget    []string                     `json:"overBudget,omitempty"`
+	TransferID    string                       `json:"transferId,omitempty"`
+	Chunks        []supervisionTargetBlobChunk `json:"chunks,omitempty"`
+	CaptureOffset *int64                       `json:"captureOffset,omitempty"`
+}
+
+const supervisionTargetBlobBatchBytes = 768 << 10
+const supervisionTargetBlobBatchItems = 128
+const supervisionTargetCaptureInlineLimit = 1_500 << 10
+const supervisionTargetCaptureSizeLimit = 16 << 20
+
+type supervisionTargetBlobChunk struct {
+	SHA256 string `json:"sha256"`
+	Offset int64  `json:"offset"`
+	Limit  int    `json:"limit"`
 }
 
 type supervisionTargetBlobPage struct {
@@ -89,7 +204,13 @@ func (r *supervisionTargetRuntime) authorizedWorkspace(request targetexec.Reques
 }
 
 func (r *supervisionTargetRuntime) handleFiles(ctx context.Context, request targetexec.Request) (json.RawMessage, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	timeout := 15 * time.Second
+	if request.Method == "snapshot" || request.Method == "snapshot.reconcile" {
+		// One snapshot runs two directory passes. Keep the running request
+		// inside the existing 30-second grant and check authority again after it.
+		timeout = 25 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if request.Method == "mutation.query" {
 		mutation, err := r.store.Mutation(request.MutationID)
@@ -120,27 +241,23 @@ func (r *supervisionTargetRuntime) handleFiles(ctx context.Context, request targ
 	if err != nil {
 		return nil, err
 	}
-	collected, err := collectSupervisionWorkspaceSticky(ctx, admission, r.storage, ignores, sticky)
+	if request.Method == "blob" || request.Method == "blob.reconcile" {
+		return r.handleSnapshotBlob(ctx, request, admission, ignores, sticky)
+	}
+	var snapshot supervisionTargetSnapshotRequest
+	if request.Method == "snapshot" || request.Method == "snapshot.reconcile" {
+		if len(request.Parameters) > 0 && json.Unmarshal(request.Parameters, &snapshot) != nil {
+			return nil, targetexec.ErrConflict
+		}
+		if snapshot.TransferID != "" && !snapshot.RetainBlobs {
+			r.clearSnapshotTransfer(supervisionTargetSnapshotKey(request, snapshot.TransferID))
+		}
+	}
+	collected, err := collectSupervisionWorkspaceMode(ctx, admission, r.storage, ignores, sticky, !snapshot.ManifestOnly)
 	if err != nil {
 		return nil, err
 	}
 	switch request.Method {
-	case "blob", "blob.reconcile":
-		// Controller CAS transfer is distinct from the model's bounded read
-		// action. Never widen read_context to fit a multi-megabyte source file.
-		var query supervisionTargetBlobRequest
-		if json.Unmarshal(request.Parameters, &query) != nil || query.RevisionID != collected.RevisionID || query.RulesHash != collected.RulesHash || query.Offset < 0 || query.Limit < 1 || query.Limit > 256<<10 {
-			return nil, targetexec.ErrConflict
-		}
-		body, ok := collected.Blobs[query.SHA256]
-		if !ok || query.Offset > int64(len(body)) || supervisionSHA256(body) != query.SHA256 {
-			return nil, targetexec.ErrConflict
-		}
-		end := min(int64(len(body)), query.Offset+int64(query.Limit))
-		if _, err := r.authorizedWorkspace(request); err != nil {
-			return nil, err
-		}
-		return json.Marshal(supervisionTargetBlobPage{RevisionID: collected.RevisionID, RulesHash: collected.RulesHash, SHA256: query.SHA256, Offset: query.Offset, Total: int64(len(body)), Data: body[query.Offset:end]})
 	case "environment":
 		var payload struct {
 			Plan   supervisionTaskPlan `json:"plan"`
@@ -166,10 +283,35 @@ func (r *supervisionTargetRuntime) handleFiles(ctx context.Context, request targ
 		}
 		return json.Marshal(environments)
 	case "snapshot", "snapshot.reconcile":
+		capture := supervisionTargetCapture{RevisionID: collected.RevisionID, RulesHash: collected.RulesHash, Manifest: collected.Manifest, Rules: collected.Rules, BlobBatch: true, TextReplacements: true}
+		body, err := json.Marshal(capture)
+		if err != nil {
+			return nil, err
+		}
+		var captureBody []byte
+		if snapshot.Paged && snapshot.TransferID != "" && len(body) > supervisionTargetCaptureInlineLimit {
+			if len(body) > supervisionTargetCaptureSizeLimit {
+				return nil, targetexec.ErrLimit
+			}
+			captureBody = body
+			body, err = json.Marshal(supervisionTargetCapture{RevisionID: capture.RevisionID, RulesHash: capture.RulesHash, CaptureSize: len(captureBody)})
+			if err != nil {
+				return nil, err
+			}
+		}
 		if _, err := r.authorizedWorkspace(request); err != nil {
 			return nil, err
 		}
-		return json.Marshal(supervisionTargetCapture{RevisionID: collected.RevisionID, RulesHash: collected.RulesHash, Manifest: collected.Manifest, Rules: collected.Rules})
+		if snapshot.TransferID != "" && snapshot.RetainBlobs && (!snapshot.ManifestOnly || len(captureBody) > 0) {
+			key := supervisionTargetSnapshotKey(request, snapshot.TransferID)
+			if snapshot.ManifestOnly {
+				collected.Blobs = nil
+			}
+			if retained := r.retainSnapshotTransfer(&supervisionTargetSnapshotTransfer{key: key, ignores: ignores, sticky: sticky, collected: collected, captureBody: captureBody}); !retained && len(captureBody) != 0 {
+				return nil, targetexec.ErrLimit
+			}
+		}
+		return body, nil
 	case "read":
 		var read supervisionTargetRead
 		if json.Unmarshal(request.Parameters, &read) != nil || read.RevisionID != collected.RevisionID || read.RulesHash != collected.RulesHash || len(read.Paths) == 0 || len(read.Paths) > 100 {
@@ -213,6 +355,19 @@ func (r *supervisionTargetRuntime) handleFiles(ctx context.Context, request targ
 		}
 		pc := supervisionProjectContext{RevisionID: collected.RevisionID, RulesHash: collected.RulesHash, Manifest: collected.Manifest, Rules: collected.Rules}
 		if err := validateSupervisionPlan(&mutation.Plan, collected.Manifest); err != nil {
+			return nil, err
+		}
+		if err := validateSupervisionEdits(mutation.Edits, mutation.Plan, pc); err != nil {
+			return nil, err
+		}
+		mutation.Edits, err = expandSupervisionTextReplacements(mutation.Edits, func(edit supervisionEdit) ([]byte, error) {
+			body, ok := collected.Blobs[edit.BaseSHA256]
+			if !ok {
+				return nil, errSupervisionSnapshotChanged
+			}
+			return body, nil
+		})
+		if err != nil {
 			return nil, err
 		}
 		if err := validateSupervisionEdits(mutation.Edits, mutation.Plan, pc); err != nil {
@@ -268,6 +423,65 @@ func (r *supervisionTargetRuntime) handleFiles(ctx context.Context, request targ
 	default:
 		return nil, targetexec.ErrProtocol
 	}
+}
+
+func (r *supervisionTargetRuntime) handleSnapshotBlob(ctx context.Context, request targetexec.Request, admission WorkspaceAdmission, ignores, sticky []string) (json.RawMessage, error) {
+	var query supervisionTargetBlobRequest
+	if json.Unmarshal(request.Parameters, &query) != nil || len(query.Chunks) > supervisionTargetBlobBatchItems {
+		return nil, targetexec.ErrConflict
+	}
+	transfer, cached := r.snapshotForTransfer(supervisionTargetSnapshotKey(request, query.TransferID), ignores, sticky)
+	if query.CaptureOffset != nil {
+		offset := *query.CaptureOffset
+		if !cached || len(query.Chunks) != 0 || offset < 0 || offset >= int64(len(transfer.captureBody)) || query.RevisionID != transfer.collected.RevisionID || query.RulesHash != transfer.collected.RulesHash {
+			return nil, targetexec.ErrConflict
+		}
+		end := min(offset+(256<<10), int64(len(transfer.captureBody)))
+		if _, err := r.authorizedWorkspace(request); err != nil {
+			return nil, err
+		}
+		return json.Marshal(supervisionTargetBlobPage{RevisionID: query.RevisionID, RulesHash: query.RulesHash, Offset: offset, Total: int64(len(transfer.captureBody)), Data: transfer.captureBody[offset:end]})
+	}
+	chunks := query.Chunks
+	if len(chunks) == 0 {
+		chunks = []supervisionTargetBlobChunk{{SHA256: query.SHA256, Offset: query.Offset, Limit: query.Limit}}
+	}
+	var bytes int
+	for _, chunk := range chunks {
+		if chunk.Offset < 0 || chunk.Limit < 1 || chunk.Limit > 256<<10 || bytes+chunk.Limit > supervisionTargetBlobBatchBytes {
+			return nil, targetexec.ErrConflict
+		}
+		bytes += chunk.Limit
+	}
+	var collected supervisionCollectedContext
+	if cached {
+		collected = transfer.collected
+	} else {
+		var err error
+		collected, err = collectSupervisionWorkspaceSticky(ctx, admission, r.storage, ignores, sticky)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if query.RevisionID != collected.RevisionID || query.RulesHash != collected.RulesHash {
+		return nil, targetexec.ErrConflict
+	}
+	pages := make([]supervisionTargetBlobPage, 0, len(chunks))
+	for _, chunk := range chunks {
+		body, ok := collected.Blobs[chunk.SHA256]
+		if !ok || chunk.Offset > int64(len(body)) {
+			return nil, targetexec.ErrConflict
+		}
+		end := min(int64(len(body)), chunk.Offset+int64(chunk.Limit))
+		pages = append(pages, supervisionTargetBlobPage{RevisionID: collected.RevisionID, RulesHash: collected.RulesHash, SHA256: chunk.SHA256, Offset: chunk.Offset, Total: int64(len(body)), Data: body[chunk.Offset:end]})
+	}
+	if _, err := r.authorizedWorkspace(request); err != nil {
+		return nil, err
+	}
+	if len(query.Chunks) > 0 {
+		return json.Marshal(pages)
+	}
+	return json.Marshal(pages[0])
 }
 
 func applySupervisionTargetFile(root *os.Root, admission WorkspaceAdmission, edit supervisionEdit) error {

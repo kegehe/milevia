@@ -209,3 +209,29 @@ func TestRemoteOutboxSkipsExhaustedEvents(t *testing.T) {
 		t.Fatalf("expected only the tail event to be delivered, got %+v", items)
 	}
 }
+
+// A confirmation request with a valid JSON body but no pairingId must be
+// rejected as a client error instead of returning an empty 200 that the page
+// reports as an invalid response.
+func TestRemotePairingConfirmationRequiresPairingID(t *testing.T) {
+	server := &Server{config: Config{
+		Mode:         "desktop-api",
+		SessionToken: "session-1",
+	}}
+	request := httptest.NewRequest(http.MethodPost, "/api/remote/pairing/confirm", strings.NewReader(`{}`))
+	request.Header.Set("X-Milevia-Session", "session-1")
+	response := httptest.NewRecorder()
+	server.remoteAgentOnly(http.HandlerFunc(server.confirmRemotePairing)).ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d: %s", response.Code, http.StatusBadRequest, response.Body.String())
+	}
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("response is not JSON: %v: %s", err, response.Body.String())
+	}
+	if strings.TrimSpace(payload.Error) == "" {
+		t.Fatalf("response has no error message: %s", response.Body.String())
+	}
+}

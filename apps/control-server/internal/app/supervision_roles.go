@@ -15,24 +15,32 @@ import (
 )
 
 const supervisionImplementationPrompt = `你是任务托管的实施 Agent，只实施本次下发的选中任务。你没有工具，不运行命令，不访问网络。根据输入的任务、计划、源码和补充要求生成具体文件变更。不要提交、推送、部署、回滚或扩大任务范围。
-输出且只输出 JSON：{"summary":"实际实现说明","edits":[{"path":"项目内相对文件路径","baseSha256":"输入源码中的原始哈希，新文件为空串","content":"变更后的完整文件内容","delete":false}]}。
-每个文件最多出现一次。只修改计划 scope 覆盖的文件；不要修改 AGENTS.md、CLAUDE.md、敏感文件、生成物、依赖目录。保留用户已有改动，禁止猜测未提供文件的原始内容与哈希。需要更多源码时返回空 edits 并在 summary 说明缺口，由调度重新读取和派发。可以新增必要测试文件，但不能把自测或自己的判断写成验收通过。规格不足或已有实现满足要求时如实说明；不得伪造命令结果。代码必须完整，不使用占位符、伪实现或省略片段。文件修改由服务端核对版本及范围后应用。`
+只输出一个不超过 256 KiB 的 JSON 对象：{"summary":"实际实现说明","edits":[{"path":"项目内相对文件路径","baseSha256":"完整原始文件哈希","replacements":[{"find":"已提供的原文锚点","replace":"替换后内容"}]}]}。
+在已有文件上做局部修改时使用 replacements。每个 find 按数组顺序在前一步结果中必须唯一匹配。新增文件用空的 baseSha256 和完整 content；整体重写才用完整 content；删除使用 delete:true。每个文件最多出现一次，content、replacements 和 delete:true 只能选一种。
+只修改计划 scope 覆盖的文件；不要修改 AGENTS.md、CLAUDE.md、敏感文件、生成物、依赖目录。保留用户已有改动，禁止猜测未提供文件的原始内容与哈希。缺少实施所需源码时返回 needsContext:true 和空 edits，在 summary 中指出文件和需要的片段。已有实现满足要求时可返回空 edits 并说明理由。可以新增必要测试文件，但不能把自测或自己的判断写成验收通过。规格不足时如实说明；不得伪造命令结果。提交完整的替换内容，不使用占位符、伪实现或省略片段。文件修改由服务端核对版本及范围后应用。`
 
 const supervisionReviewPrompt = `你是独立审查 Agent。你与实施会话独立，没有工具，不修改文件或运行命令。只审查本次任务，核对任务原文、补充要求、计划、当前源码、启动基线和真实验证证据。证据或文件缺失要明确失败或说明缺口；不能把 Agent 自述、命令退出0或构建通过视为所有需求已验证。
-sources 与 baselineSources 是实际提供的正文。manifestTotal 给出项目清单总数；manifestTruncated 仅表示超过清单数量上限，workspaceChanges 是当前批次相对启动基线的文件变化。任务阶段与 evidenceFreshness 是流程状态，不能单独替代对同版本实际证据的判断；历史审查失败需对照本轮输入重新核对。
+sources 与 baselineSources 是实际提供的正文。manifestTotal 给出项目清单总数；manifestTruncated 仅表示超过清单数量上限，workspaceChanges 是当前批次相对启动基线的文件变化。任务阶段与 evidenceFreshness 是流程状态，不能单独替代对同版本实际证据的判断。evidence 中 invalidated=true 的记录因依赖或验证环境变化已失效，仅供查看历史。历史审查失败需对照本轮输入重新核对。
 implementationChanges 是服务端按实际实施工作项输入/输出快照计算的变更归属，包含 taskId、executionId、当时修改范围与逐文件变化。只把当前 taskId 的实施增量用于判断本任务是否越界；其他选中任务的合法变更不是本任务越界，不得要求回退它们。workspaceChanges 仍用于检查整批改动对当前任务的回归和残留影响，不能仅因文件属于其他任务就忽略实际缺陷。归属资料截断或有未核验的实施结果时明确指出缺口，不能只凭调度 instruction 的自述认定变更来源。
 输出且只输出 JSON：{"verdict":"pass或fail","summary":"审查结论与依据","points":[{"id":"计划验收点ID","passed":true,"reason":"与源码和实际证据的对应关系"}],"blockers":["阻塞问题"],"acceptanceChangeApproved":false}。
-points 必须逐项覆盖计划全部验收点。关键条件缺少实际验证、行为错误、范围越界、任务要求未实现必须 fail。若本次计划为 review_required，只有对照提供的历史计划确认改变没有消除用户要求时才能 acceptanceChangeApproved=true；用户明确要求不能被你豁免。不得把自己的审查结论当成测试执行记录。`
+points 必须逐项覆盖计划全部验收点，每项只允许 id、passed、reason 三个字段。只引用计划中的 id；不要复制 requirement、kind、verification、critical 等输入字段，判断依据写入 reason。关键条件缺少实际验证、行为错误、范围越界、任务要求未实现必须 fail。若本次计划为 review_required，只有对照提供的历史计划确认改变没有消除用户要求时才能 acceptanceChangeApproved=true；用户明确要求不能被你豁免。不得把自己的审查结论当成测试执行记录。`
 
 type supervisionEdit struct {
-	Path       string `json:"path"`
-	BaseSHA256 string `json:"baseSha256"`
-	Content    string `json:"content"`
-	Delete     bool   `json:"delete"`
+	Path         string                        `json:"path"`
+	BaseSHA256   string                        `json:"baseSha256"`
+	Content      string                        `json:"content,omitempty"`
+	Replacements *[]supervisionTextReplacement `json:"replacements,omitempty"`
+	Delete       bool                          `json:"delete"`
+}
+
+type supervisionTextReplacement struct {
+	Find    string `json:"find"`
+	Replace string `json:"replace"`
 }
 type supervisionImplementationResult struct {
-	Summary string            `json:"summary"`
-	Edits   []supervisionEdit `json:"edits"`
+	Summary      string            `json:"summary"`
+	Edits        []supervisionEdit `json:"edits"`
+	NeedsContext bool              `json:"needsContext,omitempty"`
 }
 type supervisionReviewPoint struct {
 	ID     string `json:"id"`
@@ -153,9 +161,17 @@ type supervisionRoleChange struct {
 // Readable context is wider than the write scope. Include known files mentioned
 // by this task/plan and the real verification command, without granting edits.
 func supervisionRoleContextPaths(entries []supervisionSnapshotEntry, initial []string, text string, evidence []supervisionEvidence) []string {
-	paths := map[string]bool{}
+	seen := map[string]bool{}
+	var paths []string
+	add := func(name string) {
+		if !seen[name] {
+			seen[name] = true
+			paths = append(paths, name)
+		}
+	}
+	// 正文按顺序分配。先保留计划范围和已请求路径，再补任务提及的资料。
 	for _, name := range initial {
-		paths[name] = true
+		add(name)
 	}
 	for _, e := range evidence {
 		if e.Kind != "command" && e.Kind != "browser" {
@@ -175,21 +191,16 @@ func supervisionRoleContextPaths(entries []supervisionSnapshotEntry, initial []s
 			}
 			name := path.Clean(path.Join(result.Check.Directory, strings.ReplaceAll(arg, `\`, "/")))
 			if name != ".." && !strings.HasPrefix(name, "../") && !strings.HasPrefix(name, "/") {
-				paths[name] = true
+				add(name)
 			}
 		}
 	}
 	for _, entry := range entries {
 		if entry.Kind == "file" && strings.Contains(text, entry.Path) {
-			paths[entry.Path] = true
+			add(entry.Path)
 		}
 	}
-	out := []string{}
-	for name := range paths {
-		out = append(out, name)
-	}
-	sort.Strings(out)
-	return out
+	return paths
 }
 
 func supervisionRoleChanges(before, after []supervisionSnapshotEntry) ([]supervisionRoleChange, bool) {
@@ -237,7 +248,7 @@ func supervisionRoleChanges(before, after []supervisionSnapshotEntry) ([]supervi
 
 func buildSupervisionRoleInputTx(ctx context.Context, tx *sql.Tx, ss *supervisionSession, d supervisionDecision, pc supervisionProjectContext, j supervisionRoleJob) (supervisionRoleInput, error) {
 	var err error
-	in := supervisionRoleInput{SchemaVersion: 1, Decision: d, Job: j, ProjectContext: pc, PreviousPlans: []supervisionTaskPlan{}, Amendments: []supervisionAmendment{}}
+	in := supervisionRoleInput{SchemaVersion: 1, Decision: d, Job: j, ProjectContext: pc, BaselineSources: []supervisionSource{}, PreviousPlans: []supervisionTaskPlan{}, Amendments: []supervisionAmendment{}}
 	var taskRaw, deps string
 	if err := tx.QueryRowContext(ctx, `select task_id,position,phase,requirements_revision,task_snapshot,dependency_snapshot,plan_revision,evidence_freshness,implementation_started,fix_rounds from supervision_tasks where session_id=? and task_id=?`, ss.ID, j.TaskID).Scan(&in.Task.TaskID, &in.Task.Position, &in.Task.Phase, &in.Task.RequirementsRevision, &taskRaw, &deps, &in.Task.PlanRevision, &in.Task.EvidenceFreshness, &in.Task.ImplementationStarted, &in.Task.FixRounds); err != nil {
 		return in, err
@@ -250,11 +261,8 @@ func buildSupervisionRoleInputTx(ctx context.Context, tx *sql.Tx, ss *supervisio
 	}
 	paths := []string{}
 	for _, e := range pc.Manifest.Entries {
-		for _, scope := range in.Plan.Plan.Scope {
-			if e.Path == scope || strings.HasPrefix(e.Path, scope+"/") {
-				paths = append(paths, e.Path)
-				break
-			}
+		if e.Kind == "file" && e.Gap == "" && supervisionScopeContains(pc.Manifest, in.Plan.Plan.Scope, e.Path) {
+			paths = append(paths, e.Path)
 		}
 	}
 	var requested string
@@ -276,7 +284,18 @@ func buildSupervisionRoleInputTx(ctx context.Context, tx *sql.Tx, ss *supervisio
 	if len(paths) == 0 {
 		paths = []string{"__no_existing_input__"}
 	}
-	in.Sources, err = supervisionSourcesTx(ctx, tx, pc, paths, supervisionSourceBudget)
+	var action supervisionWorkflowAction
+	if err := json.Unmarshal(j.Spec, &action); err != nil {
+		return in, err
+	}
+	// A requested file page must fit before automatically selected context.
+	// Keep other paths for the usual first-page observation.
+	if action.SourceOffset > 0 {
+		paths = action.Paths
+	} else if len(action.Paths) > 0 {
+		paths = append(append([]string{}, action.Paths...), paths...)
+	}
+	in.Sources, err = supervisionSourcesAtOffsetTx(ctx, tx, pc, paths, supervisionSourceBudget, action.SourceOffset)
 	if err != nil {
 		return in, err
 	}
@@ -284,9 +303,11 @@ func buildSupervisionRoleInputTx(ctx context.Context, tx *sql.Tx, ss *supervisio
 	if err != nil {
 		return in, err
 	}
-	in.BaselineSources, err = supervisionSourcesTx(ctx, tx, baseline, paths, 128<<10)
-	if err != nil {
-		return in, err
+	if j.Kind != "implementation" {
+		in.BaselineSources, err = supervisionSourcesAtOffsetTx(ctx, tx, baseline, paths, 128<<10, action.SourceOffset)
+		if err != nil {
+			return in, err
+		}
 	}
 	in.Evidence = []supervisionEvidence{}
 	for _, e := range allEvidence {
@@ -361,6 +382,10 @@ func buildSupervisionRoleInputTx(ctx context.Context, tx *sql.Tx, ss *supervisio
 		}
 	}
 	in.ManifestTruncated = len(filtered) < len(pc.Manifest.Entries)
+	for i := range filtered {
+		filtered[i].Mode = 0
+		filtered[i].SHA256 = ""
+	}
 	in.ProjectContext.Manifest.Entries = filtered
 	return in, nil
 }
@@ -471,8 +496,16 @@ func (s *Server) completeSupervisionRole(ctx context.Context, permit supervision
 				runErr = errors.New("实施结果缺少说明")
 			}
 			if runErr == nil {
-				result = mustJSON(impl)
-				expectedRevision, runErr = s.applySupervisionEdits(ctx, permit, j, impl.Edits)
+				switch {
+				case impl.NeedsContext && len(impl.Edits) > 0:
+					runErr = errors.New("实施结果不能同时请求补充源码和修改文件")
+				case impl.NeedsContext:
+					result = mustJSON(impl)
+					runErr = errors.New("实施需要补充源码：" + impl.Summary)
+				default:
+					result = mustJSON(impl)
+					expectedRevision, runErr = s.applySupervisionEdits(ctx, permit, j, impl.Edits)
+				}
 			}
 		} else if j.Kind == "review" {
 			runErr = decodeSupervisionRoleResult(raw, &review)

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -62,6 +63,17 @@ func validateSupervisionEdits(edits []supervisionEdit, plan supervisionTaskPlan,
 		if !exists && (e.BaseSHA256 != "" || e.Delete) {
 			return errors.New("新文件不能带已有版本或删除指令")
 		}
+		if e.Replacements != nil {
+			if e.Content != "" || e.Delete || !exists || len(*e.Replacements) == 0 || len(*e.Replacements) > 100 {
+				return errors.New("局部替换只允许用于已有文件，且不能与完整内容或删除指令同时提供")
+			}
+			for _, replacement := range *e.Replacements {
+				if replacement.Find == "" || len(replacement.Find) > supervisionSnapshotFileLimit || len(replacement.Replace) > supervisionSnapshotFileLimit || strings.IndexByte(replacement.Find, 0) >= 0 || strings.IndexByte(replacement.Replace, 0) >= 0 || redactAgentText(replacement.Find) != replacement.Find || redactAgentText(replacement.Replace) != replacement.Replace {
+					return errors.New("局部替换包含空锚点、超限内容、二进制或敏感内容")
+				}
+			}
+			continue
+		}
 		if len(e.Content) > supervisionSnapshotFileLimit || strings.IndexByte(e.Content, 0) >= 0 || redactAgentText(e.Content) != e.Content {
 			return errors.New("文件内容超限、为二进制或包含敏感内容")
 		}
@@ -70,6 +82,42 @@ func validateSupervisionEdits(edits []supervisionEdit, plan supervisionTaskPlan,
 		}
 	}
 	return nil
+}
+
+func applySupervisionTextReplacements(content string, replacements []supervisionTextReplacement) (string, error) {
+	for _, replacement := range replacements {
+		first := strings.Index(content, replacement.Find)
+		if first < 0 || strings.Index(content[first+1:], replacement.Find) >= 0 {
+			return "", errors.New("局部替换锚点必须恰好匹配一次")
+		}
+		content = strings.Replace(content, replacement.Find, replacement.Replace, 1)
+		if len(content) > supervisionSnapshotFileLimit {
+			return "", errors.New("局部替换后的文件超过大小上限")
+		}
+	}
+	return content, nil
+}
+
+func expandSupervisionTextReplacements(edits []supervisionEdit, readOriginal func(supervisionEdit) ([]byte, error)) ([]supervisionEdit, error) {
+	for index := range edits {
+		if edits[index].Replacements == nil {
+			continue
+		}
+		original, err := readOriginal(edits[index])
+		if err != nil {
+			return nil, fmt.Errorf("无法读取局部替换文件 %q 的基线：%w", edits[index].Path, err)
+		}
+		if supervisionSHA256(original) != edits[index].BaseSHA256 {
+			return nil, errSupervisionSnapshotChanged
+		}
+		content, err := applySupervisionTextReplacements(string(original), *edits[index].Replacements)
+		if err != nil {
+			return nil, fmt.Errorf("文件 %q 的局部替换无效：%w", edits[index].Path, err)
+		}
+		edits[index].Content = content
+		edits[index].Replacements = nil
+	}
+	return edits, nil
 }
 
 func supervisionRootPathSafe(root *os.Root, name string) error {
@@ -131,9 +179,19 @@ func (s *Server) applySupervisionEdits(ctx context.Context, permit supervisionEx
 	}
 	// 编辑与前后对比都绑定在已接受的基线上：忽略配置在之后变化时，本次
 	// 变更仍按原范围应用与核对，漂移由下一次采集显式要求接受。
+	requested := edits
+	edits, err = expandSupervisionTextReplacements(append([]supervisionEdit(nil), requested...), func(edit supervisionEdit) ([]byte, error) {
+		return s.supervisionRevisionContent(ctx, ss.ID, j.InputRevision, edit.Path)
+	})
+	if err != nil {
+		return "", err
+	}
+	if err := validateSupervisionEdits(edits, plan.Plan, pc); err != nil {
+		return "", err
+	}
 	source.Ignores = supervisionBaselineIgnores(pc.Manifest.Ignored)
 	source.Sticky = normalizeSupervisionSticky(supervisionOverBudgetPaths(pc.Manifest))
-	observed, err := source.collect(ctx, s)
+	observed, err := source.collectMode(ctx, s, true)
 	if err != nil {
 		return "", err
 	}
@@ -144,7 +202,7 @@ func (s *Server) applySupervisionEdits(ctx context.Context, permit supervisionEx
 		return pc.RevisionID, nil
 	}
 	if source.Control != nil {
-		return s.applySupervisionTargetEdits(ctx, source, permit, j, plan.Plan, pc, observed, edits)
+		return s.applySupervisionTargetEdits(ctx, source, permit, j, plan.Plan, pc, observed, edits, requested)
 	}
 	raw, _ := json.Marshal(edits)
 	err = s.withSupervisionTx(ctx, ss.ID, time.Now().UTC(), func(tx *sql.Tx, _ map[string]WorkspaceAdmission, current *supervisionSession) error {

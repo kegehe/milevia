@@ -12,6 +12,8 @@ import { MobileOptimizationPanel } from "/src/features/optimization/MobileOptimi
 import { createMobileInsightsRequest } from "/src/features/insights/mobile-insights-request.ts";
 const mode = new URLSearchParams(location.search).get("mode");
 const now = new Date().toISOString();
+// 项目名可由 URL 覆盖：关闭键热区的长标题用例要另开一页量布局，不能停在短标题上。
+const projectName = new URLSearchParams(location.search).get("name") || "目标项目";
 const finding = { id: "00000000-0000-0000-0000-000000000001", projectId: "p", scanId: "s", type: "bug", severity: "high", title: "回归建议", summary: "检查真实交互", status: "open", createdAt: now };
 const findings = mode === "slow-verify"
   ? [finding, { ...finding, id: "00000000-0000-0000-0000-000000000002", title: "另一条建议" }]
@@ -74,7 +76,7 @@ const adapter = createMobileInsightsRequest({ transport: async (op, params, time
   return { ok: true, status: 200, data: structuredClone(data) };
 } });
 createRoot(document.getElementById("root")).render(h(MobileOptimizationPanel, {
-  project: { id: "p", name: "目标项目", runner: "target" }, defaultAgentID: "codex",
+  project: { id: "p", name: projectName, runner: "target" }, defaultAgentID: "codex",
   request: adapter.request, fail: message => state.errors.push(message), onClose() {}, onAgentChange() {},
 }));
 `;
@@ -104,7 +106,9 @@ try {
   const forbidden = [];
   const pageErrors = [];
   for (const mode of ["local", "ssh", "linked", "unavailable", "error", "refresh-error", "slow-list", "slow-verify", "scan-response-lost", "scan-rejected"]) {
-    const page = await browser.newPage({ viewport: { width: 412, height: 915 } });
+    // local 这一轮按 360px 手机视口跑：关闭键热区的外扩量要在这里量（最窄的常见
+    // 安卓宽度，按钮右侧只剩 16px 头栏内边距，热区不能溢出屏幕）。
+    const page = await browser.newPage({ viewport: { width: mode === "local" ? 360 : 412, height: 915 } });
     page.setDefaultTimeout(8_000);
     if (mode === "slow-list" || mode === "slow-verify") await page.clock.install();
     page.on("pageerror", error => pageErrors.push(error.message));
@@ -114,6 +118,78 @@ try {
     });
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__mobile_insights?mode=${mode}`);
     await page.waitForFunction(() => typeof window.__insights?.releaseEngines === "function");
+    // 关闭键的热区：视觉盒固定 32×32（与顶栏图标同档），可点范围必须靠 ::after 补到
+    // 44×44。这里量的是**实际命中**，不是 CSS 文本：elementFromPoint 落在伪元素上会
+    // 返回它的宿主按钮，所以四周各取内缩 1px 的点，必须四点都归这颗按钮；热区边界
+    // 外 2px 则必须不归它（防止外扩量被顺手改大、压到标题或面板正文）。
+    if (mode === "local") {
+      const hit = await page.evaluate(() => {
+        const button = document.querySelector(".mobile-optimization-header > button");
+        if (!button) return null;
+        const box = button.getBoundingClientRect();
+        const after = getComputedStyle(button, "::after");
+        const px = value => parseFloat(value) || 0;
+        // inset 是"到各自边的距离"，负值即向外扩：left/top 取加、right/bottom 取减。
+        const hot = {
+          left: box.left + px(after.left),
+          top: box.top + px(after.top),
+          right: box.right - px(after.right),
+          bottom: box.bottom - px(after.bottom),
+        };
+        const owns = (x, y) => document.elementFromPoint(x, y)?.closest("button") === button;
+        const cx = (box.left + box.right) / 2;
+        const cy = (box.top + box.bottom) / 2;
+        return {
+          width: box.width,
+          height: box.height,
+          position: after.position,
+          content: after.content,
+          hotWidth: hot.right - hot.left,
+          hotHeight: hot.bottom - hot.top,
+          inside: [owns(hot.left + 1, cy), owns(hot.right - 1, cy), owns(cx, hot.top + 1), owns(cx, hot.bottom - 1)],
+          outsideRight: owns(hot.right + 2, cy),
+        };
+      });
+      assert.ok(hit, "优化建议浮层应有右上角关闭键");
+      assert.deepEqual([hit.width, hit.height], [32, 32], "关闭键视觉盒应保持 32×32");
+      assert.equal(hit.position, "absolute", "热区必须由 ::after 绝对定位承担");
+      assert.notEqual(hit.content, "none", "::after 必须有内容才可命中");
+      assert.deepEqual([hit.hotWidth, hit.hotHeight], [44, 44], "关闭键可点范围应为 44×44");
+      assert.deepEqual(hit.inside, [true, true, true, true], "44×44 热区四边都应命中关闭键");
+      assert.equal(hit.outsideRight, false, "热区之外不应再算到关闭键");
+      // 长项目名会把标题撑到占满剩余宽度（space-between 的间隙归零），热区左沿不能
+      // 越过标题盒 —— 否则点标题最后一行的右端就会把浮层关掉。另开一页把项目名换成
+      // 超长文本再量：直接改 React 管的 DOM 会留下失效的文本节点引用，不如重开一页。
+      const longName = "超长项目名称".repeat(12);
+      const longPage = await browser.newPage({ viewport: { width: 360, height: 915 } });
+      longPage.setDefaultTimeout(8_000);
+      longPage.on("pageerror", error => pageErrors.push(error.message));
+      await longPage.route("**/api/**", route => {
+        forbidden.push(route.request().url());
+        return route.abort();
+      });
+      await longPage.goto(`http://127.0.0.1:${server.httpServer.address().port}/__mobile_insights?mode=local&name=${encodeURIComponent(longName)}`);
+      await longPage.waitForFunction(() => typeof window.__insights?.releaseEngines === "function");
+      const overlap = await longPage.evaluate(() => {
+        const title = document.querySelector("#mobile-optimization-title");
+        const button = document.querySelector(".mobile-optimization-header > button");
+        if (!title || !button) return null;
+        const box = button.getBoundingClientRect();
+        return {
+          text: title.textContent,
+          titleRight: title.getBoundingClientRect().right,
+          hotLeft: box.left + (parseFloat(getComputedStyle(button, "::after").left) || 0),
+        };
+      });
+      await longPage.close();
+      assert.ok(overlap, "应能读到标题与关闭键的布局盒");
+      assert.equal(overlap.text, longName);
+      assert.ok(overlap.titleRight <= overlap.hotLeft + 0.01,
+        `长标题时热区不得伸进标题盒：标题右沿 ${overlap.titleRight}，热区左沿 ${overlap.hotLeft}`);
+      // 顺手证明这条断言不是空的：长标题确实折满到预约的 6px 边界（差值应≈0）。
+      assert.ok(overlap.hotLeft - overlap.titleRight <= 1,
+        `标题与热区之间应只剩预约量（±1px）：标题右沿 ${overlap.titleRight}，热区左沿 ${overlap.hotLeft}`);
+    }
     // S3：横幅「开始分析」只开抽屉，真正的启动按钮在抽屉里（引擎不可用时抽屉内如实说明）。
     const start = page.getByRole("button", { name: "开始分析", exact: true });
     const drawerStart = page.locator(".insights-drawer-start");

@@ -156,10 +156,10 @@ test("宿主回绝时退回 window.open（桌面端此刻是空动作，属已�
  */
 test("外链调用点都接了 ExternalLink / openExternal，没有留在裸锚点上", async () => {
   const cases = [
-    { file: "pages/ConversationPage.tsx", wired: /<ExternalLink[^>]*href=\{href\}/, why: "AI 回复的 Markdown 正文" },
-    { file: "pages/ConversationPage.tsx", wired: /<ExternalLink[^>]*href=\{externalImage\}/, why: "正文里的外链图片" },
+    { file: "components/ConversationMessage.tsx", wired: /<ExternalLink[^>]*href=\{href\}/, why: "对话消息的 Markdown 正文" },
+    { file: "components/ConversationMessage.tsx", wired: /<ExternalLink[^>]*href=\{externalImage\}/, why: "对话消息里的外链图片" },
     { file: "pages/OrchestrationPage.tsx", wired: /<ExternalLink[^>]*href=\{href\}/, why: "编排页的消息正文" },
-    { file: "pages/SupervisionPage.tsx", wired: /<ExternalLink[^>]*href=\{href\}/, why: "托管过程里 Agent 输出的 Markdown 正文" },
+    { file: "components/ConversationMessage.tsx", wired: /<ExternalLink[^>]*href=\{href\}/, why: "托管过程里的消息正文" },
     { file: "features/files/FileViewer.tsx", wired: /<ExternalLink[^>]*href=\{safeHref\(href\)\}/, why: "文件页的 Markdown" },
     { file: "features/run/ProjectRunPanel.tsx", wired: /<ExternalLink[^>]*href=\{part\.url\}/, why: "运行日志里的链接" },
     { file: "pages/McpManagerPage.tsx", wired: /await openExternal\(started\.authorizationUrl\)/, why: "MCP 授权页（连接向导 / 重新授权）" },

@@ -26,6 +26,11 @@ func TestWSLUncHostAccessBlockedWithoutWSL(t *testing.T) {
 	if err := guardWSLUncHostAccess(root); !errors.Is(err, errWSLUncHostAccess) {
 		t.Fatalf("guardWSLUncHostAccess = %v; want %v", err, errWSLUncHostAccess)
 	}
+	local := t.TempDir()
+	roots := filterHostAccessibleSkillRoots([]skillScanRoot{{absPath: root}, {absPath: local}})
+	if len(roots) != 1 || roots[0].absPath != local {
+		t.Fatalf("filterHostAccessibleSkillRoots = %+v; want only %q", roots, local)
+	}
 	for _, extended := range []string{
 		`\\?\UNC\wsl$\Ubuntu\home\user\project`,
 		`\\?\UNC\wsl.localhost\Ubuntu\home\user\project`,

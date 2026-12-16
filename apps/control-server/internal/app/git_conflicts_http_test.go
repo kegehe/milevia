@@ -118,6 +118,49 @@ func TestProjectGitConflictResolveApi(t *testing.T) {
 		t.Fatal("cancelled suggestion did not finish")
 	})
 
+	runSuggestion := func(t *testing.T, mergedJSON string) *gitConflictSuggestion {
+		t.Helper()
+		server.cursorRunner = runnerFunc(func(ctx context.Context, _ AgentRunRequest, sink AgentRunSink) error {
+			sink.AssistantText(mergedJSON, "")
+			return nil
+		})
+		response := httptest.NewRecorder()
+		server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/projects/git-project/git/conflicts/suggest", strings.NewReader(`{"path":"readme.txt","agent":"cursor"}`)))
+		if response.Code != http.StatusAccepted {
+			t.Fatalf("suggest status=%d body=%s", response.Code, response.Body.String())
+		}
+		var data struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &data); err != nil || data.ID == "" {
+			t.Fatalf("invalid suggestion response: %s", response.Body.String())
+		}
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			record, ok := server.copyConflictSuggestion(data.ID)
+			if ok && record.Status != gitConflictSuggestStatusRunning {
+				return record
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatal("suggestion did not finish")
+		return nil
+	}
+
+	t.Run("literal marker text in merged file is accepted", func(t *testing.T) {
+		record := runSuggestion(t, `{"merged":"const MARK = \"<<<<<<<\"\n","explanation":"保留字符串字面量"}`)
+		if record.Status != gitConflictSuggestStatusCompleted || record.Merged != "const MARK = \"<<<<<<<\"\n" {
+			t.Fatalf("literal marker content was rejected: status=%s error=%s merged=%q", record.Status, record.ErrorMessage, record.Merged)
+		}
+	})
+
+	t.Run("line-start conflict marker is still rejected", func(t *testing.T) {
+		record := runSuggestion(t, `{"merged":"<<<<<<< HEAD\nbroken\n>>>>>>> feature\n","explanation":""}`)
+		if record.Status != gitConflictSuggestStatusFailed || !strings.Contains(record.ErrorMessage, "冲突标记") {
+			t.Fatalf("leftover marker line was accepted: status=%s error=%s", record.Status, record.ErrorMessage)
+		}
+	})
+
 	// 采用 theirs 解决。
 	summary := gitSummaryForTest(t, server, "git-project")
 	resolve := httptest.NewRecorder()

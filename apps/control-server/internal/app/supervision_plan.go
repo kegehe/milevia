@@ -107,10 +107,10 @@ func decodeSupervisionAction(raw json.RawMessage, target any) error {
 // 说明，服务端也按它拒绝：不属于该类型的字段不会被悄悄忽略（放进 wait 的 checks
 // 之类不生效，却会让人以为已经派发）。
 var supervisionSchedulerActionFields = map[string][]string{
-	"read_context":            {"type", "sessionId", "paths", "taskId", "manifestOffset"},
-	"dispatch_implementation": {"type", "sessionId", "taskId", "requirementsRevision", "planRevision", "contextId", "instruction", "paths"},
+	"read_context":            {"type", "sessionId", "paths", "taskId", "manifestOffset", "sourceOffset"},
+	"dispatch_implementation": {"type", "sessionId", "taskId", "requirementsRevision", "planRevision", "contextId", "instruction", "paths", "sourceOffset"},
 	"request_verification":    {"type", "sessionId", "taskId", "requirementsRevision", "planRevision", "contextId", "checks"},
-	"request_review":          {"type", "sessionId", "taskId", "requirementsRevision", "planRevision", "contextId", "instruction", "paths"},
+	"request_review":          {"type", "sessionId", "taskId", "requirementsRevision", "planRevision", "contextId", "instruction", "paths", "sourceOffset"},
 	"record_acceptance":       {"type", "sessionId", "taskId", "requirementsRevision", "planRevision", "contextId"},
 	"record_task_disposition": {"type", "sessionId", "taskId", "requirementsRevision", "planRevision", "contextId", "disposition", "instruction"},
 	"wait":                    {"type", "sessionId", "condition"},
@@ -177,7 +177,7 @@ func decodeSupervisionFields(raw json.RawMessage, target any, root string) error
 		if typ.Kind() == reflect.Struct {
 			object, ok := value.(map[string]any)
 			if !ok {
-				return errors.New("输出对象不能为空")
+				return fmt.Errorf("%s 必须是 JSON 对象", at)
 			}
 			fields := map[string]reflect.Type{}
 			for i := 0; i < typ.NumField(); i++ {
@@ -207,7 +207,7 @@ func decodeSupervisionFields(raw json.RawMessage, target any, root string) error
 		} else if typ.Kind() == reflect.Slice && value != nil {
 			array, ok := value.([]any)
 			if !ok {
-				return errors.New("输出列表类型无效")
+				return fmt.Errorf("%s 必须是 JSON 数组", at)
 			}
 			for index, child := range array {
 				if err := check(child, typ.Elem(), fmt.Sprintf("%s[%d]", at, index)); err != nil {
@@ -272,7 +272,7 @@ func validateSupervisionPlan(plan *supervisionTaskPlan, manifest supervisionWork
 				case "project_ignored":
 					return fmt.Errorf("计划范围位于托管忽略目录内：%s", entry.Path)
 				case "over_budget_directory":
-					return fmt.Errorf("计划范围位于自动排除的超预算目录内：%s（该目录自身超过基线预算 64 MiB 或 10000 项）", entry.Path)
+					return fmt.Errorf("计划范围位于自动排除的超预算目录内：%s（该目录在采集时超出基线预算）", entry.Path)
 				}
 				return errors.New("计划范围包含未覆盖、排除或链接输入")
 			}
@@ -548,13 +548,11 @@ func (s *Server) recordSupervisionPlanTx(ctx context.Context, tx *sql.Tx, ss *su
 			}
 		}
 	}
-	for _, dependency := range action.Plan.DependsOn {
-		var state string
-		if err := tx.QueryRowContext(ctx, `select status from tasks where id=?`, dependency).Scan(&state); err != nil {
-			return err
-		}
-		if state != taskDone && status == "ready" {
+	if status == "ready" {
+		if err := supervisionDependenciesReadyTx(ctx, tx, ss.ID, action.Plan.DependsOn, action.RevisionID); errors.Is(err, errSupervisionPlanInvalid) {
 			status = "blocked"
+		} else if err != nil {
+			return err
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `insert into supervision_plan_versions(session_id,task_id,revision,requirements_revision,context_id,decision_id,status,plan_json,semantic_hash,reason,created_at) values (?,?,?,?,?,?,?,?,?,?,?)`, ss.ID, action.TaskID, currentRevision+1, requirements, action.ContextID, d.ID, status, string(encoded), hash, reason, time.Now().UTC()); err != nil {

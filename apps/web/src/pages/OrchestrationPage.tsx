@@ -8,6 +8,7 @@ import { agentDisplayName, agentEntry, agentPermissionModes, permissionCopy, cat
 import type { Task, TaskDetail } from "../features/tasks/task-model";
 import { markdownCodeComponents } from "../components/MarkdownCodeBlock";
 import { ExternalLink } from "../components/ExternalLink";
+import { isOversizedPlainTextMessage, LargeMessageText } from "../components/LargeMessageText";
 import "../markdown.css";
 import "../conversation.css";
 import "../orchestration.css";
@@ -110,7 +111,7 @@ function releaseStatusLabel(status: string, mainBranch: string) {
 function OrchestrationConversationMessage({ message, agentID }: { message: Message; agentID: AgentID }) {
   const isUser = message.role === "user";
   const agentName = agentDisplayName(agentID);
-  return <div className="timeline-entry message-entry"><article className={`message ${message.role}`}><header><span className="message-avatar">{isUser ? "你" : agentName.slice(0, 1).toUpperCase()}</span><b>{isUser ? "你" : agentName}</b><time>{formatDate(message.createdAt)}</time></header><div className="markdown"><ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{ ...markdownCodeComponents, a: ({ href, children }) => <ExternalLink href={href} target="_blank" rel="noreferrer">{children}</ExternalLink> }}>{message.content}</ReactMarkdown></div></article></div>;
+  return <div className="timeline-entry message-entry"><article className={`message ${message.role}`}><header><span className="message-avatar">{isUser ? "你" : agentName.slice(0, 1).toUpperCase()}</span><b>{isUser ? "你" : agentName}</b><time>{formatDate(message.createdAt)}</time></header><div className="markdown">{isOversizedPlainTextMessage(message.content) ? <LargeMessageText content={message.content} /> : <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{ ...markdownCodeComponents, a: ({ href, children }) => <ExternalLink href={href} target="_blank" rel="noreferrer">{children}</ExternalLink> }}>{message.content}</ReactMarkdown>}</div></article></div>;
 }
 
 function ScrollNavigationIcon({ direction }: { direction: "top" | "previous" | "next" | "bottom" }) {

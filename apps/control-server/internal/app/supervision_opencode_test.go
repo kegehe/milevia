@@ -129,6 +129,7 @@ func TestSupervisionOpenCodeStreamRequiresCompleteSingleStepWithoutTools(t *test
 		valid     bool
 	}{
 		{"complete", start + "\n" + text + "\n" + finish, true},
+		{"redacted_answer", start + "\n" + strings.Replace(text, `"{}"`, `"tokenCount: 12"`, 1) + "\n" + finish, false},
 		{"missing_init", text + "\n" + finish, false},
 		{"duplicate_text", start + "\n" + text + "\n" + text + "\n" + finish, false},
 		{"changed_session", start + "\n" + strings.ReplaceAll(text, "session", "other") + "\n" + finish, false},

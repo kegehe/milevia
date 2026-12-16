@@ -12,6 +12,7 @@ const utilsLib = await readFile(new URL("./lib/utils.ts", import.meta.url), "utf
 const projectLayout = await readFile(new URL("./components/ProjectLayout.tsx", import.meta.url), "utf8");
 const projectLayoutStyles = await readFile(new URL("./components/project-layout.css", import.meta.url), "utf8");
 const conversationPage = await readFile(new URL("./pages/ConversationPage.tsx", import.meta.url), "utf8");
+const conversationMessage = await readFile(new URL("./components/ConversationMessage.tsx", import.meta.url), "utf8");
 const conversationLayoutHook = await readFile(new URL("./lib/use-conversation-layout.ts", import.meta.url), "utf8");
 const taskQueue = await readFile(new URL("./features/tasks/TaskQueue.tsx", import.meta.url), "utf8");
 const taskStyles = await readFile(new URL("./tasks.css", import.meta.url), "utf8");
@@ -38,21 +39,20 @@ test("每条消息（用户与 AI 回复）都能从图标按钮复制", () => {
   assert.match(clipboard, /document\.execCommand\("copy"\)/);
   assert.match(clipboard, /try \{\s*textarea\.select\(\);[\s\S]*?\} finally \{\s*textarea\.remove\(\);/);
   // 消息按钮在写入失败时给出提示，而不是静默失败。
-  assert.match(conversationPage, /import \{ copyToClipboard \} from "\.\.\/lib\/clipboard";/);
-  assert.match(conversationPage, /contentRef\.current = attachmentMessageBody\(message\);/);
-  assert.match(conversationPage, /const copy = async \(content = contentRef\.current\) => \{/);
-  assert.match(conversationPage, /if \(!\(await copyToClipboard\(content\)\)\) \{/);
+  assert.match(conversationPage, /copyContent=\{attachmentMessageBody\(message\)\}/);
+  assert.match(conversationMessage, /import \{ copyToClipboard \} from "\.\.\/lib\/clipboard";/);
+  assert.match(conversationMessage, /contentRef\.current = copyContent;/);
+  assert.match(conversationMessage, /async function copy\(content = contentRef\.current\) \{/);
+  assert.match(conversationMessage, /if \(!\(await copyToClipboard\(content\)\)\) \{/);
   // 复制按钮不区分角色：用户消息与 AI 回复都带一个（AI 回复此前只能靠框选整段复制）。
   // 2026-11-17 改版（F′ 常驻琉璃座）：按钮常驻在磨砂玻璃动作条里，显形策略
   // （reveal / data-keep）与行内轮数小字已死，代价说明走 data-tip 提示卡。
-  assert.doesNotMatch(conversationPage, /isUser && <button className=\{`message-copy/);
-  assert.doesNotMatch(conversationPage, /message-copy reveal/);
-  assert.doesNotMatch(conversationPage, /data-keep/);
-  assert.match(conversationPage, /<div className="message-actions glass"><button type="button" className=\{`message-copy\$\{copied \? " copied" : ""\}`\}/);
-  assert.match(conversationPage, /data-tip=\{copied \? "已复制" : "复制消息"\}/);
-  assert.match(conversationPage, /\{copied \? <CopyDoneIcon \/> : <CopyIcon \/>\}/);
+  assert.doesNotMatch(conversationMessage, /message-copy reveal|data-keep/);
+  assert.match(conversationMessage, /<div className="message-actions glass">\s*<button type="button" className=\{`message-copy\$\{copied \? " copied" : ""\}`\}/);
+  assert.match(conversationMessage, /data-tip=\{copied \? "已复制" : "复制消息"\}/);
+  assert.match(conversationMessage, /copied\s*\? <svg className="message-action-icon message-copy-check"/);
   // 「已复制」小签挂在按钮内（绝对定位到按钮上方），1.5s 后随 copied 态一起消失。
-  assert.match(conversationPage, /\{copied && <span className="copy-toast" role="status">已复制<\/span>\}/);
+  assert.match(conversationMessage, /\{copied && <span className="copy-toast" role="status">已复制<\/span>\}/);
   // 伪元素画法已死：css 里不再有 ::before/::after 画的双矩形。
   assert.doesNotMatch(stylesheet, /\.message-copy::before/);
   assert.doesNotMatch(stylesheet, /\.message-copy::after/);
@@ -221,7 +221,7 @@ test("shared current conversation refreshes immediately and only frees a tab aft
 });
 
 test("closing the last tab leaves an empty workspace instead of recreating it", () => {
-  assert.match(conversationPage, /const next = restored \|\| list\.find\(\(item\) => !closed\.has\(item\.id\)\) \|\| \(list\.length === 0/);
+  assert.match(conversationPage, /const next = restored \|\| list\.find\(\(item\) => item\.isCurrent && !closed\.has\(item\.id\)\) \|\| list\.find\(\(item\) => !closed\.has\(item\.id\)\) \|\| \(list\.length === 0/);
   assert.match(conversationPage, /setConversation\(next\);[\s\S]*?if \(!next\) \{/);
   assert.match(conversationPage, /setConversation\(null\);\s*setMessages\(\[\]\);\s*setEvents\(\[\]\);\s*setRun\(""\);\s*setUsage\(null\);/);
 });

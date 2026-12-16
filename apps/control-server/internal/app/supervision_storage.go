@@ -108,7 +108,7 @@ func supervisionStoredBytes(ctx context.Context, q sqlQueryer, id string) (int64
 		{"supervision_wait_state", "condition,fingerprint", "session_id=?"},
 		{"supervision_action_results", "error", "decision_id in (select id from supervision_decisions where session_id=?)"},
 		{"events", "payload", "run_id in (select run_id from supervision_run_links where session_id=?)"},
-		{"messages", "content", "run_id in (select run_id from supervision_run_links where session_id=?)"},
+		{"messages", "content", "run_id<>'' and run_id in (select run_id from supervision_run_links where session_id=?)"},
 		{"task_runs", "prompt_snapshot,acceptance_snapshot", "execution_owner_id=? and execution_source='supervision'"},
 	}
 	queries := []string{}
@@ -123,7 +123,7 @@ func supervisionStoredBytes(ctx context.Context, q sqlQueryer, id string) (int64
 	}
 	queries = append(queries, `select coalesce(sum(size),0) as bytes from supervision_artifacts where session_id=? and state='present'`)
 	args = append(args, id)
-	queries = append(queries, `select coalesce(sum(size),0) as bytes from supervision_revision_blobs where sha256 in (select json_extract(e.value,'$.sha256') from supervision_project_contexts c join supervision_revisions r on r.id=c.revision_id,json_each(r.manifest,'$.entries') e where c.session_id=? and coalesce(json_extract(e.value,'$.gap'),'')='')`)
+	queries = append(queries, `select coalesce(sum(size),0) as bytes from supervision_revision_blobs where sha256 in (select m.sha256 from supervision_project_contexts c join supervision_revision_members m on m.revision_id=c.revision_id where c.session_id=?)`)
 	args = append(args, id)
 	var total int64
 	err := q.QueryRowContext(ctx, "select sum(bytes) from ("+strings.Join(queries, " union all ")+")", args...).Scan(&total)
@@ -160,7 +160,8 @@ func (s *Server) supervisionDiskAvailable(required int64) error {
 
 func (s *Server) pauseSupervisionForStorage(ctx context.Context, id, reason string) error {
 	// This small control transaction intentionally bypasses payload admission.
-	return s.withWorkspaceAdmissionTx(ctx, func(tx *sql.Tx, _ map[string]WorkspaceAdmission) error {
+	var projectID string
+	err := s.withWorkspaceAdmissionTx(ctx, func(tx *sql.Tx, _ map[string]WorkspaceAdmission) error {
 		ss, err := loadSupervisionSession(ctx, tx, id)
 		if err != nil {
 			return err
@@ -173,6 +174,9 @@ func (s *Server) pauseSupervisionForStorage(ctx context.Context, id, reason stri
 		if err := suspendSupervisionQueuedTx(ctx, tx, &ss, false, now); err != nil {
 			return err
 		}
+		if ss.State != "pausing" {
+			projectID = ss.ProjectID
+		}
 		ss.Control, ss.State, ss.Reason = "pause", "pausing", reason
 		ss.StateVersion++
 		if err := appendSupervisionEventTx(ctx, tx, &ss, "storage.paused", map[string]string{"reason": reason}, now); err != nil {
@@ -180,6 +184,10 @@ func (s *Server) pauseSupervisionForStorage(ctx context.Context, id, reason stri
 		}
 		return saveSupervisionSessionTx(ctx, tx, &ss)
 	})
+	if err == nil && projectID != "" {
+		s.broadcastStateEvent(stEvProjects, projectID)
+	}
+	return err
 }
 
 func (s *Server) checkSupervisionStorage(ctx context.Context, id string) error {

@@ -557,15 +557,20 @@ func (s *Server) createRemotePairing(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) confirmRemotePairing(w http.ResponseWriter, r *http.Request) {
-	cloudURL, cloudToken, instanceID := s.remoteCloudCredentials()
-	if cloudURL == "" || cloudToken == "" {
-		writeError(w, http.StatusServiceUnavailable, errors.New("remote Agent is not ready; wait for registration or check milevia-agent.log"))
-		return
-	}
 	var input struct {
 		PairingID string `json:"pairingId"`
 	}
-	if !decode(w, r, &input) || strings.TrimSpace(input.PairingID) == "" {
+	if !decode(w, r, &input) {
+		return
+	}
+	pairingID := strings.TrimSpace(input.PairingID)
+	if pairingID == "" {
+		writeError(w, http.StatusBadRequest, errors.New("pairingId is required"))
+		return
+	}
+	cloudURL, cloudToken, instanceID := s.remoteCloudCredentials()
+	if cloudURL == "" || cloudToken == "" {
+		writeError(w, http.StatusServiceUnavailable, errors.New("remote Agent is not ready; wait for registration or check milevia-agent.log"))
 		return
 	}
 	if instanceID == "" {
@@ -574,7 +579,7 @@ func (s *Server) confirmRemotePairing(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	request, err := http.NewRequestWithContext(r.Context(), http.MethodPost, cloudURL+"/v1/agent/pairings/"+url.PathEscape(input.PairingID)+"/confirm", nil)
+	request, err := http.NewRequestWithContext(r.Context(), http.MethodPost, cloudURL+"/v1/agent/pairings/"+url.PathEscape(pairingID)+"/confirm", nil)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -1540,7 +1545,8 @@ func (s *Server) remoteSnapshot(w http.ResponseWriter, r *http.Request) {
 		taskRows.Close()
 		project.Conversations = make([]remoteSnapshotConversation, 0) // The active conversation is enough to make a project immediately usable
 		// on mobile. Do not turn a recovery snapshot into a full history export.
-		conversationRows, err := tx.QueryContext(r.Context(), `select id,title,status,agent_id,permission_mode,model_override,last_activity_at,is_current from conversations where project_id=? order by is_current desc,last_activity_at desc,id desc limit ?`, project.ID, remoteSnapshotConversationsPerProject)
+		// 与桌面 /api/projects/{id}/conversations 同口径：托管内部角色会话不进入普通会话目录。
+		conversationRows, err := tx.QueryContext(r.Context(), `select id,title,status,agent_id,permission_mode,model_override,last_activity_at,is_current from conversations where project_id=? and not exists(select 1 from supervision_conversation_links l where l.conversation_id=conversations.id) order by is_current desc,last_activity_at desc,id desc limit ?`, project.ID, remoteSnapshotConversationsPerProject)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return

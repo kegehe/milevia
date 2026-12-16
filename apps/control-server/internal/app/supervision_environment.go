@@ -35,9 +35,9 @@ func (s *Server) refreshSupervisionEvidenceEnvironments(ctx context.Context, id 
 		if err = json.Unmarshal([]byte(raw), &result); err != nil {
 			break
 		}
-		// 已执行的失败同样绑定环境。修复依赖后必须允许同规格重新验证，
-		// 旧的实施前基线也不能继续授权；中断或未执行记录只保留历史。
-		if !result.Interrupted && !result.NotExecuted && result.Environment != "" {
+		// 已执行结果和已采集环境指纹的未启动结果都需核对，确保仅在执行环境未变时抑制重复派发。
+		// 尚未得到环境指纹的启动前失败仍可在修复工具链后立即重试。
+		if !result.Interrupted && result.Environment != "" {
 			var plan supervisionTaskPlan
 			if err = json.Unmarshal([]byte(rawPlan), &plan); err != nil {
 				break

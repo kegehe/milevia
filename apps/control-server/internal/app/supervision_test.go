@@ -6,13 +6,171 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 )
+
+func TestSupervisionResumeRejectsUnchangedExhaustedTotalBudget(t *testing.T) {
+	for _, limit := range []string{"time", "turns"} {
+		t.Run(limit, func(t *testing.T) {
+			s, _, _, session, _ := supervisionPlanFixture(t)
+			var activeMillis int64
+			var usedTurns int
+			if limit == "time" {
+				activeMillis = session.Budget.MaxActiveMillis
+			} else {
+				usedTurns = session.Budget.MaxAgentTurns
+			}
+			if _, err := s.db.Exec(`update supervision_sessions set active_millis=?,used_turns=? where id=?`, activeMillis, usedTurns, session.ID); err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			if err := s.checkSupervisionBudget(ctx, session.ID, time.Now().UTC()); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.settleSupervisionControl(ctx, session.ID, time.Now().UTC()); err != nil {
+				t.Fatal(err)
+			}
+			paused := supervisionSessionForTest(t, s, session.ID)
+			if paused.State != "paused" || paused.Reason != "budget_exhausted" {
+				t.Fatalf("expected a budget pause: %+v", paused)
+			}
+			response := supervisionRequestForTest(s, http.MethodPost, "/api/supervision/"+session.ID+"/control", uuid.NewString(),
+				fmt.Sprintf(`{"action":"resume","stateVersion":%d}`, paused.StateVersion))
+			if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "增加预算") {
+				t.Fatalf("restart without available budget: HTTP %d %s", response.Code, response.Body.String())
+			}
+			if after := supervisionSessionForTest(t, s, session.ID); after.State != "paused" || after.StateVersion != paused.StateVersion {
+				t.Fatalf("rejected resume changed the session: %+v", after)
+			}
+			budget := paused.Budget
+			budget.MaxActiveMillis *= 2
+			budget.MaxAgentTurns *= 2
+			if err := s.updateSupervisionBudget(ctx, session.ID, paused.StateVersion, budget, time.Now().UTC()); err != nil {
+				t.Fatal(err)
+			}
+			updated := supervisionSessionForTest(t, s, session.ID)
+			if err := s.resumeSupervisionSession(ctx, session.ID, updated.StateVersion, false, false); err != nil {
+				t.Fatalf("resume after increasing budget: %v", err)
+			}
+		})
+	}
+}
+
+func TestSupervisionTransientVerificationUsesRetryBudget(t *testing.T) {
+	for _, scenario := range []struct {
+		name        string
+		environment string
+		notExecuted bool
+	}{
+		{name: "environment_probe_timeout", notExecuted: true},
+		{name: "startup_timeout", environment: "stable-fingerprint", notExecuted: true},
+		{name: "execution_timeout", environment: "stable-fingerprint"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := context.Background()
+			budget := defaultSupervisionBudget()
+			budget.MaxTransientRetries = 2
+			s, _, taskID, ss, now := supervisionFixture(t, budget)
+			tx, err := s.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			check := supervisionCheck{ID: "check", Program: "node", Args: []string{"--version"}}
+			result := supervisionCheckResult{Check: check, Environment: scenario.environment, Error: context.DeadlineExceeded.Error(), ExitCode: -1, NotExecuted: scenario.notExecuted}
+			action := supervisionWorkflowAction{TaskID: taskID, RequirementsRevision: 1, PlanRevision: 1, Checks: []supervisionCheck{check}}
+			for attempts := 1; attempts <= 3; attempts++ {
+				id := uuid.NewString()
+				if _, err := tx.ExecContext(ctx, `insert into supervision_decisions(id,session_id,expected_state_version,basis_seq,lease_epoch,state,created_at)
+					values (?,?,0,0,0,'applied',?);
+					insert into supervision_work_items(id,session_id,decision_id,task_id,role,execution_id,state,lease_epoch,admission_epoch,budget_class,turn_state,created_at)
+					values (?,?,?,?,'test',?,'quiescent',0,0,'work','consumed',?);
+					insert into supervision_role_jobs(execution_id,session_id,task_id,kind,requirements_revision,plan_revision,input_revision,spec,state,created_at)
+					values (?,?,?,'verification',1,1,'revision','{}','failed',?);
+					insert into supervision_evidence(id,session_id,task_id,execution_id,kind,revision_id,requirements_revision,plan_revision,passed,details,created_at)
+					values (?,?,?,?,'command','revision',1,1,0,?,?)`, id, ss.ID, now, id, ss.ID, id, taskID, id, now,
+					id, ss.ID, taskID, now, id, ss.ID, taskID, id, string(mustJSON(result)), now); err != nil {
+					t.Fatal(err)
+				}
+				// Renaming the check cannot reset the attempt budget.
+				action.Checks[0].ID = fmt.Sprintf("renamed-%d", attempts)
+				duplicate, err := supervisionDuplicateCheckTx(ctx, tx, &ss, action, "revision")
+				if duplicate != (attempts > budget.MaxTransientRetries) || err != nil {
+					t.Fatalf("attempts=%d: duplicate=%t, err=%v", attempts, duplicate, err)
+				}
+			}
+		})
+	}
+}
+
+func TestProjectStatusesReportActiveSupervision(t *testing.T) {
+	s, project, _, session, now := supervisionFixture(t, defaultSupervisionBudget())
+	readStatus := func(want string) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		s.listProjectStatuses(response, httptest.NewRequest(http.MethodGet, "/api/projects/statuses", nil))
+		var items []projectStatusItem
+		if err := json.Unmarshal(response.Body.Bytes(), &items); response.Code != http.StatusOK || err != nil {
+			t.Fatalf("project statuses returned %d: %v", response.Code, err)
+		}
+		for _, item := range items {
+			if item.ID == project.ID {
+				if item.SupervisionState != want || item.Running != 0 {
+					t.Fatalf("unexpected project status: %+v, want supervision=%q", item, want)
+				}
+				return
+			}
+		}
+		t.Fatal("project missing from statuses")
+	}
+	readStatus("")
+	startSupervisionForTest(t, s, session.ID, now)
+	readStatus("running")
+
+	connection := new(websocket.Conn)
+	subscriber := &stateEventSubscriber{send: make(chan StateEvent, 4)}
+	s.stateEventSubMu.Lock()
+	s.stateEventSubs[connection] = subscriber
+	s.stateEventSubMu.Unlock()
+	t.Cleanup(func() {
+		s.stateEventSubMu.Lock()
+		delete(s.stateEventSubs, connection)
+		s.stateEventSubMu.Unlock()
+	})
+	ctx := context.Background()
+	if err := s.pauseSupervisionForStorage(ctx, session.ID, "storage_limit"); err != nil {
+		t.Fatal(err)
+	}
+	readStatus("pausing")
+	select {
+	case event := <-subscriber.send:
+		if event.Type != stEvProjects || event.ProjectID != project.ID {
+			t.Fatalf("unexpected storage pause event: %+v", event)
+		}
+	default:
+		t.Fatal("storage pause did not notify the project overview")
+	}
+	if err := s.settleSupervisionControl(ctx, session.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	readStatus("paused")
+	paused := supervisionSessionForTest(t, s, session.ID)
+	if err := s.requestSupervisionControl(ctx, paused.ID, paused.StateVersion, "stop", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.settleSupervisionControl(ctx, session.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	readStatus("")
+}
 
 func supervisionSessionForTest(t *testing.T, s *Server, id string) supervisionSession {
 	t.Helper()

@@ -35,7 +35,7 @@ func TestSupervisionSessionDeletionRequiresEndedSessionAndRemovesHistory(t *test
 	// 活动会话不能删除；停止并交还后可以。
 	other, _, _, active, started := supervisionFixture(t, defaultSupervisionBudget())
 	running := startSupervisionForTest(t, other, active.ID, started)
-	if err := s.deleteSupervisionSession(ctx, active.ID, running.StateVersion); err == nil {
+	if err := other.deleteSupervisionSession(ctx, active.ID, running.StateVersion); err == nil {
 		t.Fatal("running session was deleted")
 	}
 	if err := other.requestSupervisionControl(ctx, active.ID, running.StateVersion, "stop", time.Now().UTC()); err != nil {
@@ -91,6 +91,38 @@ func TestSupervisionSessionDeletionCleansRunLinksAndTombstones(t *testing.T) {
 	}
 	if links != 0 || tombstones != 0 || conversations != 1 {
 		t.Fatalf("after delete links=%d tombstones=%d plain conversation=%d", links, tombstones, conversations)
+	}
+}
+
+func TestSupervisionSessionDeletionRemovesOnlyItsTaskExecutionHistory(t *testing.T) {
+	s, _, taskID, ss, now := supervisionFixture(t, defaultSupervisionBudget())
+	if _, err := s.db.Exec(`insert into task_runs(id,task_id,sequence,status,prompt_snapshot,acceptance_snapshot,created_at,execution_source,execution_owner_id) values
+		('prior',?,1,'succeeded','prior prompt','',?,'supervision','another-session'),
+		('owned',?,2,'succeeded','deleted prompt','',?,'supervision',?);
+		insert into task_events(id,task_id,task_run_id,type,payload,created_at) values
+		('prior-event',?,'prior','task.run_succeeded','{}',?),
+		('owned-event',?,'owned','task.run_succeeded','{}',?),
+		('finalized',?,null,'supervision.finalized',json_object('sessionId',?),?);
+		update tasks set status='done',last_task_run_id='owned' where id=?;
+		update supervision_sessions set state='completed' where id=?`,
+		taskID, now, taskID, now, ss.ID, taskID, now, taskID, now, taskID, ss.ID, now, taskID, ss.ID); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := s.deleteSupervisionSession(ctx, ss.ID, ss.StateVersion); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := s.taskRuns(ctx, taskID)
+	if err != nil || len(runs) != 1 || runs[0].ID != "prior" {
+		t.Fatalf("unexpected task runs after delete: %+v (%v)", runs, err)
+	}
+	var status, last string
+	if err := s.db.QueryRow(`select status,last_task_run_id from tasks where id=?`, taskID).Scan(&status, &last); err != nil || status != taskDone || last != "prior" {
+		t.Fatalf("unexpected task after delete: %s / %s (%v)", status, last, err)
+	}
+	var removed, kept int
+	if err := s.db.QueryRow(`select count(*) filter (where id in ('owned-event','finalized')),count(*) filter (where id='prior-event') from task_events where task_id=?`, taskID).Scan(&removed, &kept); err != nil || removed != 0 || kept != 1 {
+		t.Fatalf("unexpected task history after delete: removed=%d kept=%d (%v)", removed, kept, err)
 	}
 }
 

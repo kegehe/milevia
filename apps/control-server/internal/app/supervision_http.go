@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -183,35 +184,49 @@ func writeSupervisionHTTPError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) listSupervisionHTTP(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.QueryContext(r.Context(), `select id from supervision_sessions where project_id=? order by created_at desc,id desc limit 100`, chi.URLParam(r, "projectID"))
-	if err != nil {
-		writeSupervisionHTTPError(w, err)
-		return
-	}
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			writeSupervisionHTTPError(w, err)
+	const active = `state not in ('draft','stopped','completed','completed_with_issues','failed') or ` + supervisionSessionWorkspaceHeld
+	const history = `order by created_at desc,id desc limit 100`
+	projectID := chi.URLParam(r, "projectID")
+	params := r.URL.Query()
+	before, beforeAt := params.Get("before"), params.Get("beforeAt")
+	query := `select ` + supervisionSessionColumns + ` from supervision_sessions where project_id=? and not (` + active + `)`
+	args := []any{projectID}
+	if beforeAt != "" {
+		createdAt, err := time.Parse(time.RFC3339Nano, beforeAt)
+		if before == "" || err != nil {
+			writeError(w, http.StatusBadRequest, errors.New("无效的托管会话游标"))
 			return
 		}
-		ids = append(ids, id)
+		// Keep paging even if the row at the page boundary was deleted.
+		query += ` and (created_at,id)<(?,?) ` + history
+		args = append(args, createdAt.UTC(), before)
+	} else if before == "" {
+		// Keep the active session visible regardless of how many drafts and
+		// completed sessions were created after it.
+		query = `select ` + supervisionSessionColumns + ` from supervision_sessions where project_id=? and (` + active + ` or id in (select id from supervision_sessions where project_id=? and not (` + active + `) ` + history + `)) order by (` + active + `) desc,created_at desc,id desc`
+		args = append(args, projectID)
+	} else {
+		query += ` and (created_at,id)<(select created_at,id from supervision_sessions where project_id=? and id=?) ` + history
+		args = append(args, projectID, before)
 	}
-	err = rows.Err()
-	rows.Close()
+	rows, err := s.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		writeSupervisionHTTPError(w, err)
 		return
 	}
+	defer rows.Close()
 	out := []supervisionSession{}
-	for _, id := range ids {
-		ss, err := loadSupervisionSession(r.Context(), s.db, id)
+	for rows.Next() {
+		ss, err := scanSupervisionSession(rows)
 		if err != nil {
 			writeSupervisionHTTPError(w, err)
 			return
 		}
 		out = append(out, ss)
+	}
+	if err := rows.Err(); err != nil {
+		writeSupervisionHTTPError(w, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -254,9 +269,14 @@ func (s *Server) startSupervisionHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := chi.URLParam(r, "supervisionID")
-	ss, err := loadSupervisionSession(r.Context(), s.db, id)
+	ss, replay, err := s.loadSupervisionRequestSession(r.Context(), id)
 	if err != nil {
 		writeSupervisionHTTPError(w, err)
+		return
+	}
+	if replay {
+		w.Header().Set("Idempotency-Replayed", "true")
+		writeJSON(w, http.StatusAccepted, ss)
 		return
 	}
 	if ss.State != "draft" || ss.StateVersion != input.StateVersion {
@@ -449,12 +469,27 @@ func (s *Server) supervisionAnswerHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.wakeSupervisionWorker(id)
-	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
+	s.writeSupervisionAnswerReceipt(w, r, id)
+}
+
+func (s *Server) writeSupervisionAnswerReceipt(w http.ResponseWriter, r *http.Request, sessionID string) {
+	var late bool
+	// Answered rows are immutable. Read the same outcome for the original
+	// request, concurrent duplicates, and later request replays.
+	err := s.db.QueryRowContext(r.Context(), `select expired from supervision_questions where session_id=? and id=? and answered_at is not null`, sessionID, chi.URLParam(r, "questionID")).Scan(&late)
+	if err != nil {
+		writeSupervisionHTTPError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true, "late": late})
 }
 
 func (s *Server) supervisionDetailHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := chi.URLParam(r, "supervisionID")
+	query := r.URL.Query()
+	taskFilter := query.Get("taskId")
+	pageView := query.Get("view") == "page"
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		writeSupervisionHTTPError(w, err)
@@ -467,11 +502,6 @@ func (s *Server) supervisionDetailHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	plans, err := loadSupervisionPlansTx(ctx, tx, id)
-	if err != nil {
-		writeSupervisionHTTPError(w, err)
-		return
-	}
-	evidence, err := supervisionEvidenceTx(ctx, tx, id, r.URL.Query().Get("taskId"))
 	if err != nil {
 		writeSupervisionHTTPError(w, err)
 		return
@@ -491,6 +521,9 @@ func (s *Server) supervisionDetailHTTP(w http.ResponseWriter, r *http.Request) {
 			writeSupervisionHTTPError(w, err)
 			return
 		}
+		if pageView && taskFilter == "" {
+			taskFilter = taskID
+		}
 		tasks = append(tasks, map[string]any{"taskId": taskID, "phase": phase, "requirementsRevision": req, "planRevision": plan, "evidenceFreshness": freshness, "implementationStarted": started, "fixRounds": fixes, "taskSnapshot": json.RawMessage(raw)})
 	}
 	err = rows.Err()
@@ -499,21 +532,38 @@ func (s *Server) supervisionDetailHTTP(w http.ResponseWriter, r *http.Request) {
 		writeSupervisionHTTPError(w, err)
 		return
 	}
-	jobs := []supervisionRoleJob{}
-	rows, err = tx.QueryContext(ctx, `select execution_id from supervision_role_jobs where session_id=? order by created_at desc limit 101`, id)
+	evidence, err := supervisionEvidenceTx(ctx, tx, id, taskFilter)
 	if err != nil {
 		writeSupervisionHTTPError(w, err)
 		return
 	}
-	var ids []string
+	jobPayload := "spec,result"
+	jobFilter := ""
+	jobArgs := []any{id}
+	if pageView {
+		// The page uses job metadata for the focused task's diagnostic.
+		// Complete file edit bodies remain in the full detail and process APIs.
+		jobPayload = "'{}','{}'"
+		jobFilter = " and task_id=?"
+		jobArgs = append(jobArgs, taskFilter)
+	}
+	jobs := []supervisionRoleJob{}
+	rows, err = tx.QueryContext(ctx, `select execution_id,task_id,kind,requirements_revision,plan_revision,input_revision,output_revision,`+jobPayload+`,state,error,created_at
+		from supervision_role_jobs where session_id=?`+jobFilter+` order by created_at desc,execution_id desc limit 101`, jobArgs...)
+	if err != nil {
+		writeSupervisionHTTPError(w, err)
+		return
+	}
 	for rows.Next() {
-		var value string
-		if err := rows.Scan(&value); err != nil {
+		var job supervisionRoleJob
+		var spec, result string
+		if err := rows.Scan(&job.ExecutionID, &job.TaskID, &job.Kind, &job.RequirementsRevision, &job.PlanRevision, &job.InputRevision, &job.OutputRevision, &spec, &result, &job.State, &job.Error, &job.CreatedAt); err != nil {
 			rows.Close()
 			writeSupervisionHTTPError(w, err)
 			return
 		}
-		ids = append(ids, value)
+		job.Spec, job.Result = json.RawMessage(spec), json.RawMessage(result)
+		jobs = append(jobs, job)
 	}
 	err = rows.Err()
 	rows.Close()
@@ -521,22 +571,13 @@ func (s *Server) supervisionDetailHTTP(w http.ResponseWriter, r *http.Request) {
 		writeSupervisionHTTPError(w, err)
 		return
 	}
-	jobsTruncated := len(ids) > 100
+	jobsTruncated := len(jobs) > 100
 	if jobsTruncated {
-		ids = ids[:100]
-	}
-	for _, execution := range ids {
-		job, err := loadSupervisionRoleJob(ctx, tx, execution)
-		if err != nil {
-			writeSupervisionHTTPError(w, err)
-			return
-		}
-		jobs = append(jobs, job)
+		jobs = jobs[:100]
 	}
 	// 证据取满 100 条时再问一次是否还有：只按条数判断会把“正好 100 条”误报成截断。
 	evidenceTruncated := false
 	if len(evidence) == 100 {
-		taskFilter := r.URL.Query().Get("taskId")
 		if err := tx.QueryRowContext(ctx, `select exists(select 1 from (select 1 from supervision_evidence where session_id=? and (?='' or task_id=?) order by rowid desc limit 1 offset 100))`, id, taskFilter, taskFilter).Scan(&evidenceTruncated); err != nil {
 			writeSupervisionHTTPError(w, err)
 			return
@@ -567,7 +608,11 @@ func (s *Server) supervisionDetailHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	events := []supervisionEvent{}
-	rows, err = tx.QueryContext(ctx, `select seq,type,payload,created_at from supervision_events where session_id=? order by seq desc limit 150`, id)
+	eventFilter := ""
+	if pageView {
+		eventFilter = " and type in ('task.disposition','session.completed','session.completed_with_issues','session.failed','session.stopped')"
+	}
+	rows, err = tx.QueryContext(ctx, `select seq,type,payload,created_at from supervision_events where session_id=?`+eventFilter+` order by seq desc limit 150`, id)
 	if err != nil {
 		writeSupervisionHTTPError(w, err)
 		return
@@ -642,13 +687,20 @@ func (s *Server) supervisionDetailHTTP(w http.ResponseWriter, r *http.Request) {
 		writeSupervisionHTTPError(w, err)
 		return
 	}
-	var schedulerError string
-	if supervisionSchedulerFailed(ss) {
-		schedulerError, _, err = latestSupervisionSchedulerFailure(ctx, tx, id)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			writeSupervisionHTTPError(w, err)
-			return
-		}
+	schedulerError, err := supervisionSchedulerDiagnostic(ctx, tx, ss)
+	if err != nil {
+		writeSupervisionHTTPError(w, err)
+		return
+	}
+	captureError, err := supervisionCaptureError(ctx, tx, ss)
+	if err != nil {
+		writeSupervisionHTTPError(w, err)
+		return
+	}
+	result, err := supervisionResultTx(ctx, tx, ss, false)
+	if err != nil {
+		writeSupervisionHTTPError(w, err)
+		return
 	}
 	if err := tx.Commit(); err != nil {
 		writeSupervisionHTTPError(w, err)
@@ -665,10 +717,44 @@ func (s *Server) supervisionDetailHTTP(w http.ResponseWriter, r *http.Request) {
 	// serverTime 让页面用服务端时钟给 progress 里的时间戳做差：手机端或局域网页面
 	// 的本地时钟可能偏差几分钟，直接相减会把健康回合显示成“长时间没有输出”。
 	response := map[string]any{"progress": progress, "serverTime": time.Now().UTC(), "protection": protection, "wait": wait, "storage": storage, "session": ss, "tasks": tasks, "plans": plans, "jobs": jobs, "evidence": evidence, "questions": questions, "events": events, "projectContext": projectContext, "artifacts": artifacts, "evidenceTruncated": evidenceTruncated, "jobsTruncated": jobsTruncated, "eventsTruncated": len(events) == 150 && events[len(events)-1].Seq > 1}
+	if result != nil {
+		response["result"] = result
+	}
 	if schedulerError != "" {
-		response["schedulerError"] = redactAgentText(schedulerError)
+		response["schedulerError"] = schedulerError
+	}
+	if captureError != "" {
+		response["captureError"] = captureError
 	}
 	writeJSON(w, http.StatusOK, response)
+}
+
+func supervisionSchedulerDiagnostic(ctx context.Context, tx *sql.Tx, ss supervisionSession) (string, error) {
+	if ss.State != "needs_input" {
+		return "", nil
+	}
+	switch ss.Reason {
+	case "scheduler_execution_failed", "scheduler_start_failed", "invalid_scheduler_output", "no_progress":
+		message, _, err := latestSupervisionSchedulerFailure(ctx, tx, ss.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return redactAgentText(message), err
+	default:
+		return "", nil
+	}
+}
+
+func supervisionCaptureError(ctx context.Context, q sqlQueryer, ss supervisionSession) (string, error) {
+	if ss.Reason != "workspace_capture_failed" {
+		return "", nil
+	}
+	var message string
+	err := q.QueryRowContext(ctx, `select coalesce(json_extract(payload,'$.error'),'') from supervision_events where session_id=? and type='context.capture_failed' order by seq desc limit 1`, ss.ID).Scan(&message)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return message, err
 }
 
 func (s *Server) supervisionProcessHTTP(w http.ResponseWriter, r *http.Request) {
@@ -677,87 +763,291 @@ func (s *Server) supervisionProcessHTTP(w http.ResponseWriter, r *http.Request) 
 		writeSupervisionHTTPError(w, err)
 		return
 	}
-	afterMessage, _ := strconv.ParseInt(r.URL.Query().Get("afterMessage"), 10, 64)
-	afterEvent, _ := strconv.ParseInt(r.URL.Query().Get("afterEvent"), 10, 64)
-	if afterMessage < 0 || afterEvent < 0 {
-		writeError(w, http.StatusBadRequest, errors.New("无效的过程游标"))
-		return
+	query := r.URL.Query()
+	var afterMessage, afterEvent, beforeMessage, beforeEvent int64
+	for name, cursor := range map[string]*int64{"afterMessage": &afterMessage, "afterEvent": &afterEvent, "beforeMessage": &beforeMessage, "beforeEvent": &beforeEvent} {
+		if value := query.Get(name); value != "" {
+			n, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || n < 0 {
+				writeError(w, http.StatusBadRequest, errors.New("无效的过程游标"))
+				return
+			}
+			*cursor = n
+		}
 	}
 	messages := []map[string]any{}
 	events := []map[string]any{}
 	// tail=1 用于页面首次加载：从最新一条往回取一页。正序游标只能拿到最早的消息，
 	// 长会话首屏会变成“从历史开头回放”，用户要等好几轮轮询才看到正在发生的事。
-	tail := r.URL.Query().Get("tail") == "1"
+	// beforeMessage/beforeEvent 用于向更早的历史翻页，与 tail 互斥。
+	older := beforeMessage > 0 || beforeEvent > 0
+	tail := query.Get("tail") == "1" && !older
+	outputOnly := query.Get("outputOnly") == "1"
+	compact := outputOnly && query.Get("compact") == "1"
+	messageLimit, eventLimit := 100, 200
+	if compact {
+		messageLimit, eventLimit = 20, 40
+	}
 	order := "asc"
-	if tail {
+	if tail || older {
 		order = "desc"
 	}
-	rows, err := s.db.QueryContext(r.Context(), `select m.rowid,m.id,m.run_id,m.role,m.content,m.created_at,l.role,l.task_id,l.conversation_id from messages m join supervision_run_links l on l.run_id=m.run_id where l.session_id=? and m.rowid>? order by m.rowid `+order+` limit 100`, id, afterMessage)
-	if err != nil {
-		writeSupervisionHTTPError(w, err)
-		return
+	var messageMin, messageMax int64
+	messageFilter := ""
+	if outputOnly {
+		// 对话页不展示调度观察和测试观察这两类巨型内部提示（前端本来就会丢弃）；
+		// 首屏内联返回会让单次响应膨胀到近 10MB。其它 user 消息由下方裁成
+		// job.spec.instruction，页面只需要任务指令本身。
+		messageFilter = ` and not (m.role='user' and l.role in ('scheduler','test'))`
 	}
-	for rows.Next() {
-		var cursor int64
-		var messageID, runID, role, content, agentRole, taskID, conversationID string
-		var created time.Time
-		if err := rows.Scan(&cursor, &messageID, &runID, &role, &content, &created, &agentRole, &taskID, &conversationID); err != nil {
-			rows.Close()
+	if !older || beforeMessage > 0 {
+		var rows *sql.Rows
+		var err error
+		if older {
+			rows, err = s.db.QueryContext(r.Context(), `select m.rowid,m.id,m.run_id,m.role,m.content,m.created_at,l.role,l.task_id,l.conversation_id from messages m join supervision_run_links l on l.run_id=m.run_id where l.session_id=? and m.rowid<?`+messageFilter+` order by m.rowid desc limit ?`, id, beforeMessage, messageLimit)
+		} else {
+			rows, err = s.db.QueryContext(r.Context(), `select m.rowid,m.id,m.run_id,m.role,m.content,m.created_at,l.role,l.task_id,l.conversation_id from messages m join supervision_run_links l on l.run_id=m.run_id where l.session_id=? and m.rowid>?`+messageFilter+` order by m.rowid `+order+` limit ?`, id, afterMessage, messageLimit)
+		}
+		if err != nil {
 			writeSupervisionHTTPError(w, err)
 			return
 		}
-		messages = append(messages, map[string]any{"cursor": cursor, "id": messageID, "runId": runID, "role": role, "content": content, "createdAt": created, "agentRole": agentRole, "taskId": taskID, "conversationId": conversationID})
-		afterMessage = cursor
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		writeSupervisionHTTPError(w, err)
-		return
-	}
-	rows, err = s.db.QueryContext(r.Context(), `select e.rowid,e.id,e.run_id,e.type,e.payload,e.created_at,l.role,l.task_id from events e join supervision_run_links l on l.run_id=e.run_id where l.session_id=? and e.rowid>? and e.type<>'assistant.message' order by e.rowid `+order+` limit 200`, id, afterEvent)
-	if err != nil {
-		writeSupervisionHTTPError(w, err)
-		return
-	}
-	for rows.Next() {
-		var cursor int64
-		var eventID, runID, kind, payload, role, taskID string
-		var created time.Time
-		if err := rows.Scan(&cursor, &eventID, &runID, &kind, &payload, &created, &role, &taskID); err != nil {
-			rows.Close()
+		for rows.Next() {
+			var cursor int64
+			var messageID, runID, role, content, agentRole, taskID, conversationID string
+			var created time.Time
+			if err := rows.Scan(&cursor, &messageID, &runID, &role, &content, &created, &agentRole, &taskID, &conversationID); err != nil {
+				rows.Close()
+				writeSupervisionHTTPError(w, err)
+				return
+			}
+			if outputOnly && role == "user" {
+				content = compactSupervisionProcessUserMessage(content)
+			}
+			if compact {
+				content = compactSupervisionProcessMessage(content, role)
+			} else if outputOnly && role == "assistant" && agentRole == "implementation" {
+				content = compactSupervisionImplementationMessage(content)
+			}
+			messages = append(messages, map[string]any{"cursor": cursor, "id": messageID, "runId": runID, "role": role, "content": content, "createdAt": created, "agentRole": agentRole, "taskId": taskID, "conversationId": conversationID})
+			if messageMin == 0 || cursor < messageMin {
+				messageMin = cursor
+			}
+			if cursor > messageMax {
+				messageMax = cursor
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
 			writeSupervisionHTTPError(w, err)
 			return
 		}
-		events = append(events, map[string]any{"cursor": cursor, "id": eventID, "runId": runID, "type": kind, "payload": json.RawMessage(payload), "createdAt": created, "agentRole": role, "taskId": taskID})
-		afterEvent = cursor
 	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		writeSupervisionHTTPError(w, err)
-		return
-	}
-	hasMore := len(messages) == 100 || len(events) == 200
+	// 先记下当前最大事件 rowid 再查首屏事件：此后新增的事件 rowid 只会更大，
+	// 下一轮 forward 轮询不会漏掉夹在两次查询之间写入的事件。
+	var tailEventWatermark int64
 	if tail {
-		// 倒序取回后再正序交给页面；游标用页内最大值，后续轮询接着往前追。
+		if err := s.db.QueryRowContext(r.Context(), `select coalesce(max(e.rowid),0) from events e join supervision_run_links l on l.run_id=e.run_id where l.session_id=?`, id).Scan(&tailEventWatermark); err != nil {
+			writeSupervisionHTTPError(w, err)
+			return
+		}
+	}
+	eventFilter := ` and e.type<>'assistant.message'`
+	if outputOnly && (tail || older) {
+		// 先过滤再截断：否则最新一页可能全被无关事件占满，较早的验收输出被 limit 丢掉。
+		eventFilter = ` and (e.type='verification.output' or e.type='supervision.progress')`
+	}
+	eventRowsRead := 0
+	eventWatermark := afterEvent
+	var eventMin int64
+	if !older || beforeEvent > 0 {
+		eventWhere := `l.session_id=? and e.rowid>?`
+		eventCursor := afterEvent
+		if older {
+			eventWhere = `l.session_id=? and e.rowid<?`
+			eventCursor = beforeEvent
+		}
+		args := []any{id, eventCursor}
+		if tail {
+			eventWhere += ` and e.rowid<=?`
+			args = append(args, tailEventWatermark)
+		}
+		rows, err := s.db.QueryContext(r.Context(), `select e.rowid,e.id,e.run_id,e.type,e.payload,e.created_at,l.role,l.task_id from events e join supervision_run_links l on l.run_id=e.run_id where `+eventWhere+eventFilter+` order by e.rowid `+order+` limit ?`, append(args, eventLimit)...)
+		if err != nil {
+			writeSupervisionHTTPError(w, err)
+			return
+		}
+		for rows.Next() {
+			var cursor int64
+			var eventID, runID, kind, payload, role, taskID string
+			var created time.Time
+			if err := rows.Scan(&cursor, &eventID, &runID, &kind, &payload, &created, &role, &taskID); err != nil {
+				rows.Close()
+				writeSupervisionHTTPError(w, err)
+				return
+			}
+			eventRowsRead++
+			if cursor > eventWatermark {
+				eventWatermark = cursor
+			}
+			if eventMin == 0 || cursor < eventMin {
+				eventMin = cursor
+			}
+			if outputOnly && kind != "verification.output" && kind != "supervision.progress" {
+				continue
+			}
+			if compact && kind == "verification.output" {
+				var output map[string]string
+				if json.Unmarshal([]byte(payload), &output) != nil {
+					continue
+				}
+				payload = string(mustJSON(map[string]string{"text": supervisionProcessPreview(output["text"]), "stream": output["stream"]}))
+			}
+			events = append(events, map[string]any{"cursor": cursor, "id": eventID, "runId": runID, "type": kind, "payload": json.RawMessage(payload), "createdAt": created, "agentRole": role, "taskId": taskID})
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			writeSupervisionHTTPError(w, err)
+			return
+		}
+	}
+	hasMore := !older && !tail && (len(messages) == messageLimit || eventRowsRead == eventLimit)
+	hasOlder := false
+	if tail || older {
+		if (!older || beforeMessage > 0) && len(messages) == messageLimit {
+			hasOlder = true
+		}
+		if (!older || beforeEvent > 0) && eventRowsRead == eventLimit {
+			hasOlder = true
+		}
+		// 倒序取回后再正序交给页面。
 		reverseSupervisionProcess(messages)
 		reverseSupervisionProcess(events)
-		if n := len(messages); n > 0 {
-			afterMessage = messages[n-1]["cursor"].(int64)
-		}
-		if n := len(events); n > 0 {
-			afterEvent = events[n-1]["cursor"].(int64)
-		}
-		hasMore = false
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"messages": messages, "events": events, "afterMessage": afterMessage, "afterEvent": afterEvent, "hasMore": hasMore})
+	if tail || !older {
+		if messageMax > 0 {
+			afterMessage = messageMax
+		}
+	}
+	if tail {
+		// 首屏游标指向查询前已存在的最大事件 rowid：后续轮询接着追新事件，而不是重放历史。
+		afterEvent = tailEventWatermark
+	} else if !older {
+		afterEvent = eventWatermark
+	}
+	beforeMessageOut := messageMin
+	if older && messageMin == 0 {
+		beforeMessageOut = beforeMessage
+	}
+	beforeEventOut := eventMin
+	if older && eventMin == 0 {
+		beforeEventOut = beforeEvent
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"messages": messages, "events": events, "afterMessage": afterMessage, "afterEvent": afterEvent, "hasMore": hasMore, "beforeMessage": beforeMessageOut, "beforeEvent": beforeEventOut, "hasOlder": hasOlder})
+}
+
+func supervisionProcessPreview(value string) string {
+	const limit = 768
+	if len(value) <= limit {
+		return value
+	}
+	return supervisionTextPrefix(value, limit-len("…")) + "…"
+}
+
+func supervisionProcessMessageJSON(content string) string {
+	text := strings.TrimSpace(content)
+	if strings.HasPrefix(text, "```") {
+		if header, body, ok := strings.Cut(text, "\n"); ok && strings.HasSuffix(body, "\n```") {
+			header = strings.TrimSpace(header)
+			if header == "```" || strings.EqualFold(header, "```json") {
+				return strings.TrimSpace(strings.TrimSuffix(body, "```"))
+			}
+		}
+	}
+	return text
+}
+
+func compactSupervisionImplementationMessage(content string) string {
+	// 过程页展示实施摘要与文件路径，完整正文和替换内容可从原始记录读取。
+	var payload map[string]json.RawMessage
+	if json.Unmarshal([]byte(supervisionProcessMessageJSON(content)), &payload) != nil {
+		return content
+	}
+	var edits []struct {
+		Path string `json:"path"`
+	}
+	if json.Unmarshal(payload["edits"], &edits) != nil || len(edits) == 0 {
+		return content
+	}
+	for _, edit := range edits {
+		if strings.TrimSpace(edit.Path) == "" {
+			return content
+		}
+	}
+	payload["edits"] = mustJSON(edits)
+	return string(mustJSON(payload))
+}
+
+func compactSupervisionProcessMessage(content, role string) string {
+	var payload struct {
+		Summary string `json:"summary"`
+		Reason  string `json:"reason"`
+		Verdict string `json:"verdict"`
+		Job     struct {
+			Spec struct {
+				Instruction string `json:"instruction"`
+			} `json:"spec"`
+		} `json:"job"`
+	}
+	if json.Unmarshal([]byte(supervisionProcessMessageJSON(content)), &payload) == nil {
+		if role == "user" && payload.Job.Spec.Instruction != "" {
+			return supervisionProcessPreview(payload.Job.Spec.Instruction)
+		}
+		if role == "assistant" {
+			summary := payload.Summary
+			if summary == "" {
+				summary = payload.Reason
+			}
+			if payload.Verdict == "pass" {
+				summary = "Agent 审查结论 · 通过\n" + summary
+			}
+			if payload.Verdict == "fail" {
+				summary = "Agent 审查结论 · 未通过\n" + summary
+			}
+			if strings.TrimSpace(summary) != "" {
+				return supervisionProcessPreview(strings.TrimSpace(summary))
+			}
+		}
+	}
+	return supervisionProcessPreview(content)
 }
 
 func reverseSupervisionProcess(entries []map[string]any) {
 	for left, right := 0, len(entries)-1; left < right; left, right = left+1, right-1 {
 		entries[left], entries[right] = entries[right], entries[left]
 	}
+}
+
+// compactSupervisionProcessUserMessage 把角色会话里的 user 观察包裁成页面实际需要的
+// 任务指令（job.spec.instruction）；观察里的源码、证据等大字段只在角色执行时有意义。
+func compactSupervisionProcessUserMessage(content string) string {
+	var payload struct {
+		Job *struct {
+			Spec *struct {
+				Instruction string `json:"instruction"`
+			} `json:"spec"`
+		} `json:"job"`
+	}
+	if json.Unmarshal([]byte(content), &payload) != nil || payload.Job == nil || payload.Job.Spec == nil || payload.Job.Spec.Instruction == "" {
+		return content
+	}
+	raw, err := json.Marshal(map[string]any{"job": map[string]any{"spec": map[string]any{"instruction": payload.Job.Spec.Instruction}}})
+	if err != nil {
+		return content
+	}
+	return string(raw)
 }
 
 func (s *Server) supervisionSourceHTTP(w http.ResponseWriter, r *http.Request) {

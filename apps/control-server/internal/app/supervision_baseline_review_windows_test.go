@@ -8,6 +8,9 @@ import (
 	"os"
 	"os/exec"
 	"testing"
+	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestSupervisionUnstartedBaselineCannotAuthorizeImplementation(t *testing.T) {
@@ -79,6 +82,26 @@ func TestSupervisionUnstartedBaselineCannotAuthorizeImplementation(t *testing.T)
 	defer tx.Rollback()
 	if err := s.validateSupervisionWorkflowTx(ctx, tx, &ss, action, pc); err != nil {
 		t.Fatal("actual baseline did not authorize implementation", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	blocked := result
+	blocked.Environment = "stable-environment-fingerprint"
+	blocked.Error = "process could not start"
+	blocked.ExitCode = -1
+	blocked.NotExecuted = true
+	if _, err := s.db.Exec(`insert into supervision_evidence(id,session_id,task_id,execution_id,kind,revision_id,requirements_revision,plan_revision,passed,details,created_at) values (?,?,?,?,'command',?,?,?,0,?,?)`, uuid.NewString(), ss.ID, taskID, permit.Decision.ExecutionID, pc.RevisionID, 1, 1, string(mustJSON(blocked)), time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	tx, err = s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicate, duplicateErr = supervisionDuplicateCheckTx(ctx, tx, &ss, verification, pc.RevisionID)
+	tx.Rollback()
+	if duplicateErr != nil || !duplicate {
+		t.Fatal("an identical pre-start failure in an unchanged execution environment was dispatched again", duplicate, duplicateErr)
 	}
 }
 

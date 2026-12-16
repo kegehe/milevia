@@ -12820,6 +12820,167 @@ func TestListProjectInputHistory(t *testing.T) {
 	}
 }
 
+// TestOrdinaryConversationSurfacesExcludeSupervisionRoleConversations 验证托管（supervision）
+// 内部角色会话不会进入普通对话目录、最近会话、项目输入历史与项目状态计数。
+//
+// 回归背景：这些会话的 user 消息是 100–370KB 的调度决策 JSON。混入普通输入历史后，
+// 单个项目的 input-history 响应能到 15MB，前端再按 Markdown 渲染时会把主线程卡死。
+func TestOrdinaryConversationSurfacesExcludeSupervisionRoleConversations(t *testing.T) {
+	server := newTestServer(t)
+	now := time.Now().UTC()
+	if _, err := server.db.Exec(`insert into projects (id,name,path,runner,git_branch,claude_ready,created_at) values ('project','project',?,'wsl-local','main',1,?)`, t.TempDir(), now); err != nil {
+		t.Fatalf("insert project: %v", err)
+	}
+	if _, err := server.db.Exec(`insert into conversations (id,project_id,claude_session_id,status,permission_mode,title,last_activity_at,claude_initialized,is_current,created_at) values ('normal','project','00000000-0000-4000-8000-000000000000','idle','approval_required','普通会话',?,1,1,?)`, now, now); err != nil {
+		t.Fatalf("insert normal conversation: %v", err)
+	}
+	supervisionAt := now.Add(time.Minute)
+	if _, err := server.db.Exec(`insert into conversations (id,project_id,claude_session_id,status,permission_mode,title,last_activity_at,claude_initialized,is_current,created_at) values ('scheduler','project','00000000-0000-4000-8000-000000000001','idle','read_only','全局调度 Agent',?,1,0,?)`, supervisionAt, supervisionAt); err != nil {
+		t.Fatalf("insert supervision conversation: %v", err)
+	}
+	if _, err := server.db.Exec(`insert into supervision_conversation_links (conversation_id,session_id,role,created_at) values ('scheduler','session','scheduler',?)`, supervisionAt); err != nil {
+		t.Fatalf("link supervision conversation: %v", err)
+	}
+	if _, err := server.db.Exec(`insert into messages (id,conversation_id,role,content,created_at) values ('normal-message','normal','user','普通提问',?)`, now); err != nil {
+		t.Fatalf("insert normal message: %v", err)
+	}
+	huge := `{"schemaVersion":1,"decision":{"id":"supervision-secret-marker"},"payload":"` + strings.Repeat("x", 200_000) + `"}`
+	if _, err := server.db.Exec(`insert into messages (id,conversation_id,role,content,created_at) values ('supervision-message','scheduler','user',?,?)`, huge, supervisionAt); err != nil {
+		t.Fatalf("insert supervision message: %v", err)
+	}
+
+	// 会话目录与搜索：只剩普通会话；内部 JSON 里的词不可被搜到。
+	for _, path := range []string{
+		"/api/projects/project/conversations?limit=100",
+		"/api/projects/project/conversations?q=supervision-secret-marker",
+	} {
+		response := httptest.NewRecorder()
+		server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
+		if response.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, response.Code, response.Body.String())
+		}
+		var page conversationListPage
+		if err := json.NewDecoder(response.Body).Decode(&page); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		if strings.Contains(path, "q=") {
+			if len(page.Items) != 0 {
+				t.Fatalf("search leaked supervision conversation: %#v", page.Items)
+			}
+			continue
+		}
+		if len(page.Items) != 1 || page.Items[0].ID != "normal" {
+			t.Fatalf("conversation list leaked supervision conversation: %#v", page.Items)
+		}
+	}
+
+	// 最近会话（托盘面板）：同样不包含托管内部会话。
+	response := httptest.NewRecorder()
+	server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/conversations/recent", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("recent status=%d body=%s", response.Code, response.Body.String())
+	}
+	var recent []RecentConversation
+	if err := json.NewDecoder(response.Body).Decode(&recent); err != nil {
+		t.Fatalf("decode recent: %v", err)
+	}
+	if len(recent) != 1 || recent[0].ID != "normal" {
+		t.Fatalf("recent conversations leaked supervision conversation: %#v", recent)
+	}
+
+	// 项目输入历史：200KB 调度 JSON 不应出现在响应里。
+	response = httptest.NewRecorder()
+	server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/projects/project/input-history?limit=100", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("input history status=%d body=%s", response.Code, response.Body.String())
+	}
+	var history []string
+	if err := json.NewDecoder(response.Body).Decode(&history); err != nil {
+		t.Fatalf("decode input history: %v", err)
+	}
+	if len(history) != 1 || history[0] != "普通提问" {
+		t.Fatalf("input history leaked supervision message: %v", history)
+	}
+
+	// 项目状态：会话数、最近标题和普通运行标记都排除托管内部会话。
+	if _, err := server.db.Exec(`update conversations set status='running' where id='scheduler'`); err != nil {
+		t.Fatal(err)
+	}
+	response = httptest.NewRecorder()
+	server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/projects/statuses", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("statuses status=%d body=%s", response.Code, response.Body.String())
+	}
+	var statuses []projectStatusItem
+	if err := json.NewDecoder(response.Body).Decode(&statuses); err != nil {
+		t.Fatalf("decode statuses: %v", err)
+	}
+	if len(statuses) != 1 || statuses[0].ConversationCount != 1 || statuses[0].ActiveTitle != "普通会话" || statuses[0].Running != 0 {
+		t.Fatalf("project status included supervision conversation: %#v", statuses)
+	}
+
+	// 旧标签页带着托管会话 ID 来对账时应被回报为 missing，前端才能自动摘掉幽灵标签。
+	response = httptest.NewRecorder()
+	server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/projects/project/conversations/activity", jsonBody(t, map[string]any{"cursors": []any{map[string]any{"conversationId": "scheduler"}}})))
+	if response.Code != http.StatusOK {
+		t.Fatalf("activity status=%d body=%s", response.Code, response.Body.String())
+	}
+	var activity conversationActivityResponse
+	if err := json.NewDecoder(response.Body).Decode(&activity); err != nil {
+		t.Fatalf("decode activity: %v", err)
+	}
+	if len(activity.Conversations) != 0 || len(activity.MissingConversationIDs) != 1 || activity.MissingConversationIDs[0] != "scheduler" {
+		t.Fatalf("activity should report supervision conversation as missing: %#v", activity)
+	}
+}
+
+// TestPruneConversationHistoryIgnoresSupervisionConversations 验证托管内部角色会话既不被
+// 裁剪，也不会计入 100 条上限把普通会话挤掉（count 与删除 SQL 同口径）。
+func TestPruneConversationHistoryIgnoresSupervisionConversations(t *testing.T) {
+	server := newTestServer(t)
+	now := time.Now().UTC()
+	if _, err := server.db.Exec(`insert into projects (id,name,path,runner,git_branch,claude_ready,created_at) values ('p','p',?,'windows-local','main',1,?)`, t.TempDir(), now); err != nil {
+		t.Fatalf("insert project: %v", err)
+	}
+	for index := 0; index < maxConversationHistoryPerProject; index++ {
+		id := fmt.Sprintf("supervision-%03d", index)
+		at := now.Add(time.Duration(index) * time.Second)
+		if _, err := server.db.Exec(`insert into conversations (id,project_id,claude_session_id,status,permission_mode,title,last_activity_at,claude_initialized,is_current,created_at) values (?, 'p', ?, 'idle', 'read_only', '全局调度 Agent', ?, 1, 0, ?)`, id, "session-"+id, at, at); err != nil {
+			t.Fatalf("insert supervision conversation %s: %v", id, err)
+		}
+		if _, err := server.db.Exec(`insert into supervision_conversation_links (conversation_id,session_id,role,created_at) values (?, 'session', 'scheduler', ?)`, id, at); err != nil {
+			t.Fatalf("link supervision conversation %s: %v", id, err)
+		}
+	}
+	if _, err := server.db.Exec(`insert into conversations (id,project_id,claude_session_id,status,permission_mode,title,last_activity_at,claude_initialized,is_current,created_at) values ('normal','p','session-normal','idle','approval_required','普通会话',?,1,1,?)`, now.Add(time.Hour), now.Add(time.Hour)); err != nil {
+		t.Fatalf("insert normal conversation: %v", err)
+	}
+	tx, err := server.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	pruned, err := pruneConversationHistoryTx(context.Background(), tx, "p")
+	if err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if pruned {
+		t.Fatalf("supervision conversations must not count toward the history limit")
+	}
+	var normal, supervision int
+	if err := server.db.QueryRow(`select count(*) from conversations where project_id='p' and id='normal'`).Scan(&normal); err != nil {
+		t.Fatalf("count normal: %v", err)
+	}
+	if err := server.db.QueryRow(`select count(*) from supervision_conversation_links`).Scan(&supervision); err != nil {
+		t.Fatalf("count supervision: %v", err)
+	}
+	if normal != 1 || supervision != maxConversationHistoryPerProject {
+		t.Fatalf("normal=%d supervision=%d want 1/%d", normal, supervision, maxConversationHistoryPerProject)
+	}
+}
+
 // TestRealLeaksNeverShowTheMisleadingPrefix 是"英文文案"这个问题的**实测样本**回归哨兵。
 //
 // 下面这些不是构造出来的：它们来自一个真实用户库（117 次 TaskRun、11180 条消息）里

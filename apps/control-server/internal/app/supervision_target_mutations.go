@@ -15,7 +15,7 @@ import (
 // Edits remain a controller decision. Only the authenticated target service may
 // apply them, against its own filesystem identity, grant and durable journal.
 // A lost reply leaves the local journal unknown; this path never replays edits.
-func (s *Server) applySupervisionTargetEdits(ctx context.Context, source supervisionWorkspaceSource, permit supervisionExecutionPermit, job supervisionRoleJob, plan supervisionTaskPlan, pc supervisionProjectContext, before supervisionCollectedContext, edits []supervisionEdit) (revision string, resultErr error) {
+func (s *Server) applySupervisionTargetEdits(ctx context.Context, source supervisionWorkspaceSource, permit supervisionExecutionPermit, job supervisionRoleJob, plan supervisionTaskPlan, pc supervisionProjectContext, before supervisionCollectedContext, edits, requested []supervisionEdit) (revision string, resultErr error) {
 	if source.Control == nil || permit.Role != "implementation" || job.Kind != "implementation" || job.ExecutionID != permit.Decision.ExecutionID || job.TaskID != permit.TaskID || job.InputRevision != pc.RevisionID || len(edits) == 0 {
 		return "", targetexec.ErrConflict
 	}
@@ -69,7 +69,11 @@ func (s *Server) applySupervisionTargetEdits(ctx context.Context, source supervi
 		return "", err
 	}
 	defer link.Close()
-	request := targetexec.Request{ID: uuid.NewString(), Method: "mutate", SessionID: c.SessionID, ExecutionID: job.ExecutionID, WorkspaceID: c.WorkspaceID, OwnerEpoch: c.OwnerEpoch, AuthorizationVersion: c.Version, Parameters: mustJSON(supervisionTargetMutation{Spec: spec, Plan: plan, Edits: edits, Ignores: source.Ignores, OverBudget: source.Sticky})}
+	wireEdits := edits
+	if before.TargetTextReplacements {
+		wireEdits = requested
+	}
+	request := targetexec.Request{ID: uuid.NewString(), Method: "mutate", SessionID: c.SessionID, ExecutionID: job.ExecutionID, WorkspaceID: c.WorkspaceID, OwnerEpoch: c.OwnerEpoch, AuthorizationVersion: c.Version, Parameters: mustJSON(supervisionTargetMutation{Spec: spec, Plan: plan, Edits: wireEdits, Ignores: source.Ignores, OverBudget: source.Sticky})}
 	response, err := link.Call(ctx, request)
 	if err != nil {
 		return "", err
@@ -88,7 +92,7 @@ func (s *Server) applySupervisionTargetEdits(ctx context.Context, source supervi
 	if json.Unmarshal(response.Data, &persisted) != nil || string(mustJSON(persisted)) != string(mustJSON(receipt)) {
 		return "", targetexec.ErrConflict
 	}
-	after, err := source.collect(ctx, s)
+	after, err := source.collectMode(ctx, s, true)
 	if err != nil {
 		return "", err
 	}

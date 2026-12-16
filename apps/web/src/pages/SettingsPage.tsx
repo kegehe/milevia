@@ -9,6 +9,7 @@ import { useProjectContext } from "../stores/useProjectStore";
 import { useUIPreferences, type AppPreferences } from "../stores/useUIPreferences";
 import { CODE_FONT_SIZE_BOUNDS, CODE_FONT_SIZE_STORAGE_KEY, readCodeFontSize, setCodeFontSize } from "../features/files/useCodeFontSize";
 import { countStoredConversationDrafts } from "../lib/conversation-draft";
+import { formatSize } from "../lib/format-size";
 import { PROJECT_ORDER_STORAGE_KEY, resetProjectOrder } from "../lib/project-order";
 import { isDesktop } from "../lib/runtime";
 import { api, apiWithTimeout } from "../lib/api";
@@ -54,15 +55,6 @@ type StorageCleanupResult = {
   legacyTelemetryEvents: number;
   legacyTelemetryBytes: number;
 };
-
-function formatBytes(value: number): string {
-  if (!Number.isFinite(value) || value < 1024) return `${Math.max(0, Math.round(value || 0))} B`;
-  const units = ["KB", "MB", "GB", "TB"];
-  let size = value;
-  let unit = -1;
-  do { size /= 1024; unit += 1; } while (size >= 1024 && unit < units.length - 1);
-  return `${size.toFixed(size >= 10 ? 1 : 2)} ${units[unit]}`;
-}
 
 function tableBytes(storage: StorageUsage, name: string): number {
   return storage.tables.find((table) => table.name === name)?.payloadBytes ?? 0;
@@ -240,7 +232,7 @@ export default function SettingsPage({ homePath = "/" }: { homePath?: string }) 
       const result = await apiWithTimeout<StorageCleanupResult>("/api/system/storage/cleanup", { method: "POST", body: "{}" }, 0, 31 * 60_000);
       setStorage(result.after);
       const removed = result.legacyTelemetryEvents > 0 ? `已删除 ${result.legacyTelemetryEvents.toLocaleString()} 条遗留遥测，` : "";
-      toast.success(`${removed}释放 ${formatBytes(result.freedBytes)}`);
+      toast.success(`${removed}释放 ${formatSize(result.freedBytes)}`);
     } catch (cause) { toast.error(cause instanceof Error ? cause.message : "清理失败"); }
     finally { setStorageCleaning(false); }
   };
@@ -517,7 +509,7 @@ export default function SettingsPage({ homePath = "/" }: { homePath?: string }) 
           <SettingCard title="草稿保留期限" description="缩短期限时会立即清理过期草稿。">
             <select aria-label="草稿保留期限" value={localPreferences.draftRetentionDays} onChange={(event) => updateLocalPreferences({ draftRetentionDays: Number(event.target.value) as 7 | 30 | 90 })}><option value="7">7 天</option><option value="30">30 天</option><option value="90">90 天</option></select>
           </SettingCard>
-          {isDesktop() && <SettingCard wide title="应用数据库占用" description={storageLoading ? "正在读取占用..." : storage ? <>{storage.reclaiming ? "正在整理数据库空间（期间其它操作会变慢）… " : ""}数据库总量 {formatBytes(storage.databaseBytes)}；可回收空间 {formatBytes(storage.freelistBytes)}；消息负载约 {formatBytes(tableBytes(storage, "messages"))}；会话事件负载约 {formatBytes(tableBytes(storage, "events"))}{storage.measurementComplete ? "" : "（统计未跑完，数字不全）"}</> : "暂时无法读取数据占用"}>
+          {isDesktop() && <SettingCard wide title="应用数据库占用" description={storageLoading ? "正在读取占用..." : storage ? <>{storage.reclaiming ? "正在整理数据库空间（期间其它操作会变慢）… " : ""}数据库总量 {formatSize(storage.databaseBytes)}；可回收空间 {formatSize(storage.freelistBytes)}；消息负载约 {formatSize(tableBytes(storage, "messages"))}；会话事件负载约 {formatSize(tableBytes(storage, "events"))}{storage.measurementComplete ? "" : "（统计未跑完，数字不全）"}</> : "暂时无法读取数据占用"}>
             <button type="button" className="secondary" disabled={storageLoading} onClick={() => void loadStorage()}>刷新</button>
           </SettingCard>}
           {isDesktop() && <SettingCard wide title="应用数据目录" description="打开当前设备保存应用数据和本地草稿的目录。">

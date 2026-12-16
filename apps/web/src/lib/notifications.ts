@@ -30,14 +30,7 @@ export function rememberNotificationID(ids: Set<string>, id: string): void {
   while (ids.size > 2 * MAX_UNREAD_NOTIFICATIONS) ids.delete(ids.values().next().value!);
 }
 
-/** Date 只保留毫秒；服务端 RFC3339Nano 的余下精度用于排序和全部已读边界。 */
-export function notificationTimeNs(value: string): bigint | null {
-  const milliseconds = Date.parse(value);
-  if (!Number.isFinite(milliseconds)) return null;
-  const fraction = /\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/.exec(value)?.[1] ?? "";
-  const remainingNs = fraction.padEnd(9, "0").slice(3, 9);
-  return BigInt(milliseconds) * 1_000_000n + BigInt(remainingNs || "0");
-}
+export { timestampNanoseconds as notificationTimeNs } from "./timestamps";
 
 export function trimUnreadNotifications(unread: Map<string, bigint>): void {
   if (unread.size <= MAX_UNREAD_NOTIFICATIONS) return;

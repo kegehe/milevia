@@ -20,8 +20,28 @@ func TestParseConflictSuggestionJSONAcceptsFencedText(t *testing.T) {
 }
 
 func TestParseConflictSuggestionJSONRejectsLeftoverMarkers(t *testing.T) {
-	if _, _, err := parseConflictSuggestionJSON(`{"merged":"<<<<<<< HEAD\nbroken","explanation":""}`); err == nil {
-		t.Fatal("leftover conflict markers were accepted")
+	for _, raw := range []string{
+		`{"merged":"<<<<<<< HEAD\nbroken","explanation":""}`,
+		`{"merged":"a\r\n>>>>>>> theirs\r\n","explanation":""}`,
+		`{"merged":"a\n<<<<<<<\n","explanation":""}`,
+		`{"merged":"a\n||||||| base\n","explanation":""}`,
+		`{"merged":"a\n<<<<<<<<< custom\n","explanation":""}`,
+	} {
+		if _, _, err := parseConflictSuggestionJSON(raw); err == nil {
+			t.Fatalf("leftover conflict markers were accepted: %s", raw)
+		}
+	}
+}
+
+func TestParseConflictSuggestionJSONAcceptsLiteralMarkersInCode(t *testing.T) {
+	for _, raw := range []string{
+		`{"merged":"const MARK = \"<<<<<<<\"\nconst END = \">>>>>>>\"\n","explanation":"合并字面量"}`,
+		`{"merged":"  // 示例：\n  // <<<<<<< HEAD\n  // >>>>>>> branch\n","explanation":"文档注释"}`,
+		`{"merged":"a\n=======\nb\n","explanation":"标题下划线"}`,
+	} {
+		if merged, _, err := parseConflictSuggestionJSON(raw); err != nil || merged == "" {
+			t.Fatalf("literal marker content was rejected: err=%v raw=%s", err, raw)
+		}
 	}
 }
 

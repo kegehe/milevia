@@ -321,9 +321,9 @@ button:focus-visible, a:focus-visible, textarea:focus-visible {  outline: 2px so
 .project-run-state.run-state-starting, .project-run-state.run-state-stopping { border-color: #dfcf94; color: #87681e; background: #fbf6e1; }
 
 .project-card-title h2 { color: #19332c; font-size: 22px; font-weight: 700; }
-.project-card-title p { color: #73887e; font-size: 11px; }
-.project-card-meta { border-top-color: #dce9e1; color: #70877c; }
-.project-card footer { color: #789087; }.project-card footer b { color: #1f6055; font-size: 12px; }.project-card footer i { display: inline-grid; width: 20px; height: 20px; place-items: center; border-radius: 50%; color: #f7fcf8; background: #2c7567; }
+.project-card-title p { color: #5c766c; font-size: 11px; }
+.project-card-meta { border-top-color: #dce9e1; color: #5a756b; }
+.project-card footer { color: #58736a; }.project-card footer b { color: #1f6055; font-size: 12px; }.project-card footer i { display: inline-grid; width: 20px; height: 20px; place-items: center; border-radius: 50%; color: #f7fcf8; background: #2c7567; }
 .empty { border: 1px dashed #b7cfc1; border-radius: 8px; padding: 38px; color: #6d8479; background: #f9fdf9; }.empty h2 { color: #19332c; }
 
 /* Conversation uses the same studio materials, so a project feels continuous after opening it. */
@@ -436,7 +436,7 @@ button:focus-visible, a:focus-visible, textarea:focus-visible {  outline: 2px so
    18px ≈ 无衬线 24px 的同类宽度（等宽字形约 0.6em），窄到手机单列也基本放得下常见目录名。 */
 .task-card .project-card-title h2.literal-name { font-size: clamp(17px, 1.6vw, 21px); }
 
-.task-card .project-card-meta { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 0; border: 0; border-radius: 6px; padding: 8px 11px; background: #f8fcf9; }.task-card .project-card-meta > span { display: grid; min-width: 0; gap: 3px; }.task-card .project-card-meta > span + span { border-left: 1px solid #dce9e1; padding-left: 13px; }.task-card .project-card-meta small { color: #7a9086; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; }.task-card .project-card-meta b { overflow: hidden; color: #284d43; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 400; }.task-card .project-card-meta > span:first-child b { font-size: 13px; font-weight: 600; }/* 工作目录完整显示：路径是判据不是装饰，省略截断会让人认错目录——整行放不下时按需断行（overflow-wrap: anywhere），不做截断。 */.task-card .project-card-meta > span + span b { overflow-wrap: anywhere; white-space: normal; word-break: normal; line-height: 1.4; }.task-card.state-offline .project-card-meta { background: #faf7ee; }.task-card.state-offline .project-card-meta small { color: #a5946b; }.task-card.state-offline .project-card-meta b { color: #5c4a1e; }
+.task-card .project-card-meta { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 0; border: 0; border-radius: 6px; padding: 8px 11px; background: #f8fcf9; }.task-card .project-card-meta > span { display: grid; min-width: 0; gap: 3px; }.task-card .project-card-meta > span + span { border-left: 1px solid #dce9e1; padding-left: 13px; }.task-card .project-card-meta small { color: #62776d; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; }.task-card .project-card-meta b { overflow: hidden; color: #284d43; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 400; }.task-card .project-card-meta > span:first-child b { font-size: 13px; font-weight: 600; }/* 工作目录完整显示：路径是判据不是装饰，省略截断会让人认错目录——整行放不下时按需断行（overflow-wrap: anywhere），不做截断。 */.task-card .project-card-meta > span + span b { overflow-wrap: anywhere; white-space: normal; word-break: normal; line-height: 1.4; }.task-card.state-offline .project-card-meta { background: #faf7ee; }.task-card.state-offline .project-card-meta small { color: #7a641f; }.task-card.state-offline .project-card-meta b { color: #5c4a1e; }
 .task-card footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 0; color: #5e786d; font-size: 12px; }.task-card footer b { display: inline-flex; align-items: center; gap: 6px; color: #245d52; }.task-card footer i { display: inline-grid; width: 18px; height: 18px; place-items: center; border-radius: 50%; line-height: 1; font-size: 12px; font-style: normal; color: #f7fcf8; background: #2c7567; }
 
 /* 卡片「按住浮起 → 拖动排序」的浮起层——桌面端与手机端共用这一份原语。

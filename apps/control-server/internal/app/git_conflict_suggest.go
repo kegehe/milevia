@@ -132,10 +132,30 @@ func parseConflictSuggestionJSON(raw string) (merged, explanation string, err er
 	if payload.Merged == nil {
 		return "", "", errors.New("AI 没有返回有效的 merged 文件内容，请重试或手动解决")
 	}
-	if strings.Contains(*payload.Merged, "<<<<<<<") || strings.Contains(*payload.Merged, ">>>>>>>") {
+	if containsConflictMarkerLine(*payload.Merged) {
 		return "", "", errors.New("AI 建议中仍包含冲突标记，已丢弃；请重试或手动解决")
 	}
 	return *payload.Merged, payload.Explanation, nil
+}
+
+// containsConflictMarkerLine 只拒绝行首的真实冲突标记行（"<<<<<<< " / ">>>>>>> "；
+// 含 diff3 的 "||||||| " 以及自定义 conflict-marker-size 的长标记），
+// 不拒绝代码字符串、测试夹具或文档里合法出现的标记字面量。
+func containsConflictMarkerLine(content string) bool {
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		for _, marker := range []string{"<<<<<<<", "|||||||", ">>>>>>>"} {
+			if !strings.HasPrefix(line, marker) {
+				continue
+			}
+			// git 生成的标记为 >=7 个标记字符，后跟空格/标签（或独占一行）。
+			rest := strings.TrimLeft(line[len(marker):], string(marker[0]))
+			if rest == "" || rest[0] == ' ' || rest[0] == '\t' {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // conflictSuggestionContentBudget 判断是否超过可送模型的体积预算。

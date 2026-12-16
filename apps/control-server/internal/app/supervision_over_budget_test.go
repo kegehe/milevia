@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -89,6 +90,40 @@ func TestSupervisionSnapshotStillFailsWhenProjectItselfExceedsBudget(t *testing.
 	}
 	if _, err := collectSupervisionWorkspace(context.Background(), snapshotAdmissionForTest(t, root), storage); err == nil || !strings.Contains(err.Error(), supervisionSnapshotLimitPrefix) {
 		t.Fatalf("project over budget was accepted: %v", err)
+	}
+}
+
+func TestSupervisionSnapshotHandles128MiBBoundary(t *testing.T) {
+	root, storage := t.TempDir(), t.TempDir()
+	admission := snapshotAdmissionForTest(t, root)
+	dir := "assets"
+	for index := 0; index < 32; index++ {
+		name := fmt.Sprintf("%s/%02d.bin", dir, index)
+		writeSupervisionSourceForTest(t, root, name, "")
+		if err := os.Truncate(filepath.Join(root, filepath.FromSlash(name)), 4<<20); err != nil {
+			t.Fatal(err)
+		}
+	}
+	collected, err := collectSupervisionWorkspace(context.Background(), admission, storage)
+	if err != nil || len(supervisionOverBudgetPaths(collected.Manifest)) != 0 || len(collected.Manifest.Entries) != 34 {
+		t.Fatalf("exactly 128 MiB should fit: entries=%d, gaps=%v, err=%v", len(collected.Manifest.Entries), supervisionOverBudgetPaths(collected.Manifest), err)
+	}
+	// An upgrade keeps exclusions already recorded by old sessions.
+	old, err := collectSupervisionWorkspaceSticky(context.Background(), admission, storage, nil, []string{dir})
+	if gaps := supervisionOverBudgetPaths(old.Manifest); err != nil || len(gaps) != 1 || gaps[0] != dir {
+		t.Fatalf("lost the existing exclusion: gaps=%v, err=%v", gaps, err)
+	}
+	writeSupervisionSourceForTest(t, root, "main.txt", "x")
+	if _, err := collectSupervisionWorkspace(context.Background(), admission, storage); err != nil {
+		t.Fatalf("binary fingerprints consumed the retained-text budget: %v", err)
+	}
+	text := strings.Repeat("x", supervisionSnapshotFileLimit)
+	for index := 0; index < 32; index++ {
+		writeSupervisionSourceForTest(t, root, fmt.Sprintf("%s/%02d.bin", dir, index), text)
+	}
+	_, err = collectSupervisionWorkspace(context.Background(), admission, storage)
+	if err == nil || !strings.Contains(err.Error(), "正文累计超过 128 MiB") {
+		t.Fatalf("expected a root limit error one byte above 128 MiB, got %v", err)
 	}
 }
 

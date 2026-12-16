@@ -91,6 +91,13 @@ func TestSupervisionWorkerRetriesFormatWithFrozenCorrectionAndStopsAtLimit(t *te
 			if current.UsedTurns != 3 || current.ReservedTurns != 0 || (!validThird && (current.State != "needs_input" || current.Reason != "invalid_scheduler_output")) {
 				t.Fatalf("retry state=%+v", current)
 			}
+			for _, handler := range []http.HandlerFunc{s.supervisionDetailHTTP, s.remoteSupervisionOperations()["supervision.status"].Handle} {
+				status, raw := invokeLocalHandler(context.Background(), http.MethodGet, "/api/supervision/"+ss.ID, ss.ProjectID, "", "", handler, nil, "supervisionID", ss.ID)
+				var detail struct{ SchedulerError string }
+				if status != http.StatusOK || json.Unmarshal(raw, &detail) != nil || (detail.SchedulerError != "") == validThird {
+					t.Fatalf("unexpected scheduler diagnostic, status=%d: %q", status, detail.SchedulerError)
+				}
+			}
 			later, _, err := s.supervisionSchedulerInput(context.Background(), firstExecution)
 			if err != nil || !bytes.Equal(firstInput, later) {
 				t.Fatal("retry mutated original observation")

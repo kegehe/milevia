@@ -5,7 +5,10 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -105,5 +108,48 @@ func TestSupervisionWindowsEnvironmentMatchesSnapshotPathCasePolicy(t *testing.T
 				}
 			}
 		})
+	}
+}
+
+func TestSupervisionEnvironmentFingerprintSupportsWindowsJunctions(t *testing.T) {
+	binary, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node unavailable")
+	}
+	root := t.TempDir()
+	target := filepath.Join(root, "package-store", "pkg")
+	writeSupervisionSourceForTest(t, root, "package-store/pkg/index.js", "module.exports=1;\n")
+	link := filepath.Join(root, "node_modules", "pkg")
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	createJunction := func(link, target string) {
+		t.Helper()
+		output, err := exec.Command("cmd.exe", "/c", "mklink", "/J", link, target).CombinedOutput()
+		if err != nil {
+			t.Skipf("junction creation unavailable: %v (%s)", err, output)
+		}
+	}
+	createJunction(link, target)
+	fingerprint := func() string {
+		t.Helper()
+		value, err := supervisionEnvironmentFingerprint(context.Background(), root, binary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	before := fingerprint()
+	writeSupervisionSourceForTest(t, root, "package-store/pkg/index.js", "module.exports=2;\n")
+	if fingerprint() == before {
+		t.Fatal("junction target content did not affect the environment fingerprint")
+	}
+
+	outside := t.TempDir()
+	writeSupervisionSourceForTest(t, outside, "index.js", "module.exports=3;\n")
+	externalLink := filepath.Join(root, "node_modules", "external")
+	createJunction(externalLink, outside)
+	if _, err := supervisionEnvironmentFingerprint(context.Background(), root, binary); err == nil || !strings.Contains(err.Error(), "node_modules/external") {
+		t.Fatalf("external junction was accepted or lacked a path-specific error: %v", err)
 	}
 }

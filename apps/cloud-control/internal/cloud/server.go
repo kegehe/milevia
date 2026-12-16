@@ -723,7 +723,11 @@ func (s *Server) createPairing(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		InstanceID string `json:"instanceId"`
 	}
-	if !decode(w, r, &input) || strings.TrimSpace(input.InstanceID) == "" {
+	if !decode(w, r, &input) {
+		return
+	}
+	if strings.TrimSpace(input.InstanceID) == "" {
+		writeError(w, http.StatusBadRequest, errors.New("instanceId is required"))
 		return
 	}
 	if !authorizedInstance(r, input.InstanceID) {
@@ -1021,10 +1025,15 @@ func (s *Server) claimPairing(w http.ResponseWriter, r *http.Request) {
 		DeviceName string `json:"deviceName"`
 		Platform   string `json:"platform"`
 	}
-	if !decode(w, r, &input) || len(strings.TrimSpace(input.Code)) != 6 {
+	if !decode(w, r, &input) {
 		return
 	}
-	s.claimPairingSession(w, r, pairingID, strings.TrimSpace(input.Code), sanitizeDeviceName(input.DeviceName), sanitizePlatform(input.Platform))
+	code := strings.TrimSpace(input.Code)
+	if len(code) != 6 {
+		writeError(w, http.StatusBadRequest, errors.New("code must be 6 characters"))
+		return
+	}
+	s.claimPairingSession(w, r, pairingID, code, sanitizeDeviceName(input.DeviceName), sanitizePlatform(input.Platform))
 }
 
 // claimPairingByCode is the camera-free pairing path. Pairing codes are
@@ -1035,10 +1044,14 @@ func (s *Server) claimPairingByCode(w http.ResponseWriter, r *http.Request) {
 		DeviceName string `json:"deviceName"`
 		Platform   string `json:"platform"`
 	}
-	if !decode(w, r, &input) || len(strings.TrimSpace(input.Code)) != 6 {
+	if !decode(w, r, &input) {
 		return
 	}
 	code := strings.TrimSpace(input.Code)
+	if len(code) != 6 {
+		writeError(w, http.StatusBadRequest, errors.New("code must be 6 characters"))
+		return
+	}
 	deviceName := sanitizeDeviceName(input.DeviceName)
 	platform := sanitizePlatform(input.Platform)
 	rows, err := s.db.Query(r.Context(), `select pairing_id from pairing_sessions where code_hash=$1 and status='pending' and expires_at>now() limit 2`, hashCode(code))
@@ -1820,31 +1833,17 @@ func (s *Server) createCommand(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, errors.New("instance access denied"))
 		return
 	}
-	// Refuse commands aimed at a computer that is not connected. Accepting one
-	// would leave it queued, expire it minutes later, and leave the user
-	// believing the task had been dispatched — the command never reaches the
-	// machine because there is no relay connection to push it over.
-	var instanceStatus string
-	err := s.db.QueryRow(r.Context(), `select status from cloud_instances where instance_id=$1`, instanceID).Scan(&instanceStatus)
-	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusNotFound, errors.New("instance not found"))
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if instanceStatus != "online" {
-		writeError(w, http.StatusConflict, errInstanceOffline)
-		return
-	}
 	idempotency := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if idempotency == "" {
 		writeError(w, 400, errors.New("Idempotency-Key is required"))
 		return
 	}
 	var input commandRequest
-	if !decode(w, r, &input) || input.Type == "" {
+	if !decode(w, r, &input) {
+		return
+	}
+	if strings.TrimSpace(input.Type) == "" {
+		writeError(w, http.StatusBadRequest, errors.New("type is required"))
 		return
 	}
 	// conversation.shortcut 让手机端触发电脑端同一套快捷方式渲染/执行路径
@@ -1870,6 +1869,24 @@ func (s *Server) createCommand(w http.ResponseWriter, r *http.Request) {
 	}
 	if expires.Before(time.Now().UTC()) || expires.After(time.Now().UTC().Add(15*time.Minute)) {
 		writeError(w, 400, errors.New("expiresAt must be within 15 minutes"))
+		return
+	}
+	// Refuse commands aimed at a computer that is not connected. Accepting one
+	// would leave it queued, expire it minutes later, and leave the user
+	// believing the task had been dispatched — the command never reaches the
+	// machine because there is no relay connection to push it over.
+	var instanceStatus string
+	err := s.db.QueryRow(r.Context(), `select status from cloud_instances where instance_id=$1`, instanceID).Scan(&instanceStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeError(w, http.StatusNotFound, errors.New("instance not found"))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if instanceStatus != "online" {
+		writeError(w, http.StatusConflict, errInstanceOffline)
 		return
 	}
 	commandID := newID()
@@ -2178,7 +2195,11 @@ func (s *Server) agentSnapshot(w http.ResponseWriter, r *http.Request) {
 	// Snapshots contain recent conversation text. They are intentionally
 	// larger than ordinary command payloads, which keep the conservative
 	// 512 KiB decode limit below.
-	if !decodeWithLimit(w, r, &snapshot, 32<<20) || !json.Valid(snapshot) {
+	if !decodeWithLimit(w, r, &snapshot, 32<<20) {
+		return
+	}
+	if !json.Valid(snapshot) {
+		writeError(w, http.StatusBadRequest, errors.New("snapshot must be valid JSON"))
 		return
 	}
 	// 上游快照里可能带上带 NUL 转义的对话原文，而 snapshot 列是 jsonb —— 同样的

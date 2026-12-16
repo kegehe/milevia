@@ -6,12 +6,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { markdownCodeComponents } from "./components/MarkdownCodeBlock.tsx";
+import { isOversizedPlainTextMessage, LargeMessageText, MARKDOWN_MESSAGE_CHAR_LIMIT } from "./components/LargeMessageText.tsx";
 
 const stylesheet = await readFile(new URL("./markdown.css", import.meta.url), "utf8");
 
 // 四个 Markdown 渲染入口都要带上代码块复制按钮；少一处就会出现"某些界面没有按钮"。
 const entryPoints = {
-  "桌面聊天": await readFile(new URL("./pages/ConversationPage.tsx", import.meta.url), "utf8"),
+  "桌面聊天消息": await readFile(new URL("./components/ConversationMessage.tsx", import.meta.url), "utf8"),
   "自动编排": await readFile(new URL("./pages/OrchestrationPage.tsx", import.meta.url), "utf8"),
   "手机端": await readFile(new URL("./pages/MobileRemotePage.tsx", import.meta.url), "utf8"),
   "文件预览": await readFile(new URL("./features/files/FileViewer.tsx", import.meta.url), "utf8"),
@@ -120,4 +121,21 @@ test("code copy button floats above the block without breaking code scrolling", 
   assert.match(stylesheet, /\.markdown-code-copy-icon \{[^}]*width:\s*max\(12px,\s*1em\);/s);
   // 触摸设备没有 hover，必须常显并让出顶部空间，否则按钮会盖住首行代码。
   assert.match(stylesheet, /@media \(hover: none\) \{[\s\S]*?\.markdown-code-copy \{ opacity: 1; \}[\s\S]*?\.markdown-code-block > pre \{ padding-top: 34px; \}[\s\S]*?\n\}/);
+});
+
+test("oversized messages fall back to collapsed plain text instead of Markdown", () => {
+  // 64KB 以内仍走 Markdown；超过就折叠成纯文本，避免 remark-gfm 在超长单行上超线性卡死主线程。
+  assert.equal(isOversizedPlainTextMessage("x".repeat(MARKDOWN_MESSAGE_CHAR_LIMIT)), false);
+  assert.equal(isOversizedPlainTextMessage("x".repeat(MARKDOWN_MESSAGE_CHAR_LIMIT + 1)), true);
+  const rendered = renderToStaticMarkup(React.createElement(LargeMessageText, { content: "# 标题 **不是 Markdown**" }));
+  assert.match(rendered, /<details class="large-message-text"><summary>超长消息（20 字符）/);
+  assert.match(rendered, /<pre># 标题 \*\*不是 Markdown\*\*<\/pre><\/details>/);
+  assert.doesNotMatch(rendered, /<h1>/);
+  // 三个展示消息的 Markdown 入口都必须接上兜底。
+  for (const name of ["桌面聊天消息", "自动编排", "手机端"]) {
+    const source = entryPoints[name];
+    assert.match(source, /isOversizedPlainTextMessage\(/, `${name} 缺少超长消息兜底`);
+    assert.match(source, /<LargeMessageText content=\{/, `${name} 未把超长消息交给纯文本渲染`);
+  }
+  assert.match(stylesheet, /\.large-message-text > pre \{[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;/s);
 });

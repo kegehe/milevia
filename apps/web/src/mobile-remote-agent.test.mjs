@@ -1045,8 +1045,10 @@ test("mobile task cards show a per-card syncing state and roll back on failure",
   // 漏掉任何一个，卡片都会在同步途中丢掉「同步中」，成功对账也找不回它。
   assert.match(page, /const settleID = created \? resolvePendingCreate\(optimisticID, created\.id, outcome\.commandId\) : optimisticID;/);
   assert.match(page, /await settleTaskMutation\(settleID, outcome, \(reason\) => \{/);
-  assert.match(pendingTasksHook, /setTaskBusy\(pendingID, false\);\s*setTaskBusy\(resolved\.taskId, true\);/);
-  assert.match(pendingTasksHook, /const resolved = \{ \.\.\.withResolvedCreateID\(mutation, realID\), commandId \};\s*if \(resolved\.taskId === pendingID\) return pendingID;/);
+  // 换 id 的具体行为（键/值/忙碌标记一起换）由 use-mobile-pending-tasks.test.ts 直接
+  // 对 Map/Set 断言；这里只核对 hook 的接线，避免把实现用手写死。
+  assert.match(pendingTasksHook, /setTaskBusy\(resolved\.replacedFrom, false\);\s*setTaskBusy\(resolved\.taskID, true\);/);
+  assert.match(pendingTasksHook, /const resolved = resolvePendingCreateInMap\(pendingTaskRef\.current, pendingID, realID, commandId\);/);
   // 快照没拉回来时保留本地改动，别让用户刚建的任务凭空消失一次。
   assert.match(page, /if \(result\.outcome === "failed"\) \{\s*setTaskBusy\(taskID, false\);\s*setError\("已同步到电脑端，但云端快照还没更新，稍后刷新即可"\);\s*return;\s*\}/);
   // 创建失败要把用户刚打的字放回输入框：任务已经被撤掉了，至少不让他重打一遍。
@@ -1054,7 +1056,7 @@ test("mobile task cards show a per-card syncing state and roll back on failure",
   assert.match(page, /setDescription\(trimmedDescription\);\s*setCreatePriority\(chosenPriority\);\s*setCreateError\(reason\);\s*setCreatingTask\(true\);/);
   // 待确认改动按实例隔离，换电脑后不能叠到新电脑的快照上。
   assert.match(page, /clearPendingTasks\(\);/);
-  assert.match(pendingTasksHook, /const changed = pendingTaskRef\.current\.size > 0;\s*pendingTaskRef\.current\.clear\(\);\s*setPendingTaskBusy\(new Set\(\)\);/);
+  assert.match(pendingTasksHook, /const changed = clearPendingTaskMap\(pendingTaskRef\.current\);\s*setPendingTaskBusy\(new Set\(\)\);/);
   // 每一次快照落地都要对一次账：命令没在 30 秒窗口内拿到回执时我们故意不回滚，
   // 本地那张卡只能靠快照自己收敛 —— 少了这个 effect，「同步中」会一直挂着。
   assert.match(page, /if \(!mutationReflectsInSnapshot\(mutation, snapshot\.projects, current\.values\(\)\)\) continue;/);
@@ -3491,7 +3493,8 @@ test("mobile file view is a sub-state of the conversation, wired to the relay ad
   // ④ 取数走中继适配器，不是本机 REST。适配器**持有缓存**，所以必须记忆化 ——
   //    每次渲染换一个 = 缓存清零，用户在目录里点两下就会不停重新拉取。
   assert.match(page, /const filesAdapter = useMemo\(\(\) => createMobileFsRequest\(\{ transport: rpcTransport, prefetch: true \}\), \[rpcTransport\]\);/);
-  assert.match(page, /return \(op: string, params: unknown, timeoutMs\?: number, signal\?: AbortSignal\) =>\n\s*cloud<MobileRpcReply>\(`\/v1\/instances\/\$\{encodeURIComponent\(instanceID\)\}\/rpc`, \{[\s\S]*?\n\s*signal,\n\s*\}, undefined, timeoutMs\)/);
+  assert.match(page, /const projectRPC = useCallback\([^\n]+\n\s*cloud<MobileRpcReply>\(`\/v1\/instances\/\$\{encodeURIComponent\(instanceID\)\}\/rpc`, \{[\s\S]*?\n\s*signal,\n\s*\}, undefined, timeoutMs\)/);
+  assert.match(page, /return \(op: string, params: unknown, timeoutMs\?: number, signal\?: AbortSignal\) =>\n\s*projectRPC\(op, params, timeoutMs, signal, conversationID\)/);
   assert.match(page, /request=\{filesAdapter\.request\}/);
   // 图片字节的入口同样是记忆化对象：面板里的 useMobileMedia 把它写进依赖，
   // 每次渲染换一个新对象会让每张图重新解析（自造的死循环）。
@@ -3880,20 +3883,22 @@ test("mobile optimization panel is wired into the conversation view", async () =
   //    上面 ②③⑤ 断的就是这件事；这层 memo 与那些断言是一套约定，拆一边要同时改另一边。
   const optimizationPanel = normalize(await readFile(new URL("./features/optimization/MobileOptimizationPanel.tsx", import.meta.url), "utf8"));
   assert.match(optimizationPanel, /export const MobileOptimizationPanel = memo\(/);
-  // ⑨ 面板骨架里有几条与 mobile-remote.css **同名同特异性**的规则（这里一份、那边一份），
-  //    靠引入顺序决定谁生效 —— 两处必须同值，否则颜色/字号会随打包顺序漂移。
-  //    2026-10-25 复查时就出现过一边改了、另一边还是旧色。
+  // ⑨ 面板样式唯一来源是 features/optimization/mobile-optimization.css。
+  //    pages/mobile-remote.css 里早先有一整套旧面板样式（含同名 header 规则），已于
+  //    2026-12-14 删除；这里仍守面板那份的四条基础骨架，若 mobile-remote.css 再出现
+  //    同名规则则要求两边同值，防止颜色/字号随打包顺序漂移。
   const optimizationStyles = normalize(await readFile(new URL("./features/optimization/mobile-optimization.css", import.meta.url), "utf8"));
   const pickRule = (css, suffix) => {
     const escaped = suffix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     return (css.match(new RegExp(`\\.mobile-optimization-header ${escaped}\\s*\\{[^}]*\\}`)) || [""])[0]
       .replace(/\s+/g, " ").trim();
   };
-  // 只比**两边本来就写成同样值**的三条；`.mobile-optimization-header` 本体和 `.mobile-optimization`
-  // 在两份里职责不同（flex/overflow 只写在面板那份），不在比较范围。
-  for (const suffix of ["small", "h2", "> button"]) {
+  // 面板那份的四条基础骨架缺一不可（`.mobile-optimization-header` 本体与 `.mobile-optimization`
+  // 不在范围）；`> button::after` 是关闭键 44px 热区。mobile-remote.css 现已不再定义这些类，
+  // 这里的分支只在有人把同名规则加回 mobile-remote.css 时才比较，保证两份同值。
+  for (const suffix of ["small", "h2", "> button", "> button::after"]) {
     assert.ok(pickRule(optimizationStyles, suffix), `面板样式表丢了 .mobile-optimization-header ${suffix} 的基础骨架`);
-    // 将来若把 mobile-remote.css 那份删掉（只剩一个来源），这条自动放行；只要两份都在，就必须同值。
+    // 只有 mobile-remote.css 又出现同名规则时才比较；单来源时自动放行。
     if (pickRule(styles, suffix)) {
       assert.equal(pickRule(optimizationStyles, suffix), pickRule(styles, suffix),
         `.mobile-optimization-header ${suffix} 两份必须同值（胜负由引入顺序决定）`);

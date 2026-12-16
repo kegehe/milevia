@@ -19,6 +19,7 @@ func TestSupervisionCodexStreamRejectsExecutionAndInvalidOrdering(t *testing.T) 
 		{"reasoning", init + "{\"type\":\"item.completed\",\"item\":{\"id\":\"reason\",\"type\":\"reasoning\",\"text\":\"checking\"}}\n" + answer + end, true},
 		{"no_thread", answer + end, false},
 		{"no_answer", init + end, false},
+		{"redacted_answer", init + strings.Replace(answer, `"{}"`, `"tokenCount: 12"`, 1) + end, false},
 		{"duplicate_answer", init + answer + answer + end, false},
 		{"after_terminal", init + answer + end + "\n" + answer, false},
 		{"invalid_json", init + "garbage", false},

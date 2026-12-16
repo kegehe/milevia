@@ -22,7 +22,8 @@ import (
 
 const supervisionSnapshotPolicy = "source-manifest-v3"
 const supervisionSnapshotFileLimit = 4 << 20
-const supervisionSnapshotTotalLimit = 64 << 20
+const supervisionSnapshotTotalLimit = 128 << 20
+const supervisionSnapshotReadLimit = 512 << 20
 const supervisionSnapshotEntryLimit = 10000
 
 const supervisionRulesLimit = 256 << 10
@@ -70,11 +71,12 @@ type supervisionWorkspaceManifest struct {
 }
 
 type supervisionCollectedContext struct {
-	RevisionID string
-	Manifest   supervisionWorkspaceManifest
-	Rules      []supervisionSourceRule
-	RulesHash  string
-	Blobs      map[string][]byte
+	RevisionID             string
+	Manifest               supervisionWorkspaceManifest
+	Rules                  []supervisionSourceRule
+	RulesHash              string
+	Blobs                  map[string][]byte
+	TargetTextReplacements bool
 }
 
 func supervisionSHA256(data []byte) string {
@@ -108,7 +110,7 @@ func supervisionGeneratedPath(name string, directory bool) bool {
 	base := strings.ToLower(path.Base(name))
 	if directory {
 		switch base {
-		case "__pycache__", ".cache", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".next", "dist", "build", "target", "coverage", "test-results", "playwright-report":
+		case "__pycache__", ".cache", ".tmp", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".next", "dist", "build", "target", "coverage", "test-results", "playwright-report":
 			return true
 		}
 	}
@@ -252,7 +254,7 @@ func (m supervisionDirectoryMeasure) over(budget int) bool {
 
 // supervisionMeasureWorkspace 在读取任何正文之前，用 Lstat 元数据自底向上统计每个
 // 目录的清单规模。超预算的目录本来就不可能被覆盖，先判定再记成缺口，比“先读
-// 64 MiB 再回滚”省，也避免“为了判定而读取”把采集成本放大。
+// 到预算上限再回滚”省，也避免“为了判定而读取”把采集成本放大。
 //
 // 判定按“排除超预算子目录之后还剩多少”计算，而不是整棵子树的原始规模：只有自己
 // 剩下的内容仍然超出预算的目录才被排除，含多个超预算子目录的父目录与其中的真实
@@ -271,6 +273,11 @@ func supervisionMeasureWorkspace(ctx context.Context, root *os.Root, admission W
 			return m, nil // 预判预算耗尽：交回遍历时的运行计数。
 		}
 		m.known, m.entries = true, 1
+		byteLimit := supervisionSnapshotTotalLimit
+		if dir == "." {
+			byteLimit = supervisionSnapshotReadLimit
+		}
+		over := func() bool { return m.entries > budget || m.bytes > byteLimit }
 		file, err := root.Open(filepath.FromSlash(dir))
 		if err != nil {
 			return m, err
@@ -293,7 +300,7 @@ func supervisionMeasureWorkspace(ctx context.Context, root *os.Root, admission W
 					return m, err
 				}
 				m.entries++
-				if m.over(budget) {
+				if over() {
 					return finish()
 				}
 				if info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
@@ -305,7 +312,7 @@ func supervisionMeasureWorkspace(ctx context.Context, root *os.Root, admission W
 					// 遍历时被排除的普通文件（敏感路径、应用数据目录）不读正文，只占一个条目。
 					if supervisionSnapshotExclusion(name, false) == "" && !withinStorage && info.Size() <= supervisionSnapshotFileLimit {
 						m.bytes += int(info.Size())
-						if m.over(budget) {
+						if over() {
 							return finish()
 						}
 					}
@@ -324,7 +331,7 @@ func supervisionMeasureWorkspace(ctx context.Context, root *os.Root, admission W
 				}
 				// 子目录预判未完成时，已统计的部分仍是下界：已经超预算就可以定论，
 				// 否则本目录也不能定论，交回遍历时的运行计数。
-				if m.over(budget) || !child.known {
+				if over() || !child.known {
 					m.known = child.known
 					return finish()
 				}
@@ -355,16 +362,20 @@ func collectSupervisionWorkspace(ctx context.Context, admission WorkspaceAdmissi
 // 目录：同一会话后续采集沿用，避免目录规模在阈值附近波动时反复产生漂移。第二趟
 // 扫描沿用第一趟的判定结果，避免目录在两趟之间跨过阈值造成“采集期间发生变化”。
 func collectSupervisionWorkspaceSticky(ctx context.Context, admission WorkspaceAdmission, storageRoot string, ignores, sticky []string) (supervisionCollectedContext, error) {
+	return collectSupervisionWorkspaceMode(ctx, admission, storageRoot, ignores, sticky, true)
+}
+
+func collectSupervisionWorkspaceMode(ctx context.Context, admission WorkspaceAdmission, storageRoot string, ignores, sticky []string, retainBlobs bool) (supervisionCollectedContext, error) {
 	normalized, err := normalizeSupervisionIgnores(ignores)
 	if err != nil {
 		return supervisionCollectedContext{}, err
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		first, err := scanSupervisionWorkspace(ctx, admission, storageRoot, normalized, sticky)
+		first, err := scanSupervisionWorkspace(ctx, admission, storageRoot, normalized, sticky, false)
 		if err != nil {
 			return first, err
 		}
-		second, err := scanSupervisionWorkspace(ctx, admission, storageRoot, normalized, normalizeSupervisionSticky(append(append([]string{}, sticky...), supervisionOverBudgetPaths(first.Manifest)...)))
+		second, err := scanSupervisionWorkspace(ctx, admission, storageRoot, normalized, normalizeSupervisionSticky(append(append([]string{}, sticky...), supervisionOverBudgetPaths(first.Manifest)...)), retainBlobs)
 		if err != nil {
 			return second, err
 		}
@@ -375,7 +386,8 @@ func collectSupervisionWorkspaceSticky(ctx context.Context, admission WorkspaceA
 	return supervisionCollectedContext{}, errSupervisionSnapshotChanged
 }
 
-func scanSupervisionWorkspace(ctx context.Context, admission WorkspaceAdmission, storageRoot string, ignores, sticky []string) (supervisionCollectedContext, error) {
+// The first pass computes the same manifest and rules without retaining file bodies.
+func scanSupervisionWorkspace(ctx context.Context, admission WorkspaceAdmission, storageRoot string, ignores, sticky []string, retainBlobs bool) (supervisionCollectedContext, error) {
 	out := supervisionCollectedContext{Manifest: supervisionWorkspaceManifest{Policy: supervisionSnapshotPolicy, TargetOS: runtime.GOOS, Directory: admission.CanonicalPath, DirectoryIdentity: admission.DirectoryIdentity, Ignored: ignores, Entries: []supervisionSnapshotEntry{}}, Rules: []supervisionSourceRule{}, Blobs: map[string][]byte{}}
 	if err := verifyWorkspaceAdmissionPath(admission); err != nil {
 		return out, err
@@ -411,9 +423,9 @@ func scanSupervisionWorkspace(ctx context.Context, admission WorkspaceAdmission,
 		return out, err
 	}
 	// 项目本身超出预算：不能把整个项目记成缺口，直接如实失败，且不需要先读任何正文。
-	if m := measures["."]; m.known && m.over(rootBudget) {
-		if m.bytes > supervisionSnapshotTotalLimit {
-			return out, fmt.Errorf("%s正文累计超过 %d MiB；%s", supervisionSnapshotLimitPrefix, supervisionSnapshotTotalLimit>>20, supervisionSnapshotLimitHint)
+	if m := measures["."]; m.known && (m.entries > rootBudget || m.bytes > supervisionSnapshotReadLimit) {
+		if m.bytes > supervisionSnapshotReadLimit {
+			return out, fmt.Errorf("%s预计读取超过 %d MiB；%s", supervisionSnapshotLimitPrefix, supervisionSnapshotReadLimit>>20, supervisionSnapshotLimitHint)
 		}
 		return out, fmt.Errorf("%s清单超过 %d 个文件/目录项；%s", supervisionSnapshotLimitPrefix, rootBudget, supervisionSnapshotLimitHint)
 	}
@@ -424,7 +436,7 @@ func scanSupervisionWorkspace(ctx context.Context, admission WorkspaceAdmission,
 		parent := path.Dir(name)
 		stickyChildren[parent] = append(stickyChildren[parent], path.Base(name))
 	}
-	var total, files int
+	var total, files, scopedRead, actualRead int
 	// exclude 把目录记为缺口并读取其直接子级的项目规则。
 	exclude := func(name string) (bool, error) {
 		if err := supervisionAppendDirectoryRules(root, name, caseInsensitive, &out); err != nil {
@@ -530,7 +542,7 @@ func scanSupervisionWorkspace(ctx context.Context, admission WorkspaceAdmission,
 				}
 			}
 			startEntries, startRules := len(out.Manifest.Entries), len(out.Rules)
-			startTotal, startFiles := total, files
+			startTotal, startFiles, startRead := total, files, scopedRead
 			out.Manifest.Entries = append(out.Manifest.Entries, entry)
 			budget := supervisionSnapshotEntryLimit
 			if name == "." {
@@ -598,6 +610,8 @@ func scanSupervisionWorkspace(ctx context.Context, admission WorkspaceAdmission,
 				switch {
 				case total-startTotal > supervisionSnapshotTotalLimit:
 					overBudget, reason = true, "bytes"
+				case name != "." && scopedRead-startRead > supervisionSnapshotTotalLimit:
+					overBudget, reason = true, "bytes"
 				case len(out.Manifest.Entries)-startEntries > budget:
 					overBudget, reason = true, "entries"
 				}
@@ -611,7 +625,7 @@ func scanSupervisionWorkspace(ctx context.Context, admission WorkspaceAdmission,
 			if name == "." {
 				// 项目本身超出预算：不能把整个项目记成缺口，只能如实失败。
 				if reason == "bytes" {
-					return false, fmt.Errorf("%s正文累计超过 %d MiB（已读取 %d 个文件）；%s", supervisionSnapshotLimitPrefix, supervisionSnapshotTotalLimit>>20, files, supervisionSnapshotLimitHint)
+					return false, fmt.Errorf("%s保留正文累计超过 %d MiB（已读取 %d 个文件）%s；%s", supervisionSnapshotLimitPrefix, supervisionSnapshotTotalLimit>>20, files, supervisionLargestSnapshotDirectories(out.Manifest.Entries), supervisionSnapshotLimitHint)
 				}
 				return false, fmt.Errorf("%s清单超过 %d 个文件/目录项；%s", supervisionSnapshotLimitPrefix, budget, supervisionSnapshotLimitHint)
 			}
@@ -620,7 +634,7 @@ func scanSupervisionWorkspace(ctx context.Context, admission WorkspaceAdmission,
 			// 子树里读到的规则同样要回滚：第二趟扫描会把本目录当作粘性缺口直接排除，
 			// 只补它直接子级的规则；留着这些规则会让两趟的规则指纹不同。
 			out.Rules = out.Rules[:startRules]
-			total, files = startTotal, startFiles
+			total, files, scopedRead = startTotal, startFiles, startRead
 			if len(dropped) > 0 {
 				kept := map[string]bool{}
 				for _, keptEntry := range out.Manifest.Entries {
@@ -636,6 +650,9 @@ func scanSupervisionWorkspace(ctx context.Context, admission WorkspaceAdmission,
 			}
 			return exclude(name)
 		}
+		if actualRead+int(info.Size()) > supervisionSnapshotReadLimit {
+			return false, fmt.Errorf("%s已读取 %d MiB，无法继续采集 %q；%s", supervisionSnapshotLimitPrefix, actualRead>>20, name, supervisionSnapshotLimitHint)
+		}
 		data, err := io.ReadAll(io.LimitReader(file, supervisionSnapshotFileLimit+1))
 		if err != nil {
 			return false, err
@@ -643,7 +660,8 @@ func scanSupervisionWorkspace(ctx context.Context, admission WorkspaceAdmission,
 		if len(data) > supervisionSnapshotFileLimit || int64(len(data)) != info.Size() {
 			return false, errSupervisionSnapshotChanged
 		}
-		total += len(data)
+		actualRead += len(data)
+		scopedRead += len(data)
 		files++
 		entry.Kind, entry.Size, entry.SHA256 = "file", int64(len(data)), supervisionSHA256(data)
 		if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
@@ -651,7 +669,10 @@ func scanSupervisionWorkspace(ctx context.Context, admission WorkspaceAdmission,
 		} else if codexAPIKeyPattern.Match(data) || codexBearerPattern.Match(data) || bytes.Contains(data, []byte("PRIVATE KEY-----")) {
 			entry.Gap = "sensitive_content_not_retained"
 		} else {
-			out.Blobs[entry.SHA256] = data
+			total += len(data)
+			if retainBlobs {
+				out.Blobs[entry.SHA256] = data
+			}
 			if supervisionIsRule(name) {
 				out.Rules = append(out.Rules, supervisionSourceRule{Source: name, Scope: path.Dir(name), SHA256: entry.SHA256, Content: string(data)})
 			}
@@ -754,6 +775,35 @@ func scanSupervisionWorkspace(ctx context.Context, admission WorkspaceAdmission,
 	manifestJSON, _ := json.Marshal(out.Manifest)
 	out.RevisionID, out.RulesHash = supervisionSHA256(manifestJSON), supervisionSHA256(rulesJSON)
 	return out, nil
+}
+
+func supervisionLargestSnapshotDirectories(entries []supervisionSnapshotEntry) string {
+	byDirectory := make(map[string]int64)
+	for _, entry := range entries {
+		directory, _, nested := strings.Cut(entry.Path, "/")
+		if nested && entry.Kind == "file" && entry.Gap == "" {
+			byDirectory[directory] += entry.Size
+		}
+	}
+	directories := make([]string, 0, len(byDirectory))
+	for directory := range byDirectory {
+		directories = append(directories, directory)
+	}
+	sort.Slice(directories, func(i, j int) bool {
+		a, b := directories[i], directories[j]
+		if byDirectory[a] == byDirectory[b] {
+			return a < b
+		}
+		return byDirectory[a] > byDirectory[b]
+	})
+	details := []string{}
+	for _, directory := range directories[:min(3, len(directories))] {
+		details = append(details, fmt.Sprintf("%s %.1f MiB", directory, float64(byDirectory[directory])/(1<<20)))
+	}
+	if len(details) == 0 {
+		return ""
+	}
+	return "，占用最多的已扫描目录为 " + strings.Join(details, "、")
 }
 
 func readSupervisionAncestorRule(ctx context.Context, root *os.Root, directory, name string) (*supervisionSourceRule, error) {

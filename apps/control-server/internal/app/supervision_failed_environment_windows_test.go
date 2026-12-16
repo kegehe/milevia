@@ -98,6 +98,15 @@ func TestSupervisionActualFailedCheckCanRetryAfterDependencyRepair(t *testing.T)
 			if err := json.Unmarshal([]byte(raw), &result); err != nil || !passed || result.ExitCode != 0 || result.NotExecuted || result.Interrupted {
 				t.Fatal("repaired environment did not yield a real successful rerun", result, err)
 			}
+			tx, err := s.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			evidence, err := supervisionEvidenceTx(ctx, tx, ss.ID, taskID)
+			tx.Rollback()
+			if err != nil || len(evidence) != 2 || evidence[0].Invalidated || !evidence[1].Invalidated || evidence[0].RevisionID != evidence[1].RevisionID {
+				t.Fatalf("same-source evidence must distinguish the active environment from history: %+v, %v", evidence, err)
+			}
 			before := supervisionSessionForTest(t, s, ss.ID)
 			if err := s.refreshSupervisionEvidenceEnvironments(ctx, ss.ID); err != nil {
 				t.Fatal(err)

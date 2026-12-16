@@ -14,6 +14,7 @@
  */
 import type { FileContent, FileEntry, FileInfo, FileOmittedReason, TreeResponse } from "./file-model";
 import { unsupportedTextPreviewMessage } from "./file-model";
+import { formatSize } from "../../lib/format-size";
 import { rpcFailureMessage } from "../remote/mobile-rpc";
 import type { MobileRpcReply, MobileRpcTransport } from "../remote/mobile-rpc";
 
@@ -483,20 +484,7 @@ function omittedMessage(payload: MobileOpenPayload): string {
   if (payload.omittedReason === "binary") {
     return `${name} 不是文本文件，手机端只能显示它的基本信息`;
   }
-  return `${name} 太大（${formatBytes(payload.stat?.size ?? 0)}），无法在手机上打开，请在电脑上查看`;
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return "—";
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ["KB", "MB", "GB"];
-  let value = bytes / 1024;
-  let index = 0;
-  while (value >= 1024 && index < units.length - 1) {
-    value /= 1024;
-    index += 1;
-  }
-  return `${value.toFixed(1)} ${units[index]}`;
+  return `${name} 太大（${formatSize(payload.stat?.size ?? 0)}），无法在手机上打开，请在电脑上查看`;
 }
 
 function stringValue(value: unknown): string {

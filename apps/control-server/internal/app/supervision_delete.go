@@ -63,6 +63,19 @@ func (s *Server) deleteSupervisionSession(ctx context.Context, id string, versio
 		on conflict(id) do update set executions=excluded.executions,deleted_at=excluded.deleted_at`, id, string(tombstone), time.Now().UTC()); err != nil {
 		return err
 	}
+	// task_runs 保留完整的托管输入快照，删除角色对话只会清空它的外键。
+	// 同时清除这次托管写入任务看板的执行历史，并接回更早的执行记录。
+	if _, err := tx.ExecContext(ctx, `delete from task_events
+		where task_run_id in (select id from task_runs where execution_source='supervision' and execution_owner_id=?)
+			or (type in ('supervision.finalized','supervision.stopped') and json_extract(payload,'$.sessionId')=?);
+		update tasks set last_task_run_id=(
+			select id from task_runs where task_id=tasks.id
+				and not (execution_source='supervision' and execution_owner_id=?)
+			order by sequence desc,id desc limit 1
+		) where last_task_run_id in (select id from task_runs where execution_source='supervision' and execution_owner_id=?);
+		delete from task_runs where execution_source='supervision' and execution_owner_id=?`, id, id, id, id, id); err != nil {
+		return err
+	}
 	// 角色会话是托管为本次会话创建的专属会话；删除会话后不应留下指向它的死链。
 	for _, conversationID := range conversations {
 		if _, err := tx.ExecContext(ctx, `update git_task_records set conversation_id='' where conversation_id=?`, conversationID); err != nil {

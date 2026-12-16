@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"time"
@@ -224,20 +225,16 @@ func (s *Server) scheduleSupervisionRetry(ctx context.Context, id string) error 
 // resume 不重放旧 outbox。先在恢复保护下采集，再对照上次清单/已登记写入日志；
 // 只有目录、规则、执行和所有权均可核对时，才开启一个新调度代际。
 func (s *Server) resumeSupervisionSession(ctx context.Context, id string, version int64, acceptDrift, automatic bool) error {
-	if previous, replay, err := supervisionRequestReceipt(ctx, s.db); err != nil {
-		return err
-	} else if replay {
-		if previous != id {
-			return errSupervisionState
-		}
-		return nil
-	}
-	ss, err := loadSupervisionSession(ctx, s.db, id)
-	if err != nil {
+	ss, replay, err := s.loadSupervisionRequestSession(ctx, id)
+	if err != nil || replay {
 		return err
 	}
 	if ss.StateVersion != version || supervisionTerminal(ss.State) || ss.State == "draft" || ss.Control == "stop" {
 		return errSupervisionState
+	}
+	if ss.State == "paused" && ss.Reason == "budget_exhausted" &&
+		(ss.UsedTurns >= ss.Budget.MaxAgentTurns || supervisionTimeAvailable(&ss, "final") <= 0) {
+		return fmt.Errorf("%w，请先在桌面端增加预算再继续", errSupervisionBudget)
 	}
 	if automatic && (ss.Control != "" || (ss.State != "running" && ss.State != "finalizing")) {
 		return errSupervisionState
@@ -454,7 +451,14 @@ func (s *Server) applySupervisionAmendments(ctx context.Context, id string) erro
 }
 
 func (s *Server) pruneSupervisionCAS(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `delete from supervision_revisions where not exists(select 1 from supervision_project_contexts c where c.revision_id=supervision_revisions.id);
-	delete from supervision_revision_blobs where not exists(select 1 from supervision_revisions r,json_each(r.manifest,'$.entries') e where json_extract(e.value,'$.sha256')=supervision_revision_blobs.sha256 and coalesce(json_extract(e.value,'$.gap'),'')='');`)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `delete from supervision_revisions where not exists(select 1 from supervision_project_contexts c where c.revision_id=supervision_revisions.id);
+	delete from supervision_revision_blobs where not exists(select 1 from supervision_revision_members m where m.sha256=supervision_revision_blobs.sha256);`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

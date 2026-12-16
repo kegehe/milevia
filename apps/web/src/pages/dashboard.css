@@ -70,3 +70,36 @@
 .load-failed .load-failed-hint { color: #93756b; font-size: 12px; }
 
 
+
+/* 项目卡状态配色：区分普通执行（绿色）与任务托管（靛蓝/橙色/蓝灰），
+   开发进程徽标与时长使用青色，避免三类"运行中"混色。 */
+.project-run-state.run-state-running,
+.project-card .project-run-state.run-state-running { border-color:#9ed3e2; color:#17617a; background:#e8f7fb; }
+.project-card .project-run-state.run-state-running i { background:#0891b2 !important; }
+.project-card.task-card.state-ready .project-band-duration,
+.project-card.task-card.state-offline .project-band-duration { color:#17617a; }
+.project-card.task-card.state-running .project-band-duration { color:#c6f0f8; }
+
+.project-card.task-card.state-supervision-active { --card-accent:#6b75dc; }
+.project-card.task-card.state-supervision-active .project-band { background:#4b55b8; }
+.project-card.task-card.state-supervision-active .project-band-status { color:#f4f5ff; }
+.project-card.task-card.state-supervision-active .project-band-status i { background:#d9dcff; box-shadow:0 0 0 4px #ffffff26; }
+.project-card.task-card.state-supervision-active .project-band-duration { color:#d9dcff; }
+.project-card.task-card.state-supervision-active .project-band .project-card-delete { color:#cfd3ff; }
+.project-card.task-card.state-supervision-active .project-band .project-card-delete:hover { color:#fff; background:#ffffff2b; }
+
+.project-card.task-card.state-supervision-attention { --card-accent:#e79a32; }
+.project-card.task-card.state-supervision-attention .project-band { background:#a85f0c; }
+.project-card.task-card.state-supervision-attention .project-band-status { color:#fff8ed; }
+.project-card.task-card.state-supervision-attention .project-band-status i { background:#ffe1a8; box-shadow:0 0 0 4px #ffffff2b; }
+.project-card.task-card.state-supervision-attention .project-band-duration { color:#ffe1a8; }
+.project-card.task-card.state-supervision-attention .project-band .project-card-delete { color:#ffe1c2; }
+.project-card.task-card.state-supervision-attention .project-band .project-card-delete:hover { color:#5e3606; background:#ffffffa6; }
+
+.project-card.task-card.state-supervision-muted { --card-accent:#8795ad; }
+.project-card.task-card.state-supervision-muted .project-band { background:#5e6d86; }
+.project-card.task-card.state-supervision-muted .project-band-status { color:#eef2f8; }
+.project-card.task-card.state-supervision-muted .project-band-status i { background:#d6deeb; box-shadow:none; animation:none; }
+.project-card.task-card.state-supervision-muted .project-band-duration { color:#d6deeb; }
+.project-card.task-card.state-supervision-muted .project-band .project-card-delete { color:#d6deeb; }
+.project-card.task-card.state-supervision-muted .project-band .project-card-delete:hover { color:#fff; background:#ffffff2b; }

@@ -51,7 +51,11 @@ type WorkspaceAdmission struct {
 	UpdatedAt         time.Time `json:"updatedAt"`
 }
 
-func canonicalWorkspacePath(path string) (string, error) {
+// resolvedWorkspacePath 解析符号链接与最终目录，保留磁盘上的真实大小写。
+// 供需要把路径当工作目录启动外部进程的调用方使用：Windows 上大小写不同虽然指向
+// 同一个目录，但按原始大小写解析符号链接的构建/测试工具链会把两种写法当成两个根，
+// 可能加载两份同名依赖。它只是通用路径解析，不针对具体项目或工具。
+func resolvedWorkspacePath(path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", errors.New("workspace path is empty")
 	}
@@ -77,11 +81,7 @@ func canonicalWorkspacePath(path string) (string, error) {
 			for i := len(missing) - 1; i >= 0; i-- {
 				resolved = filepath.Join(resolved, missing[i])
 			}
-			resolved = filepath.Clean(resolved)
-			if runtime.GOOS == "windows" && !isWSLUncPath(resolved) {
-				resolved = strings.ToLower(resolved)
-			}
-			return resolved, nil
+			return filepath.Clean(resolved), nil
 		}
 		if !errors.Is(resolveErr, os.ErrNotExist) {
 			return "", resolveErr
@@ -97,6 +97,17 @@ func canonicalWorkspacePath(path string) (string, error) {
 		missing = append(missing, filepath.Base(current))
 		current = parent
 	}
+}
+
+func canonicalWorkspacePath(path string) (string, error) {
+	resolved, err := resolvedWorkspacePath(path)
+	if err != nil {
+		return "", err
+	}
+	if runtime.GOOS == "windows" && !isWSLUncPath(resolved) {
+		resolved = strings.ToLower(resolved)
+	}
+	return resolved, nil
 }
 
 func workspaceScopesOverlap(a, b workspaceScope) bool {

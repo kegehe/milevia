@@ -44,6 +44,95 @@ export function isHoverPointerType(pointerType: string) {
   return pointerType === "mouse";
 }
 
+type TooltipEventDeps = {
+  showTooltip: (anchor: HTMLElement) => void;
+  hideTooltip: (anchor?: HTMLElement) => void;
+  // 事件目标解析可注入：测试里不需要真实 DOM 就能驱动同一套输入判定。
+  resolveTarget?: (node: EventTarget | null) => HTMLElement | null;
+};
+
+export type TooltipEventHandlers = {
+  pointerOver: (event: PointerEvent) => void;
+  pointerDown: (event: PointerEvent) => void;
+  pointerOut: (event: PointerEvent) => void;
+  focusIn: (event: FocusEvent) => void;
+  focusOut: (event: FocusEvent) => void;
+  keyDown: () => void;
+  readInputModality: () => InputModality;
+};
+
+// 输入模态的判定与事件接线集中在这里，组件里只负责注册/注销。
+// 触摸与手写笔的 "pointerover → focusin" 序列必须被过滤，否则点按按钮后
+// 会残留一个悬浮提示；这段规则靠读源码很难验证，所以抽出来直接跑行为用例。
+export function createTooltipEventHandlers(deps: TooltipEventDeps): TooltipEventHandlers {
+  const resolveTarget = deps.resolveTarget ?? tooltipTarget;
+  let inputModality: InputModality = "unknown";
+  const rememberModality = (pointerType: string) => {
+    inputModality = pointerType === "mouse" || pointerType === "touch" || pointerType === "pen" ? pointerType : "unknown";
+  };
+
+  return {
+    pointerOver(event) {
+      const target = resolveTarget(event.target);
+      const pointerType = event.pointerType || "unknown";
+      rememberModality(pointerType);
+      if (!isHoverPointerType(pointerType)) {
+        deps.hideTooltip();
+        return;
+      }
+      if (target) deps.showTooltip(target);
+    },
+    pointerDown(event) {
+      const pointerType = event.pointerType || "unknown";
+      rememberModality(pointerType);
+      // 触摸/手写笔点击可能随后触发 focusin；先清理旧提示，避免点按后残留。
+      if (!isHoverPointerType(pointerType)) deps.hideTooltip();
+    },
+    pointerOut(event) {
+      const target = resolveTarget(event.target);
+      if (!target || event.relatedTarget instanceof Node && target.contains(event.relatedTarget)) return;
+      deps.hideTooltip(target);
+    },
+    focusIn(event) {
+      const target = resolveTarget(event.target);
+      // 触摸按钮获得焦点不是用户在请求帮助；键盘焦点仍需要提示。
+      if (target && inputModality !== "touch" && inputModality !== "pen") deps.showTooltip(target);
+    },
+    focusOut(event) {
+      const target = resolveTarget(event.target);
+      if (!target) return;
+      queueMicrotask(() => {
+        if (!(document.activeElement instanceof Node && target.contains(document.activeElement))) deps.hideTooltip(target);
+      });
+    },
+    keyDown() {
+      inputModality = "keyboard";
+    },
+    readInputModality: () => inputModality,
+  };
+}
+
+// 所有监听都必须挂在捕获阶段：内层组件 stopPropagation 时，提示仍要能及时收起。
+export function attachTooltipEventListeners(
+  target: Pick<Document, "addEventListener" | "removeEventListener">,
+  handlers: TooltipEventHandlers,
+): () => void {
+  target.addEventListener("pointerdown", handlers.pointerDown, true);
+  target.addEventListener("pointerover", handlers.pointerOver, true);
+  target.addEventListener("pointerout", handlers.pointerOut, true);
+  target.addEventListener("focusin", handlers.focusIn, true);
+  target.addEventListener("focusout", handlers.focusOut, true);
+  target.addEventListener("keydown", handlers.keyDown, true);
+  return () => {
+    target.removeEventListener("pointerdown", handlers.pointerDown, true);
+    target.removeEventListener("pointerover", handlers.pointerOver, true);
+    target.removeEventListener("pointerout", handlers.pointerOut, true);
+    target.removeEventListener("focusin", handlers.focusIn, true);
+    target.removeEventListener("focusout", handlers.focusOut, true);
+    target.removeEventListener("keydown", handlers.keyDown, true);
+  };
+}
+
 function tooltipPreview(text: string) {
   if (text.length <= MAX_TOOLTIP_LENGTH) return text;
   return `内容较长，仅显示前 ${MAX_TOOLTIP_LENGTH} 个字符：\n${text.slice(0, MAX_TOOLTIP_LENGTH).trimEnd()}`;
@@ -61,7 +150,6 @@ export function TooltipProvider({ children }: { children: React.ReactNode }) {
   const [position, setPosition] = useState<TooltipPosition | null>(null);
   const tooltipRef = useRef<HTMLDivElement>(null);
   const activeAnchorRef = useRef<HTMLElement | null>(null);
-  const inputModalityRef = useRef<InputModality>("unknown");
 
   const hideTooltip = useCallback((anchor?: HTMLElement) => {
     const activeAnchor = activeAnchorRef.current;
@@ -144,56 +232,11 @@ export function TooltipProvider({ children }: { children: React.ReactNode }) {
     });
     observer.observe(root, observerOptions);
 
-    const pointerOver = (event: PointerEvent) => {
-      const target = tooltipTarget(event.target);
-      const pointerType = event.pointerType || "unknown";
-      inputModalityRef.current = pointerType === "mouse" || pointerType === "touch" || pointerType === "pen" ? pointerType : "unknown";
-      if (!isHoverPointerType(pointerType)) {
-        hideTooltip();
-        return;
-      }
-      if (target) showTooltip(target);
-    };
-    const pointerDown = (event: PointerEvent) => {
-      const pointerType = event.pointerType || "unknown";
-      inputModalityRef.current = pointerType === "mouse" || pointerType === "touch" || pointerType === "pen" ? pointerType : "unknown";
-      // 触摸/手写笔点击可能随后触发 focusin；先清理旧提示，避免点按后残留。
-      if (!isHoverPointerType(pointerType)) hideTooltip();
-    };
-    const pointerOut = (event: PointerEvent) => {
-      const target = tooltipTarget(event.target);
-      if (!target || event.relatedTarget instanceof Node && target.contains(event.relatedTarget)) return;
-      hideTooltip(target);
-    };
-    const focusIn = (event: FocusEvent) => {
-      const target = tooltipTarget(event.target);
-      // 触摸按钮获得焦点不是用户在请求帮助；键盘焦点仍需要提示。
-      if (target && inputModalityRef.current !== "touch" && inputModalityRef.current !== "pen") showTooltip(target);
-    };
-    const focusOut = (event: FocusEvent) => {
-      const target = tooltipTarget(event.target);
-      if (!target) return;
-      queueMicrotask(() => {
-        if (!(document.activeElement instanceof Node && target.contains(document.activeElement))) hideTooltip(target);
-      });
-    };
-    const keyDown = () => {
-      inputModalityRef.current = "keyboard";
-    };
-    document.addEventListener("pointerdown", pointerDown, true);
-    document.addEventListener("pointerover", pointerOver, true);
-    document.addEventListener("pointerout", pointerOut, true);
-    document.addEventListener("focusin", focusIn, true);
-    document.addEventListener("focusout", focusOut, true);
-    document.addEventListener("keydown", keyDown, true);
+    const handlers = createTooltipEventHandlers({ showTooltip, hideTooltip });
+    const detach = attachTooltipEventListeners(document, handlers);
     return () => {
       observer.disconnect();
-      document.removeEventListener("pointerdown", pointerDown, true);
-      document.removeEventListener("pointerover", pointerOver, true);
-      document.removeEventListener("pointerout", pointerOut, true);
-      document.removeEventListener("focusin", focusIn, true);
-      document.removeEventListener("focusout", focusOut, true);
-      document.removeEventListener("keydown", keyDown, true);
+      detach();
     };
   }, [hideTooltip, showTooltip]);
 

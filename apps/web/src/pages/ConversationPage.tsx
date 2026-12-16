@@ -5,8 +5,6 @@ import { FormEvent, memo, useCallback, useEffect, useLayoutEffect, useMemo, useR
 import { createPortal } from "react-dom";
 import { useParams, useNavigate, useSearchParams, useOutletContext, useLocation } from "react-router-dom";
 import type { ProjectLayoutOutletContext } from "../components/ProjectLayout";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import "../markdown.css";
 import "../permission.css";
 import "../conversation.css";
@@ -21,6 +19,7 @@ import { ProjectAiConfigDialog } from "../features/run/ProjectAiConfigDialog";
 import { ExternalSessionsDialog } from "../features/external-sessions/ExternalSessionsDialog";
 import { ConfirmDialog, type ConfirmImpactItem } from "../components/ConfirmDialog";
 import { AgentLogo } from "../components/AgentLogo";
+import { ConversationMessage } from "../components/ConversationMessage";
 import { agentLogoKey, formatToolVersion } from "../lib/cli-tools-view";
 import { useProjectContext } from "../stores/useProjectStore";
 import { useUIPreferences, type AppPreferences } from "../stores/useUIPreferences";
@@ -62,9 +61,7 @@ import { readConversationPanels, writeConversationPanels, type ConversationPanel
 import { useConversationLayout } from "../lib/use-conversation-layout";
 import { modelList } from "../lib/model-options";
 import { dialogParamURL } from "../lib/dialog-params";
-import { copyToClipboard } from "../lib/clipboard";
 import { isDesktop } from "../lib/runtime";
-import { selectedTextWithin, useContextMenu } from "../components/ContextMenu";
 import { checkpointHasCode, rewindConfirmAction, rewindConfirmBody, rewindConfirmTitle, rewindPrimaryMode } from "../lib/conversation-rewind";
 import { checkpointVisibilityFilter, dropAfterCutoff } from "../lib/conversation-cutoff";
 import { isFinishedRunEvent, reconcileActiveRun, runStatusIsFinished } from "../lib/conversation-run-state";
@@ -72,11 +69,9 @@ import { useDocumentVisible } from "../lib/useDocumentVisible";
 import { coalesceRefresh } from "../lib/refresh-coalesce";
 import { createTimelineEventSelector } from "../lib/timeline-events";
 import { useLiveStateEvents, useLiveStateEventsFor } from "../components/LiveEventsProvider";
-import { markdownCodeComponents } from "../components/MarkdownCodeBlock";
 import { ServiceLogo } from "../components/ServiceLogo";
 import { transportLabel } from "../features/mcp/mcp-model";
 import type { GitBranch, GitSnapshot } from "../features/git/git-model";
-import { ExternalLink } from "../components/ExternalLink";
 
 function requiresForceStop(cause: unknown): boolean {
   return typeof cause === "object" && cause !== null && (cause as { code?: unknown }).code === "active_runs_present";
@@ -106,15 +101,6 @@ function ConversationDeleteIcon() {
 // 消息卡片下方的动作行 —— 同一支撤销箭头，尺寸跟复制钮一致（28px ghost 图标钮）。
 function RewindInlineIcon() {
   return <svg className="message-action-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.6 9.4h9.6a4.7 4.7 0 0 1 0 9.4H9.4" /><path d="M8.2 5.8 4.6 9.4l3.6 3.6" /></svg>;
-}
-
-// 复制按钮的图标：从伪元素画法换成与回退箭头同一支 SVG 描边语言；
-// 复制成功后整颗换成勾（1.5 秒后复原，见 MessageCard 的 copied 态）。
-function CopyIcon() {
-  return <svg className="message-action-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2" /><path d="M5 15V6a2 2 0 0 1 2-2h9" /></svg>;
-}
-function CopyDoneIcon() {
-  return <svg className="message-action-icon message-copy-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5 10 17.5 19 7" /></svg>;
 }
 
 // 方案 A「图标化降噪」：头部次要操作在桌面端只露图标（文字保留在 DOM 里，供
@@ -1614,41 +1600,17 @@ const MessageCard = memo(function MessageCard({ message, agentID, fail, checkpoi
   /** 回退回调（MessageList 里已按 rewindPrimaryMode 钉死默认动作，身份稳定不破 memo）。 */
   rewind?: (checkpoint: ConversationCheckpoint) => void;
 }) {
-  const isUser = message.role === "user";
-  const agentName = agentDisplayName(agentID);
-  const [copied, setCopied] = useState(false);
-  const copiedTimer = useRef<number | null>(null);
-  const contentRef = useRef(attachmentMessageBody(message));
-  contentRef.current = attachmentMessageBody(message);
-  const { openMenu, menu } = useContextMenu();
-
-  useEffect(() => () => {
-    if (copiedTimer.current) window.clearTimeout(copiedTimer.current);
-  }, []);
-
-  // 选区由菜单保存快照，完整消息则读取点击时的最新内容。
-  const copy = async (content = contentRef.current) => {
-    if (!(await copyToClipboard(content))) {
-      fail("无法复制消息，请检查浏览器剪贴板权限。");
-      return;
-    }
-    setCopied(true);
-    if (copiedTimer.current) window.clearTimeout(copiedTimer.current);
-    copiedTimer.current = window.setTimeout(() => setCopied(false), 1_500);
-  };
-
-  // 回退钮的悬浮提示卡：代价说明沿用确认框同一套判据（无代码快照 / 会丢几轮），
-  // 完整版在确认框里 —— 行内不再出现任何轮数小字。
   const rewindTitle = checkpoint ? `回退到本轮结束时：${checkpointHasCode(checkpoint) ? "代码与对话都回到这一刻" : "只回退对话（该节点没有代码快照）"}${(discarded ?? 0) > 0 ? `，之后 ${discarded} 轮不再显示` : ""}` : "";
-
-  return <article className={`message ${message.role}`} onContextMenu={(event) => {
-    if (!isDesktop()) return;
-    const selection = selectedTextWithin(event.currentTarget);
-    openMenu(event, "消息操作", [
-      { label: "复制选中内容", disabled: !selection, action: () => void copy(selection) },
-      { label: "复制消息", action: () => void copy() },
-    ]);
-  }}>{menu}<header><span className="message-avatar">{isUser ? "你" : agentName.slice(0, 1).toUpperCase()}</span><b>{isUser ? "你" : agentName}</b><time>{formatTime(message.createdAt)}</time></header><div className="markdown"><Markdown content={[message.content, ...(message.attachments || []).map((a) => `@${a.path}`)].filter(Boolean).join("\n\n")} /></div><div className="message-actions glass"><button type="button" className={`message-copy${copied ? " copied" : ""}`} data-tip={copied ? "已复制" : "复制消息"} aria-label={copied ? "已复制消息" : "复制消息"} onClick={() => void copy()}>{copied ? <CopyDoneIcon /> : <CopyIcon />}{copied && <span className="copy-toast" role="status">已复制</span>}</button>{checkpoint && rewind && <span className="message-actions-sep" aria-hidden="true"></span>}{checkpoint && rewind && <button type="button" className="message-rewind" disabled={rewindDisabled || checkpointBusy} data-tip={rewindTitle} aria-label="回退到此处" onClick={() => rewind(checkpoint)}><RewindInlineIcon /></button>}</div></article>;
+  const action = checkpoint && rewind && <button type="button" className="message-rewind" disabled={rewindDisabled || checkpointBusy} data-tip={rewindTitle} aria-label="回退到此处" onClick={() => rewind(checkpoint)}><RewindInlineIcon /></button>;
+  return <ConversationMessage
+    role={message.role}
+    speaker={message.role === "user" ? "你" : agentDisplayName(agentID)}
+    createdAt={message.createdAt}
+    content={[message.content, ...(message.attachments || []).map(attachment => `@${attachment.path}`)].filter(Boolean).join("\n\n")}
+    copyContent={attachmentMessageBody(message)}
+    fail={fail}
+    action={action}
+  />;
 });
 
 const SystemCard = memo(function SystemCard({ system }: { system: SystemItem }) {
@@ -1662,16 +1624,6 @@ const SystemCard = memo(function SystemCard({ system }: { system: SystemItem }) 
 
 const ErrorCard = memo(function ErrorCard({ item, projectId, onViewTask }: { item: TimelineItem & { kind: "error" }; projectId: string; onViewTask: (taskId: string) => void }) {
   return <article className="error-card"><div className="error-card__header"><span className="error-card__icon" aria-hidden="true">!</span><div className="error-card__heading"><b>{item.title}</b><time>{formatTime(item.createdAt)}</time></div></div><div className="error-card__body"><pre aria-label={`${item.title}详情`}>{item.detail}</pre>{item.rawOutput && <details className="cli-output-details"><summary>查看 CLI 原始输出</summary><pre>{item.rawOutput}</pre></details>}</div>{item.taskId && <footer className="error-card__footer"><button type="button" className="secondary" onClick={() => onViewTask(item.taskId!)}>查看任务详情</button></footer>}</article>;
-});
-
-function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
-  const label = alt?.trim() || "未命名图片";
-  const externalImage = src && /^https:\/\//i.test(src) ? src : "";
-  return <span className="markdown-image-reference" role="note">图片：{externalImage ? <ExternalLink href={externalImage} target="_blank" rel="noreferrer">{label}</ExternalLink> : label}</span>;
-}
-
-const Markdown = memo(function Markdown({ content }: { content: string }) {
-  return <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{ ...markdownCodeComponents, a: ({ href, children }) => <ExternalLink href={href} target="_blank" rel="noreferrer">{children}</ExternalLink>, img: MarkdownImage }}>{content}</ReactMarkdown>;
 });
 
 // MCP 工具名形如 mcp__<server>__<tool>；拆出可读的两段，避免界面直接显示原始标识。
@@ -3346,7 +3298,10 @@ export default function ConversationPage() {
         const list = result.items;
         // Returning to the project without a conversation ID must not reopen a
         // tab the user deliberately closed. Restore the saved active tab first;
-        // otherwise use the newest history item that is not dismissed.
+        // then prefer the server's shared current selection, otherwise use the
+        // newest history item that is not dismissed.
+        // 先选 isCurrent：否则会先挂载最新会话、渲染完再被「跟随共享选择」切走，
+        // 最新会话若很大（历史遗留的巨型消息）就会白白卡一次主线程。
         const restoredID = conversationTabsRef.current.activeConversationId;
         const restored = restoredID ? list.find((item) => item.id === restoredID) : undefined;
         const closed = new Set(readClosedConversationIds(projectId || ""));
@@ -3355,7 +3310,7 @@ export default function ConversationPage() {
         // last tab the user just closed. A brand-new conversation is created
         // only when the project has no history at all or when the user clicks
         // the explicit new-conversation action.
-        const next = restored || list.find((item) => !closed.has(item.id)) || (list.length === 0
+        const next = restored || list.find((item) => item.isCurrent && !closed.has(item.id)) || list.find((item) => !closed.has(item.id)) || (list.length === 0
           ? await projectApi<Conversation>(`/api/projects/${projectId}/conversations`, { method: "POST" })
           : null);
         if (!cancelled && !conversationTransitionRef.current) {

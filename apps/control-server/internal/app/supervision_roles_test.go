@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -77,6 +78,38 @@ func TestSupervisionRoleContextIncludesTaskAndVerificationFilesOutsideWriteScope
 		if !slices.Contains(paths, name) {
 			t.Fatalf("missing context %s: %v", name, paths)
 		}
+	}
+}
+
+func TestSupervisionRoleContextPrioritizesPlanFilesUnderSourceBudget(t *testing.T) {
+	s, p, _, ss, now := supervisionFixture(t, defaultSupervisionBudget())
+	ctx := context.Background()
+	files := map[string]string{
+		"src/App.test.ts": strings.Repeat("t", 49<<10),
+		"src/App.tsx":     strings.Repeat("a", 215<<10),
+		"pnpm-lock.yaml":  strings.Repeat("l", 99<<10),
+	}
+	for name, body := range files {
+		writeSupervisionSourceForTest(t, p.Path, name, body)
+	}
+	ss = startSupervisionForTest(t, s, ss.ID, now)
+	pc, err := s.captureSupervisionProjectContext(ctx, ss.ID, ss.StateVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := supervisionRoleContextPaths(pc.Manifest.Entries, []string{"src/App.test.ts", "src/App.tsx"}, "pnpm-lock.yaml", nil)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	sources, err := supervisionSourcesTx(ctx, tx, pc, paths, supervisionSourceBudget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sources) != 3 || sources[0].Path != "src/App.test.ts" || sources[1].Path != "src/App.tsx" ||
+		sources[0].Truncated || sources[1].Truncated || !sources[2].Truncated {
+		t.Fatalf("supplementary lockfile displaced plan sources: %v", paths)
 	}
 }
 

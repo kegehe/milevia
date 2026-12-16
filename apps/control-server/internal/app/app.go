@@ -3572,8 +3572,9 @@ type projectStatusItem struct {
 	ActiveTitle       string `json:"activeTitle"`
 	// 优化建议分析中（项目总览卡片闪烁状态用）。InsightsMessage 取该 running 扫描的
 	// 最新一条进度消息，让卡片能展示"正在做什么"。
-	InsightsRunning int    `json:"insightsRunning"`
-	InsightsMessage string `json:"insightsMessage"`
+	InsightsRunning  int    `json:"insightsRunning"`
+	InsightsMessage  string `json:"insightsMessage"`
+	SupervisionState string `json:"supervisionState,omitempty"`
 }
 
 const maxConversationHistoryPerProject = 100
@@ -3585,10 +3586,10 @@ const maxConversationHistoryPerProject = 100
 func pruneConversationHistoryTx(ctx context.Context, tx *sql.Tx, projectID string) (bool, error) {
 	var count int
 	// 导入的终端会话不参与 100 条裁剪：它们另有一套独立上限
-	// （maxImportedConversationsPerProject）。count 与删除 SQL 必须同一口径——
-	// 只豁免删除而把导入会话计入 count，会让一次新建会话就把正常历史删光
-	// （docs/59 §9）。
-	if err := tx.QueryRowContext(ctx, `select count(*) from conversations where project_id=? and import_source_path=''`, projectID).Scan(&count); err != nil {
+	// （maxImportedConversationsPerProject）。托管内部角色会话同样不参与裁剪
+	// （删除 SQL 已排除它们）。count 与删除 SQL 必须同一口径——只豁免删除却把
+	// 这些会话计入 count，会让一次新建会话就把正常历史删光（docs/59 §9）。
+	if err := tx.QueryRowContext(ctx, `select count(*) from conversations where project_id=? and import_source_path='' and not exists(select 1 from supervision_conversation_links l where l.conversation_id=conversations.id)`, projectID).Scan(&count); err != nil {
 		return false, err
 	}
 	excess := count - maxConversationHistoryPerProject
@@ -3741,14 +3742,18 @@ func (s *Server) listProjectStatuses(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.db.QueryContext(r.Context(), `
 		select
 			p.id,
-			case when exists(select 1 from conversations c where c.project_id = p.id and c.status = 'running') then 1 else 0 end,
-			(select count(*) from conversations c where c.project_id = p.id),
-			coalesce((select c.title from conversations c where c.project_id = p.id order by c.last_activity_at desc,c.id desc limit 1), ''),
+			case when exists(select 1 from conversations c where c.project_id = p.id and c.status = 'running'
+				and not exists(select 1 from supervision_conversation_links l where l.conversation_id = c.id)) then 1 else 0 end,
+			(select count(*) from conversations c where c.project_id = p.id and not exists(select 1 from supervision_conversation_links l where l.conversation_id = c.id)),
+			coalesce((select c.title from conversations c where c.project_id = p.id and not exists(select 1 from supervision_conversation_links l where l.conversation_id = c.id) order by c.last_activity_at desc,c.id desc limit 1), ''),
 			case when exists(select 1 from project_insight_scans sc where sc.project_id = p.id and sc.status = 'running')
 				or exists(select 1 from project_insight_verification_runs vr where vr.project_id = p.id and vr.status = 'running') then 1 else 0 end,
 			coalesce((select e.message from project_insight_events e join project_insight_scans sc on e.scan_id = sc.id
 				where sc.project_id = p.id and sc.status = 'running' order by e.seq desc limit 1),
-				(select vr.message from project_insight_verification_runs vr where vr.project_id = p.id and vr.status = 'running' order by vr.created_at desc limit 1), '')
+				(select vr.message from project_insight_verification_runs vr where vr.project_id = p.id and vr.status = 'running' order by vr.created_at desc limit 1), ''),
+			coalesce((select ss.state from supervision_sessions ss where ss.project_id = p.id
+				and ss.state not in ('draft','stopped','completed','completed_with_issues','failed')
+				order by ss.updated_at desc, ss.id desc limit 1), '')
 		from projects p
 		order by p.created_at desc`)
 	if err != nil {
@@ -3759,7 +3764,7 @@ func (s *Server) listProjectStatuses(w http.ResponseWriter, r *http.Request) {
 	var items []projectStatusItem
 	for rows.Next() {
 		var item projectStatusItem
-		if err := rows.Scan(&item.ID, &item.Running, &item.ConversationCount, &item.ActiveTitle, &item.InsightsRunning, &item.InsightsMessage); err != nil {
+		if err := rows.Scan(&item.ID, &item.Running, &item.ConversationCount, &item.ActiveTitle, &item.InsightsRunning, &item.InsightsMessage, &item.SupervisionState); err != nil {
 			writeError(w, 500, err)
 			return
 		}
@@ -4016,7 +4021,10 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) {
 	// 预览与搜索也按"回退之后看得见什么"过滤（同 checkpointVisibilityClause 的口径，
 	// 只是这里要在一条 SQL 里对每行算）：否则会话列表/提示浮层会拿被回退掉的那句话当预览，
 	// 搜一个只存在于被丢弃回合里的词也还能搜到。
-	statement := `select c.id,c.project_id,c.claude_session_id,c.agent_id,c.agent_session_id,c.agent_runtime_id,c.agent_profile_revision_id,c.execution_policy,c.status,c.permission_mode,c.model_override,c.title,c.last_activity_at,c.claude_initialized,c.agent_initialized,c.is_current,c.created_at,coalesce((select content from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) order by m.created_at desc limit 1),''),exists(select 1 from git_task_records r where r.conversation_id=c.id) from conversations c where c.project_id=? and (?='' or lower(c.title) like '%' || lower(?) || '%' or exists(select 1 from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) and lower(m.content) like '%' || lower(?) || '%'))`
+	// 托管（supervision）内部角色会话不属于用户的普通对话目录：它们的 user 消息是
+	// 100–370KB 的决策 JSON，混进来会让会话列表/搜索/预览全部失效（且前端渲染会卡死主线程）。
+	// 托管页自己按 session 读取这些会话，不走这里。
+	statement := `select c.id,c.project_id,c.claude_session_id,c.agent_id,c.agent_session_id,c.agent_runtime_id,c.agent_profile_revision_id,c.execution_policy,c.status,c.permission_mode,c.model_override,c.title,c.last_activity_at,c.claude_initialized,c.agent_initialized,c.is_current,c.created_at,coalesce((select content from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) order by m.created_at desc limit 1),''),exists(select 1 from git_task_records r where r.conversation_id=c.id) from conversations c where c.project_id=? and not exists(select 1 from supervision_conversation_links l where l.conversation_id=c.id) and (?='' or lower(c.title) like '%' || lower(?) || '%' or exists(select 1 from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) and lower(m.content) like '%' || lower(?) || '%'))`
 	args := []any{chi.URLParam(r, "projectID"), query, query, query}
 	if cursor.ID != "" {
 		statement += ` and (c.last_activity_at < ? or (c.last_activity_at = ? and c.id < ?))`
@@ -4066,7 +4074,8 @@ func (s *Server) recentConversations(w http.ResponseWriter, r *http.Request) {
 		limit = parsed
 	}
 	// 列顺序与 listConversations 一致，末尾追加项目名；按最后活跃时间倒序取全项目最新会话。
-	statement := `select c.id,c.project_id,c.claude_session_id,c.agent_id,c.agent_session_id,c.agent_runtime_id,c.agent_profile_revision_id,c.execution_policy,c.status,c.permission_mode,c.model_override,c.title,c.last_activity_at,c.claude_initialized,c.agent_initialized,c.is_current,c.created_at,coalesce((select content from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) order by m.created_at desc limit 1),''),exists(select 1 from git_task_records r where r.conversation_id=c.id),coalesce(p.name,'') from conversations c left join projects p on p.id=c.project_id where exists(select 1 from messages mf where mf.conversation_id=c.id and mf.parent_tool_use_id='') order by c.last_activity_at desc,c.id desc limit ?`
+	// 同样排除托管内部角色会话（与 listConversations 同口径）。
+	statement := `select c.id,c.project_id,c.claude_session_id,c.agent_id,c.agent_session_id,c.agent_runtime_id,c.agent_profile_revision_id,c.execution_policy,c.status,c.permission_mode,c.model_override,c.title,c.last_activity_at,c.claude_initialized,c.agent_initialized,c.is_current,c.created_at,coalesce((select content from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) order by m.created_at desc limit 1),''),exists(select 1 from git_task_records r where r.conversation_id=c.id),coalesce(p.name,'') from conversations c left join projects p on p.id=c.project_id where exists(select 1 from messages mf where mf.conversation_id=c.id and mf.parent_tool_use_id='') and not exists(select 1 from supervision_conversation_links l where l.conversation_id=c.id) order by c.last_activity_at desc,c.id desc limit ?`
 	rows, err := s.db.QueryContext(r.Context(), statement, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -4757,7 +4766,8 @@ func (s *Server) listConversationActivity(w http.ResponseWriter, r *http.Request
 		}
 
 		var conversationProjectID string
-		err := s.db.QueryRowContext(r.Context(), `select project_id from conversations where id=?`, cursor.ConversationID).Scan(&conversationProjectID)
+		var supervisionInternal bool
+		err := s.db.QueryRowContext(r.Context(), `select c.project_id, exists(select 1 from supervision_conversation_links l where l.conversation_id=c.id) from conversations c where c.id=?`, cursor.ConversationID).Scan(&conversationProjectID, &supervisionInternal)
 		if errors.Is(err, sql.ErrNoRows) {
 			missingConversationIDs = append(missingConversationIDs, cursor.ConversationID)
 			continue
@@ -4765,6 +4775,12 @@ func (s *Server) listConversationActivity(w http.ResponseWriter, r *http.Request
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
+		}
+		// 托管内部角色会话对普通目录不可见：旧会话里残留的标签页会带着这些 ID 来对账，
+		// 按“已不存在”回报，让前端自动摘掉幽灵标签（直链打开仍由详情接口兜底）。
+		if supervisionInternal {
+			missingConversationIDs = append(missingConversationIDs, cursor.ConversationID)
+			continue
 		}
 		if conversationProjectID != projectID {
 			writeError(w, http.StatusNotFound, errors.New("conversation not found in project"))
@@ -4915,7 +4931,9 @@ func (s *Server) listProjectInputHistory(w http.ResponseWriter, r *http.Request)
 	}
 	// ↑ 的输入历史是**项目级**的（跨会话），所以逐会话的可见性边界要在这里按行判断：
 	// 被回退掉的那些提示词不该出现在候选里（它们描述的工作已经作废了）。
-	rows, err := s.db.QueryContext(r.Context(), `select messages.content from messages join conversations on conversations.id = messages.conversation_id where conversations.project_id = ? and messages.role = 'user' and (conversations.checkpoint_hidden_after is null or messages.created_at <= conversations.checkpoint_hidden_after or messages.created_at > conversations.checkpoint_rewound_at) order by messages.created_at desc limit ?`, projectID, limit)
+	// 托管内部角色会话的 user 消息是 100–370KB 的调度决策 JSON，不是用户输入：
+	// 混进来会让一条 input-history 响应冲到 15MB，前端解析常驻内存还会按 Markdown 渲染。
+	rows, err := s.db.QueryContext(r.Context(), `select messages.content from messages join conversations on conversations.id = messages.conversation_id where conversations.project_id = ? and messages.role = 'user' and not exists(select 1 from supervision_conversation_links l where l.conversation_id = conversations.id) and (conversations.checkpoint_hidden_after is null or messages.created_at <= conversations.checkpoint_hidden_after or messages.created_at > conversations.checkpoint_rewound_at) order by messages.created_at desc limit ?`, projectID, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return

@@ -105,6 +105,7 @@ func TestRelayCompositeOperationTableHasNoOverlap(t *testing.T) {
 		"conversation": server.remoteConversationOperations(),
 		"interaction":  server.remoteInteractionOperations(),
 		"insights":     server.remoteInsightOperations(),
+		"supervision":  server.remoteSupervisionOperations(),
 	}
 	total := 0
 	seen := map[string]string{}

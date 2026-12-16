@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -61,7 +62,7 @@ const codexAdditionalStdinNotice = "Reading additional input from stdin..."
 
 var (
 	codexBearerPattern              = regexp.MustCompile(`(?i)\b(authorization\s*[:=]\s*)bearer\s+[^\s,;]+`)
-	codexSensitiveAssignmentPattern = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:api[_-]?key|token|password|secret|authorization|credential)[a-z0-9_.-]*)\s*([:=])\s*[^\s,;]+`)
+	codexSensitiveAssignmentPattern = regexp.MustCompile(`(?i)\b([a-z0-9_.-]*(?:api[_-]?key|token|password|secret|authorization|credential)[a-z0-9_.-]*)\s*([:=])\s*([^\s,;]+)`)
 	codexHomePattern                = regexp.MustCompile(`(?i)\b(CODEX_HOME\s*[:=]\s*)[^\s,;]+`)
 	codexAuthPathPattern            = regexp.MustCompile("(?i)(?:~|[a-z]:)?(?:[/\\\\][^ \\t\\r\\n\\\"'`/\\\\]+)*[/\\\\]\\.codex[/\\\\]auth\\.json")
 	codexAPIKeyPattern              = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{8,}\b`)
@@ -884,7 +885,17 @@ func isSensitiveAgentField(field string) bool {
 
 func redactAgentText(value string) string {
 	value = codexBearerPattern.ReplaceAllString(value, "${1}[REDACTED]")
-	value = codexSensitiveAssignmentPattern.ReplaceAllString(value, "${1}${2}[REDACTED]")
+	value = codexSensitiveAssignmentPattern.ReplaceAllStringFunc(value, func(assignment string) string {
+		parts := codexSensitiveAssignmentPattern.FindStringSubmatch(assignment)
+		name, separator, assigned := parts[1], parts[2], parts[3]
+		// 保留代码对象里的已知数值计数，避免脱敏破坏实施结果。
+		if separator == ":" && (name == "inTokens" || name == "outTokens") {
+			if _, err := strconv.ParseUint(strings.TrimRight(assigned, "]})"), 10, 64); err == nil {
+				return assignment
+			}
+		}
+		return name + separator + "[REDACTED]"
+	})
 	value = codexHomePattern.ReplaceAllString(value, "${1}[REDACTED_PATH]")
 	value = codexAuthPathPattern.ReplaceAllString(value, "[REDACTED_PATH]")
 	return codexAPIKeyPattern.ReplaceAllString(value, "[REDACTED]")

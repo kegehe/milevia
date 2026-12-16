@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -117,19 +118,32 @@ func (s *Server) applySupervisionAction(ctx context.Context, decisionID string, 
 }
 
 func (s *Server) validateSupervisionWorkflowTx(ctx context.Context, tx *sql.Tx, ss *supervisionSession, a supervisionWorkflowAction, pc supervisionProjectContext) error {
-	if a.Type == "request_review" || a.Type == "dispatch_implementation" {
+	if a.Type == "request_review" || a.Type == "dispatch_implementation" || a.Type == "read_context" {
 		if len(a.Paths) > 50 {
-			return invalidSupervisionWorkflow("角色附带源码路径超过50项")
+			return invalidSupervisionWorkflow("附带源码路径超过50项")
 		}
-		allowed := map[string]bool{}
+		if a.SourceOffset < 0 || (a.SourceOffset > 0 && len(a.Paths) != 1) {
+			return invalidSupervisionWorkflow("源码分页需要且只允许指定一个文件及有效的 sourceOffset")
+		}
+		allowed := map[string]supervisionSnapshotEntry{}
 		for _, entry := range pc.Manifest.Entries {
-			if entry.Kind == "file" && entry.Gap == "" && entry.Size <= supervisionSourceBudget {
-				allowed[entry.Path] = true
+			if entry.Kind == "file" && entry.Gap == "" {
+				allowed[supervisionPathKey(pc.Manifest, entry.Path)] = entry
 			}
 		}
 		for _, name := range a.Paths {
-			if !allowed[name] {
-				return invalidSupervisionWorkflow("角色附带源码路径缺失、敏感或超限: %s", name)
+			if entry, ok := allowed[supervisionPathKey(pc.Manifest, name)]; !ok || (a.SourceOffset > 0 && int64(a.SourceOffset) >= entry.Size) {
+				return invalidSupervisionWorkflow("源码路径或偏移无效，或正文不在快照范围: %s", name)
+			}
+		}
+		if a.SourceOffset > 0 {
+			var first []byte
+			key := supervisionPathKey(pc.Manifest, a.Paths[0])
+			if err := tx.QueryRowContext(ctx, `select substr(content,?,1) from supervision_revision_blobs where sha256=?`, a.SourceOffset+1, allowed[key].SHA256).Scan(&first); err != nil {
+				return err
+			}
+			if len(first) == 0 || !utf8.RuneStart(first[0]) {
+				return invalidSupervisionWorkflow("源码分页偏移必须位于 UTF-8 字符起点，请使用 nextOffset")
 			}
 		}
 	}
@@ -146,20 +160,9 @@ func (s *Server) validateSupervisionWorkflowTx(ctx context.Context, tx *sql.Tx, 
 				return invalidSupervisionWorkflow("读取任务不在选中范围")
 			}
 		}
-		allowed := map[string]bool{}
-		for _, e := range pc.Manifest.Entries {
-			if e.Kind == "file" && e.Gap == "" && e.Size <= supervisionSourceBudget {
-				allowed[e.Path] = true
-			}
-		}
-		for _, p := range a.Paths {
-			if !allowed[p] {
-				return invalidSupervisionWorkflow("源码路径缺失、敏感或超出读取预算: %s", p)
-			}
-		}
 		var repeated bool
 		raw, _ := json.Marshal(a.Paths)
-		if err := tx.QueryRowContext(ctx, `select exists(select 1 from supervision_source_requests r join supervision_context_window w on w.session_id=r.session_id where r.session_id=? and r.paths=? and w.task_id=? and w.manifest_offset=?)`, ss.ID, string(raw), a.TaskID, a.ManifestOffset).Scan(&repeated); err != nil {
+		if err := tx.QueryRowContext(ctx, `select exists(select 1 from supervision_source_requests r join supervision_context_window w on w.session_id=r.session_id where r.session_id=? and r.paths=? and r.source_offset=? and r.delivery<>2 and w.task_id=? and w.manifest_offset=?)`, ss.ID, string(raw), a.SourceOffset, a.TaskID, a.ManifestOffset).Scan(&repeated); err != nil {
 			return err
 		}
 		if repeated {
@@ -275,7 +278,7 @@ func (s *Server) validateSupervisionWorkflowTx(ctx context.Context, tx *sql.Tx, 
 		if duplicate, err := supervisionDuplicateCheckTx(ctx, tx, ss, a, pc.RevisionID); err != nil {
 			return err
 		} else if duplicate {
-			return invalidSupervisionWorkflow("同一快照、要求和检查规格已有真实结果，请使用现有证据，不要仅修改检查ID重跑")
+			return invalidSupervisionWorkflow("同一快照、要求和检查规格已有检查记录或已达重试上限，请核对结果与失败原因")
 		}
 	case "request_review":
 		if !supervisionTextValid(a.Instruction, 16000) {
@@ -337,7 +340,7 @@ func (s *Server) recordSupervisionWorkflowTx(ctx context.Context, tx *sql.Tx, ss
 	switch a.Type {
 	case "read_context":
 		raw, _ := json.Marshal(a.Paths)
-		if _, err := tx.ExecContext(ctx, `insert into supervision_source_requests(session_id,paths) values (?,?) on conflict(session_id) do update set paths=excluded.paths`, ss.ID, string(raw)); err != nil {
+		if _, err := tx.ExecContext(ctx, `insert into supervision_source_requests(session_id,paths,source_offset,delivery,delivered_decision) values (?,?,?,0,'') on conflict(session_id) do update set paths=excluded.paths,source_offset=excluded.source_offset,delivery=0,delivered_decision=''`, ss.ID, string(raw), a.SourceOffset); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `insert into supervision_context_window(session_id,task_id,manifest_offset) values (?,?,?) on conflict(session_id) do update set task_id=excluded.task_id,manifest_offset=excluded.manifest_offset`, ss.ID, a.TaskID, a.ManifestOffset); err != nil {
@@ -392,7 +395,10 @@ func (s *Server) recordSupervisionWorkflowTx(ctx context.Context, tx *sql.Tx, ss
 		}
 		// 验收证据引用独立审查工作项，不伪造新的执行。
 		var executionID string
-		if err := tx.QueryRowContext(ctx, `select execution_id from supervision_evidence where session_id=? and task_id=? and kind='review' and revision_id=? and requirements_revision=? and plan_revision=? and passed=1 order by created_at desc limit 1`, ss.ID, a.TaskID, pc.RevisionID, a.RequirementsRevision, a.PlanRevision).Scan(&executionID); err != nil {
+		if err := tx.QueryRowContext(ctx, `select execution_id from supervision_evidence
+			where session_id=? and task_id=? and kind='review' and revision_id=? and requirements_revision=? and plan_revision=? and passed=1
+			and rowid>coalesce((select evidence_rowid from supervision_dependency_cutoff where session_id=?),0)
+			order by rowid desc limit 1`, ss.ID, a.TaskID, pc.RevisionID, a.RequirementsRevision, a.PlanRevision, ss.ID).Scan(&executionID); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `insert into supervision_evidence(id,session_id,task_id,execution_id,kind,revision_id,requirements_revision,plan_revision,passed,details,created_at) values (?,?,?,?,'acceptance',?,?,?,1,?,?)`, uuid.NewString(), ss.ID, a.TaskID, executionID, pc.RevisionID, a.RequirementsRevision, a.PlanRevision, string(mustJSON(map[string]string{"reason": reason})), now); err != nil {

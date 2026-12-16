@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/go-chi/chi/v5"
 )
 
 const supervisionIdempotencyHeader = "Idempotency-Key"
@@ -56,6 +58,29 @@ func recordSupervisionRequestTx(ctx context.Context, tx *sql.Tx, sessionID strin
 	}
 	_, err := tx.ExecContext(ctx, `insert into supervision_requests(scope,request_key,request_hash,session_id,created_at) values (?,?,?,?,?)`, identity.Scope, identity.Key, identity.Hash, sessionID, time.Now().UTC())
 	return err
+}
+
+// A preflight must see the session and any matching receipt at the same
+// revision. The first copy can commit after the HTTP middleware checked.
+func (s *Server) loadSupervisionRequestSession(ctx context.Context, id string) (supervisionSession, bool, error) {
+	if supervisionRequestIdentityFromContext(ctx) == nil {
+		ss, err := loadSupervisionSession(ctx, s.db, id)
+		return ss, false, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return supervisionSession{}, false, err
+	}
+	defer tx.Rollback()
+	ss, err := loadSupervisionSession(ctx, tx, id)
+	if err != nil {
+		return ss, false, err
+	}
+	previous, replay, err := supervisionRequestReceipt(ctx, tx)
+	if err == nil && replay && previous != id {
+		err = errSupervisionState
+	}
+	return ss, replay, err
 }
 
 // The receipt and the domain mutation commit together. A failed transaction
@@ -114,6 +139,8 @@ func (s *Server) supervisionRequestMiddleware(next http.Handler) http.Handler {
 		}
 		w.Header().Set("Idempotency-Replayed", "true")
 		switch {
+		case chi.URLParam(r, "questionID") != "":
+			s.writeSupervisionAnswerReceipt(w, r, id)
 		case r.Method == http.MethodPut:
 			w.WriteHeader(http.StatusNoContent)
 		case strings.HasSuffix(r.URL.Path, "/start"), strings.HasSuffix(r.URL.Path, "/control"):

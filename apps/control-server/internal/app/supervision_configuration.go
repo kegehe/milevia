@@ -160,8 +160,8 @@ func (s *Server) freezeSupervisionRoleRoutesTx(ctx context.Context, tx *sql.Tx, 
 }
 
 func (s *Server) updateSupervisionRoles(ctx context.Context, id string, version int64, roles supervisionRoleConfigs) error {
-	observed, err := loadSupervisionSession(ctx, s.db, id)
-	if err != nil {
+	observed, replay, err := s.loadSupervisionRequestSession(ctx, id)
+	if err != nil || replay {
 		return err
 	}
 	if err := requireSupervisionVersion(&observed, version); err != nil {

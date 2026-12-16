@@ -136,7 +136,6 @@ func parseSkillFrontmatter(content string) (name, description string) {
 // Windows 控制服务通过 UNC 读取 WSL 技能。控制服务运行在 Linux 时直接使用本机路径。
 func (s *Server) discoverLocalSkillRoots(target agentTargetEnv, projectPath string) []skillScanRoot {
 	env := string(target)
-	roots := []skillScanRoot{}
 
 	if target == agentTargetEnvWSL && runtime.GOOS == "windows" {
 		// WSL 用户级 + 插件树：把 WSL Linux home 转成可读的 UNC 后纳入扫描。
@@ -144,15 +143,12 @@ func (s *Server) discoverLocalSkillRoots(target agentTargetEnv, projectPath stri
 		homePath, distro := s.wslUserHomeDistro()
 		if homePath != "" && distro != "" {
 			home := wslToUncPath(homePath, distro)
-			roots = append(roots, skillRootsForPaths(home, projectPath, env, filepath.Join(home, ".codex", "skills"), "")...)
-			return filterHostAccessibleSkillRoots(roots)
+			return skillRootsForPaths(home, projectPath, env, filepath.Join(home, ".codex", "skills"), "")
 		}
-		roots = append(roots, skillRootsForPaths("", projectPath, env, "", "")...)
-		return filterHostAccessibleSkillRoots(roots)
+		return skillRootsForPaths("", projectPath, env, "", "")
 	}
 
-	roots = append(roots, skillRootsForPaths(homeDir(), projectPath, env, codexUserSkillsDir(), strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")))...)
-	return filterHostAccessibleSkillRoots(roots)
+	return skillRootsForPaths(homeDir(), projectPath, env, codexUserSkillsDir(), strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")))
 }
 
 // filterHostAccessibleSkillRoots 丢弃本机无法安全访问的根目录。
@@ -312,7 +308,7 @@ func (s *Server) discoverProjectSkills(ctx context.Context, project Project, age
 		return s.discoverSkillsRemote(ctx, project, agentID, view)
 	}
 
-	roots := s.discoverLocalSkillRoots(target, project.Path)
+	roots := filterHostAccessibleSkillRoots(s.discoverLocalSkillRoots(target, project.Path))
 	roots = slices.DeleteFunc(roots, func(root skillScanRoot) bool { return !view.includes(root, agentID) })
 	var scans []skillScan
 	var scanErr error

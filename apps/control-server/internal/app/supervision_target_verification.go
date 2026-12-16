@@ -55,8 +55,8 @@ func (r *supervisionTargetRuntime) runVerification(ctx context.Context, executio
 	if request.Check.Directory == "" {
 		request.Check.Directory = "."
 	}
-	cwd, err := canonicalWorkspacePath(filepath.Join(admission.OriginalPath, filepath.FromSlash(request.Check.Directory)))
-	if err != nil || !isPathWithin(admission.CanonicalPath, cwd) {
+	workingDirectory, err := resolvedWorkspacePath(filepath.Join(admission.OriginalPath, filepath.FromSlash(request.Check.Directory)))
+	if err != nil || !isPathWithin(admission.CanonicalPath, workingDirectory) {
 		return receipt, errSupervisionSnapshotChanged
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(request.Check.TimeoutMillis)*time.Millisecond)
@@ -68,7 +68,7 @@ func (r *supervisionTargetRuntime) runVerification(ctx context.Context, executio
 	var cleanup func()
 	if request.Check.Browser != nil {
 		if runErr = r.reserveArtifacts(execution); runErr == nil {
-			binary, args, browserPath, cleanup, runErr = prepareSupervisionBrowserFiles(cwd, *request.Check.Browser, filepath.Join(r.storage, "supervision-target", "artifacts", execution.Spec.ExecutionID))
+			binary, args, browserPath, cleanup, runErr = prepareSupervisionBrowserFiles(workingDirectory, *request.Check.Browser, filepath.Join(r.storage, "supervision-target", "artifacts", execution.Spec.ExecutionID))
 		}
 	}
 	if cleanup != nil {
@@ -81,7 +81,7 @@ func (r *supervisionTargetRuntime) runVerification(ctx context.Context, executio
 	stdout, stderr := &supervisionTargetOutput{sink: sink, stream: "stdout"}, &supervisionTargetOutput{sink: sink, stream: "stderr"}
 	if runErr == nil {
 		cmd := exec.Command(binary, args...)
-		cmd.Dir = cwd
+		cmd.Dir = workingDirectory
 		cmd.Stdout = stdout
 		cmd.Stderr = stderr
 		cmd.WaitDelay = agentProcessTeardownGrace
@@ -99,6 +99,8 @@ func (r *supervisionTargetRuntime) runVerification(ctx context.Context, executio
 	if !receipt.Quiet {
 		return receipt, runErr
 	}
+	stdout.emit(stdout.text.take(nil, true))
+	stderr.emit(stderr.text.take(nil, true))
 	// Finish temporary driver cleanup before measuring durable artifact bytes.
 	if cleanup != nil {
 		cleanup()
@@ -159,7 +161,8 @@ func (r *supervisionTargetRuntime) runVerification(ctx context.Context, executio
 			runErr = errors.New("目标测试期间依赖环境变化")
 		}
 	}
-	result.Interrupted = ctx.Err() != nil
+	// 检查超时属于失败结果，需要计入同一规格的重试预算。主动取消仍按中断保存。
+	result.Interrupted = errors.Is(ctx.Err(), context.Canceled)
 	result.FinishedAt = time.Now().UTC()
 	result.Error = redactAgentText(errorString(runErr))
 	terminal, _ := supervisionTargetPayload(mustJSON(result))
@@ -176,6 +179,13 @@ type supervisionTargetOutput struct {
 	stream    string
 	data      []byte
 	truncated bool
+	text      supervisionOutputText
+}
+
+func (w *supervisionTargetOutput) emit(text string) {
+	if text != "" {
+		w.sink.append("verification.output", mustJSON(map[string]string{"stream": w.stream, "text": text}))
+	}
 }
 
 func (w *supervisionTargetOutput) Write(p []byte) (int, error) {
@@ -186,8 +196,6 @@ func (w *supervisionTargetOutput) Write(p []byte) (int, error) {
 		p = p[:available]
 	}
 	w.data = append(w.data, p...)
-	if len(p) > 0 {
-		w.sink.append("verification.output", mustJSON(map[string]string{"stream": w.stream, "text": redactAgentText(string(p))}))
-	}
+	w.emit(w.text.take(p, false))
 	return n, w.sink.failure()
 }

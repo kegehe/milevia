@@ -207,14 +207,32 @@ func supervisionNativeVerificationCommand(program string, args []string) (string
 			return "", nil, err
 		}
 		base := strings.ToLower(program)
-		script := map[string]string{"npm": "bin/npm-cli.js", "pnpm": "bin/pnpm.cjs", "yarn": "bin/yarn.js"}[base]
+		allowedScripts := map[string][]string{
+			"npm":  {"bin/npm-cli.js"},
+			"pnpm": {"bin/pnpm.cjs", "bin/pnpm.mjs"},
+			"yarn": {"bin/yarn.js", "bin/yarn.cjs"},
+		}[base]
 		root := filepath.Dir(filepath.Dir(entry))
 		var pkg struct {
 			Name string            `json:"name"`
 			Bin  map[string]string `json:"bin"`
 		}
 		raw, readErr := os.ReadFile(filepath.Join(root, "package.json"))
-		if script == "" || readErr != nil || len(raw) > 1<<20 || json.Unmarshal(raw, &pkg) != nil || pkg.Name != base || strings.TrimPrefix(pkg.Bin[base], "./") != script || filepath.Clean(entry) != filepath.Join(root, filepath.FromSlash(script)) {
+		if len(allowedScripts) == 0 || readErr != nil || len(raw) > 1<<20 {
+			return "", nil, errors.New("Linux 验证需要目标原生程序或可核对的包管理器 Node 入口")
+		}
+		if err := json.Unmarshal(raw, &pkg); err != nil {
+			return "", nil, errors.New("Linux 验证需要目标原生程序或可核对的包管理器 Node 入口")
+		}
+		declared := strings.TrimPrefix(pkg.Bin[base], "./")
+		declaredAllowed := false
+		for _, script := range allowedScripts {
+			if declared == script {
+				declaredAllowed = true
+				break
+			}
+		}
+		if pkg.Name != base || !declaredAllowed || filepath.Clean(entry) != filepath.Join(root, filepath.FromSlash(declared)) {
 			return "", nil, errors.New("Linux 验证需要目标原生程序或可核对的包管理器 Node 入口")
 		}
 		node, err := exec.LookPath("node")
@@ -231,15 +249,19 @@ func supervisionNativeVerificationCommand(program string, args []string) (string
 		return binary, args, nil
 	}
 	base := strings.TrimSuffix(strings.ToLower(program), ".cmd")
-	packages := map[string]string{"npm": "npm/bin/npm-cli.js", "pnpm": "pnpm/bin/pnpm.cjs", "yarn": "yarn/bin/yarn.js"}
-	if script, ok := packages[base]; ok {
+	packages := map[string][]string{
+		"npm":  {"npm/bin/npm-cli.js"},
+		"pnpm": {"pnpm/bin/pnpm.mjs", "pnpm/bin/pnpm.cjs"},
+		"yarn": {"yarn/bin/yarn.js", "yarn/bin/yarn.cjs"},
+	}
+	for _, script := range packages[base] {
 		candidate := filepath.Join(filepath.Dir(binary), "node_modules", filepath.FromSlash(script))
 		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
 			node, err := exec.LookPath("node")
 			return node, append([]string{candidate}, args...), err
 		}
 	}
-	return "", nil, errors.New("验证工具需要可核对的原生程序，无法解析当前包装脚本")
+	return "", nil, fmt.Errorf("检查未启动：无法解析 %s 的包装入口 %q。可改用项目已安装的测试入口，例如用 node 直接运行项目已有的 Vitest JS 模块", program, binary)
 }
 
 type supervisionVerificationWriter struct {
@@ -250,6 +272,32 @@ type supervisionVerificationWriter struct {
 	stream    string
 	truncated bool
 	cancel    context.CancelFunc
+	text      supervisionOutputText
+}
+
+// Pipe reads can end within a UTF-8 character. Retain that suffix until
+// the next read so individual JSON events preserve the original text.
+type supervisionOutputText struct {
+	pending []byte
+}
+
+func (text *supervisionOutputText) take(data []byte, final bool) string {
+	if len(text.pending) > 0 {
+		data = append(text.pending, data...)
+		text.pending = nil
+	}
+	if !final {
+		complete := trimPartialUTF8Rune(data)
+		text.pending = bytes.Clone(data[len(complete):])
+		data = complete
+	}
+	return redactAgentText(string(data))
+}
+
+func (w *supervisionVerificationWriter) emit(text string) {
+	if w.sink != nil && text != "" {
+		w.sink.Event("verification.output", mustJSON(map[string]string{"stream": w.stream, "text": text}))
+	}
 }
 
 func (w *supervisionVerificationWriter) Write(p []byte) (int, error) {
@@ -268,7 +316,7 @@ func (w *supervisionVerificationWriter) Write(p []byte) (int, error) {
 		w.truncated = true
 	}
 	if w.sink != nil {
-		w.sink.Event("verification.output", mustJSON(map[string]string{"stream": w.stream, "text": redactAgentText(string(p))}))
+		w.emit(w.text.take(p, false))
 	}
 	if w.total > 64<<20 {
 		if w.cancel != nil {
@@ -369,10 +417,10 @@ func supervisionEnvironmentFingerprintIgnores(ctx context.Context, rootPath, bin
 			return errors.New("验证依赖环境文件数超过上限")
 		}
 		fmt.Fprintf(h, "%s:%d\n", name, info.Mode())
-		if info.Mode()&os.ModeSymlink != 0 {
+		if info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 			target, err := root.Readlink(name)
 			if err != nil {
-				return err
+				return fmt.Errorf("verification environment contains an unsupported special file %q (%s): %w", filepath.ToSlash(name), info.Mode().Type(), err)
 			}
 			io.WriteString(h, target)
 			// 链接文字本身不能证明实际运行的依赖内容未变。只核对项目内目标，
@@ -385,7 +433,7 @@ func supervisionEnvironmentFingerprintIgnores(ctx context.Context, rootPath, bin
 				}
 			}
 			if filepath.IsAbs(resolved) || resolved == ".." || strings.HasPrefix(resolved, ".."+string(filepath.Separator)) {
-				return errors.New("验证依赖链接指向项目外，无法完整核对环境")
+				return fmt.Errorf("验证依赖链接指向项目外: %s", filepath.ToSlash(name))
 			}
 			if _, err := root.Stat(resolved); err != nil {
 				return fmt.Errorf("验证依赖链接不可在项目内核对：%s: %w", name, err)
@@ -411,7 +459,7 @@ func supervisionEnvironmentFingerprintIgnores(ctx context.Context, rootPath, bin
 			return nil
 		}
 		if !info.Mode().IsRegular() {
-			return errors.New("验证环境包含不可核对的特殊文件")
+			return fmt.Errorf("验证环境包含不可核对的特殊文件 %q (%s)", filepath.ToSlash(name), info.Mode().Type())
 		}
 		total += info.Size()
 		if total > 2<<30 {
@@ -591,7 +639,11 @@ func fingerprintIgnoredDirectoryChildren(root *os.Root, walk func(string, bool) 
 func supervisionEnvironmentCache(name string) bool {
 	base := strings.ToLower(filepath.Base(name))
 	switch base {
-	case "__pycache__", ".cache", ".pytest_cache", ".ruff_cache", ".mypy_cache":
+	// 通用工具链缓存目录（与具体项目无关）：各语言/构建/测试工具会在依赖目录下
+	// 自动写入缓存与上次运行结果（如 Vite/Vitest、Webpack、Parcel、Turbo、Python 缓存），
+	// 它们不是依赖版本事实；算进环境指纹会让每次测试跑完立刻判定“环境变化”，证据自我作废。
+	case "__pycache__", ".cache", ".pytest_cache", ".ruff_cache", ".mypy_cache",
+		".vite", ".vite-temp", ".vitest", ".turbo", ".parcel-cache", ".esbuild", ".rollup.cache":
 		return true
 	}
 	return strings.HasSuffix(base, ".pyc")
@@ -706,15 +758,27 @@ func (s *Server) executeSupervisionVerification(ctx context.Context, permit supe
 	runCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	sink := &supervisionRoleSink{server: s, permit: permit, cancel: cancel}
+	sink.Progress("verification_preparing")
 	result := supervisionCheckResult{Check: check, ExitCode: -1, NotExecuted: true, StartedAt: time.Now().UTC()}
+	progressErr := sink.failure()
+	monitorDone, monitorStopped := make(chan struct{}), make(chan struct{})
+	var monitorErr error
+	go func() {
+		defer close(monitorStopped)
+		monitorErr = s.monitorSupervisionExecution(runCtx, permit, cancel, monitorDone)
+	}()
 	var receipt supervisionSchedulerCLIReceipt
 	receipt.ContainerQuiet = true
-	cwd, runErr := canonicalWorkspacePath(filepath.Join(rootPath, filepath.FromSlash(check.Directory)))
+	workingDirectory, runErr := resolvedWorkspacePath(filepath.Join(rootPath, filepath.FromSlash(check.Directory)))
 	if runErr == nil {
 		canonicalRoot, e := canonicalWorkspacePath(rootPath)
-		if e != nil || !isPathWithin(canonicalRoot, cwd) {
+		// Validate the same resolved directory passed to the process.
+		if e != nil || !isPathWithin(canonicalRoot, workingDirectory) {
 			runErr = errors.New("检查目录越出托管项目")
 		}
+	}
+	if runErr == nil {
+		runErr = progressErr
 	}
 	var binary string
 	var args []string
@@ -724,25 +788,23 @@ func (s *Server) executeSupervisionVerification(ctx context.Context, permit supe
 	var cleanup func()
 	var browserPath string
 	if runErr == nil && check.Browser != nil {
-		binary, args, browserPath, cleanup, runErr = s.prepareSupervisionBrowser(cwd, *check.Browser, permit.Decision.ExecutionID)
+		binary, args, browserPath, cleanup, runErr = s.prepareSupervisionBrowser(workingDirectory, *check.Browser, permit.Decision.ExecutionID)
 	}
 	if cleanup != nil {
 		defer cleanup()
 	}
 	result.Executable = binary
 	if runErr == nil {
-		result.Environment, runErr = supervisionCheckEnvironment(runCtx, rootPath, check, ignores, overBudget)
+		sink.Progress("verification_environment")
+		runErr = sink.failure()
+		if runErr == nil {
+			result.Environment, runErr = supervisionCheckEnvironment(runCtx, rootPath, check, ignores, overBudget)
+		}
 	}
 	stdout, stderr := &supervisionVerificationWriter{sink: sink, stream: "stdout", cancel: cancel}, &supervisionVerificationWriter{sink: sink, stream: "stderr", cancel: cancel}
-	monitorDone, monitorStopped := make(chan struct{}), make(chan struct{})
-	var monitorErr error
-	go func() {
-		defer close(monitorStopped)
-		monitorErr = s.monitorSupervisionExecution(runCtx, permit, cancel, monitorDone)
-	}()
 	if runErr == nil {
 		cmd := exec.Command(binary, args...)
-		cmd.Dir = cwd
+		cmd.Dir = workingDirectory
 		cmd.Env = managedCLIEnvironment(nil, os.Environ(), "CI=1", "PYTHONDONTWRITEBYTECODE=1", "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "AUTO_APPROVAL_TOKEN=", "AUTO_CONTROL_URL=")
 		cmd.Stdout = stdout
 		cmd.Stderr = stderr
@@ -753,7 +815,7 @@ func (s *Server) executeSupervisionVerification(ctx context.Context, permit supe
 			if err := s.registerSupervisionProcess(runCtx, permit, id, time.Now().UTC()); err != nil {
 				return err
 			}
-			return s.resumeSupervisionProcess(runCtx, permit, func() error {
+			if err := s.resumeSupervisionProcess(runCtx, permit, func() error {
 				// Creating a suspended process is not an executed check. Record
 				// that fact only after the authorized resume actually succeeds.
 				err := resume()
@@ -761,7 +823,11 @@ func (s *Server) executeSupervisionVerification(ctx context.Context, permit supe
 					result.NotExecuted = false
 				}
 				return err
-			}, time.Now().UTC())
+			}, time.Now().UTC()); err != nil {
+				return err
+			}
+			sink.Progress("verification_started")
+			return sink.failure()
 		})
 		if runErr == nil {
 			result.ExitCode = 0
@@ -771,6 +837,10 @@ func (s *Server) executeSupervisionVerification(ctx context.Context, permit supe
 				result.ExitCode = exit.Code
 			}
 		}
+	}
+	if receipt.ContainerQuiet {
+		stdout.emit(stdout.text.take(nil, true))
+		stderr.emit(stderr.text.take(nil, true))
 	}
 	close(monitorDone)
 	<-monitorStopped

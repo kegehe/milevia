@@ -490,16 +490,40 @@ func (s *Server) fsCreateDownloadTicket(w http.ResponseWriter, r *http.Request) 
 }
 
 func contentDispositionFilename(path string) string {
+	base := filepath.Base(path)
 	safeName := strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.' {
 			return r
 		}
 		return '_'
-	}, filepath.Base(path))
+	}, base)
 	if safeName == "" || safeName == "." {
 		safeName = "download"
 	}
-	return "attachment; filename=" + safeName
+	value := "attachment; filename=" + safeName
+	// filename= 只保留 ASCII；合法的非 ASCII 文件名额外按 RFC 5987 给出 filename*，
+	// 否则浏览器直接打开下载地址时会把中文名保存成一串下划线。非法 UTF-8 文件名
+	// 无法用 UTF-8'' 正确表达，继续走 ASCII 兜底。
+	if utf8.ValidString(base) && strings.IndexFunc(base, func(r rune) bool { return r > 0x7f }) >= 0 {
+		value += "; filename*=UTF-8''" + encodeRFC5987Value(base)
+	}
+	return value
+}
+
+// encodeRFC5987Value 保留 RFC 5987 的 attr-char，其余字节（含 UTF-8 多字节）按 %XX 转义。
+func encodeRFC5987Value(value string) string {
+	const attrChars = "!#$&+-.^_`|~"
+	var builder strings.Builder
+	builder.Grow(len(value))
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte(attrChars, c) >= 0 {
+			builder.WriteByte(c)
+			continue
+		}
+		builder.WriteString(fmt.Sprintf("%%%02X", c))
+	}
+	return builder.String()
 }
 
 func (s *Server) fsSearch(w http.ResponseWriter, r *http.Request) {
