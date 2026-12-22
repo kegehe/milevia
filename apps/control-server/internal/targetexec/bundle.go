@@ -40,7 +40,7 @@ func LoadHelper(bundleDirectory, targetOS, arch string) (HelperArtifact, []byte,
 	raw, err := io.ReadAll(io.LimitReader(f, (64<<10)+1))
 	f.Close()
 	var bundle HelperBundle
-	if err != nil || len(raw) > 64<<10 || strictPacket(raw, &bundle) != nil || bundle.Protocol != ProtocolVersion || !validHash(bundle.Fingerprint) || len(bundle.LaunchArgs) != 2 || bundle.LaunchArgs[0] != "--mode" || bundle.LaunchArgs[1] != "supervision-target" || len(bundle.Artifacts) < 1 || len(bundle.Artifacts) > 4 {
+	if err != nil || len(raw) > 64<<10 || strictPacket(raw, &bundle) != nil || bundle.Protocol != ProtocolVersion || !validHash(bundle.Fingerprint) || len(bundle.LaunchArgs) != 2 || bundle.LaunchArgs[0] != "--mode" || (bundle.LaunchArgs[1] != "workspace-guard" && bundle.LaunchArgs[1] != "supervision-target") || len(bundle.Artifacts) < 1 || len(bundle.Artifacts) > 4 {
 		return HelperArtifact{}, nil, ErrProtocol
 	}
 	seen := map[string]bool{}

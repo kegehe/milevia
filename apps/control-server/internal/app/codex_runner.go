@@ -884,21 +884,30 @@ func isSensitiveAgentField(field string) bool {
 }
 
 func redactAgentText(value string) string {
-	value = codexBearerPattern.ReplaceAllString(value, "${1}[REDACTED]")
-	value = codexSensitiveAssignmentPattern.ReplaceAllStringFunc(value, func(assignment string) string {
-		parts := codexSensitiveAssignmentPattern.FindStringSubmatch(assignment)
-		name, separator, assigned := parts[1], parts[2], parts[3]
-		// 保留代码对象里的已知数值计数，避免脱敏破坏实施结果。
-		if separator == ":" && (name == "inTokens" || name == "outTokens") {
-			if _, err := strconv.ParseUint(strings.TrimRight(assigned, "]})"), 10, 64); err == nil {
-				return assignment
+	// The same checks run on entire source files during supervised edits.
+	// Skip a regexp only when a literal required by it is absent.
+	if strings.ContainsAny(value, ":=") {
+		value = codexBearerPattern.ReplaceAllString(value, "${1}[REDACTED]")
+		value = codexSensitiveAssignmentPattern.ReplaceAllStringFunc(value, func(assignment string) string {
+			parts := codexSensitiveAssignmentPattern.FindStringSubmatch(assignment)
+			name, separator, assigned := parts[1], parts[2], parts[3]
+			// 保留代码对象里的已知数值计数，避免脱敏破坏实施结果。
+			if separator == ":" && (name == "inTokens" || name == "outTokens") {
+				if _, err := strconv.ParseUint(strings.TrimRight(assigned, "]})"), 10, 64); err == nil {
+					return assignment
+				}
 			}
-		}
-		return name + separator + "[REDACTED]"
-	})
-	value = codexHomePattern.ReplaceAllString(value, "${1}[REDACTED_PATH]")
-	value = codexAuthPathPattern.ReplaceAllString(value, "[REDACTED_PATH]")
-	return codexAPIKeyPattern.ReplaceAllString(value, "[REDACTED]")
+			return name + separator + "[REDACTED]"
+		})
+		value = codexHomePattern.ReplaceAllString(value, "${1}[REDACTED_PATH]")
+	}
+	if strings.Contains(value, ".") {
+		value = codexAuthPathPattern.ReplaceAllString(value, "[REDACTED_PATH]")
+	}
+	if strings.Contains(value, "sk-") {
+		value = codexAPIKeyPattern.ReplaceAllString(value, "[REDACTED]")
+	}
+	return value
 }
 
 // redactCodexText is kept for existing callers that redact Codex-specific

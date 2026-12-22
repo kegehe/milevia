@@ -529,7 +529,6 @@ func TestCreateTaskBatchValidationRejectsWithoutWriting(t *testing.T) {
 
 func TestCreateTaskBatchTrimsFillsAndDedupesWithoutDispatching(t *testing.T) {
 	server, projectID, _ := seedTaskConversation(t)
-	enableOrchestrationForTest(t, server, projectID)
 	body := `{"tasks":[
 		{"key":"","description":"  先补会话校验。  ","priority":"","dependsOn":[]},
 		{"key":"t2","description":"再补登录页。","priority":"low","dependsOn":["","t1","t1"]}

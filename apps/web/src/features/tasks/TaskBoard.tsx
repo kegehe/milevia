@@ -1,7 +1,7 @@
 import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useNavigate } from "react-router-dom";
-import { anchorForSlot, compareTaskOrder, isSameSlot, isTaskAwaitingMainMerge, isTaskOrchestrating, positionForMove, priorityLabels, Request, Task, TaskDetail, TaskStatus, Priority, VerificationRun, taskDisplayStatus, taskDisplayStatusClass, taskDisplayTitle } from "./task-model";
+import { Link } from "react-router-dom";
+import { anchorForSlot, botManagesTask, compareTaskOrder, isSameSlot, positionForMove, priorityLabels, Request, Task, TaskDetail, TaskStatus, Priority, VerificationRun, taskDisplayStatus, taskDisplayStatusClass, taskDisplayTitle } from "./task-model";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { TaskTransferDialog } from "./TaskTransferDialog";
@@ -19,10 +19,23 @@ const columnDefinitions: { id: string; label: string; statuses: TaskStatus[] }[]
 const historicalCancelledColumn: { id: string; label: string; statuses: TaskStatus[] } = { id: "cancelled", label: "历史已取消", statuses: ["cancelled"] };
 
 type DragData = { taskID: string; sourceColumnID: string; sourceIndex: number };
+
+// dataTransfer 回退通道的数据可能来自外部或已损坏：解析失败或结构不合法时返回 null，
+// 由调用方按"无有效拖拽数据"静默忽略，不让异常变成未处理的 Promise 拒绝。
+function parseTaskDragData(raw: string): DragData | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const { taskID } = parsed as { taskID?: unknown };
+    if (typeof taskID !== "string" || !taskID) return null;
+    return parsed as DragData;
+  } catch {
+    return null;
+  }
+}
 type DropPlacement = { beforeTaskID?: string; afterTaskID?: string };
 type PendingConfirm = { title: string; message: React.ReactNode; danger?: boolean; confirmLabel?: string; className?: string; icon?: React.ReactNode; onConfirm: () => void; onCancel: () => void } | null;
 type ExecutionPolicy = "approval_required" | "full_control" | "read_only" | "workspace_write";
-type OrchestrationConfig = { projectId: string; enabled: boolean; mainBranch: string; devBranch: string; agentId: "claude-code" | "codex"; verificationCommands: string[]; maxFixRounds: number; frozenReason?: string };
 
 const DRAG_CLICK_SUPPRESSION_MS = 400;
 // 看板每列初始渲染数量；滚动到底部后再追加一批，避免一次性渲染过长的列。
@@ -42,11 +55,10 @@ function verificationPhaseLabel(phase: VerificationRun["phase"]): string {
   return phase;
 }
 
-function TaskToolbarIcon({ name }: { name: "board" | "list" | "workflow" | "batch" | "plus" | "download" | "upload" }) {
+function TaskToolbarIcon({ name }: { name: "board" | "list" | "batch" | "plus" | "download" | "upload" }) {
   const paths = {
     board: <><rect x="3" y="3" width="5" height="5" rx="1" /><rect x="12" y="3" width="5" height="5" rx="1" /><rect x="3" y="12" width="5" height="5" rx="1" /><rect x="12" y="12" width="5" height="5" rx="1" /></>,
     list: <><path d="M8 5h9M8 10h9M8 15h9" /><path d="M4 5h.01M4 10h.01M4 15h.01" /></>,
-    workflow: <><circle cx="5" cy="5" r="2" /><circle cx="15" cy="6" r="2" /><circle cx="10" cy="15" r="2" /><path d="m6.8 6.1 6.4-.8M6.1 6.8l2.8 6.4M13.8 7.7l-2.6 5.5" /></>,
     batch: <><rect x="3" y="3" width="5" height="5" rx="1" /><rect x="3" y="12" width="5" height="5" rx="1" /><path d="M11 5.5h6M11 14.5h6" /></>,
     plus: <><path d="M10 4v12M4 10h12" /></>,
     download: <><path d="M10 3v9" /><path d="m6 8.5 4 4 4-4" /><path d="M3.5 16.5h13" /></>,
@@ -56,7 +68,6 @@ function TaskToolbarIcon({ name }: { name: "board" | "list" | "workflow" | "batc
 }
 
 export function TaskBoard({ projectID, projectName, initialTaskID, permissionMode, request, fail, close, onDispatched }: { projectID: string; projectName?: string; initialTaskID?: string; permissionMode?: ExecutionPolicy; request: Request; fail: (message: string) => void; close: () => void; onDispatched: (message: { id: string; role: "user" | "assistant"; content: string; createdAt: string }, runID: string) => void }) {
-  const navigate = useNavigate();
   const [tasks, setTasks] = useState<Task[]>([]);
   const [view, setView] = useState<"board" | "list">("board");
   const [query, setQuery] = useState("");
@@ -64,7 +75,6 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
   const [editor, setEditor] = useState<EditorState>(null);
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [busy, setBusy] = useState("");
-  const [orchestration, setOrchestration] = useState<OrchestrationConfig | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm>(null);
   const [batchMode, setBatchMode] = useState(false);
   const [selectedIDs, setSelectedIDs] = useState<Set<string>>(new Set());
@@ -75,7 +85,6 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
   const mountedRef = useRef(true);
   const tasksRequestVersion = useRef(0);
   const detailRequestVersion = useRef(0);
-  const orchestrationRequestVersion = useRef(0);
   const documentVisible = useDocumentVisible();
   const prevTasksVisibleRef = useRef(documentVisible);
   const prevDetailVisibleRef = useRef(documentVisible);
@@ -101,11 +110,6 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
       }
     });
   };
-  const loadOrchestration = useCallback(async () => {
-    const requestVersion = ++orchestrationRequestVersion.current;
-    const config = await request<OrchestrationConfig>(`/api/projects/${projectID}/orchestration/config`);
-    if (mountedRef.current && requestVersion === orchestrationRequestVersion.current) setOrchestration(config);
-  }, [projectID, request]);
 
   const loadDetail = useCallback(async (taskID: string) => {
     const requestVersion = ++detailRequestVersion.current;
@@ -120,7 +124,6 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
   };
 
   useEffect(() => { void loadTasks().catch((cause) => { if (mountedRef.current) fail(cause instanceof Error ? cause.message : "无法加载任务"); }); }, [fail, loadTasks]);
-  useEffect(() => { void loadOrchestration().catch((cause) => { if (mountedRef.current) fail(cause instanceof Error ? cause.message : "无法加载自动编排配置"); }); }, [fail, loadOrchestration]);
   // 后台暂停列表与详情轮询；回到前台时补拉一次，首次加载仍由各自的加载入口负责。
   useEffect(() => {
     const becameVisible = documentVisible && !prevTasksVisibleRef.current;
@@ -276,16 +279,6 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
     });
   };
 
-  const enqueue = async () => {
-    if (!detail) return;
-    setBusy("enqueue");
-    try {
-      const action = detail.orchestrationStatus === "stopped" ? "resume" : "enqueue";
-      await request(`/api/tasks/${detail.id}/orchestration/${action}`, { method: "POST", body: "{}" });
-      await Promise.all([refresh(detail.id), loadOrchestration()]);
-    } catch (cause) { if (mountedRef.current) fail(cause instanceof Error ? cause.message : "无法加入自动队列"); }
-    finally { if (mountedRef.current) setBusy(""); }
-  };
 
   const transition = async (action: "reopen" | "stop") => {
     if (!detail) return;
@@ -489,7 +482,6 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
                 「点列头」选出来的其实是筛过的那几条，用户会以为选的是整列。 */}
             <span className="task-batch-hint" data-scope={query.trim() ? "filtered" : "all"}>{query.trim() ? `筛选生效：只作用于搜索出的 ${visibleTasks.length} 项` : view === "board" ? "点列头复选框可整列选择" : "点分组头复选框可整组选择"}</span>
             <span className="task-batch-count">已选 {selectedIDs.size} 项</span>
-            <button disabled={selectedIDs.size === 0 || batchDeleting} onClick={() => navigate(`/projects/${projectID}/supervision?${new URLSearchParams([...selectedIDs].map(id => ["task", id]))}`)}>托管所选任务</button>
             <button className="danger" disabled={selectedIDs.size === 0 || batchDeleting} onClick={batchDelete}>{batchDeleting ? "删除中" : `删除 (${selectedIDs.size})`}</button>
             <button ref={exitBatchRef} className="secondary" disabled={batchDeleting} onClick={exitBatchMode}>取消</button>
           </div>
@@ -507,8 +499,6 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
           </div>
           <div className="task-toolbar-group task-toolbar-commands">
             <label className="task-toolbar-search"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Z" /><path d="m16 16 4 4" /></svg><input ref={searchRef} type="search" value={query} placeholder="搜索任务…" aria-label="搜索任务" onChange={(event) => setQuery(event.target.value)} /></label>
-            <button className="task-toolbar-action" onClick={() => navigate(`/projects/${projectID}/orchestration`)}><TaskToolbarIcon name="workflow" />自动编排</button>
-            <button className="task-toolbar-action" onClick={() => navigate(`/projects/${projectID}/supervision`)}><TaskToolbarIcon name="workflow" />任务托管</button>
             <button className="task-toolbar-action" onClick={() => setTransfer("export")}><TaskToolbarIcon name="download" />导出</button>
             <button className="task-toolbar-action" onClick={() => setTransfer("import")}><TaskToolbarIcon name="upload" />导入</button>
             <button className="task-toolbar-action" onClick={enterBatchMode}><TaskToolbarIcon name="batch" />批量管理</button>
@@ -519,7 +509,7 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
     </header>
     {visibleTasks.length === 0 ? <div className="task-empty" data-state={emptyState?.state ?? "empty"} role="status"><h3>{emptyState?.title ?? "还没有任务"}</h3><p>{emptyState?.description}</p>{emptyState?.state === "filtered" ? <button className="primary" onClick={() => setQuery("")}>清除搜索</button> : emptyState?.state === "hidden" ? <button className="primary" onClick={() => setShowHistoricalCancelled(true)}>显示历史已取消</button> : <button className="primary" onClick={() => setEditor({})}>新建任务</button>}</div> : view === "board" ? <>{uncoveredStatusCount > 0 && <p className="task-board-note" role="status">有 <b>{uncoveredStatusCount}</b> 条任务的状态不在看板列里，切到「列表」可查看与清理。</p>}<TaskBoardColumns tasks={visibleTasks} showHistoricalCancelled={showHistoricalCancelled} open={openDetail} onDrop={handleDrop} batchMode={batchMode} selectedIDs={selectedIDs} toggleSelect={toggleSelect} toggleGroup={toggleGroup} /></> : <TaskList tasks={visibleTasks} showHistoricalCancelled={showHistoricalCancelled} open={openDetail} batchMode={batchMode} selectedIDs={selectedIDs} toggleSelect={toggleSelect} toggleGroup={toggleGroup} />}
     {editor && <TaskEditor projectID={projectID} task={editor.task} request={request} close={() => setEditor(null)} saved={async (taskID) => { setEditor(null); await refresh(taskID); }} fail={fail} />}
-    {detail && <TaskDetailDialog detail={detail} permissionMode={permissionMode} busy={busy} close={closeDetail} refresh={() => refresh(detail.id)} beginDispatch={beginDispatch} enqueue={enqueue} orchestrationEnabled={Boolean(orchestration?.enabled)} transition={transition} deleteTask={deleteTask} confirmTransition={confirmTransition} edit={() => { const task = tasks.find((item) => item.id === detail.id); if (task) { closeDetail(); setEditor({ task }); } }} move={moveTask} canMoveUp={moveIndex > 0} canMoveDown={moveIndex >= 0 && moveIndex < moveOrder.length - 1} request={request} fail={fail} />}
+    {detail && <TaskDetailDialog detail={detail} permissionMode={permissionMode} busy={busy} close={closeDetail} refresh={() => refresh(detail.id)} beginDispatch={beginDispatch} transition={transition} deleteTask={deleteTask} confirmTransition={confirmTransition} edit={() => { const task = tasks.find((item) => item.id === detail.id); if (task) { closeDetail(); setEditor({ task }); } }} move={moveTask} canMoveUp={moveIndex > 0} canMoveDown={moveIndex >= 0 && moveIndex < moveOrder.length - 1} request={request} fail={fail} />}
     {transfer && <TaskTransferDialog mode={transfer} projectID={projectID} projectName={projectName || ""} tasks={tasks} request={request} close={() => setTransfer(null)} onImported={async () => { setQuery(""); setSelectedIDs(new Set()); await refresh(); }} />}
     {pendingConfirm && createPortal(<ConfirmDialog title={pendingConfirm.title} message={pendingConfirm.message} danger={pendingConfirm.danger} confirmLabel={pendingConfirm.confirmLabel} busy={busy === "delete" || batchDeleting} busyLabel="删除中" className={pendingConfirm.className} icon={pendingConfirm.icon} fallbackFocus={() => exitBatchRef.current ?? searchRef.current} onConfirm={pendingConfirm.onConfirm} onCancel={pendingConfirm.onCancel} />, document.body)}
   </section>;
@@ -587,12 +577,13 @@ function TaskBoardColumns({ tasks, showHistoricalCancelled, open, onDrop, batchM
     setDragOverIndex(null);
     // 优先读内存 payload（WebView2 可靠通道）；仅在缺失时回退 dataTransfer（浏览器通道）。
     let dragData: DragData | null = dragPayloadRef.current;
+    dragPayloadRef.current = null;
     if (!dragData) {
       const data = e.dataTransfer.getData("application/x-task-drag");
       if (!data) return;
-      dragData = JSON.parse(data) as DragData;
+      dragData = parseTaskDragData(data);
+      if (!dragData) return;
     }
-    dragPayloadRef.current = null;
     const columnTasks = tasks.filter((t) => {
       const def = definitions.find((d) => d.id === columnID);
       if (!def) return false;
@@ -807,7 +798,7 @@ function TaskEditor({ projectID, task, request, close, saved, fail }: { projectI
   return <TaskDraftAssist projectID={projectID} text={description} request={request} disabled={busy} onUseDescription={setDescription} onCreated={async () => { if (mountedRef.current) await saved(""); }} onState={onDraftState} fail={fail}>{(controls) => editorForm(controls.button, controls.panel)}</TaskDraftAssist>;
 }
 
-function TaskDetailDialog({ detail, permissionMode, busy, close, refresh, beginDispatch, enqueue, orchestrationEnabled, transition, deleteTask, confirmTransition, edit, move, canMoveUp, canMoveDown, request, fail }: { detail: TaskDetail; permissionMode?: ExecutionPolicy; busy: string; close: () => void; refresh: () => Promise<void>; beginDispatch: () => void; enqueue: () => Promise<void>; orchestrationEnabled: boolean; transition: (action: "reopen" | "stop") => Promise<void>; deleteTask: () => void; confirmTransition: () => void; edit: () => void; move: (taskID: string, direction: "up" | "down") => Promise<void>; canMoveUp: boolean; canMoveDown: boolean; request: Request; fail: (message: string) => void }) {
+function TaskDetailDialog({ detail, permissionMode, busy, close, refresh, beginDispatch, transition, deleteTask, confirmTransition, edit, move, canMoveUp, canMoveDown, request, fail }: { detail: TaskDetail; permissionMode?: ExecutionPolicy; busy: string; close: () => void; refresh: () => Promise<void>; beginDispatch: () => void; transition: (action: "reopen" | "stop") => Promise<void>; deleteTask: () => void; confirmTransition: () => void; edit: () => void; move: (taskID: string, direction: "up" | "down") => Promise<void>; canMoveUp: boolean; canMoveDown: boolean; request: Request; fail: (message: string) => void }) {
   const [reviewAction, setReviewAction] = useState<ReviewAction | null>(null);
   const [note, setNote] = useState("");
   const [reviewSubmitting, setReviewSubmitting] = useState(false);
@@ -827,9 +818,8 @@ function TaskDetailDialog({ detail, permissionMode, busy, close, refresh, beginD
     catch (cause) { if (mountedRef.current) fail(cause instanceof Error ? cause.message : "无法提交验收"); }
     finally { if (mountedRef.current) setReviewSubmitting(false); }
   };
-  const reviewBusy = Boolean(busy) || reviewSubmitting || isTaskOrchestrating(detail) || isTaskAwaitingMainMerge(detail);
-  const canResumeStoppedOrchestration = detail.orchestrationStatus === "stopped";
-  return <div className="backdrop" role="dialog" aria-modal="true" aria-labelledby="task-detail-title"><section className="modal task-dialog task-detail-dialog"><header className="task-detail-header"><div className="task-detail-heading"><h2 id="task-detail-title">{taskDisplayTitle(detail)}</h2><div><StatusBadge task={detail} /><span>更新于 {formatDate(detail.updatedAt)}</span></div></div><button type="button" className="task-detail-close" title="关闭" aria-label="关闭" onClick={close}>x</button></header><div className="task-detail-body"><div className="task-detail-meta"><span className={`priority-${detail.priority}`}>{priorityLabels[detail.priority]}优先级</span><span>执行权限：{policyLabel(permissionMode)}</span></div><section className="task-detail-section"><h3>任务说明</h3><p>{detail.description}</p></section><section className="task-detail-section"><h3>执行记录</h3>{detail.runs.length === 0 ? <p className="task-detail-empty">尚未下发。</p> : <div className="task-run-list"><div className="task-run-list-head"><span>次数</span><span>状态</span><span>时间</span></div>{detail.runs.map((run) => <div key={run.id}><b>第 {run.sequence} 次</b><span>{run.status}</span><time>{formatDate(run.createdAt)}</time>{run.failureReason && <small>{run.failureReason}</small>}</div>)}</div>}</section><section className="task-detail-section"><h3>验证记录</h3>{detail.verificationRuns.length === 0 ? <p className="task-detail-empty">尚无验证记录。</p> : <div className="verification-run-list">{detail.verificationRuns.map((run) => <details key={run.id} className="verification-run" open={run.status === "running"}><summary><b>{verificationPhaseLabel(run.phase)}</b><span className={`verification-status ${run.status}`}>{run.status === "running" ? "进行中" : run.status === "passed" ? "通过" : "失败"}</span><time>{formatDate(run.completedAt || run.createdAt)}</time></summary><p>{run.command}{run.reviewedSha ? ` @ ${run.reviewedSha.slice(0, 12)}` : ""}</p>{run.output && <pre>{run.output}</pre>}</details>)}</div>}</section>{reviewAction && <div className="task-review-sheet" ref={reviewSheetRef}><h3>要求修改</h3><textarea autoFocus required disabled={reviewSubmitting} value={note} onChange={(event) => setNote(event.target.value)} placeholder="说明需要补充或修改的内容" /><div><button className="secondary" disabled={reviewSubmitting} onClick={() => setReviewAction(null)}>返回</button><button className="primary" disabled={reviewSubmitting} onClick={() => void submitReview("request_changes")}>{reviewSubmitting ? "提交中" : "提交要求"}</button></div></div>}</div><footer className="task-detail-actions"><div className="task-detail-main-actions">{(detail.status === "todo" || detail.status === "action_required") && <><button className="secondary" disabled={Boolean(busy)} onClick={edit}>编辑</button><button className="secondary" disabled={Boolean(busy) || !canMoveUp} onClick={() => void move(detail.id, "up")}>上移</button><button className="secondary" disabled={Boolean(busy) || !canMoveDown} onClick={() => void move(detail.id, "down")}>下移</button></>}{detail.status === "awaiting_review" && <><button className="secondary" disabled={reviewBusy} onClick={() => setReviewAction("request_changes")}>要求修改</button><button className="primary" disabled={reviewBusy} onClick={() => void submitReview("accept")}>{reviewSubmitting ? "提交中" : "确认完成"}</button></>}{detail.status === "running" && <button className="task-detail-stop" disabled={Boolean(busy)} onClick={() => void transition("stop")}>{busy === "stop" ? "停止中" : "停止任务"}</button>}{(detail.status === "todo" || detail.status === "action_required") && <>{orchestrationEnabled && (canResumeStoppedOrchestration || !detail.orchestrationStatus) && <button className="secondary" disabled={Boolean(busy)} onClick={() => void enqueue()}>{busy === "enqueue" ? "处理中" : canResumeStoppedOrchestration ? "继续自动编排" : "加入自动队列"}</button>}<button className="primary" disabled={!detail.canDispatch || Boolean(busy)} onClick={beginDispatch}>{busy === "dispatch" ? "下发中" : "下发任务"}</button></>}{detail.status === "done" && <button className="secondary" disabled={Boolean(busy)} onClick={confirmTransition}>重新打开</button>}</div><button className="task-detail-delete" disabled={Boolean(busy)} onClick={() => void deleteTask()}>{busy === "delete" ? "删除中" : "删除任务"}</button></footer></section></div>;
+  const reviewBusy = Boolean(busy) || reviewSubmitting;
+  return <div className="backdrop" role="dialog" aria-modal="true" aria-labelledby="task-detail-title"><section className="modal task-dialog task-detail-dialog"><header className="task-detail-header"><div className="task-detail-heading"><h2 id="task-detail-title">{taskDisplayTitle(detail)}</h2><div><StatusBadge task={detail} /><span>更新于 {formatDate(detail.updatedAt)}</span></div></div><button type="button" className="task-detail-close" title="关闭" aria-label="关闭" onClick={close}>x</button></header><div className="task-detail-body"><div className="task-detail-meta"><span className={`priority-${detail.priority}`}>{priorityLabels[detail.priority]}优先级</span><span>执行权限：{policyLabel(permissionMode)}</span></div><section className="task-detail-section"><h3>任务说明</h3><p>{detail.description}</p></section>{detail.bot && <section className="task-detail-section"><h3>Bot 托管</h3>{detail.bot.report && <p>{detail.bot.report}</p>}<Link to={detail.bot.url}>{detail.bot.resultVersion ? `查看 Bot 成果第 ${detail.bot.resultVersion} 版` : "在 Bot 对话中查看和管理"}</Link></section>}<section className="task-detail-section"><h3>执行记录</h3>{detail.runs.length === 0 ? <p className="task-detail-empty">{detail.bot ? "执行记录见 Bot 对话。" : "尚未下发。"}</p> : <div className="task-run-list"><div className="task-run-list-head"><span>次数</span><span>状态</span><span>时间</span></div>{detail.runs.map((run) => <div key={run.id}><b>第 {run.sequence} 次</b><span>{run.status}</span><time>{formatDate(run.createdAt)}</time>{run.failureReason && <small>{run.failureReason}</small>}</div>)}</div>}</section><section className="task-detail-section"><h3>验证记录</h3>{detail.verificationRuns.length === 0 ? <p className="task-detail-empty">尚无验证记录。</p> : <div className="verification-run-list">{detail.verificationRuns.map((run) => <details key={run.id} className="verification-run" open={run.status === "running"}><summary><b>{verificationPhaseLabel(run.phase)}</b><span className={`verification-status ${run.status}`}>{run.status === "running" ? "进行中" : run.status === "passed" ? "通过" : "失败"}</span><time>{formatDate(run.completedAt || run.createdAt)}</time></summary><p>{run.command}{run.reviewedSha ? ` @ ${run.reviewedSha.slice(0, 12)}` : ""}</p>{run.output && <pre>{run.output}</pre>}</details>)}</div>}</section>{reviewAction && <div className="task-review-sheet" ref={reviewSheetRef}><h3>要求修改</h3><textarea autoFocus required disabled={reviewSubmitting} value={note} onChange={(event) => setNote(event.target.value)} placeholder="说明需要补充或修改的内容" /><div><button className="secondary" disabled={reviewSubmitting} onClick={() => setReviewAction(null)}>返回</button><button className="primary" disabled={reviewSubmitting} onClick={() => void submitReview("request_changes")}>{reviewSubmitting ? "提交中" : "提交要求"}</button></div></div>}</div><footer className="task-detail-actions"><div className="task-detail-main-actions">{(detail.status === "todo" || detail.status === "action_required") && <><button className="secondary" disabled={Boolean(busy)} onClick={edit}>编辑</button><button className="secondary" disabled={Boolean(busy) || !canMoveUp} onClick={() => void move(detail.id, "up")}>上移</button><button className="secondary" disabled={Boolean(busy) || !canMoveDown} onClick={() => void move(detail.id, "down")}>下移</button></>}{!detail.bot && detail.status === "awaiting_review" && <><button className="secondary" disabled={reviewBusy} onClick={() => setReviewAction("request_changes")}>要求修改</button><button className="primary" disabled={reviewBusy} onClick={() => void submitReview("accept")}>{reviewSubmitting ? "提交中" : "确认完成"}</button></>}{!detail.bot && detail.status === "running" && <button className="task-detail-stop" disabled={Boolean(busy)} onClick={() => void transition("stop")}>{busy === "stop" ? "停止中" : "停止任务"}</button>}{(detail.status === "todo" || detail.status === "action_required") && <><button className="primary" disabled={Boolean(detail.bot && detail.bot.state !== "cancelled") || !detail.canDispatch || Boolean(busy)} onClick={beginDispatch}>{busy === "dispatch" ? "下发中" : "下发任务"}</button></>}{detail.status === "done" && <button className="secondary" disabled={Boolean(busy)} onClick={confirmTransition}>重新打开</button>}</div>{!botManagesTask(detail) && <button className="task-detail-delete" disabled={Boolean(busy)} onClick={() => void deleteTask()}>{busy === "delete" ? "删除中" : "删除任务"}</button>}</footer></section></div>;
 }
 
 function formatDate(value: string): string {

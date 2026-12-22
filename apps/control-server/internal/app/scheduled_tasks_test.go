@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -132,6 +133,75 @@ func TestDueScheduledTaskClaimsAndLaunchesWhileServiceIsRunning(t *testing.T) {
 	t.Fatalf("due scheduled task did not complete: runs=%#v err=%v", runs, err)
 }
 
+func TestDueScheduledTaskWithBrokenProfileDoesNotBlockOtherDueTasks(t *testing.T) {
+	server := newTestServer(t)
+	server.runner = runnerFunc(func(_ context.Context, _ AgentRunRequest, sink AgentRunSink) error {
+		sink.AssistantText("scheduled output", "")
+		return nil
+	})
+	server.runnerRegistry.register(server.localRunnerID(), server.runner, server.localRunnerMeta())
+	now := time.Now().UTC()
+	runnerID := server.localRunnerID()
+	goodProject, badProject := "schedule-good", "schedule-bad"
+	for _, id := range []string{goodProject, badProject} {
+		if _, err := server.db.Exec(`insert into projects (id,name,path,runner,git_branch,claude_ready,created_at) values (?,?,?,?,?,?,?)`, id, id, t.TempDir(), runnerID, "main", true, now); err != nil {
+			t.Fatalf("insert project %s: %v", id, err)
+		}
+	}
+	badProfile := createCLIManagedProfile(t, server, "claude-code", "broken-model")
+	set := httptest.NewRecorder()
+	server.routes().ServeHTTP(set, httptest.NewRequest(http.MethodPatch, "/api/projects/"+badProject+"/agent-profile", strings.NewReader(`{"agentId":"claude-code","profileId":"`+badProfile.ID+`"}`)))
+	if set.Code != http.StatusOK {
+		t.Fatalf("attach profile to bad project: status=%d body=%s", set.Code, set.Body.String())
+	}
+	// Simulate a route whose profile is no longer admissible.
+	if _, err := server.db.Exec(`update agent_profiles set enabled=0 where id=?`, badProfile.ID); err != nil {
+		t.Fatalf("disable bad profile: %v", err)
+	}
+
+	badDue := now.Add(-2 * time.Second)
+	goodDue := now.Add(-time.Second)
+	badTask := ScheduledTask{ID: "bad-due", ProjectID: badProject, Title: "Broken task", Prompt: "Check", AgentID: "claude-code", PermissionMode: "full_control", ScheduleType: scheduledTaskDaily, Timezone: "UTC", TimeOfDay: now.Format("15:04"), Skills: []string{}, Weekdays: []int{}, Enabled: true, NextRunAt: &badDue, CreatedAt: now, UpdatedAt: now}
+	goodTask := ScheduledTask{ID: "good-due", ProjectID: goodProject, Title: "Healthy task", Prompt: "Check", AgentID: "claude-code", PermissionMode: "full_control", ScheduleType: scheduledTaskDaily, Timezone: "UTC", TimeOfDay: now.Format("15:04"), Skills: []string{}, Weekdays: []int{}, Enabled: true, NextRunAt: &goodDue, CreatedAt: now, UpdatedAt: now}
+	for _, task := range []ScheduledTask{badTask, goodTask} {
+		if err := server.insertScheduledTask(context.Background(), task); err != nil {
+			t.Fatalf("insert scheduled task %s: %v", task.ID, err)
+		}
+	}
+
+	server.runDueScheduledTasks(context.Background(), now)
+
+	// The healthy task must still be claimed and launched in the same round.
+	deadline := time.Now().Add(2 * time.Second)
+	completed := false
+	for time.Now().Before(deadline) {
+		runs, err := server.scheduledTaskRuns(context.Background(), goodTask.ID, 1)
+		if err == nil && len(runs) == 1 && runs[0].Status == scheduledRunSucceeded {
+			completed = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !completed {
+		runs, err := server.scheduledTaskRuns(context.Background(), goodTask.ID, 1)
+		t.Fatalf("healthy due task did not run: runs=%#v err=%v", runs, err)
+	}
+
+	// The broken task leaves a failed, inspectable record and advances its
+	// schedule instead of blocking future rounds.
+	badRuns, err := server.scheduledTaskRuns(context.Background(), badTask.ID, 5)
+	if err != nil {
+		t.Fatalf("read broken task runs: %v", err)
+	}
+	if len(badRuns) != 1 || badRuns[0].Status != scheduledRunFailed || badRuns[0].FailureReason == "" || badRuns[0].FinishedAt == nil || badRuns[0].ConversationID != "" {
+		t.Fatalf("broken task should leave one failed run record: %#v", badRuns)
+	}
+	advanced, err := server.scheduledTaskByID(context.Background(), badTask.ID)
+	if err != nil || !advanced.Enabled || advanced.NextRunAt == nil || !advanced.NextRunAt.After(now) || advanced.LastRunAt == nil {
+		t.Fatalf("broken repeating task should advance to its next occurrence: task=%#v err=%v", advanced, err)
+	}
+}
+
 func TestSkipMissedScheduledTasksDoesNotReplayWhileMileviaWasClosed(t *testing.T) {
 	server := newTestServer(t)
 	projectID := seedScheduledTaskProject(t, server)
@@ -179,10 +249,9 @@ func TestScheduledTaskSkipsWeeklyDaylightSavingGap(t *testing.T) {
 				time.Sleep(time.Until(due.Add(-20 * time.Second)))
 				ctx := t.Context()
 				config := Config{
-					DatabasePath:             filepath.Join(t.TempDir(), "scheduled.db"),
-					WorkspaceGuardDir:        t.TempDir(),
-					DisableSupervisionWorker: true,
-					DisableWSLProbe:          true,
+					DatabasePath:      filepath.Join(t.TempDir(), "scheduled.db"),
+					WorkspaceGuardDir: t.TempDir(),
+					DisableWSLProbe:   true,
 				}
 				dispatched := make(chan struct{}, 2)
 				runner := runnerFunc(func(_ context.Context, _ AgentRunRequest, sink AgentRunSink) error {
@@ -440,6 +509,113 @@ func TestPauseScheduledTaskStopsQueuedRun(t *testing.T) {
 	run, err = server.scheduledTaskRunByID(context.Background(), queued.ID)
 	if err != nil || run.Status != scheduledRunStopped {
 		t.Fatalf("paused queued run should not launch: run=%#v err=%v", run, err)
+	}
+}
+
+func TestResumeOneTimeScheduledTaskRestoresNextRun(t *testing.T) {
+	server := newTestServer(t)
+	projectID := seedScheduledTaskProject(t, server)
+	runAt := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	payload := map[string]any{
+		"title":                "One-time future task",
+		"prompt":               "Run once",
+		"agentId":              "claude-code",
+		"permissionMode":       "full_control",
+		"fullControlConfirmed": true,
+		"scheduleType":         "once",
+		"timezone":             "UTC",
+		"runAt":                runAt.Format(time.RFC3339),
+		"enabled":              true,
+	}
+	created := httptest.NewRecorder()
+	server.routes().ServeHTTP(created, httptest.NewRequest(http.MethodPost, "/api/projects/"+projectID+"/scheduled-tasks", jsonBody(t, payload)))
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create one-time task: status=%d body=%s", created.Code, created.Body.String())
+	}
+	var task ScheduledTask
+	if err := json.NewDecoder(created.Body).Decode(&task); err != nil {
+		t.Fatalf("decode created task: %v", err)
+	}
+	if task.NextRunAt == nil || !task.NextRunAt.Equal(runAt) {
+		t.Fatalf("created one-time task missing next run: %#v", task)
+	}
+
+	paused := httptest.NewRecorder()
+	server.routes().ServeHTTP(paused, httptest.NewRequest(http.MethodPost, "/api/scheduled-tasks/"+task.ID+"/pause", nil))
+	if paused.Code != http.StatusOK {
+		t.Fatalf("pause task: status=%d body=%s", paused.Code, paused.Body.String())
+	}
+	var pausedTask ScheduledTask
+	if err := json.NewDecoder(paused.Body).Decode(&pausedTask); err != nil || pausedTask.Enabled || pausedTask.NextRunAt != nil {
+		t.Fatalf("pause should clear next run: task=%#v err=%v", pausedTask, err)
+	}
+
+	resumed := httptest.NewRecorder()
+	server.routes().ServeHTTP(resumed, httptest.NewRequest(http.MethodPost, "/api/scheduled-tasks/"+task.ID+"/resume", nil))
+	if resumed.Code != http.StatusOK {
+		t.Fatalf("resume task: status=%d body=%s", resumed.Code, resumed.Body.String())
+	}
+	fetched := httptest.NewRecorder()
+	server.routes().ServeHTTP(fetched, httptest.NewRequest(http.MethodGet, "/api/scheduled-tasks/"+task.ID, nil))
+	if fetched.Code != http.StatusOK {
+		t.Fatalf("get task: status=%d body=%s", fetched.Code, fetched.Body.String())
+	}
+	var resumedTask ScheduledTask
+	if err := json.NewDecoder(fetched.Body).Decode(&resumedTask); err != nil {
+		t.Fatalf("decode resumed task: %v", err)
+	}
+	if !resumedTask.Enabled || resumedTask.NextRunAt == nil || !resumedTask.NextRunAt.Equal(runAt) {
+		t.Fatalf("resume should restore next run to runAt %v: %#v", runAt, resumedTask)
+	}
+	claimed, err := server.claimDueScheduledTaskRuns(context.Background(), runAt.Add(time.Second))
+	if err != nil || len(claimed) != 1 || claimed[0].ScheduledTaskID != task.ID {
+		t.Fatalf("resumed one-time task should be claimable when due: claimed=%#v err=%v", claimed, err)
+	}
+}
+
+func TestResumeDisabledOneTimeScheduledTaskRestoresNextRun(t *testing.T) {
+	server := newTestServer(t)
+	projectID := seedScheduledTaskProject(t, server)
+	runAt := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	payload := map[string]any{
+		"title":                "Create disabled one-time task",
+		"prompt":               "Run once",
+		"agentId":              "claude-code",
+		"permissionMode":       "full_control",
+		"fullControlConfirmed": true,
+		"scheduleType":         "once",
+		"timezone":             "UTC",
+		"runAt":                runAt.Format(time.RFC3339),
+		"enabled":              false,
+	}
+	created := httptest.NewRecorder()
+	server.routes().ServeHTTP(created, httptest.NewRequest(http.MethodPost, "/api/projects/"+projectID+"/scheduled-tasks", jsonBody(t, payload)))
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create disabled one-time task: status=%d body=%s", created.Code, created.Body.String())
+	}
+	var task ScheduledTask
+	if err := json.NewDecoder(created.Body).Decode(&task); err != nil {
+		t.Fatalf("decode created task: %v", err)
+	}
+	if task.Enabled || task.NextRunAt != nil {
+		t.Fatalf("disabled one-time task should start without next run: %#v", task)
+	}
+
+	resumed := httptest.NewRecorder()
+	server.routes().ServeHTTP(resumed, httptest.NewRequest(http.MethodPost, "/api/scheduled-tasks/"+task.ID+"/resume", nil))
+	if resumed.Code != http.StatusOK {
+		t.Fatalf("resume task: status=%d body=%s", resumed.Code, resumed.Body.String())
+	}
+	var resumedTask ScheduledTask
+	if err := json.NewDecoder(resumed.Body).Decode(&resumedTask); err != nil {
+		t.Fatalf("decode resumed task: %v", err)
+	}
+	if !resumedTask.Enabled || resumedTask.NextRunAt == nil || !resumedTask.NextRunAt.Equal(runAt) {
+		t.Fatalf("resume should restore next run to runAt %v: %#v", runAt, resumedTask)
+	}
+	claimed, err := server.claimDueScheduledTaskRuns(context.Background(), runAt.Add(time.Second))
+	if err != nil || len(claimed) != 1 || claimed[0].ScheduledTaskID != task.ID {
+		t.Fatalf("resumed disabled one-time task should be claimable when due: claimed=%#v err=%v", claimed, err)
 	}
 }
 
@@ -1239,6 +1415,9 @@ func TestRecoverInterruptedScheduledTasksRemovesPlaceholderConversation(t *testi
 	recovered, err := server.scheduledTaskRunByID(context.Background(), placeholder.ID)
 	if err != nil || recovered.Status != scheduledRunInterrupted || recovered.ConversationID != "" {
 		t.Fatalf("recovered run: %#v err=%v", recovered, err)
+	}
+	if recovered.FailureReason != "Milevia 在本次定时运行开始前已关闭，运行未启动。" {
+		t.Fatalf("recovered run failure reason = %q, want Chinese message", recovered.FailureReason)
 	}
 	var placeholderExists bool
 	if err := server.db.QueryRow(`select exists(select 1 from conversations where id=?)`, conversation.ID).Scan(&placeholderExists); err != nil {

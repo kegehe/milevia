@@ -213,3 +213,19 @@ func TestWSLProjectGitWithoutWSLRunner(t *testing.T) {
 		t.Fatalf("UNC path without WSL runner: err=%v want WSL runner is unavailable", err)
 	}
 }
+
+func TestWSLGitDoesNotFallBackToWindowsForAnotherDistro(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires the Windows Git runner selection path")
+	}
+	server := &Server{wslRunner: &wslAgentRunner{distro: "Ubuntu"}}
+	if _, _, err := server.gitRunnerForWorkspacePath(context.Background(), "wsl-local", `\\wsl.localhost\Debian\home\dev\repo`); !errors.Is(err, errGitWSLDistroMismatch) {
+		t.Fatalf("cross-distro path acquired a Git runner: %v", err)
+	}
+	repo := `\\wsl.localhost\Ubuntu\home\dev\repo`
+	if runner, path, err := server.gitRunnerForWorkspacePath(context.Background(), "wsl-local", repo); err != nil || path != repo {
+		t.Fatalf("matching distro rejected: runner=%T path=%q err=%v", runner, path, err)
+	} else if _, ok := runner.(*gitCLIRunner).backend.(*wslGitBackend); !ok {
+		t.Fatalf("matching distro did not use WSL Git: %T", runner)
+	}
+}

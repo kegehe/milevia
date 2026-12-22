@@ -30,6 +30,7 @@ const (
 	// 客户端应重新拉取未读列表以修正角标，而不是只靠下次重连。
 	stEvNotifications = "notifications"
 	stEvShortcuts     = "shortcuts"
+	stEvProjectBot    = "project-bot"
 )
 
 // StateEvent 是推送给 /ws/events 订阅者的粗粒度失效信号。

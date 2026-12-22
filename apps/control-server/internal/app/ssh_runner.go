@@ -29,22 +29,22 @@ import (
 // sshClient wraps an SSH connection to a remote server. It is safe for
 // concurrent use.
 type sshClient struct {
-	workspaceUncertainty atomic.Uint64
-	workspaceFailures    workspaceFailureTracker
-	mu                   sync.Mutex
-	config               ssh.ClientConfig
-	host                 string
-	port                 int
+	workspaceUncertainty  atomic.Uint64
+	workspaceFailures     workspaceFailureTracker
+	mu                    sync.Mutex
+	config                ssh.ClientConfig
+	host                  string
+	port                  int
 	pinnedHostFingerprint string
-	client               *ssh.Client
-	lastHostKey          string // set after the first successful dial
-	tunnel               net.Listener
-	tunnelReady          chan struct{}
-	tunnelWG             sync.WaitGroup
-	agentConn            net.Conn
-	closed               bool
-	sftpClient           *sftp.Client // 持久化 SFTP 客户端（懒初始化）
-	sftpMu               sync.Mutex   // 保护 sftpClient
+	client                *ssh.Client
+	lastHostKey           string // set after the first successful dial
+	tunnel                net.Listener
+	tunnelReady           chan struct{}
+	tunnelWG              sync.WaitGroup
+	agentConn             net.Conn
+	closed                bool
+	sftpClient            *sftp.Client // 持久化 SFTP 客户端（懒初始化）
+	sftpMu                sync.Mutex   // 保护 sftpClient
 }
 
 func parsePinnedHostKey(value string) (ssh.PublicKey, error) {
@@ -885,12 +885,15 @@ func notifyMCPMessage(sink AgentRunSink, message string) {
 }
 
 func (r *sshRunner) canonicalProjectPath(ctx context.Context, requested string) (string, error) {
-	output, err := r.client.execCommand(ctx, "readlink -f -- "+shellQuote(requested))
+	const pathLimit = 16 << 10
+	output, _, err := r.client.execCommandSeparate(ctx, "readlink -f -- "+shellQuote(requested), pathLimit)
 	if err != nil {
 		return "", fmt.Errorf("解析远端路径失败：%w", err)
 	}
-	resolved := strings.TrimSpace(string(output))
-	if resolved == "" || !strings.HasPrefix(resolved, "/") {
+	// readlink appends one newline. Spaces and earlier newlines can be part
+	// of the directory name, and SSH stderr must stay outside the path.
+	resolved, complete := strings.CutSuffix(string(output), "\n")
+	if len(output) > pathLimit || !complete || !strings.HasPrefix(resolved, "/") || strings.ContainsRune(resolved, 0) {
 		return "", errors.New("远端路径不存在或不是绝对路径")
 	}
 	if !remotePathWithinRoot(r.rootPath, resolved) {

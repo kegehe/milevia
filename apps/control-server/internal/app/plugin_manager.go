@@ -1643,8 +1643,12 @@ func (s *Server) pluginProjectPath(ctx context.Context, runnerID, projectID stri
 		}
 		return "", err
 	}
-	if project.Runner != "" && project.Runner != runnerID {
-		return "", fmt.Errorf("项目不在该执行环境上（项目 runner=%s）", project.Runner)
+	projectRunnerID := project.Runner
+	if projectRunnerID == "" {
+		projectRunnerID = s.localRunnerID()
+	}
+	if projectRunnerID != runnerID {
+		return "", fmt.Errorf("项目不在该执行环境上（项目 runner=%s）", projectRunnerID)
 	}
 	return project.Path, nil
 }

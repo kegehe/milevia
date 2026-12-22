@@ -2,7 +2,7 @@
 
 export interface NotificationEvent {
   id: string;
-  type: string; // "task.done", "task.action_required", "approval.pending", "run.completed", "orchestration.needs_human"
+  type: string; // "task.done", "task.action_required", "approval.pending", "run.completed"
   projectId: string;
   projectName: string;
   /** 任务的通知用标题；服务端算好下发（title 为空时回落描述前 80 字），前端不许从 body 反解析。 */
@@ -85,12 +85,12 @@ export function isWithinQuietHours(now: Date, start: string, end: string): boole
 
 /** 窗口不在前台时要弹 Windows 通知的种类。
  * result：任务完成 / 等待审查，短时弹窗，点正文打开会话。
- * interrupt：需要人处理（提问、任务需要处理、编排卡住），留在屏幕上直到点掉。
+ * interrupt：需要人处理（提问、任务需要处理、历史系统任务需要处理），留在屏幕上直到点掉。
  * approval：命令审批。除了留在屏幕上，还带允许 / 拒绝。 */
 export function windowsToastKind(type: string): "result" | "interrupt" | "approval" | null {
   if (type === "task.done" || type === "task.awaiting_review") return "result";
   if (type === "approval.pending") return "approval";
-  if (type === "task.action_required" || type === "orchestration.needs_human" || type === "ask.pending") return "interrupt";
+  if (type === "task.action_required" || type === "ask.pending") return "interrupt";
   return null;
 }
 
@@ -119,7 +119,7 @@ export function windowsToastSticky(type: string): boolean {
   return kind === "approval" || kind === "interrupt";
 }
 
-const WINDOWS_TOAST_DETAIL_TYPES = new Set(["approval.pending", "orchestration.needs_human", "ask.pending"]);
+const WINDOWS_TOAST_DETAIL_TYPES = new Set(["approval.pending", "ask.pending"]);
 
 function toastDetail(body: string): string {
   const text = body.replace(/\s+/g, " ").trim();
@@ -144,7 +144,7 @@ export function formatDurationMs(durationMs: number): string {
 
 /** Windows 系统弹窗的三行内容。
  * 标题=事件 title；第二行「项目「X」· 任务Y」消费服务端的 projectName/taskTitle；
- * 第三行优先是耗时。审批、提问、编排卡住没有耗时，第三行改用正文（命令、问题或原因）。
+ * 第三行优先是耗时。审批、提问、历史系统任务需要处理没有耗时，第三行改用正文（命令、问题或原因）。
  * 各行都可能为空串，Rust 侧按空串跳过对应行。 */
 export function windowsToastLines(event: Pick<NotificationEvent, "title" | "projectName" | "taskTitle" | "durationMs" | "type" | "body">): { title: string; line1: string; line2: string } {
   const taskTitle = (event.taskTitle ?? "").trim();
@@ -152,12 +152,12 @@ export function windowsToastLines(event: Pick<NotificationEvent, "title" | "proj
   const line1 = projectName && taskTitle ? `项目「${projectName}」· ${taskTitle}` : taskTitle || (projectName ? `项目「${projectName}」` : "");
   const duration = event.durationMs && event.durationMs > 0 ? formatDurationMs(event.durationMs) : "";
   // 完成类没有耗时时留空，不拿正文去填——正文常常是标题的另一种说法。
-  // 审批、提问、编排卡住的正文才是人要看的那一句（命令、问题、原因）。
+  // 审批、提问、历史系统任务需要处理的正文才是人要看的那一句（命令、问题、原因）。
   const line2 = duration || (WINDOWS_TOAST_DETAIL_TYPES.has(event.type) ? toastDetail(event.body ?? "") : "");
   return { title: event.title, line1, line2 };
 }
 
-/** 需要发通知的任务/编排状态 */
+/** 需要发通知的任务/历史系统状态 */
 export const NOTIFIABLE_STATUSES = new Set([
   "action_required",
   "needs_human",

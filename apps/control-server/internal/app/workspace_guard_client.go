@@ -18,15 +18,15 @@ import (
 
 // Path translation is explicit and belongs to the actual filesystem endpoint.
 // In particular an invalid UNC or a lookalike /mnt path never falls back home.
-func (s *Server) workspaceGuardTargetPath(p Project) (supervisionTargetRoute, string, error) {
-	route := s.supervisionProjectRoute(p)
+func (s *Server) workspaceGuardTargetPath(p Project) (workspaceGuardRoute, string, error) {
+	route := s.projectWorkspaceGuardRoute(p)
 	path := p.Path
 	// Ordinary entry points may access a Windows drive through an older
 	// wsl-local management selection. Protect the physical filesystem rather
 	// than inventing a second WSL journal for that drive. Execution routing is
 	// unchanged and supervision still validates its actual Runner separately.
-	if runtime.GOOS == "windows" && route.Environment == agentTargetEnvWSL && route.RunnerID == "wsl-local" && supervisionTargetAbsolutePath("windows", path) && !isWSLUncPath(path) {
-		route = newSupervisionTargetRoute(s.localRunnerID(), agentTargetEnvWindows)
+	if runtime.GOOS == "windows" && route.Environment == agentTargetEnvWSL && route.RunnerID == "wsl-local" && isAbsoluteTargetPath("windows", path) && !isWSLUncPath(path) {
+		route = newWorkspaceGuardRoute(s.localRunnerID(), agentTargetEnvWindows)
 	}
 	if route.local() {
 		canonical, err := canonicalWorkspacePath(path)
@@ -36,7 +36,7 @@ func (s *Server) workspaceGuardTargetPath(p Project) (supervisionTargetRoute, st
 		// Resolve Linux symlink aliases before deciding whether Windows owns the
 		// physical mounted directory. Other platform aliases resolve natively.
 		if runtime.GOOS != "windows" {
-			actual := s.supervisionProjectRoute(Project{Runner: route.RunnerID, Path: canonical})
+			actual := s.projectWorkspaceGuardRoute(Project{Runner: route.RunnerID, Path: canonical})
 			if !actual.local() {
 				route, path = actual, canonical
 			}
@@ -45,7 +45,7 @@ func (s *Server) workspaceGuardTargetPath(p Project) (supervisionTargetRoute, st
 			if runtime.GOOS == "windows" && isWSLUncPath(canonical) {
 				// UNC is a view of the Linux filesystem, not a second Windows
 				// protection domain. Use its actual WSL owner's common journal.
-				route, path = newSupervisionTargetRoute("wsl-local", agentTargetEnvWSL), canonical
+				route, path = newWorkspaceGuardRoute("wsl-local", agentTargetEnvWSL), canonical
 			} else {
 				return route, canonical, nil
 			}
@@ -83,24 +83,24 @@ func (s *Server) workspaceGuardTargetPath(p Project) (supervisionTargetRoute, st
 	if route.Environment == agentTargetEnvWindows {
 		targetOS = "windows"
 	}
-	if !supervisionTargetAbsolutePath(targetOS, path) {
+	if !isAbsoluteTargetPath(targetOS, path) {
 		return route, "", targetexec.ErrConflict
 	}
 	return route, path, nil
 }
 
-func (s *Server) connectWorkspaceGuard(ctx context.Context, route supervisionTargetRoute) (*supervisionTargetLink, error) {
+func (s *Server) connectWorkspaceGuard(ctx context.Context, route workspaceGuardRoute) (*workspaceGuardLink, error) {
 	if _, err := s.db.ExecContext(ctx, `insert into supervision_target_routes(connection_key,runner_id,environment) values (?,?,?) on conflict(connection_key) do nothing`, route.Key, route.RunnerID, route.Environment); err != nil {
 		return nil, err
 	}
-	s.supervisionMu.Lock()
+	s.workspaceGuardTargetMu.Lock()
 	if s.runtimeCtx == nil || s.runtimeCtx.Err() != nil {
-		s.supervisionMu.Unlock()
+		s.workspaceGuardTargetMu.Unlock()
 		return nil, targetexec.ErrClosed
 	}
 	if s.workspaceGuardTargets == nil {
-		s.workspaceGuardTargets = newSupervisionTargetConnections(s.runtimeCtx, func(ctx context.Context, key string) (*supervisionTargetLink, error) {
-			runner, _, err := s.supervisionTargetRouteRunner(ctx, key)
+		s.workspaceGuardTargets = newWorkspaceGuardConnections(s.runtimeCtx, func(ctx context.Context, key string) (*workspaceGuardLink, error) {
+			runner, _, err := s.workspaceGuardRouteRunner(ctx, key)
 			if err != nil {
 				return nil, err
 			}
@@ -109,7 +109,7 @@ func (s *Server) connectWorkspaceGuard(ctx context.Context, route supervisionTar
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return nil, err
 			}
-			link, err := openSupervisionTargetMode(ctx, s.config, runner, expected, "", "workspace-guard")
+			link, err := openWorkspaceGuardTarget(ctx, s.config, runner, expected, "")
 			if err != nil {
 				return nil, err
 			}
@@ -129,7 +129,7 @@ func (s *Server) connectWorkspaceGuard(ctx context.Context, route supervisionTar
 		})
 	}
 	pool := s.workspaceGuardTargets
-	s.supervisionMu.Unlock()
+	s.workspaceGuardTargetMu.Unlock()
 	return pool.acquire(ctx, route.Key)
 }
 

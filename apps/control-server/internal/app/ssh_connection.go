@@ -745,9 +745,6 @@ func (s *Server) deleteSSHConnection(w http.ResponseWriter, r *http.Request) {
 	s.sshMu.Lock()
 	defer s.sshMu.Unlock()
 	runnerID := "ssh-" + id
-	if s.terminals != nil {
-		s.terminals.closeRunner(runnerID)
-	}
 	var projCount int
 	if err := s.db.QueryRowContext(r.Context(), `select count(*) from projects where coalesce(nullif(runner_id,''),runner)=?`, runnerID).Scan(&projCount); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -762,6 +759,11 @@ func (s *Server) deleteSSHConnection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The database row is gone, so no new Runner can be registered for it.
+	// Only tear down terminals once deletion actually succeeded — a rejected
+	// delete (associated projects, DB error) must leave open sessions untouched.
+	if s.terminals != nil {
+		s.terminals.closeRunner(runnerID)
+	}
 	if oldRunner, ok := s.runnerRegistry.get(runnerID); ok {
 		if oldSSH, ok := oldRunner.(*sshRunner); ok {
 			_ = oldSSH.client.close()
@@ -833,25 +835,27 @@ func (s *Server) disconnectSSHConnection(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	runnerID := "ssh-" + c.ID
-	if s.terminals != nil {
-		s.terminals.closeRunner(runnerID)
-	}
 	if err := s.ensureSSHRunnerInactive(r.Context(), runnerID); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
 	}
 	s.sshMu.Lock()
 	defer s.sshMu.Unlock()
-	if oldRunner, ok := s.runnerRegistry.get(runnerID); ok {
-		if oldSSH, ok := oldRunner.(*sshRunner); ok {
-			_ = oldSSH.client.close()
-		}
-	}
 	c.Status = "disconnected"
 	c.UpdatedAt = time.Now().UTC()
 	if _, err := s.db.ExecContext(r.Context(), `update ssh_connections set status=?,error_msg='',updated_at=? where id=?`, c.Status, c.UpdatedAt, c.ID); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
+	}
+	// Only tear down live sessions once the disconnect is actually persisted; a
+	// rejected disconnect must leave open sessions and the runner untouched.
+	if oldRunner, ok := s.runnerRegistry.get(runnerID); ok {
+		if oldSSH, ok := oldRunner.(*sshRunner); ok {
+			_ = oldSSH.client.close()
+		}
+	}
+	if s.terminals != nil {
+		s.terminals.closeRunner(runnerID)
 	}
 	s.runnerRegistry.unregister(runnerID)
 	// 连接断了，那台机器上的读数从这一刻起就是过期的（下次连上可能是另一台了）。

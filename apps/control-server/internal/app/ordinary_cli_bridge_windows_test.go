@@ -32,7 +32,7 @@ func TestOrdinaryCLIRealWSLContainmentAndRecovery(t *testing.T) {
 	}
 	config := Config{SupervisionTargetsDir: bundle}
 	runner := newWSLAgentRunner(config, distro, ctx)
-	raw, err := runner.supervisionTargetCommand(ctx, `mktemp -d /tmp/milevia-ordinary-cli-XXXXXX`, nil)
+	raw, err := runner.workspaceGuardTargetCommand(ctx, `mktemp -d /tmp/milevia-ordinary-cli-XXXXXX`, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +53,7 @@ case "$mode" in
    while :; do sleep 1; done;;
 esac
 `
-	if _, err := runner.supervisionTargetCommand(ctx, `mkdir -p "$1/first" "$1/second" "$1/fork"; ln -s -- "$1/fork" "$1/alias"; cat >"$1/fixture.sh"`, []byte(fixture), root); err != nil {
+	if _, err := runner.workspaceGuardTargetCommand(ctx, `mkdir -p "$1/first" "$1/second" "$1/fork"; ln -s -- "$1/fork" "$1/alias"; cat >"$1/fixture.sh"`, []byte(fixture), root); err != nil {
 		t.Fatal(err)
 	}
 	s := newTestServer(t)
@@ -109,7 +109,7 @@ esac
 		}
 		deadline := time.Now().Add(10 * time.Second)
 		for {
-			if _, err := runner.supervisionTargetCommand(ctx, `test -f "$1/leaf.pid"`, nil, root+"/"+name); err == nil {
+			if _, err := runner.workspaceGuardTargetCommand(ctx, `test -f "$1/leaf.pid"`, nil, root+"/"+name); err == nil {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -132,7 +132,7 @@ esac
 	defer stopSecond()
 	defer releaseSecond()
 	loseFirst()
-	route := s.supervisionProjectRoute(project)
+	route := s.projectWorkspaceGuardRoute(project)
 	link, err := s.connectWorkspaceGuard(ctx, route)
 	if err != nil {
 		t.Fatal(err)
@@ -196,7 +196,7 @@ func TestOrdinaryCLIRealSSHProtocolWithLinuxContainer(t *testing.T) {
 		distro = "Ubuntu-24.04"
 	}
 	wsl := newWSLAgentRunner(Config{}, distro, ctx)
-	raw, err := wsl.supervisionTargetCommand(ctx, `mktemp -d /tmp/milevia-ordinary-ssh-XXXXXX`, nil)
+	raw, err := wsl.workspaceGuardTargetCommand(ctx, `mktemp -d /tmp/milevia-ordinary-ssh-XXXXXX`, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

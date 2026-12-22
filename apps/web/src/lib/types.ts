@@ -11,7 +11,7 @@ export type Project = { id: string; name: string; pathDisplay: string; fullPath:
 // /api/projects/availability 的单项：项目连通性探测结果（远端 / 跨端 codex 就绪）。
 // 列表接口不再同步探活，这份结果由前端单独拉取后按项目 id 合并。
 export type ProjectAvailability = { id: string; claudeReady: boolean; codexReady: boolean; agentReady: boolean };
-export type ProjectStatus = { running: boolean; conversationCount: number; activeTitle: string; insightsRunning: boolean; insightsMessage: string; supervisionState?: string };
+export type ProjectStatus = { running: boolean; conversationCount: number; activeTitle: string; insightsRunning: boolean; insightsMessage: string; botActivity?: "working" | "replying" | "stopping" | "checking_exit" };
 // 开发进程运行状态（/api/projects/processes/statuses + /ws/processes）。
 // 与会话状态 ProjectStatus 语义独立，由 ProcessStatusProvider 单独拥有。
 export type RunStatus = "stopped" | "starting" | "running" | "stopping" | "failed";
@@ -32,7 +32,9 @@ export type AgentModelOption = { id: string; label?: string; description?: strin
 // 数组曾经让渲染路径上的 .length 直接抛错——取值一律经 lib/model-options.ts 的
 // modelList()，类型上就不要再假装它一定在。
 export type ConversationModels = { conversationId: string; agentId: AgentID; selected: string; effective: string; source: "override" | "profile" | "cli_default"; models: AgentModelOption[] | null; customAllowed: boolean; reasoningEffort?: string; reasoningOptions?: string[]; reasoningCustomAllowed?: boolean; note?: string };
-export type ConversationWorkspace = { id: string; conversationId: string; generation: number; mode: "project_shared" | "isolated_worktree" | string; path: string; branch?: string; baseRevision?: string; state: "provisioning" | "ready" | "active" | "failed" | "archived" | string; active?: boolean; createdAt: string; archivedAt?: string | null };
+export type ConversationWorkspace = { id: string; conversationId: string; generation: number; mode: "project_shared" | "isolated_worktree" | string; path: string; branch?: string; baseRevision?: string; state: "provisioning" | "ready" | "active" | "failed" | "archived" | string; active?: boolean; canRemove?: boolean; removeReason?: string; createdAt: string; archivedAt?: string | null };
+export type ConversationWorkspaceCapabilities = { canCreateIsolated: boolean; createReason?: string };
+export type ConversationWorkspaceList = { items: ConversationWorkspace[]; capabilities: ConversationWorkspaceCapabilities };
 export type ConversationCheckpoint = { id: string; conversationId: string; parentId?: string; agentId: AgentID | string; nativeSessionId?: string; nativeTurnId?: string; runId?: string; prompt: string; hasSnapshot?: boolean; status: "active" | "rewound" | string; createdAt: string; rewoundAt?: string | null; metadata?: string };
 export type MessageAttachment = { path: string; mediaType?: string; size?: number };
 export type Message = { attachments?: MessageAttachment[]; id: string; runId?: string; clientRequestId?: string; role: "user" | "assistant"; content: string; parentToolUseId?: string; createdAt: string };
@@ -347,7 +349,7 @@ export type TimelineItem =
   | { kind: "system"; id: string; createdAt: string; system: SystemItem }
   | { kind: "ask"; id: string; createdAt: string; runId: string; ask: Ask }
   | { kind: "error"; id: string; createdAt: string; runId: string; title: string; detail: string; taskId?: string; rawOutput?: string };
-export type WorkspaceTab = "conversation" | "tasks" | "orchestration" | "supervision" | "files" | "git" | "run" | "terminal" | "insights";
+export type WorkspaceTab = "conversation" | "tasks" | "files" | "git" | "run" | "terminal" | "insights" | "bots";
 export type TerminalSessionInfo = { id: string; projectId: string; workspaceId?: string; environment: string; shell?: string; elevated?: boolean; cwdDisplay?: string; status: "starting" | "running" | "exited" | "failed" | "closed"; createdAt: string };
 // GET .../terminal/sessions 的响应：会话清单 + 服务端下发的并发上限（界面禁用
 // “新建”和计数都以此为准，不再前端硬编码固定值）。

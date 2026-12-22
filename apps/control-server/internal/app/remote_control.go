@@ -2256,7 +2256,7 @@ func (s *Server) executeRemoteCommand(ctx context.Context, command remoteCommand
 		// 它正在看的那条会话：POST /api/tasks/{id}/dispatch {"conversationId": ...}）。
 		//
 		// 不带的话回落到"项目里最近活跃的空闲会话"——那条可能是编排用的后台会话
-		// （is_current=0，见 orchestration.go 的 insert），而手机端的快照每个项目只带一条会话
+		// （旧记录可能 is_current=0），而手机端的快照每个项目只带一条会话
 		// （remoteSnapshotConversationsPerProject），它渲染不出别的会话：症状就是
 		// "点了下发、屏幕上什么都没发生，人还停在任务队列面板上"。
 		var input struct {

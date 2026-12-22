@@ -7,11 +7,12 @@ import { CommitPushMenu } from "./CommitPushMenu";
 import { ConflictSolveView } from "./ConflictSolveView";
 import { GitStashPanel } from "./GitStashPanel";
 import { GitStashesView } from "./GitStashesView";
+import { GitHubCIPanel } from "./GitHubCIPanel";
 import { GitStashDialog, isStashConfirmation, type GitStashAction, type GitStashConfirmation } from "./GitStashDialog";
 import { useCodeFontSize } from "../files/useCodeFontSize";
 
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
-type Tab = "changes" | "stashes" | "branches";
+type Tab = "changes" | "stashes" | "branches" | "github";
 type ResolveAction = "ours" | "theirs" | "delete" | "working";
 
 const GIT_REFRESH_IN_PROGRESS = "正在刷新仓库状态";
@@ -115,6 +116,7 @@ const tabs: { id: Tab; label: string }[] = [
   { id: "changes", label: "变更" },
   { id: "stashes", label: "暂存" },
   { id: "branches", label: "分支" },
+  { id: "github", label: "PR / CI" },
 ];
 
 function gitPullTarget(snapshot: GitSnapshot | null): { remote: string; branch: string } {
@@ -841,7 +843,7 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
         {mobile
           ? <p className="git-init-empty-note">手机端不提供初始化操作。请在电脑上初始化这个项目，然后在右上角 ⋯ 里点「刷新仓库状态」。</p>
           : <button className="primary" type="button" disabled={initializingRepo} onClick={() => void initializeRepo()}>{initializingRepo ? "正在初始化..." : "初始化 Git 仓库"}</button>}
-        {mobile ? null : <p className="git-init-empty-note">初始化后建议先提交一个初始 commit，方能使用隔离工作区 / 自动编排。</p>}
+        {mobile ? null : <p className="git-init-empty-note">初始化后建议先提交一个初始 commit，方能使用隔离工作区。</p>}
       </div>
     </section>;
   }
@@ -850,7 +852,7 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
   // 全是按这个结构写的，动它就等于动手机端发版。
   // 「暂存」tab 是桌面端专属：手机端页签仍是两项（filter 掉），Stash 依旧在侧栏
   // 面板里（GitStashPanel）—— 手机端 DOM 是定稿契约（docs/41 §6.2）。
-  const visibleTabs = mobile ? tabs.filter((item) => item.id !== "stashes") : tabs;
+  const visibleTabs = mobile ? tabs.filter((item) => item.id !== "stashes" && item.id !== "github") : tabs;
   const tabsNav = <nav className="git-tabs" aria-label="Git工作台视图">
       <div className="git-tab-list" role="tablist" aria-label="Git工作台视图">{visibleTabs.map((item) => <button type="button" key={item.id} id={`git-tab-${item.id}`} role="tab" aria-controls={`git-view-${item.id}`} className={tab === item.id ? "active" : ""} aria-selected={tab === item.id} tabIndex={tab === item.id ? 0 : -1} onClick={() => selectTab(item.id)} onKeyDown={(event) => handleTabKeyDown(event, item.id, visibleTabs)}>{item.label}{item.id === "changes" && changeCount > 0 ? <b>{changeCount}</b> : item.id === "stashes" && stashes?.length ? <b>{stashes.length}</b> : null}</button>)}</div>
     </nav>;
@@ -890,11 +892,12 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
           工作区**的 —— 拿它顶上，用户看到的是 A 的变更列表，点下去可能写进 B。
           `loading` 只由首屏那一档置位（后台对账一概不置），所以它本身就等于
           "屏幕上这份数据不属于当前工作区"，不需要再加一个 snapshot 非空的限定。 */}
-      {loading ? <GitSkeleton /> : !snapshot ? <div className="git-empty">无法读取仓库状态</div> : <>
+      {tab === "github" && <GitHubCIPanel projectID={projectID} conversationId={conversationId} localBranch={snapshot?.head.branch} request={request} />}
+      {tab !== "github" && <>{loading ? <GitSkeleton /> : !snapshot ? <div className="git-empty">无法读取仓库状态</div> : <>
         {tab === "changes" && <div id="git-view-changes" role="tabpanel" aria-labelledby="git-tab-changes"><Changes stashPanel={mobile ? <GitStashPanel stashes={stashes} busy={Boolean(mutating)} dirty={changeCount > 0} blocked={stashBlocked} hasHead={/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(snapshot.head.oid)} request={openStashConfirmation} /> : null} grouped={grouped} selectedDiff={selectedDiff} openDiff={openDiff} closeDiff={closeDiff} conflictOverview={conflictOverview} conflictsState={conflictsState} conflictPath={conflictPath} openConflict={openConflict} closeConflict={closeConflict} resolveConflict={resolveConflict} requestAbortConflict={requestAbortConflict} requestFinishConflict={requestFinishConflict} projectID={projectID} conversationId={conversationId} request={request} fail={fail} mobile={mobile} mutatePath={mutatePath} stageAll={stageAll} unstageAll={unstageAll} requestDiscardWorktree={(path, untracked) => setConfirmation({ type: "discard-worktree", path, untracked })} requestDiscardAll={() => setConfirmation({ type: "discard-all" })} requestCommit={() => setConfirmation({ type: "commit" })} requestAmend={() => setConfirmation({ type: "amend" })} requestCommitPush={requestCommitPush} pushOption={pushOption} commitMessage={commitMessage} setCommitMessage={setCommitMessage} mutating={mutating} changeCount={changeCount} /></div>}
         {tab === "stashes" && <div id="git-view-stashes" role="tabpanel" aria-labelledby="git-tab-stashes"><GitStashesView stashes={stashes} busy={Boolean(mutating)} dirty={changeCount > 0} blocked={stashBlocked} hasHead={/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(snapshot.head.oid)} request={openStashConfirmation} loadDetail={loadStashDetail} /></div>}
         {tab === "branches" && <div id="git-view-branches" role="tabpanel" aria-labelledby="git-tab-branches"><Branches branches={branches} historyRevision={historyRevision} mutating={mutating} projectID={projectID} conversationId={conversationId} request={request} fail={fail} requestSwitchBranch={(branch, remote) => setConfirmation({ type: "switch-branch", branch, remote })} requestCreateBranch={(name, startPoint) => void createBranch(name, startPoint)} /></div>}
-      </>}
+      </>}</>}
     </main>
     {confirmation ? (isStashConfirmation(confirmation) ? <GitStashDialog key={confirmation.type} confirmation={confirmation} changes={changes} blocked={stashBlocked} busy={Boolean(mutating)} branch={snapshot?.head.branch || ""} close={() => setConfirmation(null)} loadDetail={loadStashDetail} execute={stashAction} /> : <GitConfirmation stashBlocked={stashBlocked} key={confirmation.type} requestStash={() => openStashConfirmation({ type: "stash-create" })} confirmation={confirmation} snapshot={snapshot} conflictOverview={conflictOverview} stagedCount={grouped.staged.length} trackedChangeCount={trackedChangeCount} untrackedChangeCount={untrackedChangeCount} commitMessage={commitMessage} busy={Boolean(mutating)} close={() => setConfirmation(null)} commit={commit} commitAmend={commitAmend} commitAndPush={commitAndPush} discardWorktree={discardWorktree} discardAll={discardAll} fetchRemote={fetchRemote} pullRemote={pullRemote} pushBranch={pushBranch} switchBranch={switchBranch} abortConflict={abortConflict} finishConflict={finishConflict} remoteFeedback={remoteFeedback} />) : null}
   </section>;

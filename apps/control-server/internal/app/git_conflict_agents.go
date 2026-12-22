@@ -150,7 +150,7 @@ func (s *Server) runConflictSuggestionAgent(ctx context.Context, project Project
 }
 
 type conflictSuggestionTurnSink struct {
-	orchestrationReviewSink
+	assistantTextSink
 	finished chan error
 	once     sync.Once
 }

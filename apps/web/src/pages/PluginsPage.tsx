@@ -14,7 +14,7 @@ import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { useProjectContext } from "../stores/useProjectStore";
 import { api } from "../lib/api";
-import type { Project, RunnerInfo } from "../lib/types";
+import type { RunnerInfo } from "../lib/types";
 import { AgentLogo } from "../components/AgentLogo";
 import { agentLogoKey } from "../lib/cli-tools-view";
 import "./plugins.css";
@@ -133,7 +133,7 @@ const ALL_SCOPES: Scope[] = ["user", "project", "local"];
 
 export default function PluginsPage() {
   const navigate = useNavigate();
-  const { projects, refreshProjects } = useProjectContext();
+  const { projects, projectsLoaded, projectsLoading, refreshProjects } = useProjectContext();
 
   const [runners, setRunners] = useState<RunnerInfo[]>([]);
   const [runnersState, setRunnersState] = useState<"loading" | "ready" | "error">("loading");
@@ -176,16 +176,32 @@ export default function PluginsPage() {
   const requestVersion = useRef(0);
   const availableVersion = useRef(0);
   const detailsVersion = useRef(0);
+  const installVersion = useRef(0);
+  // 记录“被关闭的是哪一次安装”：关闭后新开的安装弹窗不该被上一次在途请求的结果关掉。
+  const installDismissedVersion = useRef<number | null>(null);
+  const marketAddVersion = useRef(0);
 
   const supportedScopes = (view?.capabilities.scopes?.length ? view.capabilities.scopes : ALL_SCOPES).filter(
     (scope): scope is Scope => scope === "user" || scope === "project" || scope === "local",
   );
+
+  const localRunner = runners.some((runner) => runner.id === runnerId && runner.local);
+  const projectChoices = projects.filter((project) => (project.runner ? project.runner === runnerId : localRunner));
+  const projectPlaceholder = projectChoices.length ? "选择项目"
+    : projectsLoaded ? "当前执行环境没有可选项目"
+      : projectsLoading ? "正在读取项目…" : "读不到项目列表";
+  const selectedInstallProject = projectChoices.some((project) => project.id === installProject) ? installProject : "";
+  const selectedMarketProject = projectChoices.some((project) => project.id === marketProject) ? marketProject : "";
+  const installProjectMissing = installScope !== "user" && !selectedInstallProject;
+  const marketProjectMissing = marketScope !== "user" && !selectedMarketProject;
 
   // 切换执行环境 / 工具后，旧环境打开的详情、安装、卸载对话框都失去上下文，直接关掉，
   // 避免把"A 环境的插件"误操作到 B 环境。
   useEffect(() => {
     detailsVersion.current++;
     availableVersion.current++;
+    installVersion.current++;
+    marketAddVersion.current++;
     setDetails(null);
     setDetailsError("");
     setInstallTarget(null);
@@ -199,6 +215,7 @@ export default function PluginsPage() {
     setInstallProject("");
     // 旧环境的在途请求不能继续冻结新环境的按钮：它自己的 finally 会再清一次 busy。
     setBusy("");
+    setInstallRunning(false);
     setAvailableLoading(false);
     setDetailsLoading(false);
     setAvailable(null);
@@ -327,8 +344,9 @@ export default function PluginsPage() {
     if (result.needsConfirmation) return result;
     toast[result.ok ? "success" : "error"](result.ok ? success : result.message || "操作失败");
     if (result.ok) {
+      const availableRequestVersion = availableVersion.current;
       await loadView();
-      if (available) await loadAvailable();
+      if (available && availableRequestVersion === availableVersion.current) await loadAvailable();
     }
     return result;
   };
@@ -427,12 +445,20 @@ export default function PluginsPage() {
     setUninstallTarget(null);
   };
 
+  const closeInstall = () => {
+    installDismissedVersion.current = installVersion.current;
+    setInstallTarget(null);
+    setInstallConfirm(null);
+  };
+
   const submitInstall = async (acceptCommandSha256 = "") => {
-    if (!installTarget) return;
-    if (installScope !== "user" && !installProject) {
+    if (!installTarget?.id || installRunning) return;
+    if (installProjectMissing) {
       setInstallError("项目范围需要先选择一个项目");
       return;
     }
+    const version = ++installVersion.current;
+    const dismissed = () => installDismissedVersion.current === version;
     setInstallRunning(true);
     setInstallError("");
     try {
@@ -443,52 +469,63 @@ export default function PluginsPage() {
           plugin: installTarget.id,
           marketplace: marketplaceName(installTarget),
           scope: installScope,
-          projectId: installProject,
+          projectId: installScope === "user" ? "" : selectedInstallProject,
           acceptCommandSha256,
         }),
       });
+      if (version !== installVersion.current) return;
       if (result.needsConfirmation) {
-        setInstallConfirm(result);
+        if (!dismissed()) setInstallConfirm(result);
         return;
       }
       await afterMutation(result, "已安装");
-      if (result.ok) {
-        setInstallTarget(null);
-        setInstallConfirm(null);
-      }
+      if (result.ok && version === installVersion.current && !dismissed()) closeInstall();
     } catch (cause) {
-      setInstallError(cause instanceof Error ? cause.message : "安装失败");
+      if (version === installVersion.current && !dismissed()) {
+        setInstallError(cause instanceof Error ? cause.message : "安装失败");
+      }
     } finally {
-      setInstallRunning(false);
+      // 切换环境或关闭弹窗只丢弃旧界面的结果，服务端请求仍在进行。
+      // 只有仍属于当前这次安装时才清忙碌态，避免旧请求结束把新安装的进度清掉。
+      if (version === installVersion.current) setInstallRunning(false);
     }
   };
 
   const addMarketplace = async () => {
     const source = marketSource.trim();
     if (!source) return;
-    if (marketScope !== "user" && !marketProject) {
+    if (marketProjectMissing) {
       toast.error("项目范围需要先选择一个项目");
       return;
     }
+    const version = ++marketAddVersion.current;
     setBusy("market:add");
-    try {      const result = await api<PluginActionResult>(`/api/runners/${runnerId}/plugin-marketplaces`, {
+    try {
+      const result = await api<PluginActionResult>(`/api/runners/${runnerId}/plugin-marketplaces`, {
         method: "POST",
-        body: JSON.stringify({ agentId, source, scope: marketScope, projectId: marketProject }),
+        body: JSON.stringify({
+          agentId,
+          source,
+          scope: marketScope,
+          projectId: marketScope === "user" ? "" : selectedMarketProject,
+        }),
       });
+      if (version !== marketAddVersion.current) return;
       if (result.needsConfirmation) {
         toast.error("该市场要求先确认命令，请稍后重试");
         return;
       }
       toast[result.ok ? "success" : "error"](result.ok ? "已添加市场" : result.message || "添加失败");
       if (result.ok) {
-        setMarketSource("");
+        setMarketSource((current) => (current.trim() === source ? "" : current));
         await loadView();
       }
     } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : "添加市场失败");
+      if (version === marketAddVersion.current) {
+        toast.error(cause instanceof Error ? cause.message : "添加市场失败");
+      }
     } finally {
-      // 切环境时 busy 会被重置；这里只在仍属于本次操作时才清，避免把新环境的进度清掉。
-      setBusy((prev) => (prev === "market:add" ? "" : prev));
+      if (version === marketAddVersion.current) setBusy((prev) => (prev === "market:add" ? "" : prev));
     }
   };
 
@@ -528,11 +565,6 @@ export default function PluginsPage() {
     }
   };
 
-  const projectChoices = (): Project[] => {
-    const sameRunner = projects.filter((project) => !project.runner || project.runner === runnerId);
-    return sameRunner.length ? sameRunner : projects;
-  };
-
   const capabilities = view?.capabilities;
   const busyOrLoading = busy !== "";
 
@@ -559,7 +591,10 @@ export default function PluginsPage() {
           </div>
         )}
         <div className="plugins-bar-actions">
-          <button type="button" className="secondary" disabled={viewState === "loading"} onClick={() => void loadView()}>
+          <button type="button" className="secondary" disabled={viewState === "loading"} onClick={() => {
+            void refreshProjects();
+            void loadView();
+          }}>
             <span aria-hidden="true">↻</span> 刷新
           </button>
         </div>
@@ -816,14 +851,19 @@ export default function PluginsPage() {
                         ))}
                       </select>
                       {marketScope !== "user" && (
-                        <select value={marketProject} onChange={(event) => setMarketProject(event.target.value)} aria-label="选择项目">
-                          <option value="">选择项目</option>
-                          {projectChoices().map((project) => (
+                        <select
+                          value={selectedMarketProject}
+                          onChange={(event) => setMarketProject(event.target.value)}
+                          aria-label="选择项目"
+                          disabled={!projectChoices.length}
+                        >
+                          <option value="">{projectPlaceholder}</option>
+                          {projectChoices.map((project) => (
                             <option key={project.id} value={project.id}>{project.name}</option>
                           ))}
                         </select>
                       )}
-                      <button className="primary" type="button" disabled={busyOrLoading || !marketSource.trim()} onClick={() => void addMarketplace()}>
+                      <button className="primary" type="button" disabled={busyOrLoading || !marketSource.trim() || marketProjectMissing} onClick={() => void addMarketplace()}>
                         添加市场
                       </button>
                     </div>
@@ -865,14 +905,14 @@ export default function PluginsPage() {
       )}
 
       {installTarget && (
-        <div className="plugins-drawer-backdrop" role="presentation" onClick={() => setInstallTarget(null)}>
+        <div className="plugins-drawer-backdrop" role="presentation" onClick={closeInstall}>
           <div className="plugins-modal" role="dialog" aria-modal="true" aria-label="安装插件" onClick={(event) => event.stopPropagation()}>
             <header>
               <div>
                 <h2>安装插件</h2>
                 <span>从当前工具已配置的市场安装</span>
               </div>
-              <button type="button" className="plugins-drawer-close" aria-label="关闭" onClick={() => setInstallTarget(null)}>×</button>
+              <button type="button" className="plugins-drawer-close" aria-label="关闭" onClick={closeInstall}>×</button>
             </header>
 
             {installConfirm ? (
@@ -881,9 +921,11 @@ export default function PluginsPage() {
                 <p>只有在你确认来源可信时才继续。命令如下：</p>
                 <pre>{installConfirm.command || "（CLI 未返回命令内容）"}</pre>
                 <p className="plugins-path">sha256: {installConfirm.commandSha256}</p>
+                {installProjectMissing && <p>请返回并重新选择项目。</p>}
+                {installError && <div className="plugins-block plugins-error" role="alert">{installError}</div>}
                 <div className="plugins-modal-actions">
-                  <button className="secondary" type="button" onClick={() => setInstallConfirm(null)}>取消</button>
-                  <button className="primary" type="button" disabled={installRunning} onClick={() => void submitInstall(installConfirm.commandSha256 || "")}>
+                  <button className="secondary" type="button" disabled={installRunning} onClick={() => setInstallConfirm(null)}>取消</button>
+                  <button className="primary" type="button" disabled={installRunning || installProjectMissing} onClick={() => void submitInstall(installConfirm.commandSha256 || "")}>
                     {installRunning ? "安装中…" : "确认执行并安装"}
                   </button>
                 </div>
@@ -903,7 +945,7 @@ export default function PluginsPage() {
                 )}
                 <label className="plugins-field">
                   <span>选择插件</span>
-                  <select value={installTarget.id} onChange={(event) => {
+                  <select disabled={installRunning} value={installTarget.id} onChange={(event) => {
                     const picked = available?.find((item) => item.id === event.target.value);
                     setInstallTarget(picked || { id: "", name: "", installed: false });
                   }}>
@@ -923,7 +965,7 @@ export default function PluginsPage() {
                 <div className="plugins-modal-row">
                   <label className="plugins-field">
                     <span>范围</span>
-                    <select value={installScope} onChange={(event) => setInstallScope(event.target.value as Scope)}>
+                    <select disabled={installRunning} value={installScope} onChange={(event) => setInstallScope(event.target.value as Scope)}>
                       {supportedScopes.map((scope) => (
                         <option key={scope} value={scope}>{scopeOptionLabel(scope, true)}</option>
                       ))}
@@ -932,25 +974,29 @@ export default function PluginsPage() {
                   {installScope !== "user" && (
                     <label className="plugins-field">
                       <span>项目</span>
-                      <select value={installProject} onChange={(event) => setInstallProject(event.target.value)}>
-                        <option value="">选择项目</option>
-                        {projectChoices().map((project) => (
+                      <select
+                        value={selectedInstallProject}
+                        onChange={(event) => setInstallProject(event.target.value)}
+                        disabled={installRunning || !projectChoices.length}
+                      >
+                        <option value="">{projectPlaceholder}</option>
+                        {projectChoices.map((project) => (
                           <option key={project.id} value={project.id}>{project.name}</option>
                         ))}
                       </select>
                     </label>
                   )}
                 </div>
-                {installScope !== "user" && (
+                {installScope !== "user" && projectChoices.length > 0 && (
                   <p className="plugins-confirm-hint">项目范围会写入所选项目的 CLI 配置，可能被提交到版本库。</p>
                 )}
                 {installError && <div className="plugins-block plugins-error" role="alert">{installError}</div>}
                 <div className="plugins-modal-actions">
-                  <button className="secondary" type="button" onClick={() => setInstallTarget(null)}>取消</button>
+                  <button className="secondary" type="button" onClick={closeInstall}>取消</button>
                   <button
                     className="primary"
                     type="button"
-                    disabled={installRunning || !installTarget.id || (installScope !== "user" && !installProject)}
+                    disabled={installRunning || !installTarget.id || installProjectMissing}
                     onClick={() => void submitInstall()}
                   >
                     {installRunning ? "安装中…" : "安装"}

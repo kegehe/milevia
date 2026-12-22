@@ -1,0 +1,464 @@
+import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
+import { ExternalLink } from "../../components/ExternalLink";
+import type { APIError } from "../../lib/api";
+import { isDesktop, openExternal } from "../../lib/runtime";
+
+type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
+type Remote = { name: string; repo: string };
+type Pull = {
+  number: number;
+  title: string;
+  draft: boolean;
+  head: { ref: string; sha: string; repo?: { full_name: string } | null };
+  base: { ref: string };
+};
+type Check = { id: string; name: string; status: string; conclusion?: string; app?: string; url?: string };
+type Target = { conversationId: string; title: string; branch: string; head: string; dirty: boolean; blocked: string };
+type Preview = {
+  check: Check;
+  logState: "available" | "external" | "unavailable" | "empty";
+  log?: string;
+  notice?: string;
+  truncated?: boolean;
+  workflow?: string;
+  attempt?: number;
+  steps?: string[];
+  target?: Target;
+  evidenceId?: string;
+};
+type Login = { status: "idle" | "waiting" | "cancelling" | "connected" | "failed"; attemptId?: string; code?: string; url?: string; message?: string };
+
+function asError(cause: unknown): APIError {
+  return (cause instanceof Error ? cause : new Error("请求失败，请重试。")) as APIError;
+}
+
+function checkFailed(check: Check) {
+  return check.status === "completed" && ["failure", "timed_out", "error"].includes(check.conclusion || "");
+}
+
+function checkLabel(check: Check) {
+  if (checkFailed(check)) return check.conclusion === "timed_out" ? "超时" : "失败";
+  if (check.status === "waiting" || check.conclusion === "action_required") return "等待操作";
+  if (check.status !== "completed") return check.status === "in_progress" ? "进行中" : "等待中";
+  switch (check.conclusion) {
+    case "success": return "通过";
+    case "skipped": return "已跳过";
+    case "neutral": return "中性";
+    case "cancelled": return "已取消";
+    case "stale": return "已失效";
+    default: return check.conclusion || "已完成";
+  }
+}
+
+function checkURL(value?: string) {
+  if (!value) return undefined;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" && !parsed.username && !parsed.password ? parsed.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function GitHubCIPanel({ projectID, conversationId, localBranch, request }: {
+  projectID: string;
+  conversationId?: string;
+  localBranch?: string;
+  request: Request;
+}) {
+  const apiRoot = `/api/projects/${encodeURIComponent(projectID)}/github`;
+  const [remotes, setRemotes] = useState<Remote[] | null>(null);
+  const [remoteName, setRemoteName] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [remoteError, setRemoteError] = useState<APIError | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void request<{ remotes: Remote[] }>(`${apiRoot}/remotes`, { signal: controller.signal }).then((response) => {
+      if (controller.signal.aborted) return;
+      setRemotes(response.remotes);
+      setRemoteName((previous) => response.remotes.find((remote) => remote.name === previous)?.name
+        || response.remotes.find((remote) => remote.name === "upstream")?.name
+        || response.remotes.find((remote) => remote.name === "origin")?.name
+        || response.remotes[0]?.name || "");
+    }).catch((cause: unknown) => {
+      if (!controller.signal.aborted) setRemoteError(asError(cause));
+    });
+    return () => controller.abort();
+  }, [apiRoot, request, revision]);
+
+  function refresh() {
+    setRemotes(null);
+    setRemoteError(null);
+    setRevision((value) => value + 1);
+  }
+
+  const remote = remotes?.find((remote) => remote.name === remoteName);
+  return <section id="git-view-github" className="github-ci" role="tabpanel" aria-labelledby="git-tab-github">
+    <div className="github-ci-toolbar github-ci-repository">
+      {remotes && remotes.length > 1 ? <label><span>GitHub 仓库</span>
+        <select value={remoteName} onChange={(event) => setRemoteName(event.target.value)}>
+          {remotes.map((item) => <option key={item.name} value={item.name}>{item.name} · {item.repo}</option>)}
+        </select>
+      </label> : <strong>{remote?.repo || "GitHub"}</strong>}
+      <button type="button" className="secondary" onClick={refresh} disabled={!remotes && !remoteError}>刷新仓库</button>
+    </div>
+    {remoteError ? <p className="github-ci-note" role="alert">{remoteError.message}</p>
+      : !remotes ? <p className="github-ci-note" role="status">正在识别 GitHub 仓库…</p>
+      : !remote ? <p className="github-ci-note">当前项目没有 GitHub 远端。添加 github.com 的远端后刷新。</p>
+      : <GitHubPulls key={`${remote.name}:${remote.repo}`} request={request} apiRoot={apiRoot} projectID={projectID} remote={remote} localBranch={localBranch} conversationId={conversationId} />}
+  </section>;
+}
+
+function GitHubPulls({ request, apiRoot, projectID, remote, localBranch, conversationId }: {
+  request: Request;
+  apiRoot: string;
+  projectID: string;
+  remote: Remote;
+  localBranch?: string;
+  conversationId?: string;
+}) {
+  const repoQuery = new URLSearchParams({ remote: remote.name, repo: remote.repo }).toString();
+  const [pulls, setPulls] = useState<Pull[]>([]);
+  const [selection, setSelection] = useState<Pull | null>(null);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
+  const [version, setVersion] = useState(0);
+  const [pullError, setPullError] = useState<APIError | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void request<{ pulls: Pull[]; hasMore: boolean }>(`${apiRoot}/pulls?${repoQuery}&page=${page}`, { signal: controller.signal }).then((response) => {
+      if (controller.signal.aborted) return;
+      setPulls((previous) => page === 1 ? response.pulls : [...previous, ...response.pulls.filter((pull) => !previous.some((seen) => seen.number === pull.number))]);
+      setHasMore(response.hasMore);
+      setLoading(false);
+    }).catch((cause: unknown) => {
+      if (controller.signal.aborted) return;
+      setPullError(asError(cause));
+      setLoading(false);
+    });
+    return () => controller.abort();
+  }, [apiRoot, page, repoQuery, request, version]);
+
+  function reload() {
+    setSelection(null);
+    setPage(1);
+    retryPage();
+  }
+
+  function retryPage() {
+    setPullError(null);
+    setLoading(true);
+    setVersion((value) => value + 1);
+  }
+
+  if (pullError?.code === "github_auth_required" || pullError?.code === "github_permission" || pullError?.code === "github_not_found") {
+    return <GitHubConnect request={request} problem={pullError} reload={reload} />;
+  }
+  if (pullError?.code === "github_cli_missing") {
+    return <div className="github-ci-setup" role="alert">
+      <p>{pullError.message}</p>
+      <div className="github-ci-actions">
+        <ExternalLink href="https://cli.github.com/" rel="noopener noreferrer">安装 GitHub CLI</ExternalLink>
+        <button className="secondary" type="button" onClick={reload}>重新检查</button>
+      </div>
+    </div>;
+  }
+
+  const ordered = [...pulls].sort((a, b) => Number(b.head.ref === localBranch) - Number(a.head.ref === localBranch));
+  if (!loading && !pullError && ordered.length === 0) {
+    return <p className="github-ci-placeholder">这个仓库目前没有开放的 PR。</p>;
+  }
+  return <div className="github-ci-grid">
+    <section className="github-ci-pulls" aria-labelledby="github-ci-pull-heading">
+      <h2 id="github-ci-pull-heading">开放的 PR</h2>
+      {ordered.length > 0 && <ul className="github-ci-list">
+        {ordered.map((pull) => <li key={pull.number}><button className="github-ci-pull" type="button" aria-pressed={selection?.number === pull.number} onClick={() => setSelection(pull)}>
+          <strong title={`#${pull.number} ${pull.title}`}>#{pull.number} {pull.title}</strong>
+          <small title={`${pull.head.ref} → ${pull.base.ref}`}><span>{pull.head.ref} → {pull.base.ref}</span>{pull.draft && <b>草稿</b>}{pull.head.ref === localBranch && <b>当前分支</b>}</small>
+        </button></li>)}
+      </ul>}
+      {pullError ? <p className="github-ci-note" role="alert">{pullError.message} {pullError.code !== "github_remote_changed" && <button className="secondary" type="button" onClick={retryPage}>重试</button>}</p>
+        : loading ? <p className="github-ci-note" role="status">正在读取 PR…</p>
+        : hasMore ? <button className="secondary github-ci-load" type="button" onClick={() => { setLoading(true); setPage((value) => value + 1); }}>加载更多 PR</button> : null}
+    </section>
+    {selection ? <GitHubChecks key={`${selection.number}:${selection.head.sha}`} request={request} apiRoot={apiRoot} projectID={projectID} repoQuery={repoQuery} repo={remote.repo} pull={selection} conversationId={conversationId} reloadPulls={reload} />
+      : ordered.length > 0 && <p className="github-ci-placeholder">选择一个 PR 查看 checks。</p>}
+  </div>;
+}
+
+function GitHubConnect({ request, problem, reload }: { request: Request; problem: APIError; reload: () => void }) {
+  const [login, setLogin] = useState<Login>({ status: "idle" });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [copied, setCopied] = useState(false);
+  const opened = useRef("");
+  const startedHere = useRef(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void request<Login>("/api/github/login", { signal: controller.signal }).then((result) => {
+      if (!controller.signal.aborted && !startedHere.current && (result.status === "waiting" || result.status === "cancelling")) setLogin(result);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [request]);
+
+  useEffect(() => {
+    if (busy || !login.attemptId || (login.status !== "waiting" && login.status !== "cancelling")) return;
+    const controller = new AbortController();
+    const url = `/api/github/login?attemptId=${encodeURIComponent(login.attemptId)}`;
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      try {
+        const result = await request<Login>(url, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        if (startedHere.current && result.attemptId && result.code && result.url && opened.current !== result.attemptId && isDesktop()) {
+          opened.current = result.attemptId;
+          void navigator.clipboard?.writeText(result.code).then(() => setCopied(true)).catch(() => {});
+          void openExternal(result.url);
+        }
+        setError("");
+        setLogin(result);
+        if (result.status === "waiting" || result.status === "cancelling") timer = setTimeout(() => void poll(), 1200);
+      } catch (cause) {
+        if (!controller.signal.aborted) {
+          setError(`${asError(cause).message} 正在重新检查授权状态。`);
+          timer = setTimeout(() => void poll(), 2500);
+        }
+      }
+    }
+    void poll();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [busy, login.attemptId, login.status, request]);
+
+  useEffect(() => {
+    if (login.status === "connected") reload();
+  }, [login.status, reload]);
+
+  async function start() {
+    startedHere.current = true;
+    setBusy(true);
+    setError("");
+    setCopied(false);
+    opened.current = "";
+    try {
+      setLogin(await request<Login>("/api/github/login", { method: "POST" }));
+    } catch (cause) {
+      setError(asError(cause).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancel() {
+    if (!login.attemptId) return;
+    setBusy(true);
+    try {
+      setLogin(await request<Login>(`/api/github/login?attemptId=${encodeURIComponent(login.attemptId)}`, { method: "DELETE" }));
+      setError("");
+    } catch (cause) {
+      setError(asError(cause).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyCode() {
+    if (!login.code) return;
+    try {
+      await navigator.clipboard.writeText(login.code);
+      setCopied(true);
+    } catch {
+      setError("可选中页面上的授权码手动复制。");
+    }
+  }
+
+  return <div className="github-ci-setup">
+    {login.status === "waiting" ? <>
+      {login.code && login.url ? <>
+        <p>在浏览器中输入授权码，完成后这里会自动刷新。</p>
+        <code className="github-ci-code">{login.code}</code>
+        <div className="github-ci-actions">
+          <ExternalLink href={login.url} rel="noopener noreferrer">打开 GitHub 授权</ExternalLink>
+          <button className="secondary" type="button" onClick={() => void copyCode()}>{copied ? "授权码已复制" : "复制授权码"}</button>
+        </div>
+      </> : <p role="status">正在发起 GitHub 授权…</p>}
+      <button type="button" className="secondary" disabled={busy} onClick={() => void cancel()}>取消连接</button>
+    </> : login.status === "cancelling" ? <p role="status">正在取消 GitHub 授权…</p> : <>
+      <p>{problem.message}</p>
+      <div className="github-ci-actions">
+      <button type="button" className="primary" disabled={busy} onClick={() => void start()}>{busy ? "正在连接…" : "连接 GitHub"}</button>
+      {problem.code !== "github_auth_required" && <button type="button" className="secondary" onClick={reload}>重新检查权限</button>}
+      </div>
+    </>}
+    {(error || login.message) && <p role="alert">{error || login.message}</p>}
+  </div>;
+}
+
+function GitHubChecks({ request, apiRoot, projectID, repoQuery, repo, pull, conversationId, reloadPulls }: {
+  request: Request;
+  apiRoot: string;
+  projectID: string;
+  repoQuery: string;
+  repo: string;
+  pull: Pull;
+  conversationId?: string;
+  reloadPulls: () => void;
+}) {
+  const path = `${apiRoot}/pulls/${pull.number}`;
+  const query = `${repoQuery}&head=${encodeURIComponent(pull.head.sha)}`;
+  const [checks, setChecks] = useState<Check[] | null>(null);
+  const [checksError, setChecksError] = useState<APIError | null>(null);
+  const [failure, setFailure] = useState<{ checkId: string; expanded: boolean } | null>(null);
+  const [revision, setRevision] = useState(0);
+  const heading = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    heading.current?.scrollIntoView({ block: "nearest" });
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void request<{ checks: Check[] }>(`${path}/checks?${query}`, { signal: controller.signal }).then((response) => {
+      if (!controller.signal.aborted) setChecks(response.checks);
+    }).catch((cause: unknown) => {
+      if (!controller.signal.aborted) setChecksError(asError(cause));
+    });
+    return () => controller.abort();
+  }, [path, query, request, revision]);
+
+  function refreshChecks() {
+    setChecksError(null);
+    setChecks(null);
+    setFailure(null);
+    setRevision((value) => value + 1);
+  }
+
+  const ordered = checks?.slice().sort((a, b) => Number(checkFailed(b)) - Number(checkFailed(a)));
+  return <div className="github-ci-checks">
+    <header className="github-ci-toolbar" ref={heading}>
+      <div className="github-ci-pr-heading"><h2>#{pull.number} {pull.title}</h2><small>{pull.head.repo?.full_name || repo}:{pull.head.ref} · <code>{pull.head.sha.slice(0, 10)}</code></small></div>
+      <div className="github-ci-actions">
+        <ExternalLink href={`https://github.com/${repo}/pull/${pull.number}`} rel="noopener noreferrer">在 GitHub 查看</ExternalLink>
+        <button type="button" className="secondary" onClick={refreshChecks} disabled={!checks && !checksError}>刷新 checks</button>
+      </div>
+    </header>
+    {checksError ? <div className="github-ci-note" role="alert">{checksError.message} {(checksError.code === "github_stale" || checksError.code === "github_auth_required") && <button className="secondary" type="button" onClick={reloadPulls}>刷新 PR 列表</button>}</div>
+      : !ordered ? <p className="github-ci-note" role="status">正在读取 checks…</p>
+      : ordered.length === 0 ? <p className="github-ci-note">这个提交还没有上报 checks。</p>
+      : <ul className="github-ci-statuses">{ordered.map((check) => {
+        const selected = failure?.checkId === check.id;
+        const expanded = selected && failure.expanded;
+        return <li key={check.id}>
+          <div className="github-ci-check-row">
+            <span className={checkFailed(check) ? "github-ci-failed" : undefined}>{checkLabel(check)}</span>
+            <span title={check.name}>{check.name}{check.app && <small>{check.app}</small>}</span>
+            {checkFailed(check) ? <button type="button" className="secondary" aria-expanded={expanded} aria-controls={selected ? "github-ci-failure" : undefined} onClick={() => setFailure({ checkId: check.id, expanded: !expanded })}>{expanded ? "收起" : "查看失败"}</button>
+              : checkURL(check.url) ? <ExternalLink href={checkURL(check.url)} rel="noopener noreferrer">详情</ExternalLink> : null}
+          </div>
+          {selected && <GitHubFailure key={conversationId || ""} expanded={expanded} request={request} url={`${path}/preview?${query}`} sendURL={`${apiRoot}/send`} projectID={projectID} conversationId={conversationId} check={check} reloadPulls={reloadPulls} />}
+        </li>;
+      })}</ul>}
+  </div>;
+}
+
+function GitHubFailure({ expanded, request, url, sendURL, projectID, conversationId, check, reloadPulls }: {
+  expanded: boolean;
+  request: Request;
+  url: string;
+  sendURL: string;
+  projectID: string;
+  conversationId?: string;
+  check: Check;
+  reloadPulls: () => void;
+}) {
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [previewError, setPreviewError] = useState<APIError | null>(null);
+  const [actionError, setActionError] = useState<APIError | null>(null);
+  const [version, setVersion] = useState(0);
+  const [sending, setSending] = useState(false);
+  const [sent, setSent] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const sendingRef = useRef(false);
+  const previewHeading = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    if (expanded) previewHeading.current?.scrollIntoView({ block: "nearest" });
+  }, [expanded]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void request<Preview>(url, { method: "POST", body: JSON.stringify({ checkId: check.id, conversationId }), signal: controller.signal }).then((response) => {
+      if (!controller.signal.aborted) setPreview(response);
+    }).catch((cause: unknown) => {
+      if (!controller.signal.aborted) setPreviewError(asError(cause));
+    });
+    return () => controller.abort();
+  }, [check.id, conversationId, request, url, version]);
+
+  async function send() {
+    if (sendingRef.current || !preview?.evidenceId || !conversationId) return;
+    sendingRef.current = true;
+    setSending(true);
+    setActionError(null);
+    try {
+      await request<{ messageId: string; runId: string }>(sendURL, {
+        method: "POST", body: JSON.stringify({ evidenceId: preview.evidenceId, conversationId }),
+      });
+      setSent(true);
+    } catch (cause) {
+      setActionError(asError(cause));
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
+    }
+  }
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText([check.name, checkURL(check.url), preview?.log].filter(Boolean).join("\n\n"));
+      setCopied(true);
+    } catch {
+      setActionError(asError(new Error("无法访问剪贴板，可选中日志手动复制。")));
+    }
+  }
+
+  function refreshPreview() {
+    setPreviewError(null);
+    setActionError(null);
+    setCopied(false);
+    setPreview(null);
+    setVersion((value) => value + 1);
+  }
+
+  return <section id="github-ci-failure" className="github-ci-preview" aria-label="失败日志" hidden={!expanded}>
+    <header className="github-ci-toolbar" ref={previewHeading}>
+      <strong>失败日志</strong>
+      {checkURL(check.url) && <ExternalLink href={checkURL(check.url)} rel="noopener noreferrer">原始 check</ExternalLink>}
+    </header>
+    {previewError ? <p className="github-ci-note" role="alert">{previewError.message} {previewError.code === "github_stale" || previewError.code === "github_auth_required"
+      ? <button type="button" className="secondary" onClick={reloadPulls}>刷新 PR 列表</button>
+      : <button type="button" className="secondary" onClick={refreshPreview}>重试</button>}</p>
+      : !preview ? <p className="github-ci-note" role="status">正在读取失败日志…</p>
+      : <>
+        {(preview.workflow || preview.attempt) && <p>{[preview.workflow, preview.attempt && `第 ${preview.attempt} 次运行`].filter(Boolean).join(" · ")}</p>}
+        {!!preview.steps?.length && <ul className="github-ci-steps">{preview.steps.map((step, index) => <li key={`${index}:${step}`}>{step}</li>)}</ul>}
+        {preview.notice && <p className="github-ci-note">{preview.notice}</p>}
+        {preview.log && <><pre tabIndex={0} aria-label="失败日志摘录">{preview.log}</pre>{preview.truncated && <small>已截取部分日志。完整输出见原始 check。</small>}</>}
+        {preview.target?.title && <p className="github-ci-target">目标会话 <strong>{preview.target.title}</strong>{preview.target.head && <> · {preview.target.branch || "分离 HEAD"} · <code>{preview.target.head.slice(0, 10)}</code></>}{preview.target.dirty && " · 含未提交改动"}</p>}
+        {preview.target?.blocked && <p className="github-ci-note">{preview.target.blocked}</p>}
+        <div className="github-ci-actions">
+          {sent ? <span role="status">已发送。 <Link to={`/projects/${encodeURIComponent(projectID)}/conversations/${encodeURIComponent(conversationId || "")}`}>打开会话</Link></span>
+            : preview.evidenceId ? <button className="primary" type="button" disabled={sending} onClick={() => void send()}>{sending ? "正在发送…" : "发给此会话"}</button> : null}
+          {preview.log && <button className="secondary" type="button" onClick={() => void copy()}>{copied ? "日志已复制" : "复制日志"}</button>}
+          {!preview.evidenceId && (preview.logState === "unavailable" || (preview.target?.blocked && conversationId)) && <button className="secondary" type="button" onClick={refreshPreview}>重新打开预览</button>}
+        </div>
+        {actionError && <p className="github-ci-note" role="alert">{actionError.message} {actionError.code === "github_stale" || actionError.code === "github_auth_required"
+          ? <button type="button" className="secondary" onClick={reloadPulls}>刷新 PR 列表</button>
+          : (actionError.code === "github_workspace_changed" || actionError.code === "github_preview_expired") && <button type="button" className="secondary" onClick={refreshPreview}>重新打开预览</button>}</p>}
+      </>}
+  </section>;
+}

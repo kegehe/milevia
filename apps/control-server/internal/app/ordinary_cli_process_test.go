@@ -439,7 +439,7 @@ func TestWorkspaceGuardRecoveryFairAcrossStatesAndBatchLimit(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	route := s.supervisionProjectRoute(p)
+	route := s.projectWorkspaceGuardRoute(p)
 	old := time.Now().UTC().Add(-time.Hour)
 	if _, err := s.db.Exec(`insert into workspace_guard_operations(id,connection_key,path,state,created_at,updated_at,target_id,valid_until) values(?,?,?,'unconfirmed',?,?,?,?)`, token.ID, route.Key, p.Path, old, old.Add(time.Minute), "", token.ValidUntil); err != nil {
 		t.Fatal(err)

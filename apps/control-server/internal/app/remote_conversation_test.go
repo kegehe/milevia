@@ -652,6 +652,7 @@ func TestRelayConversationStopAsksForForceWhenOtherRunsAreQueued(t *testing.T) {
 // 原文是英文，不翻译的话手机端看到的是"当前操作与进行中的操作冲突，请稍后重试。：
 // stop automatic orchestration from the orchestration controls" —— 既没说清发生了什么，
 // 也没说该去哪停。手机端的停止键是它唯一能碰到的停止入口，所以这条文案必须落地。
+
 func TestRelayConversationStopRejectsOrchestrationConversations(t *testing.T) {
 	server, projectID, conversationID := seedTaskConversation(t)
 	// 这条对话被自动编排接管（isOrchestrationConversation 的唯一判据就是这张表里有它的记录），
@@ -680,7 +681,7 @@ func TestRelayConversationStopRejectsOrchestrationConversations(t *testing.T) {
 	if strings.Contains(message, "stop automatic orchestration") {
 		t.Fatalf("英文原文直接透到手机端了：%q", message)
 	}
-	if !strings.Contains(message, "编排") {
-		t.Fatalf("文案没说清该去哪停：%q", message)
+	if !strings.Contains(message, "只读") {
+		t.Fatalf("文案没有说明历史会话只读：%q", message)
 	}
 }

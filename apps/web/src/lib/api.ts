@@ -32,12 +32,6 @@ const probeTimeoutMs = 60_000;
 const runnerListTimeoutMs = 120_000;
 /** 外部进程/网络类长任务：服务端按 30 秒~2 分钟设计（单条 git 命令、MCP 探针、SSH 握手、UAC 等待）。 */
 const externalTaskTimeoutMs = 120_000;
-/**
- * 托管启动：服务端要为每个角色同步核对一次 CLI 能力，最多三个不同 Agent 串行。
- * 本地目标每次 5~15 秒；远端目标每次 connect + capability 共用 35 秒预算，最坏约 105 秒。
- * 取 150 秒贴着这个上限，再大就只是把真卡死也拖到更久之后才报。
- */
-const supervisionStartTimeoutMs = 150_000;
 /** 起草任务。服务端 taskDraftTimeout 是 90 秒；这里多留 10 秒，让服务端的超时文案先回来。 */
 const taskDraftTimeoutMs = 100_000;
 /**
@@ -95,6 +89,7 @@ const pluginMutationTimeoutMs = 6 * 60_000;
  */
 const longRunningEndpoints: Array<{ methods: string[]; pattern: RegExp; timeoutMs: number }> = [
 	{ methods: ["POST"], pattern: /^\/api\/conversations\/[^/]+\/rewind$/, timeoutMs: checkpointRewindTimeoutMs },
+	{ methods: ["GET", "POST"], pattern: /^\/api\/projects\/[^/]+\/github\//, timeoutMs: externalTaskTimeoutMs },
 	// 终端会话导入（docs/59）：预览要扫 20MB transcript，认领要在一个事务里物化几千条事件。
 	{ methods: ["GET"], pattern: /^\/api\/projects\/[^/]+\/external-sessions(\/|$)/, timeoutMs: externalTaskTimeoutMs },
 	{ methods: ["POST"], pattern: /^\/api\/projects\/[^/]+\/external-sessions\/[^/]+\/adopt$/, timeoutMs: externalTaskTimeoutMs },
@@ -127,8 +122,10 @@ const longRunningEndpoints: Array<{ methods: string[]; pattern: RegExp; timeoutM
 	// 终端：起进程本身是同步阻塞的，走 RunAsAdmin 时上限 2 分钟（terminalElevationPromptTimeout）。
 	// 列表是 GET，不在这一档。
 	{ methods: ["POST", "DELETE"], pattern: /^\/api\/projects\/[^/]+\/terminal\/sessions(\/[^/]+)?$/, timeoutMs: externalTaskTimeoutMs },
-	// 建 worktree（跑 git worktree add）
-	{ methods: ["POST"], pattern: /^\/api\/conversations\/[^/]+\/workspaces$/, timeoutMs: externalTaskTimeoutMs },
+	// 会话工作区：创建跑 git worktree add；列表会读 HEAD，并对闲置工作区预检 status /
+	// merge-base；移除要清目录和分支。默认 15 秒会把大仓库 / WSL 上的正常 Git 读写成失败。
+	{ methods: ["GET", "POST"], pattern: /^\/api\/conversations\/[^/]+\/workspaces$/, timeoutMs: externalTaskTimeoutMs },
+	{ methods: ["DELETE"], pattern: /^\/api\/conversations\/[^/]+\/workspaces\/[^/]+$/, timeoutMs: externalTaskTimeoutMs },
 	// 新建会话需要做 profile/runner 就绪检查；SSH/跨环境项目可能包含网络探测。
 	{ methods: ["POST"], pattern: /^\/api\/projects\/[^/]+\/conversations$/, timeoutMs: externalTaskTimeoutMs },
 	// 发消息会在入库前执行 runner 就绪、workspace 和额度准入检查。
@@ -141,16 +138,6 @@ const longRunningEndpoints: Array<{ methods: string[]; pattern: RegExp; timeoutM
 	// 起草任务会只读阅读当前仓库，服务端上限 90 秒。15 秒预算会把正常起草判成失败。
 	{ methods: ["POST"], pattern: /^\/api\/projects\/[^/]+\/tasks\/draft$/, timeoutMs: taskDraftTimeoutMs },
 	{ methods: ["GET"], pattern: /^\/api\/projects\/[^/]+\/tasks\/export$/, timeoutMs: externalTaskTimeoutMs },
-	// 编排的两条重活（合并分支 / 清理工作区资源）：
-	//   · merge-main 是**一串** git 命令（status → rev-parse → merge-base --is-ancestor →
-	//     merge --no-ff），单条上限就是 gitCommandTimeout = 30 秒，慢盘/大仓库上叠起来超 15 秒很正常；
-	//   · cleanup 服务端自建 30 秒上下文（orchestration.go 的 WithTimeout）+ 10 秒收尾事务，
-	//     中间还有 closeWorktreeLockingProcesses —— 那是"等占用工作区的进程退出"，
-	//     本项目实测这类等待要 15~17 秒。
-	// 它们都是写操作、都已被 detachWriteContext 脱开：客户端 15 秒放弃之后服务端照样跑完并成功，
-	// 于是用户看到的是"控制服务未在 15 秒内响应"，再点一次合并会撞 409（分支已合并）。
-	// 同族的 pause/resume/stop 不进这张表：它们是单条事务，快得能当假死探测用。
-	{ methods: ["POST"], pattern: /^\/api\/tasks\/[^/]+\/orchestration\/(merge-main|cleanup)$/, timeoutMs: externalTaskTimeoutMs },
 	// 建项目 / 校验项目：SSH 分支要三次远端往返
 	{ methods: ["POST"], pattern: /^\/api\/projects(\/validate)?$/, timeoutMs: externalTaskTimeoutMs },
 	// 分析 / 再验证在登记运行前会同步探测当前引擎（requireInsightAgentReady，
@@ -203,21 +190,6 @@ const longRunningEndpoints: Array<{ methods: string[]; pattern: RegExp; timeoutM
 	// registry 往返：实测 2~3 秒/次，最坏一次 14.6 秒才失败（docs/42 §25）—— 正好贴着 15 秒
 	{ methods: ["POST"], pattern: /^\/api\/runners\/[^/]+\/agents\/[^/]+\/check-update$/, timeoutMs: probeTimeoutMs },
 	{ methods: ["GET"], pattern: /^\/api\/runtimes\/catalog$/, timeoutMs: probeTimeoutMs },
-	// ── 任务托管 ──
-	// 启动（start）会为每个角色同步跑一次 CLI 探测，角色跟随不同 Agent 时最多串行三次：
-	// 本地目标 claude 是 --version + --help 各 5 秒硬超时，codebuddy/opencode 约 10 秒、
-	// cursor 约 15 秒；远端目标每次 connect + capability 共用 35 秒预算，三次最坏约 105 秒。
-	// 它必须比服务端上限更宽，否则 15 秒一到只得到"控制服务未在 15 秒内响应"的假失败，
-	// 而服务端其实还在跑（写操作已被 detachWriteContext 脱开）；用户据此以为没启动，
-	// 再点一次会撞 409（状态已变化）。
-	{ methods: ["POST"], pattern: /^\/api\/supervision\/[^/]+\/start$/, timeoutMs: supervisionStartTimeoutMs },
-	// 暂停/停止/继续要等进程收敛与工作区交还（本机实测 taskkill 需 15~17 秒）。
-	{ methods: ["POST"], pattern: /^\/api\/supervision\/[^/]+\/(control|instructions|manual-evidence|questions\/[^/]+\/answer)$/, timeoutMs: externalTaskTimeoutMs },
-	{ methods: ["PUT"], pattern: /^\/api\/supervision\/[^/]+\/(budget|roles)$/, timeoutMs: externalTaskTimeoutMs },
-	// 删除会话 / 清理产物：删会话在提交后同步逐个 os.RemoveAll 产物目录，清理产物每条记录
-	// 还要单独提交。两者都是写操作且已被 detachWriteContext 脱开 —— 15 秒被判失败时会话或
-	// 文件其实已经删掉，用户再点一次只会撞 404。
-	{ methods: ["DELETE"], pattern: /^\/api\/supervision\/[^/]+(\/artifacts)?$/, timeoutMs: externalTaskTimeoutMs },
 ];
 
 /**

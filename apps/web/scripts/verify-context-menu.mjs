@@ -398,7 +398,8 @@ try {
   const nameBox = await treeRow.locator(".file-tree-item-name").boundingBox();
   const titleBox = await treeRow.locator(".file-tree-item").boundingBox();
   assert.ok(rowBox && nameBox && titleBox, "文件行、文件名与标题都应可测量");
-  const probeX = nameBox.x + nameBox.width + 8;
+  const contentRight = Math.max(nameBox.x + nameBox.width, titleBox.x + titleBox.width);
+  const probeX = (contentRight + rowBox.x + rowBox.width) / 2;
   // 落点必须严格越过文字和标题 —— 正是用户说的"放到文字后面一点点"。
   // 旧实现把 onContextMenu 挂在标题上，这个点不在它的命中范围内，所以点了没反应。
   assert.ok(probeX > titleBox.x + titleBox.width, "落点须在标题之外，才算复现了行尾右键");

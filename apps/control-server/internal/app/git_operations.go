@@ -1223,7 +1223,7 @@ func (s *Server) gitIndexMutationState(w http.ResponseWriter, r *http.Request, s
 	lease := s.projectWorkspaceLeases[workspaceKey]
 	// 项目删除与 AI 运行共享租约时 owner 可能仍是 AI；teardown 必须单独挡 Git，
 	// 否则删除正在清理 worktree 时还能开始 stage/commit。
-	blocked := lease != nil && (lease.teardown || !isAIWorkspaceOwner(lease.owner))
+	blocked := lease != nil && (lease.teardown || lease.exclusive || !isAIWorkspaceOwner(lease.owner))
 	if !blocked {
 		if s.gitIndexActive == nil {
 			s.gitIndexActive = map[string]bool{}
@@ -1796,90 +1796,70 @@ func (s *Server) getGitRunner(w http.ResponseWriter, r *http.Request) (GitRunner
 }
 
 func (s *Server) gitRunnerForResolvedWorkspace(ctx context.Context, w http.ResponseWriter, workspace resolvedConversationWorkspace) (GitRunner, string, bool) {
-	project := workspace.Project
-	if project.Runner == "wsl-local" && runtime.GOOS == "windows" {
-		wslRunner, _ := s.wslAgentRunner().(*wslAgentRunner)
-		if wslRunner == nil {
-			// 只有 WSL UNC 路径真的离不开 WSL runner；本机路径（历史数据 / 测试构造的
-			// 路径）在探测不到 WSL 时照旧走本机 git，与有 WSL 时的分支保持一致。
-			if isWSLUncPath(workspace.Workspace.Path) {
-				writeError(w, http.StatusServiceUnavailable, errors.New("WSL runner is unavailable"))
-				return nil, "", false
-			}
-			return newGitRunner(), workspace.Workspace.Path, true
-		}
-		if _, ok := uncToWslPath(workspace.Workspace.Path, wslRunner.distro); !ok {
-			// Keep synthetic/local paths usable for tests and legacy data. Real WSL
-			// projects are always stored as matching UNC paths.
-			return newGitRunner(), workspace.Workspace.Path, true
-		}
-		return newWSLGitRunner(wslRunner.distro), workspace.Workspace.Path, true
+	runner, repo, err := s.gitRunnerForWorkspacePath(ctx, workspace.Project.Runner, workspace.Workspace.Path)
+	if err == nil {
+		return runner, repo, true
 	}
-	if isLocalRunnerID(project.Runner) || project.Runner == "wsl-local" {
-		// 历史数据可能把 WSL UNC 路径挂在普通 local runner 下（项目 runner 被改过、
-		// 或从旧库导入）。本机未安装 WSL 时不能把该路径交给本机 git——git 的 stat 同样
-		// 会触发 Windows 拉起 wsl.exe 安装提示（见 errWSLUncHostAccess）。
-		if err := guardWSLUncHostAccess(workspace.Workspace.Path); err != nil {
-			writeError(w, http.StatusServiceUnavailable, err)
-			return nil, "", false
-		}
-		return newGitRunner(), workspace.Workspace.Path, true
+	status := http.StatusConflict
+	switch {
+	case errors.Is(err, errGitWSLRunnerUnavailable), errors.Is(err, errGitWSLDistroMismatch), errors.Is(err, errWSLUncHostAccess):
+		status = http.StatusServiceUnavailable
+	case errors.Is(err, errGitRunnerNotSSH):
+		status = http.StatusInternalServerError
 	}
-	runner, ok := s.runnerRegistry.get(project.Runner)
-	if !ok {
-		writeError(w, http.StatusConflict, &runnerOfflineError{RunnerID: project.Runner})
-		return nil, "", false
-	}
-	sshR, ok := runner.(*sshRunner)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, errors.New("runner 不是 SSH 类型"))
-		return nil, "", false
-	}
-	repo, err := sshR.canonicalProjectPath(ctx, workspace.Workspace.Path)
-	if err != nil {
-		writeError(w, http.StatusConflict, err)
-		return nil, "", false
-	}
-	return newSSHGitRunner(sshR.client, repo), repo, true
+	writeError(w, status, err)
+	return nil, "", false
 }
 
-// gitRunnerForPath 根据 projectID 返回对应的 GitRunner 与仓库路径（用于非 HTTP 上下文，如恢复逻辑）。
+var (
+	errGitWSLRunnerUnavailable = errors.New("WSL runner is unavailable")
+	errGitWSLDistroMismatch    = errors.New("Git 工作区不在当前 Runner 对应的 WSL 发行版中")
+	errGitRunnerNotSSH         = errors.New("runner 不是 SSH 类型")
+)
+
+// gitRunnerForProject resolves the project's shared Git workspace.
 func (s *Server) gitRunnerForProject(ctx context.Context, projectID string) (GitRunner, string, error) {
 	project, err := s.getProjectByID(ctx, projectID)
 	if err != nil {
 		return nil, "", err
 	}
-	if project.Runner == "wsl-local" && runtime.GOOS == "windows" {
+	return s.gitRunnerForWorkspacePath(ctx, project.Runner, project.Path)
+}
+
+func (s *Server) gitRunnerForWorkspacePath(ctx context.Context, runnerID, path string) (GitRunner, string, error) {
+	if runnerID == "wsl-local" && runtime.GOOS == "windows" {
 		wslRunner, _ := s.wslAgentRunner().(*wslAgentRunner)
 		if wslRunner == nil {
-			// 同 getGitRunner：非 UNC 路径不需要 WSL runner。
-			if isWSLUncPath(project.Path) {
-				return nil, "", errors.New("WSL runner is unavailable")
+			// Legacy local paths can still use native Git when WSL is unavailable.
+			if isWSLUncPath(path) {
+				return nil, "", errGitWSLRunnerUnavailable
 			}
-			return newGitRunner(), project.Path, nil
+			return newGitRunner(), path, nil
 		}
-		if _, ok := uncToWslPath(project.Path, wslRunner.distro); !ok {
-			return newGitRunner(), project.Path, nil
+		if _, ok := uncToWslPath(path, wslRunner.distro); !ok {
+			if isWSLUncPath(path) {
+				return nil, "", errGitWSLDistroMismatch
+			}
+			return newGitRunner(), path, nil
 		}
-		return newWSLGitRunner(wslRunner.distro), project.Path, nil
+		return newWSLGitRunner(wslRunner.distro), path, nil
 	}
-	if isLocalRunnerID(project.Runner) || project.Runner == "wsl-local" {
-		// 同 gitRunnerForResolvedWorkspace：历史数据里的 WSL UNC 路径不能被本机 git
-		// stat（未安装 WSL 时会弹安装提示）。
-		if err := guardWSLUncHostAccess(project.Path); err != nil {
+	if isLocalRunnerID(runnerID) || runnerID == "wsl-local" {
+		// Native Git stat on a WSL UNC path can trigger an installation prompt.
+		if err := guardWSLUncHostAccess(path); err != nil {
 			return nil, "", err
 		}
-		return newGitRunner(), project.Path, nil
+		return newGitRunner(), path, nil
 	}
-	runner, ok := s.runnerRegistry.get(project.Runner)
+	runner, ok := s.runnerRegistry.get(runnerID)
 	if !ok {
-		return nil, "", &runnerOfflineError{RunnerID: project.Runner}
+		return nil, "", &runnerOfflineError{RunnerID: runnerID}
 	}
 	sshR, ok := runner.(*sshRunner)
 	if !ok {
-		return nil, "", errors.New("runner 不是 SSH 类型")
+		return nil, "", errGitRunnerNotSSH
 	}
-	repo, err := sshR.canonicalProjectPath(ctx, project.Path)
+	repo, err := sshR.canonicalProjectPath(ctx, path)
 	if err != nil {
 		return nil, "", err
 	}

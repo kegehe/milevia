@@ -35,9 +35,9 @@ type supervisionContainedProcess interface {
 
 var errSupervisionProcessUnsupported = errors.New("当前平台尚不支持托管进程的严格容器核对")
 
-// errSupervisionTargetUnavailable 表示目标侧辅助程序缺失（构建产物没打进来或读不到）。
+// errWorkspaceGuardTargetUnavailable 表示目标侧辅助程序缺失（构建产物没打进来或读不到）。
 // 与"工作区被占用"不同，这是环境不可用，调用方应按 503 而不是 409 呈现。
-var errSupervisionTargetUnavailable = errors.New("目标辅助程序构建产物不可用")
+var errWorkspaceGuardTargetUnavailable = errors.New("目标辅助程序构建产物不可用")
 var errSupervisionProcessIO = errors.New("托管进程输出尚未收敛")
 
 func validSupervisionContainer(name string) bool {
@@ -84,13 +84,17 @@ func waitSupervisionProcessContainer(ctx context.Context, process supervisionCon
 // 启动前容器名须已经持久化。Start 成功仍处于挂起状态，不允许 CLI 抢在登记前运行。
 // 返回 containerQuiet=false 时，即使 cmd.Wait 已结束也不能释放工作项或目录。
 func runSupervisionContainedCommand(ctx context.Context, cmd *exec.Cmd, container string, handshake supervisionProcessHandshake) (started, waited, containerQuiet bool, resultErr error) {
+	return runContainedCommand(ctx, cmd, container, startSupervisionContainedProcess, handshake)
+}
+
+func runContainedCommand(ctx context.Context, cmd *exec.Cmd, container string, start func(*exec.Cmd, string) (supervisionContainedProcess, error), handshake supervisionProcessHandshake) (started, waited, containerQuiet bool, resultErr error) {
 	if handshake == nil || container == "" {
 		return false, false, false, errors.New("托管进程缺少持久容器及启动握手")
 	}
 	if err := ctx.Err(); err != nil {
 		return false, false, true, err
 	}
-	process, err := startSupervisionContainedProcess(cmd, container)
+	process, err := start(cmd, container)
 	if err != nil {
 		// 部分创建失败也可能已经产生挂起进程；平台实现只有确认无进程才返回 nil。
 		if process == nil {

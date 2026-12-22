@@ -42,8 +42,8 @@ export function selectableProfiles(choices: MobileProfileChoice[], agentId: stri
 }
 
 /** 预约发送只在这一轮还在跑时有意义。空闲了就该真的发出去。 */
-export function scheduledSendReady(status: string | undefined, processing: boolean, orchestration: boolean): boolean {
-  if (orchestration) return false;
+export function scheduledSendReady(status: string | undefined, processing: boolean, legacySystemConversation: boolean): boolean {
+  if (legacySystemConversation) return false;
   if (processing) return false;
   return status !== "running";
 }

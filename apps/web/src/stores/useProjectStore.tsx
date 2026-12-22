@@ -64,11 +64,11 @@ function projectStatusesEqual(a: Record<string, ProjectStatus>, b: Record<string
     if (
       !vb ||
       va.running !== vb.running ||
+      va.botActivity !== vb.botActivity ||
       va.conversationCount !== vb.conversationCount ||
       va.activeTitle !== vb.activeTitle ||
       va.insightsRunning !== vb.insightsRunning ||
-      va.insightsMessage !== vb.insightsMessage ||
-      va.supervisionState !== vb.supervisionState
+      va.insightsMessage !== vb.insightsMessage
     ) {
       return false;
     }
@@ -204,15 +204,15 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
   const refreshStatuses = useCoalescedRefresh(async () => {
     const requestVersion = ++statusRequestVersion.current;
     try {
-      const statusList = await apiFn<{ id: string; running: number; conversationCount: number; activeTitle: string; insightsRunning: number; insightsMessage: string; supervisionState?: string }[]>("/api/projects/statuses");
+      const statusList = await apiFn<{ id: string; running: number; conversationCount: number; activeTitle: string; insightsRunning: number; insightsMessage: string; botActivity?: ProjectStatus["botActivity"] }[]>("/api/projects/statuses");
       if (requestVersion !== statusRequestVersion.current) return;
       const entries = statusList.map((item) => [item.id, {
         running: item.running === 1,
+        botActivity: item.botActivity,
         conversationCount: item.conversationCount,
         activeTitle: item.activeTitle,
         insightsRunning: item.insightsRunning === 1,
         insightsMessage: item.insightsMessage ?? "",
-        supervisionState: item.supervisionState,
       }] as const);
       const next = Object.fromEntries(entries);
       // 数据未变化则保持现有引用，避免 10 秒轮询每次都触发 Provider 及整站重渲染。

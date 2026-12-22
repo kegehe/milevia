@@ -44,7 +44,7 @@ func (b *wslGitBackend) command(ctx context.Context, repo, program string, args 
 	for _, arg := range args {
 		tokens = append(tokens, wslInnerToken(arg))
 	}
-	script := "cd " + wslInnerToken(linuxRepo) + " && exec " + program
+	script := "export LC_ALL=C && cd " + wslInnerToken(linuxRepo) + " && exec " + program
 	if len(tokens) > 0 {
 		script += " " + strings.Join(tokens, " ")
 	}

@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "test": "tsx --test \"src/**/*.test.ts\" \"src/**/*.test.mjs\"",
+    "test:project-bot": "node scripts/verify-project-bot.mjs",
     "test:state-events": "node scripts/verify-state-events.mjs",
     "test:history-deletion": "node scripts/verify-history-deletion.mjs",
     "test:conversation-overlays": "node scripts/verify-conversation-overlays.mjs",
@@ -18,7 +19,6 @@
     "test:model-sheet": "node scripts/verify-model-sheet.mjs",
     "test:message-attachments": "node scripts/verify-message-attachments.mjs",
     "test:git-commit-push": "node scripts/verify-git-commit-push.mjs",
-    "test:supervision": "node scripts/verify-supervision.mjs",
     "build": "tsc -b && vite build",
     "icons": "node scripts/generate-icons.mjs"
   },

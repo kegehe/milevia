@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 )
@@ -24,11 +23,11 @@ import (
 // connection string can never be pointed at these tests.
 func openTestServer(t *testing.T) (*Server, http.Handler) {
 	t.Helper()
-	dsn := strings.TrimSpace(os.Getenv("MILEVIA_CLOUD_TEST_DATABASE_URL"))
-	if dsn == "" {
-		t.Skip("set MILEVIA_CLOUD_TEST_DATABASE_URL to run the pairing end-to-end test")
-	}
+	dsn := testDatabaseURL(t, "MILEVIA_CLOUD_TEST_DATABASE_URL", "run the pairing end-to-end tests")
 	if !strings.Contains(strings.ToLower(dsn), "test") {
+		if databaseTestsRequired() {
+			t.Fatalf("refusing to run against a database whose name does not contain \"test\" (%s is set)", requireDatabaseTestsEnv)
+		}
 		t.Skip("refusing to run against a database whose name does not contain \"test\"")
 	}
 	server, err := New(context.Background(), Config{

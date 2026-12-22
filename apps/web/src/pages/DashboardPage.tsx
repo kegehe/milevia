@@ -64,7 +64,7 @@ function PluginsIcon() {
 }
 
 export default function DashboardPage() {
-  const { projects, projectStatuses, projectsLoading, projectsLoaded, projectsLoadError, error, setError, refreshProjects, removeProject, api } = useProjectContext();
+  const { projects, projectStatuses, projectsLoading, projectsLoaded, projectsLoadError, error, setError, refreshProjects, refreshStatuses, removeProject, api } = useProjectContext();
   const desktop = isDesktop();
   const processStatuses = useProcessStatusMap();
   const navigate = useNavigate();
@@ -82,7 +82,10 @@ export default function DashboardPage() {
     return () => { mounted.current = false; window.clearInterval(interval); };
   }, [refreshProjects]);
 
-  const onRealtime = useCallback(() => { void refreshProjects().catch(() => undefined); }, [refreshProjects]);
+  const onRealtime = useCallback((event: { type: string }) => {
+    const refresh = event.type === "project-bot" ? refreshStatuses : refreshProjects;
+    void refresh().catch(() => undefined);
+  }, [refreshProjects, refreshStatuses]);
   // "all" 是通配订阅，已经包含 projects；重复订阅会多补刷一次。
   useLiveStateEventsFor("all", undefined, onRealtime);
 
@@ -349,19 +352,16 @@ function ProjectGridSkeleton() {
   </div>;
 }
 
-const supervisionStatusLabels: Record<string, string> = {
-  running: "任务托管中",
-  finalizing: "托管验收中",
-  pausing: "托管暂停中",
-  paused: "托管已暂停",
-  needs_input: "托管需要处理",
-  stopping: "托管停止中",
-};
-const activeSupervisionStates = new Set(["running", "finalizing", "pausing", "paused", "needs_input", "stopping"]);
-
 function projectIsRunning(status?: ProjectStatus) {
-  return status?.running === true || activeSupervisionStates.has(status?.supervisionState ?? "");
+  return status?.running === true || Boolean(status?.botActivity);
 }
+
+const botActivityLabels = {
+  working: "Bot 执行中",
+  replying: "Bot 回复中",
+  stopping: "Bot 停止中",
+  checking_exit: "Bot 等待退出",
+} satisfies Record<NonNullable<ProjectStatus["botActivity"]>, string>;
 
 function ProjectCard({ project, status, runStatus, runStartedAt, open, onDelete, onDragStart, onDragOver, onDrop, onDragEnd, isDragging, isDropTarget }: {
   project: Project;
@@ -377,23 +377,18 @@ function ProjectCard({ project, status, runStatus, runStartedAt, open, onDelete,
   isDragging: boolean;
   isDropTarget: boolean;
 }) {
-  const supervisionStatus = status?.supervisionState ? supervisionStatusLabels[status.supervisionState] ?? "任务托管中" : undefined;
-  const state = supervisionStatus ?? (status?.running ? "正在执行" : project.agentReady ? "已就绪" : "工具不可用");
-  const supervisionState = status?.supervisionState ?? "";
-  const supervisionTone = supervisionState === "needs_input" ? "attention" : ["paused", "pausing", "stopping"].includes(supervisionState) ? "muted" : "active";
-  // 任务托管与普通项目执行使用不同色系，避免卡片上两种"运行中"看起来完全一样：
-  // 普通对话执行 = 绿色；托管运行/验收 = 靛蓝；托管需要处理 = 橙色；托管暂停/停止中 = 蓝灰；就绪/不可用仍为浅色带。
-  const stateClass = activeSupervisionStates.has(supervisionState)
-    ? `supervision-${supervisionTone}`
-    : status?.running ? "running" : project.agentReady ? "ready" : "offline";
+  const botActivity = status?.botActivity;
+  const botState = botActivity && botActivityLabels[botActivity];
+  const state = botState || (status?.running ? "正在执行" : project.agentReady ? "已就绪" : "工具不可用");
+  const stateClass = projectIsRunning(status) ? "running" : project.agentReady ? "ready" : "offline";
+  const statusID = `project-card-status-${project.id}`;
   // 优化建议分析中：项目总览卡片上的闪烁状态（与对话执行状态相互独立）。
   const analyzing = status?.insightsRunning === true;
   const analysisTitle = status?.insightsMessage || "正在优化建议分析…";
-  const taskTitle = status?.running && status.activeTitle
-    ? status.activeTitle
-    : analyzing
-      ? `优化建议分析：${analysisTitle}`
-      : supervisionStatus ? "" : "等待新的任务";
+  const conversationTitle = status?.running
+    ? botState ? ["会话执行中", status.activeTitle].filter(Boolean).join(" · ") : status.activeTitle
+    : "";
+  const taskTitle = conversationTitle || (analyzing ? `优化建议分析：${analysisTitle}` : botState ? "" : "等待新的任务");
   const dragClass = isDragging ? " dragging" : isDropTarget ? " drop-target" : "";
   // 目录名含下划线：标题改等宽渲染，避免 `_` 被正文无衬线字体弱化成“看起来像空格”。
   const nameLiteral = literalNameClass(project.name);
@@ -411,10 +406,10 @@ function ProjectCard({ project, status, runStatus, runStartedAt, open, onDelete,
     onDragOver={(event) => onDragOver(event, project.id)}
     onDrop={(event) => onDrop(event, project.id)}
     onDragEnd={onDragEnd}>
-    <button className="project-card-open" type="button" draggable={false} onClick={(event) => { event.stopPropagation(); open(); }} aria-label={`进入 ${project.name} 的对话`} />
+    <button className="project-card-open" type="button" draggable={false} onClick={(event) => { event.stopPropagation(); open(); }} aria-label={`进入 ${project.name} 的对话`} aria-describedby={botState ? statusID : undefined} />
     <span className="project-mark" aria-hidden="true">{project.name.slice(0, 1).toUpperCase()}</span>
     <div className="project-band">
-      <span className="project-band-status"><i></i>{state}</span>
+      <span id={statusID} className="project-band-status" data-bot-activity={botActivity}><i aria-hidden="true" />{state}</span>
       {runDuration && <span className="project-band-duration" title="开发进程运行时长">{`进程${runDuration}`}</span>}
       {project.environment === "windows" && <span className="project-band-env" title="Windows 项目" role="img" aria-label="Windows 项目"><WindowsEnvironmentIcon /></span>}
       {project.environment === "remote-linux" && <span className="project-band-env" title="远程服务器项目" role="img" aria-label="远程服务器项目"><RemoteServerIcon /></span>}
@@ -467,7 +462,7 @@ function DeleteProjectDialog({ project, status, busy, close, confirm }: { projec
           <button type="button" className="delete-project-close" title="关闭" aria-label="关闭" disabled={busy} onClick={close}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17" /></svg></button>
         </header>
         <div className="delete-project-body">
-          <p className="delete-project-lead"><DeleteWarnIcon /><span>即将删除项目 <b>{project.name}</b>，其下所有会话历史、任务、运行记录将一并清除。此操作<b>不可撤销</b>。</span></p>
+          <p className="delete-project-lead"><DeleteWarnIcon /><span>即将删除项目 <b>{project.name}</b>，会话历史、任务、运行记录以及 Bot 对话和成果将一并清除。此操作<b>不可撤销</b>。</span></p>
           <div className="delete-project-chip">
             <span className="delete-project-chip-mark">{project.name.slice(0, 1).toUpperCase()}</span>
             <div className="delete-project-chip-body">

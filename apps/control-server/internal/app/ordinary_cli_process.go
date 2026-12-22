@@ -410,12 +410,12 @@ func ordinaryCLIRemoteScript(ctx context.Context, config Config, runner AgentRun
 	// Deploy using the same verified bundle/target identity as common admission.
 	launch, _ := ctx.Value(ordinaryCLIContextKey{}).(ordinaryCLIExecution)
 	ticket := launch.ticket
-	var link *supervisionTargetLink
+	var link *workspaceGuardLink
 	var err error
 	if ticket.helperSHA256 != "" {
 		link, err = connectOrdinaryCLIInstalledTarget(ctx, runner, ticket)
 	} else {
-		link, err = openSupervisionTargetMode(ctx, config, runner, ticket.JournalID, "", "workspace-guard")
+		link, err = openWorkspaceGuardTarget(ctx, config, runner, ticket.JournalID, "")
 	}
 	if err != nil {
 		return "", nil, err
@@ -489,14 +489,14 @@ func ordinaryCLIRemoteScript(ctx context.Context, config Config, runner AgentRun
 	return prefix, cancel, nil
 }
 
-func connectOrdinaryCLIInstalledTarget(ctx context.Context, runner AgentRunner, ticket workspaceGuardRecord) (*supervisionTargetLink, error) {
-	var channel *supervisionTargetPipe
+func connectOrdinaryCLIInstalledTarget(ctx context.Context, runner AgentRunner, ticket workspaceGuardRecord) (*workspaceGuardLink, error) {
+	var channel *workspaceGuardPipe
 	var err error
 	switch r := runner.(type) {
 	case *wslAgentRunner:
-		channel, err = r.supervisionTargetChannel(ctx, ticket.helperSHA256, "", "workspace-guard")
+		channel, err = r.workspaceGuardChannel(ctx, ticket.helperSHA256, "")
 	case *sshRunner:
-		channel, err = r.supervisionTargetChannel(ctx, ticket.helperSHA256, "", "workspace-guard")
+		channel, err = r.workspaceGuardChannel(ctx, ticket.helperSHA256, "")
 	default:
 		return nil, errSupervisionProcessUnsupported
 	}
@@ -520,7 +520,7 @@ func connectOrdinaryCLIInstalledTarget(ctx context.Context, runner AgentRunner, 
 		client.Close()
 		return nil, errors.Join(targetexec.ErrProtocol, err)
 	}
-	return &supervisionTargetLink{Client: client, TargetID: hello.TargetID, Artifact: targetexec.HelperArtifact{SHA256: ticket.helperSHA256}}, nil
+	return &workspaceGuardLink{Client: client, TargetID: hello.TargetID, Artifact: targetexec.HelperArtifact{SHA256: ticket.helperSHA256}}, nil
 }
 
 func OrdinaryCLIExitCode(err error) int {

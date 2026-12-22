@@ -138,9 +138,10 @@ async function verify({ name, single = false, lateHistory = false, navigateDurin
   try {
     await page.goto(`${base}/projects/p/conversations/old`);
     await page.locator(".message.user").filter({ hasText: "旧消息" }).waitFor();
-    if (failFirstDelete) await page.locator(".composer-input-area textarea").fill("删除失败时保留草稿");
+    const composer = page.getByRole("textbox", { name: /描述希望.*在当前项目中完成的工作/ });
+    if (failFirstDelete) await composer.fill("删除失败时保留草稿");
     holdHistory = lateHistory;
-    await page.getByRole("button", { name: "历史", exact: true }).click();
+    await page.getByRole("button", { name: "会话历史", exact: true }).click();
     if (lateHistory) await waitForDeferred(historyHeld, "旧历史请求");
     const confirmDeletion = async () => {
       if (single) {
@@ -148,7 +149,15 @@ async function verify({ name, single = false, lateHistory = false, navigateDurin
         await page.locator(".conversation-delete-dialog").getByRole("button", { name: "删除", exact: true }).click();
       } else {
         await page.locator(".history-delete-all").click();
-        await page.locator(".conversation-delete-all-dialog").getByRole("button", { name: "清除全部", exact: true }).click();
+        const dialog = page.locator(".conversation-delete-all-dialog");
+        const confirm = dialog.getByRole("button", { name: "按住 1.2 秒确认清除", exact: true });
+        await confirm.hover();
+        await page.mouse.down();
+        try {
+          await dialog.waitFor({ state: "hidden" });
+        } finally {
+          await page.mouse.up();
+        }
       }
     };
     await confirmDeletion();
@@ -157,7 +166,7 @@ async function verify({ name, single = false, lateHistory = false, navigateDurin
       await page.locator(".conversation-delete-dialog, .conversation-delete-all-dialog").waitFor({ state: "hidden" });
       assert.match(page.url(), /\/conversations\/old(?:\?|$)/, "删除失败不能改变当前会话路由");
       assert.equal(await page.locator(".message.user").filter({ hasText: "旧消息" }).count(), 1);
-      assert.equal(await page.locator(".composer-input-area textarea").inputValue(), "删除失败时保留草稿");
+      assert.equal(await composer.innerText(), "删除失败时保留草稿");
       const tabs = await page.evaluate(() => JSON.parse(sessionStorage.getItem("milevia.conversation-tabs.v1:p")));
       assert.ok(tabs.openConversationIds.includes("old"), "删除失败不能移除原有 Tab");
       assert.equal(created, false, "删除失败不能自动新建会话");

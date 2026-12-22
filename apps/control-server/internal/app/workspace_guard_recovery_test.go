@@ -84,8 +84,8 @@ func TestWorkspaceGuardScopedAdmissionReleasesIndependentWriter(t *testing.T) {
 	if _, err := client.Call(context.Background(), targetexec.Request{ID: "hello", Method: "hello"}); err != nil {
 		t.Fatal(err)
 	}
-	link := &supervisionTargetLink{Client: client, TargetID: "scoped-journal"}
-	s.workspaceGuardTargets = newSupervisionTargetConnections(s.runtimeCtx, func(context.Context, string) (*supervisionTargetLink, error) { return link, nil })
+	link := &workspaceGuardLink{Client: client, TargetID: "scoped-journal"}
+	s.workspaceGuardTargets = newWorkspaceGuardConnections(s.runtimeCtx, func(context.Context, string) (*workspaceGuardLink, error) { return link, nil })
 	t.Cleanup(func() { s.workspaceGuardTargets.Close(); client.Close(); <-done })
 	first, err := s.beginWorkspaceOperationAtPath(Project{Runner: "ssh-scoped"}, "/first-alias", "first")
 	if err != nil {
@@ -116,15 +116,13 @@ func TestWorkspaceGuardRecoveryRunsWithoutAnySupervisionSession(t *testing.T) {
 	if _, err := s.db.Exec(`update workspace_guard_operations set state='release_pending'`); err != nil {
 		t.Fatal(err)
 	}
-	if !s.startSupervisionWorker(func(context.Context, supervisionDecision, supervisionLease) error {
-		return errors.New("unexpected model dispatch")
-	}, 10*time.Millisecond) {
-		t.Fatal("worker did not start")
+	if err := s.reconcilePendingWorkspaceGuardOperations(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	waitSupervisionWorkerForTest(t, func() bool {
-		var remaining int
-		return s.db.QueryRow(`select count(*) from workspace_guard_operations`).Scan(&remaining) == nil && remaining == 0
-	})
+	var remaining int
+	if err := s.db.QueryRow("select count(*) from workspace_guard_operations").Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("workspace journal operations remaining=%d err=%v", remaining, err)
+	}
 }
 
 func TestWorkspaceGuardRecoveryRetriesOnlyConfirmedReleaseAndPinsJournal(t *testing.T) {

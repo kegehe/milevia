@@ -234,9 +234,13 @@ async function verifyIndependentWorkspaceLabels(browser, base) {
       fixture.reads++;
       fixture.started.resolve();
       await fixture.response.promise;
-      await route.fulfill({ json: [{
-        id: `${id}-workspace`, active: true, state: "ready", mode: "isolated_worktree", generation: fixture.generation,
-      }] });
+      await route.fulfill({ json: {
+        items: [{
+          id: `${id}-workspace`, active: true, state: "ready", mode: "isolated_worktree", generation: fixture.generation,
+          branch: `milevia/conversation-${id}-${fixture.generation}`,
+        }],
+        capabilities: { canCreateIsolated: true },
+      } });
     });
     await page.goto(`${base}/projects/p/conversations/${active.id}`);
     await page.locator(".error-card").waitFor();
@@ -246,12 +250,12 @@ async function verifyIndependentWorkspaceLabels(browser, base) {
 
     const label = ({ id }) => page.locator(`#conversation-tab-${id} .conversation-tab-workspace`);
     fast.response.resolve();
-    await label(fast).filter({ hasText: /^工作区 #2$/ }).waitFor();
+    await label(fast).filter({ hasText: /^milevia\/conversation-history-0-2$/ }).waitFor();
     active.response.resolve();
-    await label(active).filter({ hasText: /^工作区 #1$/ }).waitFor();
+    await label(active).filter({ hasText: /^milevia\/conversation-current-1$/ }).waitFor();
     assert.equal(await label(slow).textContent(), "工作区");
     slow.response.resolve();
-    await label(slow).filter({ hasText: /^工作区 #3$/ }).waitFor();
+    await label(slow).filter({ hasText: /^milevia\/conversation-history-1-3$/ }).waitFor();
     assert.deepEqual(fixtures.map((item) => item.reads), [1, 1, 1], "恢复标签时每个工作区只读取一次");
     console.log("通过工作区标签：快速请求先显示，慢请求结束前无需重复查询");
   } finally {

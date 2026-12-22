@@ -169,7 +169,10 @@
 }
 
 .xs-text {
-  white-space: pre-wrap;
+  flex: 1;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
   word-break: break-word;
   font-size: 13px;
   line-height: 1.55;

@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/kegehe/milevia/apps/control-server/internal/targetexec"
@@ -393,15 +394,17 @@ type InsightFinding struct {
 	CreatedAt          time.Time `json:"createdAt"`
 	UpdatedAt          time.Time `json:"-"`
 
-	VerificationResult string     `json:"verificationResult,omitempty"`
-	VerificationNote   string     `json:"verificationNote,omitempty"`
-	VerifiedAt         *time.Time `json:"verifiedAt,omitempty"`
+	VerificationResult      string     `json:"verificationResult,omitempty"`
+	VerificationNote        string     `json:"verificationNote,omitempty"`
+	VerifiedAt              *time.Time `json:"verifiedAt,omitempty"`
+	VerificationInterrupted bool       `json:"verificationInterrupted,omitempty"`
 
 	// LinkedTaskStatus 是该建议已转成的任务的当前状态（todo/running/done/…），
 	// 仅在本项目存在同指纹任务时非空，由 listInsights 计算，不落库。
 	// 用于在卡片上提示"已转为任务"，并阻止为同一问题重复建任务。
 	LinkedTaskStatus string `json:"linkedTaskStatus,omitempty"`
 	LinkedTaskTitle  string `json:"linkedTaskTitle,omitempty"`
+	ContentTruncated bool   `json:"contentTruncated,omitempty"`
 }
 
 // insightTaskTerminal 判断任务是否已到终态（终态意味着"该问题已被处理过一轮"，
@@ -446,7 +449,8 @@ type insightsResponse struct {
 	// OpenCount 是**当前有效建议的真实总数**，供前端展示"共 N 条"，也是三个"全部…"动作
 	// （验证 / 添加为任务 / 删除）确认框里的那个数字。它**不**等于 len(Findings)：后者受
 	// insightFindingsListLimit 截断，而那几个动作在后端是全量执行的。截断由 Truncated 单独提示。
-	OpenCount int `json:"openCount"`
+	OpenCount    int    `json:"openCount"`
+	OpenRevision string `json:"openRevision"`
 	// Invalidated 是经验证已失效、从有效列表隐藏的建议（折叠展示，含 AI 判断依据）。
 	Invalidated  []InsightFinding        `json:"invalidated,omitempty"`
 	Verification *InsightVerificationRun `json:"verification,omitempty"`
@@ -1040,18 +1044,18 @@ func (s *Server) reserveInsightQuotaWithWait(ctx context.Context, project Projec
 	}
 }
 
-// insightLiveSink 在收集助手文本（orchestrationReviewSink）之外，额外把 agent 实时
+// insightLiveSink 在收集助手文本（assistantTextSink）之外，额外把 agent 实时
 // 的工具动作抽成进度消息。Event 回调运行在 runner 的输出读 goroutine 上，与扫描
 // goroutine 并发追加进度事件；消息去重 + 节流，避免刷屏（3 秒内同一条/同一类只报一次）。
 type insightLiveSink struct {
-	orchestrationReviewSink
+	assistantTextSink
 	onProgress   func(level, message string)
 	lastActivity time.Time
 	lastMessage  string
 }
 
 func (sink *insightLiveSink) Event(eventType string, payload json.RawMessage) {
-	sink.orchestrationReviewSink.Event(eventType, payload)
+	sink.assistantTextSink.Event(eventType, payload)
 	if sink.onProgress == nil {
 		return
 	}
@@ -1687,7 +1691,7 @@ func buildInsightReverifyPrompt(projectPath, repoSHA string, targets []InsightFi
 	// 修正重试要明确要求一一对应：模型只需返回 1..N 的小整数，无需复述高熵 UUID。
 	repairLine := ""
 	if repair {
-		repairLine = "The previous response did not satisfy the contract: it was not valid JSON, or it used an invalid or duplicate candidate index, or it missed a candidate. Repeat the verification and return only the required JSON object."
+		repairLine = "The previous response did not satisfy the contract. Check the JSON, include each candidate index exactly once, and provide direct evidence for each invalid decision. Repeat the verification and return only the required JSON object."
 	}
 	// 示例只放一条，避免小批次时示例中的额外编号被模型机械回传，进而被判为未知建议。
 	return fmt.Sprintf(`Run a read-only verification now. Do not ask questions and do not change files.
@@ -1754,16 +1758,11 @@ func (s *Server) setInsightVerification(ctx context.Context, projectID, findingI
 // setInsightVerificationIfUnchanged avoids overwriting a user edit that happened
 // after verification started. Verification writes intentionally do not touch
 // updated_at, which remains the content revision owned by PATCH.
-func (s *Server) setInsightVerificationIfUnchanged(ctx context.Context, projectID string, finding InsightFinding, result, note string, now time.Time) bool {
+func setInsightVerificationIfUnchanged(ctx context.Context, exec func(context.Context, string, ...any) (sql.Result, error), projectID string, finding InsightFinding, result, note string, now time.Time) error {
 	note = truncateInsightLog(strings.TrimSpace(note), 300)
-	res, err := s.db.ExecContext(ctx, `update project_insights set verification_result=?,verification_note=?,verified_at=? where id=? and project_id=? and updated_at=?`,
+	_, err := exec(ctx, `update project_insights set verification_result=?,verification_note=?,verified_at=? where id=? and project_id=? and updated_at=?`,
 		result, note, now, finding.ID, projectID, finding.UpdatedAt)
-	if err != nil {
-		log.Printf("[insights] project=%s set conditional verification %s on %s: %v", projectID, result, finding.ID, err)
-		return false
-	}
-	changed, err := res.RowsAffected()
-	return err == nil && changed == 1
+	return err
 }
 
 // setInsightVerificationPendingIfUnchanged starts a run only when the finding
@@ -1941,7 +1940,11 @@ func matchReverifyVerdict(targets []InsightFinding, verdict insightVerifyExistin
 		if !ok {
 			return nil, errors.New("AI 未给出有效的验证判定")
 		}
-		results[id] = insightReverifyResult{status: status, reason: item.Reason}
+		reason := strings.TrimSpace(item.Reason)
+		if status == "invalid" && reason == "" {
+			return nil, errors.New("AI 未提供建议失效的依据")
+		}
+		results[id] = insightReverifyResult{status: status, reason: reason}
 	}
 	if len(results) != len(targets) {
 		return nil, errors.New("AI 未给出全部建议的验证判定")
@@ -2006,7 +2009,9 @@ func (s *Server) runInsightFindingsVerifyRun(ctx context.Context, projectID, ver
 		now := time.Now().UTC()
 		persistInsightWrite(func(persistCtx context.Context) {
 			for _, f := range batch {
-				s.setInsightVerificationIfUnchanged(persistCtx, projectID, f, fallbackStatus(f), note, now)
+				if err := setInsightVerificationIfUnchanged(persistCtx, s.db.ExecContext, projectID, f, fallbackStatus(f), note, now); err != nil {
+					log.Printf("[insights] project=%s mark verification %s retryable: %v", projectID, f.ID, err)
+				}
 			}
 		})
 	}
@@ -2018,10 +2023,8 @@ func (s *Server) runInsightFindingsVerifyRun(ctx context.Context, projectID, ver
 			status = insightScanCancelled
 			note = "验证已取消"
 		}
+		persistFailures(targets, note)
 		persistInsightWrite(func(persistCtx context.Context) {
-			for _, f := range targets {
-				s.setInsightVerificationIfUnchanged(persistCtx, projectID, f, fallbackStatus(f), note, time.Now().UTC())
-			}
 			s.finishInsightVerificationRun(persistCtx, verificationID, status, note, len(targets))
 		})
 	}
@@ -2063,35 +2066,32 @@ func (s *Server) runInsightFindingsVerifyRun(ctx context.Context, projectID, ver
 				s.updateInsightVerificationRunMessage(verifyCtx, verificationID, "结果已就绪，正在等待项目空闲以写入…")
 			},
 			func(publishCtx context.Context) error {
+				tx, err := s.db.BeginTx(publishCtx, nil)
+				if err != nil {
+					return err
+				}
+				defer tx.Rollback() //nolint:errcheck
 				now := time.Now().UTC()
 				for _, f := range batch {
-					result, hasResult := results[f.ID]
-					if !hasResult {
-						s.setInsightVerificationIfUnchanged(publishCtx, projectID, f, fallbackStatus(f), fallbackNote, now)
-						continue
-					}
 					// 已失效建议复验：仅 valid 判定才把它恢复进有效列表；invalid/uncertain 保持
 					// 失效，避免一次失败的复验推翻此前 AI 已确认的失效结论。
-					if f.VerificationResult == insightVerifyInvalid && result.status != "valid" {
-						reason := result.reason
-						if result.status == "uncertain" {
-							reason = "AI 无法确认：" + reason
+					status, note := fallbackStatus(f), fallbackNote
+					if result, hasResult := results[f.ID]; hasResult {
+						note = result.reason
+						switch result.status {
+						case "valid":
+							status = insightVerifyValid
+						case "invalid":
+							status = insightVerifyInvalid
+						case "uncertain":
+							note = "AI 无法确认：" + note
 						}
-						s.setInsightVerificationIfUnchanged(publishCtx, projectID, f, insightVerifyInvalid, reason, now)
-						continue
 					}
-					dbStatus := insightVerifyFailed
-					if result.status == "valid" {
-						dbStatus = insightVerifyValid
-					} else if result.status == "invalid" {
-						dbStatus = insightVerifyInvalid
+					if err := setInsightVerificationIfUnchanged(publishCtx, tx.ExecContext, projectID, f, status, note, now); err != nil {
+						return fmt.Errorf("save verification for %s: %w", f.ID, err)
 					}
-					if result.status == "uncertain" {
-						result.reason = "AI 无法确认：" + result.reason
-					}
-					s.setInsightVerificationIfUnchanged(publishCtx, projectID, f, dbStatus, result.reason, now)
 				}
-				return nil
+				return tx.Commit()
 			})
 		return ok, reason
 	}
@@ -2501,7 +2501,7 @@ func (s *Server) insightSupervisedWorkspaceMessage(ctx context.Context, projectI
 	if reason == "workspace_capture_failed" && state == "needs_input" {
 		label += "（工作区基线采集失败，尚未开始执行）"
 	}
-	return fmt.Sprintf("项目正由任务托管占用：当前会话状态为%s。请到任务托管页停止并交还任务，或等待托管结束", label), true
+	return fmt.Sprintf("项目正由任务托管占用：当前会话状态为%s。旧托管记录的退出状态仍待确认", label), true
 }
 
 // insightWorkspaceAdmissionError 把登记工作区失败翻译成用户能据此行动的说明：
@@ -2517,7 +2517,7 @@ func (s *Server) insightWorkspaceAdmissionError(ctx context.Context, projectID s
 		if errors.Is(admissionErr, errWorkspaceSupervised) {
 			// 目录被托管保护占用，却找不到持有它的会话：不能把人引向一个不存在的
 			// 会话去“停止并接管”。
-			return errors.New("项目目录仍被任务托管的目录保护占用，但当前没有持有它的会话。请到任务托管页确认会话都已结束；若仍无法操作，请重启应用后重试")
+			return errors.New("项目目录仍被任务托管的目录保护占用，但当前没有持有它的会话。请确认旧执行进程均已退出后再重试")
 		}
 		return errProjectWorkspaceBusy
 	case errors.Is(admissionErr, errProjectWorkspaceBusy):
@@ -2814,15 +2814,34 @@ func (s *Server) insightWorkspaceRevision(ctx context.Context, project Project) 
 	if err != nil {
 		return insightWorkspaceRevision{}, fmt.Errorf("resolve project Git runner: %w", err)
 	}
-	headBytes, err := runner.runGit(ctx, repo, "rev-parse", "HEAD")
-	if err != nil {
-		return insightWorkspaceRevision{}, nil
+	headBytes, headErr := runner.runGit(ctx, repo, "rev-parse", "--verify", "HEAD")
+	// Snapshots compare stored bytes, regardless of display filters in .gitattributes.
+	diffArgs := []string{"diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD", "--"}
+	statusArgs := []string{"status", "--porcelain=v2", "--untracked-files=all"}
+	if headErr != nil {
+		statusArgs = append(statusArgs, "--branch")
 	}
-	statusBytes, err := runner.runGit(ctx, repo, "status", "--porcelain=v2", "--untracked-files=all")
+	statusBytes, err := runner.runGit(ctx, repo, statusArgs...)
 	if err != nil {
+		var commandErr *gitCommandError
+		if headErr != nil && errors.As(err, &commandErr) && strings.Contains(commandErr.stderr, "not a git repository") {
+			return insightWorkspaceRevision{}, nil
+		}
 		return insightWorkspaceRevision{}, fmt.Errorf("read Git workspace status: %w", err)
 	}
-	diffBytes, err := runner.runGit(ctx, repo, "diff", "--no-ext-diff", "--binary", "HEAD")
+	var stagedBytes []byte
+	if headErr != nil {
+		if !strings.HasPrefix(string(statusBytes), "# branch.oid (initial)\n") {
+			return insightWorkspaceRevision{}, fmt.Errorf("read Git HEAD: %w", headErr)
+		}
+		// 无首次提交时，分别比较空树到暂存区，以及暂存区到工作区。
+		stagedBytes, err = runner.runGit(ctx, repo, "diff", "--cached", "--no-ext-diff", "--no-textconv", "--binary", "--")
+		if err != nil {
+			return insightWorkspaceRevision{}, fmt.Errorf("read initial Git index diff: %w", err)
+		}
+		diffArgs = []string{"diff", "--no-ext-diff", "--no-textconv", "--binary", "--"}
+	}
+	diffBytes, err := runner.runGit(ctx, repo, diffArgs...)
 	if err != nil {
 		return insightWorkspaceRevision{}, fmt.Errorf("read Git workspace diff: %w", err)
 	}
@@ -2837,7 +2856,7 @@ func (s *Server) insightWorkspaceRevision(ctx context.Context, project Project) 
 		return insightWorkspaceRevision{}, err
 	}
 	head := strings.TrimSpace(string(headBytes))
-	digest := sha256.Sum256([]byte(head + "\x00" + string(statusBytes) + "\x00" + string(diffBytes) + "\x00" + untrackedHash))
+	digest := sha256.Sum256([]byte(head + "\x00" + string(statusBytes) + "\x00" + string(stagedBytes) + "\x00" + string(diffBytes) + "\x00" + untrackedHash))
 	return insightWorkspaceRevision{RepoSHA: head, Signature: fmt.Sprintf("%x", digest[:]), Available: true}, nil
 }
 
@@ -3402,9 +3421,11 @@ func (s *Server) cancelInsightRun(projectID string) {
 	}
 }
 
-func (s *Server) loadRunningInsightVerification(ctx context.Context, projectID string) *InsightVerificationRun {
+func (s *Server) loadLatestInsightVerification(ctx context.Context, projectID string) *InsightVerificationRun {
+	// Prefer the active run, and order history by insertion so changing the clock
+	// cannot hide the current run or the result it writes when it finishes.
 	row := s.db.QueryRowContext(ctx, `select id,project_id,status,error,message,total_count,processed_count,created_at,started_at,completed_at
-		from project_insight_verification_runs where project_id=? and status='running' order by created_at desc limit 1`, projectID)
+		from project_insight_verification_runs where project_id=? order by (status='running') desc, rowid desc limit 1`, projectID)
 	var run InsightVerificationRun
 	var startedAt, completedAt sql.NullTime
 	if err := row.Scan(&run.ID, &run.ProjectID, &run.Status, &run.Error, &run.Message, &run.TotalCount, &run.ProcessedCount, &run.CreatedAt, &startedAt, &completedAt); err != nil {
@@ -3427,25 +3448,25 @@ func (s *Server) listInsights(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := insightsResponse{DefaultAgent: s.currentInsightAgent(r.Context(), projectID), Findings: []InsightFinding{}, Events: []InsightEvent{}}
-	resp.Verification = s.loadRunningInsightVerification(r.Context(), projectID)
+	resp.Verification = s.loadLatestInsightVerification(r.Context(), projectID)
 	// openCount 必须是**真实总数**，不能取截断后的 findings 长度：它是汇总行「共 N 条有效建议」
 	// 与三个"全部…"动作（验证 / 添加为任务 / 删除）确认框上的那个数字，而这些动作在后端都是
 	// **全量**执行（resolveVerifyTargets / resolveToTaskTargets / scope=open 都没有 limit）。
 	// 报 500（截断上限）而实际处理 800，就是让用户在按下不可逆的按钮之前读到一个假数字。
 	// 列表本身截断到 insightFindingsListLimit，由 truncated 单独提示。
-	if err := s.db.QueryRowContext(r.Context(), `select count(*) from project_insights
-		where project_id=? and coalesce(verification_result,'')<>'invalid' and coalesce(status,?)<>?`,
-		projectID, insightStatusOpen, insightStatusDismissed).Scan(&resp.OpenCount); err != nil {
+	openCount, openRevision, err := insightOpenRevision(r.Context(), s.db, projectID)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, errors.New("读取分析结果失败，请重试"))
 		return
 	}
+	resp.OpenCount, resp.OpenRevision = openCount, openRevision
 	row := s.db.QueryRowContext(r.Context(), `select id,project_id,status,error,agent,theme,focus_types,findings_count,suppressed_count,created_at,started_at,completed_at,coalesce(rejected_json,'')
-		from project_insight_scans where project_id=? order by created_at desc limit 1`, projectID)
+		from project_insight_scans where project_id=? order by (status='running') desc, rowid desc limit 1`, projectID)
 	var scan InsightScan
 	var errMsg sql.NullString
 	var themeStr, focusStr, rejectedJSON sql.NullString
 	var startedAt, completedAt sql.NullTime
-	err := row.Scan(&scan.ID, &scan.ProjectID, &scan.Status, &errMsg, &scan.Agent, &themeStr, &focusStr, &scan.FindingsCount, &scan.SuppressedCount, &scan.CreatedAt, &startedAt, &completedAt, &rejectedJSON)
+	err = row.Scan(&scan.ID, &scan.ProjectID, &scan.Status, &errMsg, &scan.Agent, &themeStr, &focusStr, &scan.FindingsCount, &scan.SuppressedCount, &scan.CreatedAt, &startedAt, &completedAt, &rejectedJSON)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusInternalServerError, errors.New("读取分析结果失败，请重试"))
 		return
@@ -3494,16 +3515,16 @@ func (s *Server) listInsights(w http.ResponseWriter, r *http.Request) {
 		// 用户点了「不再提示」（status='dismissed'）的同样不进有效列表，另作折叠。
 		// 排序按严重度优先、同级取较新者，配合 insightFindingsListLimit 的截断语义：
 		// 触顶时丢掉的是"较旧的次要建议"，而不是任意条目。
-		rows, err := s.db.QueryContext(r.Context(), `select `+insightFindingColumns+` from project_insights
-			where project_id=? and coalesce(verification_result,'')<>'invalid' and coalesce(status,?)<>? order by
+		openWhere, openArgs, _ := insightDeleteScopeWhere(insightDeleteScopeOpen)
+		rows, err := s.db.QueryContext(r.Context(), `select `+insightListedFindingColumns+` from project_insights where project_id=?`+openWhere+` order by
 			case severity when 'high' then 0 when 'normal' then 1 else 2 end, created_at desc limit ?`,
-			projectID, insightStatusOpen, insightStatusDismissed, insightFindingsListLimit+1)
+			append(append([]any{projectID, projectID}, openArgs...), insightFindingsListLimit+1)...)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, errors.New("读取分析结果失败，请重试"))
 			return
 		}
 		for rows.Next() {
-			if f, err := scanInsightFinding(rows.Scan); err == nil {
+			if f, err := scanListedInsightFinding(rows.Scan); err == nil {
 				resp.Findings = append(resp.Findings, f)
 			}
 		}
@@ -3545,15 +3566,15 @@ func (s *Server) listInsights(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// 用户点了「不再提示」的建议：折叠展示，可恢复（恢复后重新进入有效列表）。
-		disRows, err := s.db.QueryContext(r.Context(), `select `+insightFindingColumns+` from project_insights
+		disRows, err := s.db.QueryContext(r.Context(), `select `+insightListedFindingColumns+` from project_insights
 			where project_id=? and coalesce(status,?)=? order by created_at desc limit ?`,
-			projectID, insightStatusOpen, insightStatusDismissed, insightFindingsListLimit+1)
+			projectID, projectID, insightStatusOpen, insightStatusDismissed, insightFindingsListLimit+1)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, errors.New("读取分析结果失败，请重试"))
 			return
 		}
 		for disRows.Next() {
-			if f, err := scanInsightFinding(disRows.Scan); err == nil {
+			if f, err := scanListedInsightFinding(disRows.Scan); err == nil {
 				resp.Dismissed = append(resp.Dismissed, f)
 			}
 		}
@@ -3627,6 +3648,21 @@ const insightFindingColumns = `id,project_id,scan_id,type,severity,title,summary
 	coalesce(verification_result,''),coalesce(verification_note,''),verified_at,updated_at,
 	coalesce(evidence,''),coalesce(acceptance_criteria,'')`
 
+// Read the pending flag and run status in one query. A failed cleanup can leave
+// a stored pending result with no worker, so the card should offer re-verification.
+const insightListedFindingColumns = insightFindingColumns + `,
+	coalesce(verification_result,'')='pending' and not exists (
+		select 1 from project_insight_verification_runs where project_id=? and status='running')`
+
+func scanListedInsightFinding(scan func(dest ...any) error) (InsightFinding, error) {
+	var interrupted bool
+	finding, err := scanInsightFinding(func(dest ...any) error {
+		return scan(append(dest, &interrupted)...)
+	})
+	finding.VerificationInterrupted = interrupted
+	return finding, err
+}
+
 // scanInsightFinding 把一行 project_insights（insightFindingColumns 顺序）扫成 InsightFinding。
 func scanInsightFinding(scan func(dest ...any) error) (InsightFinding, error) {
 	var f InsightFinding
@@ -3685,8 +3721,9 @@ func (s *Server) deleteInsightFinding(w http.ResponseWriter, r *http.Request) {
 // 一个少写了字段的请求（或旧客户端重放）不该把整个项目的建议清空；"缺省即全部"这种便利
 // 只留给「添加到任务」那类可追溯、可再从任务板找回来的动作。
 type insightDeleteRequest struct {
-	FindingIDs []string `json:"findingIds"`
-	Scope      string   `json:"scope"`
+	FindingIDs           []string `json:"findingIds"`
+	Scope                string   `json:"scope"`
+	ExpectedOpenRevision string   `json:"expectedOpenRevision"`
 }
 
 // 批量删除的范围取值。
@@ -3720,6 +3757,32 @@ func insightDeleteScopeWhere(scope string) (where string, args []any, ok bool) {
 		return "", nil, true
 	}
 	return "", nil, false
+}
+
+// Include every eligible card, even when the response displays only a prefix.
+// UpdatedAt makes an edit or a scan that revives a card require fresh consent.
+func insightOpenRevision(ctx context.Context, q insightQueryer, projectID string) (int, string, error) {
+	where, args, _ := insightDeleteScopeWhere(insightDeleteScopeOpen)
+	rows, err := q.QueryContext(ctx, `select id, updated_at from project_insights where project_id=?`+where+` order by id`, append([]any{projectID}, args...)...)
+	if err != nil {
+		return 0, "", err
+	}
+	defer rows.Close()
+	hash := sha256.New()
+	encoder := json.NewEncoder(hash)
+	count := 0
+	for rows.Next() {
+		var id string
+		var updatedAt time.Time
+		if err := rows.Scan(&id, &updatedAt); err != nil {
+			return 0, "", err
+		}
+		if err := encoder.Encode([2]string{id, updatedAt.UTC().Format(time.RFC3339Nano)}); err != nil {
+			return 0, "", err
+		}
+		count++
+	}
+	return count, fmt.Sprintf("%x", hash.Sum(nil)), rows.Err()
 }
 
 // dedupeInsightIDs 按首次出现顺序去重，并丢掉空白 id（前端理论上不会给空的，
@@ -3756,13 +3819,45 @@ func (s *Server) deleteInsightFindings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ids := dedupeInsightIDs(req.FindingIDs)
+	scope := strings.TrimSpace(req.Scope)
+	if req.ExpectedOpenRevision != "" && (scope != insightDeleteScopeOpen || len(ids) != 0) {
+		writeError(w, http.StatusBadRequest, errors.New("此确认范围仅适用于删除全部有效建议"))
+		return
+	}
 	if len(ids) == 0 {
-		where, scopeArgs, ok := insightDeleteScopeWhere(strings.TrimSpace(req.Scope))
+		where, scopeArgs, ok := insightDeleteScopeWhere(scope)
 		if !ok {
 			writeError(w, http.StatusBadRequest, errors.New("请提供 findingIds，或将 scope 设为 open / invalidated / dismissed / all 之一"))
 			return
 		}
-		res, err := s.db.ExecContext(r.Context(), `delete from project_insights where project_id=?`+where, append([]any{projectID}, scopeArgs...)...)
+		ctx := r.Context()
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, errors.New("删除失败，请重试"))
+			return
+		}
+		defer tx.Rollback() //nolint:errcheck
+		if req.ExpectedOpenRevision != "" {
+			_, currentRevision, err := insightOpenRevision(ctx, tx, projectID)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, errors.New("无法确认当前建议范围，请重试"))
+				return
+			}
+			if currentRevision != req.ExpectedOpenRevision {
+				writeError(w, http.StatusConflict, errors.New("有效建议已发生变化，请刷新后重新确认删除范围"))
+				return
+			}
+			var verifying bool
+			if err := tx.QueryRowContext(ctx, `select exists(select 1 from project_insight_verification_runs where project_id=? and status='running')`, projectID).Scan(&verifying); err != nil {
+				writeError(w, http.StatusInternalServerError, errors.New("无法确认当前复核状态，请重试"))
+				return
+			}
+			if verifying {
+				writeError(w, http.StatusConflict, errors.New("建议正在复核，请等复核结束后重新确认删除范围"))
+				return
+			}
+		}
+		res, err := tx.ExecContext(ctx, `delete from project_insights where project_id=?`+where, append([]any{projectID}, scopeArgs...)...)
 		if err != nil {
 			log.Printf("[insights] project=%s batch delete scope=%s: %v", projectID, req.Scope, err)
 			writeError(w, http.StatusInternalServerError, errors.New("删除失败，请重试"))
@@ -3770,6 +3865,10 @@ func (s *Server) deleteInsightFindings(w http.ResponseWriter, r *http.Request) {
 		}
 		deleted, err := res.RowsAffected()
 		if err != nil {
+			writeError(w, http.StatusInternalServerError, errors.New("删除失败，请重试"))
+			return
+		}
+		if err := tx.Commit(); err != nil {
 			writeError(w, http.StatusInternalServerError, errors.New("删除失败，请重试"))
 			return
 		}
@@ -3874,6 +3973,14 @@ func (s *Server) updateInsightFinding(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("标题不能为空"))
 		return
 	}
+	if input.Title != nil && utf8.RuneCountInString(title) > insightTitleRunes {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("建议标题不能超过 %d 个字符", insightTitleRunes))
+		return
+	}
+	if input.Summary != nil && utf8.RuneCountInString(summary) > insightSummaryRunes {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("建议说明不能超过 %d 个字符", insightSummaryRunes))
+		return
+	}
 	evidence, acceptance := f.Evidence, f.AcceptanceCriteria
 	if input.Evidence != nil {
 		evidence = truncateInsightRunes(*input.Evidence, 2000)
@@ -3935,7 +4042,7 @@ func (s *Server) updateInsightFinding(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, errors.New("保存失败，请重试"))
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	writeJSON(w, http.StatusOK, insightFindingPreview(updated))
 }
 
 // normalizeInsightTypeOrDefault 把任意字符串归一到已知枚举之一（非法值回退 optimization）。
@@ -3982,7 +4089,7 @@ func (s *Server) updateInsightDismissed(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusInternalServerError, errors.New("保存失败，请重试"))
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	writeJSON(w, http.StatusOK, insightFindingPreview(updated))
 }
 
 // ─── 建议转任务（添加到任务）────────────────────────────────────────────────

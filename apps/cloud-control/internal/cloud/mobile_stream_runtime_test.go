@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -24,10 +23,7 @@ import (
 // same method production uses.
 func newStreamRuntimeServer(t *testing.T) (*Server, string) {
 	t.Helper()
-	dsn := strings.TrimSpace(os.Getenv("MILEVIA_TEST_DATABASE_URL"))
-	if dsn == "" {
-		t.Skip("set MILEVIA_TEST_DATABASE_URL to run the mobile stream runtime tests")
-	}
+	dsn := testDatabaseURL(t, "MILEVIA_TEST_DATABASE_URL", "run the mobile stream runtime tests")
 	ctx := context.Background()
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {

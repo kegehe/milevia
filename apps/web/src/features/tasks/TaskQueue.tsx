@@ -1,8 +1,9 @@
 import { FormEvent, MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { Link } from "react-router-dom";
 import { toast } from "sonner";
 
-import { anchorForSlot, canOfferDispatch, canRedispatch, filterQueueTasks, isSameSlot, isTaskAwaitingMainMerge, isTaskOrchestrating, positionForMove, priorityLabels, Priority, Request, sortQueueTasks, statusLabels, taskDisplayStatus, taskDisplayStatusClass, taskRunStatusLabel, taskRunStatusTone, Task, TaskDetail, TaskFilter, TaskRun, taskDisplayTitle, taskQueueNote } from "./task-model";
+import { anchorForSlot, botManagesTask, canOfferDispatch, canOfferReview, canRedispatch, filterQueueTasks, isSameSlot, positionForMove, priorityLabels, Priority, Request, sortQueueTasks, statusLabels, taskDisplayStatus, taskDisplayStatusClass, taskRunStatusLabel, taskRunStatusTone, Task, TaskDetail, TaskFilter, TaskRun, taskDisplayTitle, taskQueueNote } from "./task-model";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { persistTaskQuickDraft, readTaskQuickDraft } from "../../lib/task-quick-draft";
@@ -19,6 +20,20 @@ const filters: { id: TaskFilter; label: string }[] = [
 ];
 
 type QueueDragData = { taskID: string; sourceIndex: number };
+
+// dataTransfer 回退通道的数据可能来自外部或已损坏：解析失败或结构不合法时返回 null，
+// 由调用方按"无有效拖拽数据"静默忽略，不让异常打断 drop 流程。
+function parseQueueDragData(raw: string): QueueDragData | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const { taskID } = parsed as { taskID?: unknown };
+    if (typeof taskID !== "string" || !taskID) return null;
+    return parsed as QueueDragData;
+  } catch {
+    return null;
+  }
+}
 
 // WebView2 上 dataTransfer 的自定义 MIME 数据往返不可靠（getData 常读回空），
 // 拖拽目标数据改走内存：拖拽源写入、拖放目标读取。行组件彼此独立，故用模块级 ref。
@@ -192,6 +207,7 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
     return sortQueueTasks(filterQueueTasks(filtered, filter));
   }, [filter, query, tasks]);
   const taskCounts = useMemo(() => Object.fromEntries(filters.map((item) => [item.id, filterQueueTasks(tasks, item.id).length])) as Record<TaskFilter, number>, [tasks]);
+  const manualReviewCount = tasks.filter(canOfferReview).length;
   const confirmingTask = tasks.find((task) => task.id === confirmingTaskID);
 
   const closeConfirmation = () => {
@@ -527,14 +543,14 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
   };
 
   const confirmReviewAll = () => {
-    const count = taskCounts.awaiting_review;
+    const count = manualReviewCount;
     if (count === 0 || approvingAll) return;
     setPendingConfirm({
       title: "一键验收",
       confirmLabel: "确认验收",
       className: "review-all-dialog",
       icon: <ReviewAllIcon />,
-      message: <>将验收当前项目全部 <b className="review-all-count">{count}</b> 个待验收任务，标记为完成。<span className="review-all-note">正在自动编排验证中的任务会被跳过，不纳入本次验收。</span></>,
+      message: <>将验收当前项目 <b className="review-all-count">{count}</b> 个人工待验收任务，标记为完成。</>,
       onConfirm: () => void (async () => {
         if (!mountedRef.current) return;
         // 批量验收使用独立请求令牌，避免与单任务确认（confirmationRequest）相互串扰。
@@ -544,7 +560,7 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
         try {
           const result = await request<{ accepted: number; skipped: number; total: number }>(`/api/projects/${projectID}/tasks/review-all`, { method: "POST", body: "{}" });
           if (reviewAllRequest.current !== requestID || !mountedRef.current) return;
-          if (result.skipped > 0) toast.success(`已验收 ${result.accepted} 个任务，${result.skipped} 个正在自动编排验证中已跳过`);
+          if (result.skipped > 0) toast.success(`已验收 ${result.accepted} 个任务，${result.skipped} 个已跳过`);
           else if (result.total > 0) toast.success(`已验收 ${result.accepted} 个任务`);
         } catch (cause) {
           if (reviewAllRequest.current === requestID && mountedRef.current) fail(cause instanceof Error ? cause.message : "一键验收失败");
@@ -628,7 +644,7 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
       ? <button ref={queueToggleRef} type="button" className={`task-rail-handle${taskCounts.active > 0 ? " running" : ""}`} aria-expanded={false} title="展开任务队列" aria-label="展开任务队列" onClick={() => (onExpandCollapsed ?? onToggleCollapsed)?.()}>{taskCounts.active > 0 && <b className="task-rail-badge">{taskCounts.active}</b>}<span>任务</span></button>
       : <button ref={queueToggleRef} type="button" className="task-queue-mobile-toggle" aria-expanded={mobileOpen} onClick={() => setMobileOpen((open) => !open)}>任务 <b>{taskCounts.active}</b></button>}
     <div className="task-queue-panel">
-      <header className="task-queue-head"><div><TaskQueueIcon /><span>任务队列</span><b>{taskCounts.active}</b></div><div className="task-queue-head-actions">{taskCounts.awaiting_review > 0 && <button type="button" className="task-queue-review-all" disabled={approvingAll} title="一键验收全部待验收任务" aria-label="一键验收全部待验收任务" onClick={confirmReviewAll}>{approvingAll ? "验收中" : "一键验收"}{!approvingAll && <b>{taskCounts.awaiting_review}</b>}</button>}<button type="button" className="task-queue-add" title="快速创建任务" aria-label="快速创建任务" onClick={() => setQuickCreateOpen(true)}>+</button><button type="button" className="task-queue-all" onClick={() => openBoard()}>查看全部</button><button type="button" className="task-queue-fold" title={collapsed ? "展开任务队列" : "收起任务队列"} aria-label={collapsed ? "展开任务队列" : "收起任务队列"} aria-expanded={!collapsed} onClick={() => onToggleCollapsed?.()}><TaskQueueFoldIcon /></button></div></header>
+      <header className="task-queue-head"><div><TaskQueueIcon /><span>任务队列</span><b>{taskCounts.active}</b></div><div className="task-queue-head-actions">{manualReviewCount > 0 && <button type="button" className="task-queue-review-all" disabled={approvingAll} title="一键验收人工待验收任务" aria-label="一键验收人工待验收任务" onClick={confirmReviewAll}>{approvingAll ? "验收中" : "一键验收"}{!approvingAll && <b>{manualReviewCount}</b>}</button>}<button type="button" className="task-queue-add" title="快速创建任务" aria-label="快速创建任务" onClick={() => setQuickCreateOpen(true)}>+</button><button type="button" className="task-queue-all" onClick={() => openBoard()}>查看全部</button><button type="button" className="task-queue-fold" title={collapsed ? "展开任务队列" : "收起任务队列"} aria-label={collapsed ? "展开任务队列" : "收起任务队列"} aria-expanded={!collapsed} onClick={() => onToggleCollapsed?.()}><TaskQueueFoldIcon /></button></div></header>
       {quickCreateOpen && <TaskDraftAssist projectID={projectID} text={quickDescription} request={request} disabled={quickCreating} onUseDescription={updateQuickDescription} onCreated={onDraftCreated} onState={onDraftState} fail={fail}>{(controls) => <form className="task-queue-quick-create" onSubmit={(event) => void quickCreate(event)}><textarea autoFocus required maxLength={12000} rows={2} value={quickDescription} disabled={quickCreating || draftPending} onChange={(event) => updateQuickDescription(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.ctrlKey && !event.shiftKey) { event.preventDefault(); if (draftHold || quickCreating) return; const form = event.currentTarget.form; if (form) form.requestSubmit(); } }} placeholder="输入任务说明，回车快速创建…" />{controls.panel}<div className="task-queue-quick-create-actions">{controls.button}<button type="button" className="secondary" disabled={quickCreating} onClick={closeQuickCreate}>取消</button><button type="submit" className="primary" disabled={!quickDescription.trim() || quickCreating || draftHold}>{quickCreating ? "创建中" : "创建"}</button></div></form>}</TaskDraftAssist>}
       <div className="task-queue-search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Z" /><path d="m16 16 4 4" /></svg><input ref={searchRef} type="search" value={query} placeholder="搜索任务…" aria-label="搜索任务" onChange={(event) => setQuery(event.target.value)} /></div>
       <nav className="task-queue-filters" aria-label="任务筛选">{filters.map((item) => <button type="button" key={item.id} className={filter === item.id ? "active" : ""} aria-pressed={filter === item.id} onClick={() => setFilter(item.id)}>{item.label}<span>{taskCounts[item.id]}</span></button>)}</nav>
@@ -667,7 +683,7 @@ function TaskQueueRow({ task, index, open, confirm, redispatch, redispatching, d
   const mouseDownPosRef = useRef<{ x: number; y: number } | null>(null);
   const queued = task.status === "running" && task.lastRun?.status === "queued";
   const note = taskQueueNote(task);
-  const isReviewing = reviewingTaskID === task.id;
+  const isReviewing = reviewingTaskID === task.id && canOfferReview(task);
   const reviewRef = useRef<HTMLDivElement>(null);
 
   const handlePinToTop = async (event: MouseEvent<HTMLButtonElement>) => {
@@ -751,12 +767,13 @@ function TaskQueueRow({ task, index, open, confirm, redispatch, redispatching, d
     setDragOverPosition(null);
     // 优先读内存 payload（WebView2 可靠通道）；仅在缺失时回退 dataTransfer（浏览器通道）。
     let dragData: QueueDragData | null = queueDragPayloadRef.current;
+    queueDragPayloadRef.current = null;
     if (!dragData) {
       const data = e.dataTransfer.getData("application/x-queue-drag");
       if (!data) return;
-      dragData = JSON.parse(data) as QueueDragData;
+      dragData = parseQueueDragData(data);
+      if (!dragData) return;
     }
-    queueDragPayloadRef.current = null;
     if (dragData.taskID === task.id) return;
     const rect = e.currentTarget.getBoundingClientRect();
     void onDrop(dragData.taskID, e.clientY < rect.top + rect.height / 2 ? index : index + 1);
@@ -771,12 +788,12 @@ function TaskQueueRow({ task, index, open, confirm, redispatch, redispatching, d
     <div className="task-queue-row-actions">
       {canOfferDispatch(task) && <button type="button" className="task-queue-dispatch" draggable={false} disabled={dispatchDisabled} title="下发任务" aria-label="下发任务" onClick={(event) => void confirm(event, task.id)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 3-7.6 18-3.3-7.1L3 10.6 21 3Z" /><path d="m10.1 13.9 4.3-4.3" /></svg></button>}
       {canRedispatch(task) && !isReviewing && <button type="button" className={`task-queue-redispatch${task.status === "awaiting_review" ? " awaiting-review" : ""}`} draggable={false} disabled={dispatchDisabled || redispatching} title={redispatching ? "正在重新下发" : "重新下发任务"} aria-label={redispatching ? "正在重新下发" : "重新下发任务"} onClick={(event) => void redispatch(event, task.id)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 8V4l-2.8 2.8A7.5 7.5 0 1 0 19 13" /><path d="M19 4v4h-4" /></svg></button>}
-      {task.status === "awaiting_review" && !isTaskOrchestrating(task) && !isTaskAwaitingMainMerge(task) && !isReviewing && inlineDetailID !== task.id && <button type="button" className="task-queue-review" draggable={false} title="验收" aria-label="验收" onClick={(event) => { event.stopPropagation(); openReview(task.id); }}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12.5 9.8 18 19.5 6.5" /></svg></button>}
+      {canOfferReview(task) && !isReviewing && inlineDetailID !== task.id && <button type="button" className="task-queue-review" draggable={false} title="验收" aria-label="验收" onClick={(event) => { event.stopPropagation(); openReview(task.id); }}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12.5 9.8 18 19.5 6.5" /></svg></button>}
       <button type="button" className="task-queue-pin" draggable={false} disabled={pinning} title={task.pinned ? "取消置顶" : "置顶"} aria-label={task.pinned ? "取消置顶" : "置顶"} onClick={(event) => void handlePinToTop(event)}>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.4 6L14 4H7.7L8 6 5 9.3c-.3.3-.5.7-.5 1.1 0 .4.3.6.6.6h4.2l-1.2 6.2c-.1.4.2.8.6.8.2 0 .4-.1.5-.2L15 12l3.9.1c.4 0 .6-.3.6-.6 0-.4-.2-.8-.5-1.1L14.4 6z" /></svg>
       </button>
       {(task.status === "todo" || task.status === "action_required") && <button type="button" className="task-queue-edit secondary" draggable={false} title="编辑任务" aria-label="编辑任务" onClick={(event) => { event.stopPropagation(); handleClick(event, true); }}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 16.5-.8 3.3 3.3-.8L18 8.5 15.5 6 5 16.5Z" /><path d="m14.5 7 2.5 2.5" /></svg></button>}
-      <button type="button" className="task-queue-delete" draggable={false} title="删除任务" aria-label="删除任务" onClick={(event) => { event.stopPropagation(); deleteTask(task); }}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 6.8h15" /><path d="M9.8 6.8V5.4A1.4 1.4 0 0 1 11.2 4h1.6a1.4 1.4 0 0 1 1.4 1.4v1.4" /><path d="M6.6 6.8l.7 12a1.4 1.4 0 0 0 1.4 1.3h6.6a1.4 1.4 0 0 0 1.4-1.3l.7-12" /><path d="M10 10.6v5.4M14 10.6v5.4" /></svg></button>
+      {!botManagesTask(task) && <button type="button" className="task-queue-delete" draggable={false} title="删除任务" aria-label="删除任务" onClick={(event) => { event.stopPropagation(); deleteTask(task); }}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 6.8h15" /><path d="M9.8 6.8V5.4A1.4 1.4 0 0 1 11.2 4h1.6a1.4 1.4 0 0 1 1.4 1.4v1.4" /><path d="M6.6 6.8l.7 12a1.4 1.4 0 0 0 1.4 1.3h6.6a1.4 1.4 0 0 0 1.4-1.3l.7-12" /><path d="M10 10.6v5.4M14 10.6v5.4" /></svg></button>}
     </div>
     {isReviewing && <div className="task-queue-inline-review" ref={reviewRef}>
       <textarea autoFocus required disabled={reviewSubmitting} value={reviewNote} onChange={(event) => setReviewNote(event.target.value)} placeholder="说明需要补充或修改的内容，留空即确认完成…" onDragStart={(e) => e.stopPropagation()} />
@@ -957,17 +974,7 @@ function InlineTaskDetail({ detail, loading, busy, initialEditing = false, onEdi
   // 仅待处理/需处理状态可编辑：后端禁止在 running/awaiting_review 下改执行内容
   // （会与进行中或待验收的 run 冲突，返回 409），与任务页详情弹窗的编辑入口一致。
   const canEdit = detail.status === "todo" || detail.status === "action_required";
-  // 「能不能就地验收」只有这一处判据（输入框与两个按钮共用）：必须和队列行里的验收入口
-  // （上面 QueueRow 的 `!isTaskOrchestrating && !isTaskAwaitingMainMerge`）取同一口径，
-  // 否则会出现"行里不给验收、点进详情却能确认完成"——与编排收尾互相覆盖。
-  const canReviewInline = detail.status === "awaiting_review" && !isTaskAwaitingMainMerge(detail) && !isTaskOrchestrating(detail);
-  // 待验收但暂不可验时，必须把原因说出来：只把按钮拿掉等于静默告诉用户"没有这个功能"。
-  let reviewUnavailable = "";
-  if (detail.status === "awaiting_review" && !canReviewInline) {
-    reviewUnavailable = isTaskAwaitingMainMerge(detail)
-      ? `分支已验证，可合并至 ${detail.orchestrationTargetBranch || "目标分支"} 后验收。`
-      : "自动编排正在收尾，稍后即可验收。";
-  }
+  const canReviewInline = canOfferReview(detail);
   // 三个通用工具共用同一个忙碌口径：验收提交中／删除中都算忙，别让在途请求和危险操作抢跑。
   const toolBusy = reviewBusy || Boolean(busy);
   const deleteLabel = busy === "delete" ? "删除中" : "删除任务";
@@ -975,7 +982,7 @@ function InlineTaskDetail({ detail, loading, busy, initialEditing = false, onEdi
   // 判据放在这里而不是交给 CSS `:empty`：React 渲染出的空文本节点会让 `:empty` 失效，
   // 而"要不要渲染"只能有一处判据（`:empty` 与这里的判断会各自为政）。
   const hasDescription = detail.description.trim().length > 0;
-  const hasBody = hasDescription || detail.runs.length > 0 || Boolean(detail.blockReason);
+  const hasBody = hasDescription || detail.runs.length > 0 || Boolean(detail.blockReason || detail.bot);
 
   const startEdit = () => {
     setEditDescription(detail.description);
@@ -1028,6 +1035,7 @@ function InlineTaskDetail({ detail, loading, busy, initialEditing = false, onEdi
     </form> : <>
     {hasBody && <div className="task-inline-detail-body">
       {hasDescription && <p className="task-inline-description">{detail.description}</p>}
+      {detail.bot && <Link to={detail.bot.url}>在 Bot 对话中查看任务</Link>}
       {detail.runs.length > 0 && <div className="task-inline-section"><b>执行记录</b><div className="task-inline-runs">{detail.runs.map((run) => <span key={run.id} className="task-inline-run"><i className={`task-inline-run-dot ${taskRunStatusTone(run.status)}`} aria-hidden="true" /><em>第 {run.sequence} 次 · {taskRunStatusLabel(run.status)}</em><small>{formatDate(run.createdAt)}</small></span>)}</div></div>}
       {detail.blockReason && <p className="task-dispatch-reason">{detail.blockReason}</p>}
     </div>}
@@ -1038,10 +1046,9 @@ function InlineTaskDetail({ detail, loading, busy, initialEditing = false, onEdi
       {canReviewInline && <div className="task-inline-review-note">
         <textarea autoFocus required aria-label="要求修改的说明" disabled={localReviewSubmitting} value={localReviewNote} onChange={(event) => setLocalReviewNote(event.target.value)} placeholder="说明需要修改的内容…" />
       </div>}
-      {reviewUnavailable && <p className="task-inline-review-blocked">{reviewUnavailable}</p>}
       <div className="task-inline-action-row">
         {(detail.status === "todo" || detail.status === "action_required") && detail.canDispatch && <button type="button" className="task-inline-action primary" disabled={dispatchDisabled || Boolean(busy)} onClick={() => void dispatch()}>{busy === "dispatch" ? "下发中" : "下发"}</button>}
-        {detail.status === "running" && <button type="button" className="task-inline-action warn" disabled={Boolean(busy) || queued} onClick={() => void transition("stop")}>{queued ? "队列中" : busy === "stop" ? "停止中" : "停止任务"}</button>}
+        {detail.status === "running" && !botManagesTask(detail) && <button type="button" className="task-inline-action warn" disabled={Boolean(busy) || queued} onClick={() => void transition("stop")}>{queued ? "队列中" : busy === "stop" ? "停止中" : "停止任务"}</button>}
         {canReviewInline && <>
           <button type="button" className="task-inline-action primary" disabled={reviewBusy} onClick={() => void doReview("accept")}>{localReviewSubmitting ? "提交中" : "确认完成"}</button>
           <button type="button" className="task-inline-action secondary" disabled={!localReviewNote.trim() || reviewBusy} onClick={() => void doReview("request_changes")}>{localReviewSubmitting ? "提交中" : "要求修改"}</button>
@@ -1050,7 +1057,7 @@ function InlineTaskDetail({ detail, loading, busy, initialEditing = false, onEdi
         <span className="task-inline-action-tools">
           {canEdit && <button type="button" className="task-inline-tool" title="编辑" aria-label="编辑" disabled={toolBusy} onClick={() => startEdit()}><EditTaskIcon /></button>}
           <button type="button" className="task-inline-tool" title="完整详情" aria-label="完整详情" disabled={toolBusy} onClick={openBoard}><OpenTaskBoardIcon /></button>
-          <button type="button" className="task-inline-tool danger" title={deleteLabel} aria-label={deleteLabel} disabled={toolBusy} onClick={() => void deleteTask()}><DeleteTaskIcon /></button>
+          {!botManagesTask(detail) && <button type="button" className="task-inline-tool danger" title={deleteLabel} aria-label={deleteLabel} disabled={toolBusy} onClick={() => void deleteTask()}><DeleteTaskIcon /></button>}
         </span>
       </div>
     </div>

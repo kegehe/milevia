@@ -12,65 +12,65 @@ import (
 // 这些 stderr 是本机 git 2.52.0 真实跑出来的（不是照着文档编的），每一段都对应
 // 用户会真的遇到的一次失败。判据只有两条：
 //
-//   1. **不能落到零信息量的兜底上**。兜底曾经是"Git 操作失败"——
-//      实测七种常见失败里有六种都落到它上面，用户既不知道成没成，也不知道该做什么。
-//   2. **每种失败都要说得出下一步**（先 fetch / 去配凭据 / 处理分叉 / 检查分支名）。
+//  1. **不能落到零信息量的兜底上**。兜底曾经是"Git 操作失败"——
+//     实测七种常见失败里有六种都落到它上面，用户既不知道成没成，也不知道该做什么。
+//  2. **每种失败都要说得出下一步**（先 fetch / 去配凭据 / 处理分叉 / 检查分支名）。
 func TestGitOperationFailureClassifiesRemoteOperationFailures(t *testing.T) {
 	cases := []struct {
 		name, stderr, wantCode, wantMessage string
 	}{
 		{
 			// git pull --ff-only 遇到历史分叉（实测 stderr）。
-			name:   "pull diverged",
-			stderr: "From /tmp/remote\n * branch            main       -> FETCH_HEAD\n   4af3a2b..3e55c49  main       -> origin/main\nhint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint: \tgit merge --no-ff\nhint: Disable this message with \"git config set advice.diverging false\"\nfatal: Not possible to fast-forward, aborting.\n",
+			name:     "pull diverged",
+			stderr:   "From /tmp/remote\n * branch            main       -> FETCH_HEAD\n   4af3a2b..3e55c49  main       -> origin/main\nhint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint: \tgit merge --no-ff\nhint: Disable this message with \"git config set advice.diverging false\"\nfatal: Not possible to fast-forward, aborting.\n",
 			wantCode: "pull_diverged", wantMessage: "本地与远端历史已分叉，无法快进合并。请在电脑上先合并或变基，再重新拉取",
 		},
 		{
 			// 推送被拒：远端有本地没有的提交。
-			name:   "push rejected",
-			stderr: "To /tmp/remote.git\n ! [rejected]        main -> main (non-fast-forward)\nerror: failed to push some refs to '/tmp/remote.git'\nhint: Updates were rejected because the tip of your current branch is behind\n",
+			name:     "push rejected",
+			stderr:   "To /tmp/remote.git\n ! [rejected]        main -> main (non-fast-forward)\nerror: failed to push some refs to '/tmp/remote.git'\nhint: Updates were rejected because the tip of your current branch is behind\n",
 			wantCode: "push_rejected", wantMessage: "推送被拒绝，远端有本地没有的提交。请先获取（fetch）远端更新并合入，再推送",
 		},
 		{
 			// HTTPS 远端仓库不存在或无权访问（私有库没授权时 git 也报这句）。
-			name:   "remote repository not found",
-			stderr: "remote: Repository not found.\nfatal: repository 'https://github.com/nonexistent-org-xyz/nonexistent-repo-abc.git/' not found\n",
+			name:     "remote repository not found",
+			stderr:   "remote: Repository not found.\nfatal: repository 'https://github.com/nonexistent-org-xyz/nonexistent-repo-abc.git/' not found\n",
 			wantCode: "remote_not_found", wantMessage: "远端仓库不存在或无权访问，请检查仓库地址与访问权限",
 		},
 		{
 			// 远端名写错。
-			name:   "remote name typo",
-			stderr: "fatal: 'nosuchremote' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n",
+			name:     "remote name typo",
+			stderr:   "fatal: 'nosuchremote' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n",
 			wantCode: "remote_not_configured", wantMessage: "远端地址不可用，请检查远端名称与 URL 是否配置正确",
 		},
 		{
 			// 远端没有这个分支。
-			name:   "remote ref missing",
-			stderr: "fatal: couldn't find remote ref main\n",
+			name:     "remote ref missing",
+			stderr:   "fatal: couldn't find remote ref main\n",
 			wantCode: "remote_ref_missing", wantMessage: "远端没有这个分支，请检查分支名是否正确",
 		},
 		{
 			// DNS 解析不了。
-			name:   "dns failure",
-			stderr: "fatal: unable to access 'https://example.invalid/foo.git/': Could not resolve host: example.invalid\n",
+			name:     "dns failure",
+			stderr:   "fatal: unable to access 'https://example.invalid/foo.git/': Could not resolve host: example.invalid\n",
 			wantCode: "remote_unavailable", wantMessage: "无法连接到 Git 远端，请检查网络或远端地址",
 		},
 		{
 			// 本地没有要推的提交。
-			name:   "nothing to push",
-			stderr: "error: src refspec main does not match any\nerror: failed to push some refs to '/tmp/remote.git'\n",
+			name:     "nothing to push",
+			stderr:   "error: src refspec main does not match any\nerror: failed to push some refs to '/tmp/remote.git'\n",
 			wantCode: "nothing_to_push", wantMessage: "没有可推送的提交，请先创建提交",
 		},
 		{
 			// 当前分支没有上游。
-			name:   "no upstream",
-			stderr: "fatal: The current branch feature has no upstream branch.\nTo push the current branch and set the remote as upstream, use\n\n    git push --set-upstream origin feature\n",
+			name:     "no upstream",
+			stderr:   "fatal: The current branch feature has no upstream branch.\nTo push the current branch and set the remote as upstream, use\n\n    git push --set-upstream origin feature\n",
 			wantCode: "no_upstream", wantMessage: "当前分支还没有上游分支，请先设置跟踪分支再推送",
 		},
 		{
 			// 远端要交互输入用户名（凭据没配 / 终端提示被禁用）。
-			name:   "credentials required",
-			stderr: "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n",
+			name:     "credentials required",
+			stderr:   "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n",
 			wantCode: "credentials_required", wantMessage: "远端需要身份凭据。请先在电脑上配置好 Git 凭据（SSH 密钥或凭据管理器），再重试",
 		},
 	}

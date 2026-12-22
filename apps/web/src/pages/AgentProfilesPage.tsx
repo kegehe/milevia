@@ -179,7 +179,16 @@ export default function AgentProfilesPage() {
     setNotice("");
     try {
       const result = await api<Record<string, string>>(`/api/agent-profiles/${profile.id}/validate`, { method: "POST" });
-      setNotice(`“${profile.name}”检测通过：${result.credential === "ok" ? "密钥可用，" : ""}${result.endpoint === "reachable" ? "endpoint 可连接" : "无需 endpoint"}`);
+      if (result.credential === "stored") {
+        const endpointNote = result.endpoint === "configured" ? "服务地址已配置" : "未配置自定义服务地址，将使用服务商默认地址";
+        setNotice(`“${profile.name}”配置检查通过：密钥已保存，${endpointNote}；尚未验证实际连通性（首次运行时会连接服务）。`);
+      } else if (result.credential === "not_required") {
+        setNotice(`“${profile.name}”配置检查通过：认证由 CLI 管理，无需单独配置密钥与地址；尚未验证实际连通性。`);
+      } else if (result.endpoint === "reachable") {
+        setNotice(`“${profile.name}”检测通过：${result.credential === "ok" ? "密钥可用，" : ""}endpoint 可连接`);
+      } else {
+        setNotice(`“${profile.name}”配置检查通过。`);
+      }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "配置检测失败");
     } finally {

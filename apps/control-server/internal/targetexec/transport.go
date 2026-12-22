@@ -15,45 +15,18 @@ import (
 
 const maxPacketBytes = 2 << 20
 
-// Transport is a single authenticated owner channel (local child pipes or SSH
-// exec). It deliberately exposes no TCP listener and accepts no shell commands.
-// Losing the channel revokes grants; durable identities survive reconnection.
+// Transport serves workspace guard requests over an authenticated stdio channel.
 type Transport struct {
-	// A restricted endpoint has no execution store/supervisor and dispatches
-	// only its own extension methods. It cannot acquire execution authority.
 	EndpointIdentity string
-	Store            *Store
-	Supervisor       *Supervisor
-	// Optional target filesystem/CLI handlers. The transport validates version
-	// and physical target binding before reaching either callback.
-	Extension           func(context.Context, Request) (json.RawMessage, error)
-	ValidateControl     func(Control) error
-	ValidateCredentials func(ExecutionSpec, *RuntimeCredentials) error
-	AfterRelease        func(Control) error
-	Diagnostic          func(error) string
+	Extension        func(context.Context, Request) (json.RawMessage, error)
 }
 
 type Request struct {
-	Protocol             int                 `json:"protocol"`
-	ID                   string              `json:"id"`
-	Method               string              `json:"method"`
-	TargetID             string              `json:"targetId,omitempty"`
-	SessionID            string              `json:"sessionId,omitempty"`
-	ExecutionID          string              `json:"executionId,omitempty"`
-	Control              *Control            `json:"control,omitempty"`
-	Spec                 *ExecutionSpec      `json:"spec,omitempty"`
-	Input                *Input              `json:"input,omitempty"`
-	Credentials          *RuntimeCredentials `json:"credentials,omitempty"`
-	OwnerEpoch           int64               `json:"ownerEpoch,omitempty"`
-	AuthorizationVersion int64               `json:"authorizationVersion,omitempty"`
-	Until                time.Time           `json:"until,omitempty"`
-	After                int64               `json:"after,omitempty"`
-	Limit                int                 `json:"limit,omitempty"`
-	AgentID              string              `json:"agentId,omitempty"`
-	Path                 string              `json:"path,omitempty"`
-	WorkspaceID          string              `json:"workspaceId,omitempty"`
-	MutationID           string              `json:"mutationId,omitempty"`
-	Parameters           json.RawMessage     `json:"parameters,omitempty"`
+	Protocol   int             `json:"protocol"`
+	ID         string          `json:"id"`
+	Method     string          `json:"method"`
+	TargetID   string          `json:"targetId,omitempty"`
+	Parameters json.RawMessage `json:"parameters,omitempty"`
 }
 
 type Response struct {
@@ -63,9 +36,6 @@ type Response struct {
 	TargetTime time.Time       `json:"targetTime"`
 	Error      string          `json:"error,omitempty"`
 	Reason     string          `json:"reason,omitempty"`
-	Session    *Session        `json:"session,omitempty"`
-	Execution  *Execution      `json:"execution,omitempty"`
-	Events     *EventPage      `json:"events,omitempty"`
 	Data       json.RawMessage `json:"data,omitempty"`
 }
 
@@ -83,8 +53,6 @@ func wireError(err error) string {
 		return "not_quiet"
 	case errors.Is(err, ErrClosed):
 		return "closed"
-	case errors.Is(err, ErrCursor):
-		return "cursor_unavailable"
 	case errors.Is(err, ErrLimit):
 		return "payload_too_large"
 	default:
@@ -106,8 +74,6 @@ func responseError(code string) error {
 		return ErrNotQuiet
 	case "closed":
 		return ErrClosed
-	case "cursor_unavailable":
-		return ErrCursor
 	case "payload_too_large":
 		return ErrLimit
 	default:
@@ -134,119 +100,24 @@ func (t *Transport) handle(ctx context.Context, request Request) Response {
 		response.Error = "protocol"
 		return response
 	}
-	targetID := t.EndpointIdentity
-	var err error
-	if t.Store != nil {
-		targetID, err = t.Store.Identity()
-	}
-	if err != nil {
-		response.Error = wireError(err)
-		return response
-	}
-	response.TargetID = targetID
+	response.TargetID = t.EndpointIdentity
 	if request.Method == "hello" {
 		return response
 	}
-	if request.TargetID != targetID {
+	if request.TargetID != t.EndpointIdentity {
 		response.Error = "authority"
 		return response
 	}
-	if t.Store == nil {
-		response.Data, err = t.Extension(ctx, request)
-		response.Error = wireError(err)
-		return response
-	}
-	now := time.Now().UTC() // All grant/deadline checks use the target clock.
-	switch request.Method {
-	case "control":
-		if request.Control == nil || request.Control.TargetID != request.TargetID || request.Control.SessionID != request.SessionID {
-			err = ErrConflict
-			break
-		}
-		if t.ValidateControl != nil {
-			if err = t.ValidateControl(*request.Control); err != nil {
-				break
-			}
-		}
-		err = t.Supervisor.ApplyControl(*request.Control, now)
-	case "start":
-		if request.Spec == nil || request.Input == nil || request.Spec.TargetID != request.TargetID || request.Spec.SessionID != request.SessionID || request.Spec.ExecutionID != request.ExecutionID {
-			err = ErrConflict
-			break
-		}
-		if t.ValidateCredentials != nil {
-			if err = t.ValidateCredentials(*request.Spec, request.Credentials); err != nil {
-				break
-			}
-		} else if request.Credentials != nil || request.Spec.ProfileRevisionID != "" || request.Spec.ProfileSHA256 != "" {
-			err = ErrProtocol
-			break
-		}
-		var execution Execution
-		execution, err = t.Supervisor.StartWithCredentials(*request.Spec, *request.Input, request.Credentials, now)
-		if err == nil {
-			response.Execution = &execution
-		}
-	case "query":
-		session, queryErr := t.Store.Session(request.SessionID)
-		if queryErr != nil {
-			err = queryErr
-			break
-		}
-		if request.ExecutionID != "" {
-			execution, ok := session.Executions[request.ExecutionID]
-			if !ok {
-				err = ErrConflict
-				break
-			}
-			response.Execution = &execution
-		} else {
-			response.Session = &session
-		}
-	case "renew":
-		err = t.Store.RenewAuthorization(request.SessionID, request.OwnerEpoch, request.AuthorizationVersion, request.Until, now)
-		if err == nil && request.ExecutionID != "" {
-			err = t.Store.Renew(request.SessionID, request.ExecutionID, request.OwnerEpoch, request.AuthorizationVersion, request.Until, now)
-		}
-	case "release":
-		err = t.Store.Release(request.SessionID, request.OwnerEpoch, request.AuthorizationVersion)
-		if err == nil && t.AfterRelease != nil {
-			var session Session
-			session, err = t.Store.Session(request.SessionID)
-			if err == nil {
-				err = t.AfterRelease(session.Control)
-			}
-		}
-	case "events":
-		var page EventPage
-		page, err = t.Store.EventsAfter(request.SessionID, request.After, request.Limit)
-		response.Events = &page // A cursor gap still returns the retained watermark.
-	default:
-		if t.Extension == nil {
-			err = ErrProtocol
-		} else {
-			response.Data, err = t.Extension(ctx, request)
-		}
-	}
+	data, err := t.Extension(ctx, request)
+	response.Data = data
 	response.Error = wireError(err)
-	if err != nil && t.Diagnostic != nil {
-		reason := t.Diagnostic(err)
-		if len(reason) > 2048 {
-			reason = reason[:2048]
-		}
-		response.Reason = reason
-	}
 	return response
 }
 
-// Serve owns the supervisor for this connection. A write failure, EOF, invalid
-// frame or cancellation follows the same revoke/stop/recovery path.
-func (t *Transport) Serve(ctx context.Context, channel io.ReadWriteCloser) (resultErr error) {
-	if channel == nil || (t.Store == nil || t.Supervisor == nil) && (t.Store != nil || t.Supervisor != nil || t.EndpointIdentity == "" || t.Extension == nil) {
+// Serve closes the channel on EOF, invalid framing, or cancellation.
+func (t *Transport) Serve(ctx context.Context, channel io.ReadWriteCloser) error {
+	if channel == nil || !validID(t.EndpointIdentity) || t.Extension == nil {
 		return ErrClosed
-	}
-	if t.Supervisor != nil {
-		defer func() { resultErr = errors.Join(resultErr, t.Supervisor.Close()) }()
 	}
 	defer channel.Close()
 	done := make(chan struct{})
@@ -275,9 +146,7 @@ func (t *Transport) Serve(ctx context.Context, channel io.ReadWriteCloser) (resu
 			return ErrProtocol
 		}
 		if len(raw) >= maxPacketBytes {
-			// A valid but large observation is not a broken owner channel. Keep
-			// the connection and its revocation path usable; the controller can
-			// query a specific execution or request smaller source/event pages.
+			// Report oversized replies without disconnecting the caller.
 			response = Response{Protocol: ProtocolVersion, ID: request.ID, TargetID: response.TargetID, TargetTime: response.TargetTime, Error: wireError(ErrLimit)}
 		}
 		if err := encoder.Encode(response); err != nil {
@@ -314,8 +183,7 @@ func NewClient(channel io.ReadWriteCloser) *Client {
 func (c *Client) IsClosed() bool { return c.disconnected.Load() }
 
 // Call serializes framing. Cancellation closes the owner channel rather than
-// leaving a read goroutine that might consume a later response or retry a start.
-// The caller queries the original execution ID after reconnecting.
+// leaving a read goroutine that might consume a later response.
 func (c *Client) Call(ctx context.Context, request Request) (Response, error) {
 	// Cancellation while queued must not wait on another operation's response,
 	// and must not close that operation's owner stream.
@@ -388,14 +256,6 @@ func (c *Client) Call(ctx context.Context, request Request) (Response, error) {
 	c.clockSample, c.clockSent = response.TargetTime, sent
 	c.clockMu.Unlock()
 	err = responseError(response.Error)
-	if request.Method == "events" && err == nil {
-		if response.Events == nil {
-			return fail(ErrProtocol)
-		}
-		if err := ValidateEventPage(*response.Events, request.After, request.Limit); err != nil {
-			return fail(err)
-		}
-	}
 	if err != nil && response.Reason != "" {
 		err = fmt.Errorf("%w: %s", err, response.Reason)
 	}
@@ -419,23 +279,6 @@ func (c *Client) TargetDeadline(ttl time.Duration) (time.Time, error) {
 		return time.Time{}, ErrAuthority
 	}
 	return c.clockSample.Add(remaining), nil
-}
-
-// TargetExecutionWindow maps the remaining portion of an already-started
-// controller turn to the target clock. Unlike a grant, a turn can be longer
-// than 30 seconds; callers must supply its remaining budget, never a fresh full
-// budget on reconnect. A fresh sample is required independently of that length.
-func (c *Client) TargetExecutionWindow(remaining time.Duration) (time.Time, time.Time, error) {
-	c.clockMu.Lock()
-	defer c.clockMu.Unlock()
-	if c.IsClosed() {
-		return time.Time{}, time.Time{}, ErrClosed
-	}
-	age := time.Since(c.clockSent)
-	if c.clockSample.IsZero() || age < 0 || age >= 30*time.Second || remaining <= age || remaining > 30*time.Minute {
-		return time.Time{}, time.Time{}, ErrAuthority
-	}
-	return c.clockSample, c.clockSample.Add(remaining - age), nil
 }
 
 func (c *Client) Close() error {

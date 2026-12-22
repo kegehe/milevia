@@ -60,9 +60,18 @@ test("marketplace 命令必须显式确认后才带 sha256 重试", () => {
 });
 
 test("项目范围必须选项目，用户范围不需要", () => {
-  assert.match(code, /installScope !== "user" && !installProject/);
+  assert.match(code, /installScope !== "user" && !selectedInstallProject/);
   assert.match(code, /项目范围操作需要选择一个项目|项目范围需要先选择一个项目/);
-  assert.match(code, /marketScope !== "user" && !marketProject/);
+  assert.match(code, /marketScope !== "user" && !selectedMarketProject/);
+});
+
+test("安装和添加市场只列出当前环境可用的项目，空列表会禁用提交", () => {
+  assert.match(code, /runner\.id === runnerId && runner\.local\)/);
+  assert.match(code, /const projectChoices = projects\.filter\(\(project\) => \(project\.runner \? project\.runner === runnerId : localRunner\)\);/);
+  assert.equal(code.match(/projectChoices\.map\(/g)?.length, 2);
+  assert.match(code, /当前执行环境没有可选项目/);
+  assert.match(code, /disabled=\{[^}]*\|\| installProjectMissing\}/);
+  assert.match(code, /disabled=\{[^}]*\|\| marketProjectMissing\}/);
 });
 
 test("插件写操作按服务端动作路径调用，卸载走 DELETE", () => {

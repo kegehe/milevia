@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -385,6 +386,19 @@ func (r *claudeCLIRunner) claudeBinary() string {
 	return r.config.ClaudePath
 }
 
+func (r *claudeCLIRunner) claudeExecutionBinary() string {
+	binary := r.claudeBinary()
+	if runtime.GOOS == "windows" {
+		// cmd.exe cannot reliably forward quoted JSON options to the npm shim.
+		if resolved, err := exec.LookPath(binary); err == nil {
+			if native, err := supervisionNativeClaudeBinary(resolved); err == nil {
+				return native
+			}
+		}
+	}
+	return binary
+}
+
 func (r *claudeCLIRunner) Ready(parent context.Context) bool {
 	if _, err := exec.LookPath(r.claudeBinary()); err != nil {
 		return false
@@ -716,7 +730,7 @@ func (r *claudeCLIRunner) Run(ctx context.Context, request AgentRunRequest, sink
 	} else {
 		args = append(args[:len(args)-1], append(profileArgs, args[len(args)-1])...)
 	}
-	cmd := exec.Command(r.claudeBinary(), args...)
+	cmd := exec.Command(r.claudeExecutionBinary(), args...)
 	cmd.Dir = request.ProjectPath
 	cmd.Env = environment
 	configureProcessGroup(cmd)
@@ -845,7 +859,7 @@ func (r *claudeCLIRunner) StartSession(ctx context.Context, request AgentSession
 		return nil, err
 	}
 	args = append(args, profileArgs...)
-	cmd := exec.Command(r.claudeBinary(), args...)
+	cmd := exec.Command(r.claudeExecutionBinary(), args...)
 	cmd.Dir = request.ProjectPath
 	cmd.Env = environment
 	// 进程退出后给 reader 最多 5 秒把管道里最后几帧（result / 最后一段 assistant）读完，

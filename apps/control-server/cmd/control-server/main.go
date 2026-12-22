@@ -126,7 +126,7 @@ func main() {
 	if addr == "" {
 		addr = "127.0.0.1:8080"
 	}
-	mode := flag.String("mode", config.Mode, "server mode: web, desktop-api or supervision-target (authenticated stdio)")
+	mode := flag.String("mode", config.Mode, "server mode: web, desktop-api or workspace-guard (authenticated stdio)")
 	ordinaryTicket := flag.String("ordinary-ticket", "", "immutable ordinary CLI workspace ticket")
 	listenAddr := flag.String("addr", addr, "TCP listen address")
 	dataDir := flag.String("data-dir", config.DataDir, "user data directory")
@@ -150,17 +150,8 @@ func main() {
 	if *mode == "workspace-guard" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		if err := app.ServeWorkspaceGuard(ctx, config, &app.SupervisionTargetStdio{Input: os.Stdin, Output: os.Stdout}); err != nil {
+		if err := app.ServeWorkspaceGuard(ctx, config, &app.WorkspaceGuardStdio{Input: os.Stdin, Output: os.Stdout}); err != nil {
 			log.Fatalf("workspace guard stopped: %v", err)
-		}
-		return
-	}
-	if *mode == "supervision-target" {
-		config.DataDir = *dataDir
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		if err := app.ServeSupervisionTarget(ctx, config, &app.SupervisionTargetStdio{Input: os.Stdin, Output: os.Stdout}); err != nil {
-			log.Fatalf("supervision target stopped: %v", err)
 		}
 		return
 	}

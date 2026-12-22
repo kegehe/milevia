@@ -127,10 +127,14 @@ async function verify({ mobile = false, listFailure = false, restoreConflict = f
   });
   try {
     await page.goto(`${base}/__git-stash-test?${mobile ? "mobile=1" : "desktop=1"}`);
-    const panel = page.getByRole("region", { name: "收起的改动（Stash）", exact: true });
+    const openStashes = () => mobile ? page.locator("#git-tab-changes").click() : page.locator("#git-tab-stashes").click();
+    const panel = page.getByRole("region", { name: "暂存", exact: true });
+    await openStashes();
     await panel.getByRole("button", { name: "收起改动", exact: true }).waitFor();
     if (merging) {
+      await page.locator("#git-tab-changes").click();
       await page.getByRole("button", { name: "完成合并", exact: true }).waitFor();
+      await openStashes();
       assert.equal(await panel.getByRole("button", { name: "收起改动", exact: true }).isDisabled(), true);
       await page.getByRole("tab", { name: "分支", exact: true }).click();
       await page.getByRole("button", { name: "切换", exact: true }).click();
@@ -182,11 +186,16 @@ async function verify({ mobile = false, listFailure = false, restoreConflict = f
       return;
     }
     await dialog.waitFor({ state: "hidden" });
-    await page.getByRole("tab", { name: "变更", exact: true }).click();
-    await panel.getByRole("button", { name: "查看内容", exact: true }).click();
-    const preview = page.getByRole("dialog", { name: "Stash 内容", exact: true });
-    await preview.getByText("+saved content", { exact: false }).waitFor();
-    await preview.getByRole("button", { name: "关闭", exact: true }).last().click();
+    await openStashes();
+    if (mobile) {
+      await panel.getByRole("button", { name: "查看内容", exact: true }).click();
+      const preview = page.getByRole("dialog", { name: "Stash 内容", exact: true });
+      await preview.getByText("+saved content", { exact: false }).waitFor();
+      await preview.getByRole("button", { name: "关闭", exact: true }).last().click();
+    } else {
+      await panel.getByRole("button", { name: /On main: 切换前保存/ }).click();
+      await panel.locator(".git-stash-inline-patch").getByText("+saved content", { exact: false }).waitFor();
+    }
     if (operation === "drop" || operation === "clear") {
       await panel.getByRole("button", { name: operation === "drop" ? "删除" : "清空全部", exact: true }).click();
       const removal = page.getByRole("dialog", { name: operation === "drop" ? "删除 Stash" : "清空全部 Stash", exact: true });
@@ -227,7 +236,8 @@ async function verify({ mobile = false, listFailure = false, restoreConflict = f
     if (restoreWithoutIndex) await restoreIndex.uncheck();
     await restoreDialog.getByRole("button", { name: "确认应用", exact: true }).click();
     await restoreDialog.waitFor({ state: "hidden" });
-    await page.waitForFunction(() => Array.from(document.querySelectorAll(".git-stash-list button")).find((button) => button.textContent.includes("apply"))?.disabled === true);
+    await page.waitForFunction(() => Array.from(document.querySelectorAll(".git-stash-list button, .git-stashes-list button")).some(button =>
+      (button.getAttribute("aria-label") || button.textContent) === "应用 (apply)" && button.disabled));
     assert.equal(stashes.length, 1);
     assert.deepEqual(writes.map((write) => write.suffix), ["stashes", "stashes/apply"]);
     if (restoreConflict) await page.locator("#errors").getByText("Stash 恢复未完成，备份仍然保留", { exact: true }).waitFor();

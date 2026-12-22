@@ -1,4 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { ExternalLink } from "../../components/ExternalLink";
+import { markdownCodeComponents } from "../../components/MarkdownCodeBlock";
 import { api, asRecord } from "../../lib/api";
 import type { Event, ExternalSession, ExternalSessionList, ExternalTranscriptPage, Message } from "../../lib/types";
 import "./external-sessions.css";
@@ -28,6 +32,18 @@ const REASON_TEXT: Record<string, string> = {
 const MAX_RENDER_CHARS = 20_000;
 
 type PreviewItem = { kind: "message"; at: string; message: Message } | { kind: "event"; at: string; event: Event };
+
+function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
+  const label = alt?.trim() || "未命名图片";
+  const externalImage = src && /^https:\/\//i.test(src) ? src : "";
+  return <span className="markdown-image-reference" role="note">图片：{externalImage ? <ExternalLink href={externalImage} target="_blank" rel="noreferrer">{label}</ExternalLink> : label}</span>;
+}
+
+// 和主时间线（ConversationMessage）共用同一套 Markdown 规则：GFM、代码块复制按钮、
+// 外链改道、图片只展示引用不自动加载；memo 避免加载更早一页时重排已有消息。
+const PreviewMarkdown = memo(function PreviewMarkdown({ content }: { content: string }) {
+  return <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{ ...markdownCodeComponents, a: ({ href, children }) => <ExternalLink href={href} target="_blank" rel="noreferrer">{children}</ExternalLink>, img: ({ src, alt }) => <MarkdownImage src={src} alt={alt} /> }}>{content}</ReactMarkdown>;
+});
 
 function previewItemKey(item: PreviewItem): string {
   return item.kind === "message" ? `m:${item.message.id}` : `e:${item.event.id}`;
@@ -124,7 +140,11 @@ export function ExternalSessionsDialog({ projectId, close, onAdopted }: { projec
   const listRequest = useRef(0);
   const openRef = useRef(true);
 
-  useEffect(() => () => { openRef.current = false; }, []);
+  // StrictMode 会在开发模式下额外执行一次挂载-清理-重新挂载；挂载时显式置回 true。
+  useEffect(() => {
+    openRef.current = true;
+    return () => { openRef.current = false; };
+  }, []);
   // 相对时间在面板开着时也要走。
   useEffect(() => {
     const timer = window.setInterval(() => setClockTick((value) => value + 1), 60_000);
@@ -277,7 +297,7 @@ export function ExternalSessionsDialog({ projectId, close, onAdopted }: { projec
         rows.push(
           <div key={item.message.id} className={`xs-bubble xs-${item.message.role}`}>
             <span className="xs-role">{item.message.role === "user" ? "用户" : "助手"}</span>
-            <div className="xs-text">{clampText(item.message.content)}</div>
+            <div className="xs-text markdown"><PreviewMarkdown content={clampText(item.message.content)} /></div>
           </div>,
         );
         continue;

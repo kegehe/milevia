@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -78,10 +79,10 @@ func (s *Server) workspaceGuardOperations(ctx context.Context, connection string
 // Only a durable writer-exit fact permits release. Unknown operations can be
 // reconciled against an already released target token, never forced open.
 func (s *Server) reconcileWorkspaceGuardOperation(ctx context.Context, o workspaceGuardOperationView) error {
-	route, err := loadSupervisionTargetRoute(ctx, s.db, o.ConnectionKey)
+	route, err := loadWorkspaceGuardRoute(ctx, s.db, o.ConnectionKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Older local operations predate persisted local route descriptions.
-		candidate := s.supervisionProjectRoute(Project{Runner: s.localRunnerID()})
+		candidate := s.projectWorkspaceGuardRoute(Project{Runner: s.localRunnerID()})
 		if candidate.Key == o.ConnectionKey {
 			route, err = candidate, nil
 		}
@@ -184,7 +185,7 @@ func (s *Server) projectWorkspaceGuardOperations(ctx context.Context, id string)
 func (s *Server) workspaceGuardOperationsHTTP(w http.ResponseWriter, r *http.Request) {
 	operations, err := s.projectWorkspaceGuardOperations(r.Context(), chi.URLParam(r, "projectID"))
 	if err != nil {
-		writeSupervisionHTTPError(w, err)
+		writeWorkspaceGuardHTTPError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, operations)
@@ -193,7 +194,7 @@ func (s *Server) workspaceGuardOperationsHTTP(w http.ResponseWriter, r *http.Req
 func (s *Server) reconcileWorkspaceGuardOperationHTTP(w http.ResponseWriter, r *http.Request) {
 	operations, err := s.projectWorkspaceGuardOperations(r.Context(), chi.URLParam(r, "projectID"))
 	if err != nil {
-		writeSupervisionHTTPError(w, err)
+		writeWorkspaceGuardHTTPError(w, err)
 		return
 	}
 	for _, o := range operations {
@@ -211,11 +212,44 @@ func (s *Server) reconcileWorkspaceGuardOperationHTTP(w http.ResponseWriter, r *
 				writeError(w, http.StatusConflict, errors.New("目标仍有未确认的执行，已保留目录保护；请先核对原目标上的操作"))
 				return
 			}
-			writeSupervisionHTTPError(w, err)
+			writeWorkspaceGuardHTTPError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"state": "released"})
 		return
 	}
 	writeError(w, http.StatusNotFound, sql.ErrNoRows)
+}
+
+func writeWorkspaceGuardHTTPError(w http.ResponseWriter, err error) {
+	status := http.StatusConflict
+	if errors.Is(err, sql.ErrNoRows) {
+		status = http.StatusNotFound
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		status = http.StatusRequestTimeout
+	}
+	writeError(w, status, err)
+}
+
+func (s *Server) startWorkspaceGuardRecovery() {
+	s.workspaceGuardRecoveryDone = make(chan struct{})
+	go func() {
+		defer close(s.workspaceGuardRecoveryDone)
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			ctx, cancel := context.WithTimeout(s.runtimeCtx, 20*time.Second)
+			err := s.reconcilePendingWorkspaceGuardOperations(ctx)
+			cancel()
+			if err != nil && s.runtimeCtx.Err() == nil {
+				log.Printf("[workspace guard] reconcile operations: %s", redactAgentText(err.Error()))
+			}
+			select {
+			case <-s.runtimeCtx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
 }

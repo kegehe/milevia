@@ -16,7 +16,7 @@ const project = {
   claudeReady: true, codexReady: true, agentReady: true,
 };
 const conversation = {
-  id: "c1", status: "idle", agentId: "claude-code", agentSessionId: "s1", agentRuntimeId: "rt1",
+  id: "c1", projectId: "p1", status: "idle", agentId: "claude-code", agentSessionId: "s1", agentRuntimeId: "rt1",
   executionPolicy: "full_control", permissionMode: "full_control",
   title: "编辑器工具改造", preview: "", lastActivityAt: iso(1), isCurrent: true,
 };
@@ -40,10 +40,16 @@ const browser = await chromium.launch();
 const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, deviceScaleFactor: 2 });
 // 注意：Playwright 路由按注册的逆序匹配 —— 兜底 404 必须最先注册，具体 mock 才能盖住它。
 await page.route("**/api/**", notFound);
-await page.route("**/ws/**", (route) => route.abort());
+await page.routeWebSocket(/\/ws\//, (socket) => socket.close());
 await page.route("**/api/projects", (route) => json(route, [project]));
 await page.route("**/api/projects/p1", (route) => json(route, project));
 await page.route("**/api/projects/p1/**", (route) => json(route, []));
+await page.route("**/api/projects/p1/mcp/status?*", (route) => json(route, { servers: [] }));
+await page.route((url) => url.pathname === "/api/projects/p1/plugins", (route) => json(route, { plugins: [] }));
+await page.route((url) => url.pathname === "/api/projects/p1/git/summary", (route) => json(route, {
+  repositoryState: "ready", changes: [], worktree: {},
+  head: { oid: "abcdef1234567", branch: "main", detached: false, ahead: 0, behind: 0 },
+}));
 await page.route("**/api/projects/p1/conversations/activity*", (route) => json(route, { conversations: [], missingConversationIds: [] }));
 await page.route("**/api/projects/p1/conversations*", (route) => {
   if (route.request().method() === "POST") return json(route, conversation);
@@ -51,10 +57,11 @@ await page.route("**/api/projects/p1/conversations*", (route) => {
 });
 await page.route("**/api/conversations/c1/activate", (route) => json(route, conversation));
 await page.route("**/api/conversations/c1/models", (route) => json(route, { conversationId: "c1", agentId: "claude-code", selected: "", effective: "", source: "cli_default", models: [], customAllowed: true }));
-await page.route("**/api/conversations/c1/workspaces", (route) => json(route, []));
-await page.route("**/api/conversations/c1/usage", (route) => json(route, { conversationId: "c1", available: false, context: {}, models: null }));
+await page.route("**/api/conversations/c1/workspaces", (route) => json(route, { items: [], capabilities: { canCreateIsolated: false, createReason: "fixture" } }));
+await page.route((url) => url.pathname === "/api/conversations/c1/usage", (route) => json(route, { conversationId: "c1", available: false, context: {}, session: { taskCount: 0 }, models: null }));
+await page.route("**/api/conversations/c1/checkpoints", (route) => json(route, { checkpoints: [] }));
 await page.route(/\/api\/conversations\/c1\?limit=1$/, (route) => json(route, { conversation, activeRunId: null }));
-await page.route(/\/api\/conversations\/c1\?limit=400[^]*$/, (route) => json(route, { messages, events: [], activeRunId: null, hasMore: false, hasMoreMessages: false, nextCursor: "" }));
+await page.route(/\/api\/conversations\/c1\?limit=(?:150|400)(?:&.*)?$/, (route) => json(route, { conversation, messages, events: [], activeRunId: null, hasMore: false, hasMoreMessages: false, nextCursor: "" }));
 await page.route("**/api/projects/p1/shortcuts*", (route) => json(route, []));
 await page.route("**/api/projects/p1/skills*", (route) => json(route, []));
 await page.route("**/api/projects/p1/commands*", (route) => json(route, { projectId: "p1", agentId: "claude-code", env: "windows", source: "static", authoritative: false, commands: [], customAllowed: true }));

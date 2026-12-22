@@ -895,7 +895,7 @@ export function buildManualInstallRows(entries: AgentCatalogEntry[]): ManualInst
 
 /** CLI 上报的版本号归一化为展示文本：跨端 runner 的裸输出可能带 "codex-cli " 前缀 /
  *  " (Claude Code)" 后缀 / 前导 "v"，统一剥除后补回 "v" 前缀；空串返回空，由调用方
- *  回退到其它文案。新建会话与任务托管的工具卡共用这一个口径。 */
+ *  回退到其它文案。新建会话使用这个口径。 */
 export function formatToolVersion(version: string | undefined): string {
   const trimmed = (version ?? "")
     .replace(/^codex-cli\s+/i, "")

@@ -43,9 +43,11 @@ export type InsightFinding = {
   verificationResult?: InsightVerificationResult;
   verificationNote?: string;
   verifiedAt?: string | null;
+  verificationInterrupted?: boolean;
   // 该建议已转成的任务的状态/标题（后端按指纹关联，仅存在同指纹任务时非空）。
   linkedTaskStatus?: string;
   linkedTaskTitle?: string;
+  contentTruncated?: boolean;
 };
 
 // 「已转任务」对用户可见的文案：任务到终态后说明可以重新处理。
@@ -108,6 +110,7 @@ export type InsightsResponse = {
   hasScan: boolean;
   suppressedCount: number;
   openCount: number;
+  openRevision?: string;
   verification?: InsightVerificationRun | null;
   // 经验证已失效、从有效列表隐藏的建议（折叠展示，含 AI 判断依据）。
   invalidated?: InsightFinding[];

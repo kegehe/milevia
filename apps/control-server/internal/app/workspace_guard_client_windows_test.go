@@ -13,7 +13,7 @@ func TestWorkspaceGuardWindowsDriveKeepsPhysicalOwnerAcrossRunnerSelections(t *t
 	if err != nil || legacy.Key != native.Key || alias != canonical {
 		t.Fatal("ordinary Windows directory acquired a different owner through WSL selection", legacy, alias, err)
 	}
-	if s.supervisionProjectRoute(Project{Runner: "wsl-local", Path: path}).Environment != agentTargetEnvWSL {
+	if s.projectWorkspaceGuardRoute(Project{Runner: "wsl-local", Path: path}).Environment != agentTargetEnvWSL {
 		t.Fatal("ordinary directory protection changed the supervision execution route")
 	}
 }

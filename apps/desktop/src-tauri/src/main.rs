@@ -39,6 +39,7 @@ const DEV_ORIGIN: &str = "http://127.0.0.1:1420";
 const SIDECAR_READY_PREFIX: &str = "MILEVIA_READY=";
 // 首次打开大型 SQLite 数据库时，控制服务可能需要较长时间完成迁移/恢复。
 const SIDECAR_READY_TIMEOUT_SECS: u64 = 60;
+const SIDECAR_HEALTH_TIMEOUT: Duration = Duration::from_secs(12);
 const SIDECAR_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct RunningSidecar {
@@ -1425,7 +1426,10 @@ fn wait_for_ready(
     }
 }
 
-fn wait_for_health(sidecar: &RunningSidecar) -> Result<(), Box<dyn Error>> {
+fn wait_for_health_with_timeout(
+    sidecar: &RunningSidecar,
+    timeout: Duration,
+) -> Result<(), Box<dyn Error>> {
     let url = Url::parse(&sidecar.api_base)?;
     let host = url.host_str().ok_or("控制服务地址缺少主机名")?;
     let port = url.port_or_known_default().ok_or("控制服务地址缺少端口")?;
@@ -1434,34 +1438,102 @@ fn wait_for_health(sidecar: &RunningSidecar) -> Result<(), Box<dyn Error>> {
         .to_socket_addrs()?
         .next()
         .ok_or("无法解析控制服务地址")?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    let deadline = Instant::now() + timeout;
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        // connect_timeout 只限制建连；读写也必须受同一个截止时间约束，
+        // 否则对端接受连接后不发状态行会把启动永久卡住。
         if let Ok(mut stream) =
-            TcpStream::connect_timeout(&socket_address, Duration::from_millis(250))
+            TcpStream::connect_timeout(&socket_address, remaining.min(Duration::from_millis(250)))
         {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = stream.set_write_timeout(Some(remaining));
             let request = format!(
                 "GET /api/health HTTP/1.1\r\nHost: {host}\r\nX-Milevia-Session: {}\r\nConnection: close\r\n\r\n",
                 sidecar.session_token
             );
             if stream.write_all(request.as_bytes()).is_ok() {
-                let mut status = String::new();
-                if BufReader::new(stream).read_line(&mut status).is_ok()
-                    && status.starts_with("HTTP/")
-                    && status.contains(" 200 ")
-                {
-                    return Ok(());
+                if let Ok(status) = read_status_line_within(&stream, deadline) {
+                    if status.starts_with("HTTP/") && status.contains(" 200 ") {
+                        return Ok(());
+                    }
                 }
             }
         }
-        if std::time::Instant::now() >= deadline {
-            return Err(format!(
-                "控制服务健康检查超时（{}: 12 秒内无 200 响应）\n请确认控制服务可正常访问。",
-                sidecar.api_base
-            )
-            .into());
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
         }
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(remaining.min(Duration::from_millis(100)));
     }
+    Err(format!(
+        "控制服务健康检查超时（{}: {} 秒内无 200 响应）\n请确认控制服务可正常访问。",
+        sidecar.api_base,
+        timeout.as_secs()
+    )
+    .into())
+}
+
+/// 在 `deadline` 之前读取一行 HTTP 状态行。每次底层读取都按剩余预算设置超时，
+/// 因此对端逐字节拖延也无法越过截止时间。
+fn read_status_line_within(stream: &TcpStream, deadline: Instant) -> std::io::Result<String> {
+    const MAX_STATUS_LINE_BYTES: usize = 8192;
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "健康检查在截止时间前未收到完整状态行",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
+        }
+        let terminated = if let Some(newline) = available.iter().position(|&byte| byte == b'\n') {
+            line.extend_from_slice(&available[..=newline]);
+            reader.consume(newline + 1);
+            true
+        } else {
+            line.extend_from_slice(available);
+            let consumed = available.len();
+            reader.consume(consumed);
+            false
+        };
+        if line.len() > MAX_STATUS_LINE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "健康检查状态行过长",
+            ));
+        }
+        if terminated {
+            break;
+        }
+    }
+    String::from_utf8(line)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+/// 等待 sidecar 健康；失败时回收子进程，避免遗留后台控制服务。
+fn wait_for_health_or_stop(
+    sidecar: &mut RunningSidecar,
+    timeout: Duration,
+) -> Result<(), Box<dyn Error>> {
+    if let Err(error) = wait_for_health_with_timeout(sidecar, timeout) {
+        let _ = sidecar.child.kill();
+        let _ = sidecar.child.wait();
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Directly launched debug binaries do not pass through `scripts/dev.mjs`.
@@ -1589,18 +1661,13 @@ fn start_sidecar(
         previous_endpoint_modified,
     ) {
         Ok(api_base) => {
-            let sidecar = RunningSidecar {
+            let mut sidecar = RunningSidecar {
                 child,
                 api_base,
                 session_token,
                 local_agent_token: local_agent_token.to_owned(),
             };
-            if let Err(error) = wait_for_health(&sidecar) {
-                let mut sidecar = sidecar;
-                let _ = sidecar.child.kill();
-                let _ = sidecar.child.wait();
-                return Err(error);
-            }
+            wait_for_health_or_stop(&mut sidecar, SIDECAR_HEALTH_TIMEOUT)?;
             Ok(sidecar)
         }
         Err(error) => {
@@ -3029,5 +3096,112 @@ mod tests {
         assert_eq!(toast_activation_action(None), "open");
         assert_eq!(toast_activation_action(Some("open")), "open");
         assert_eq!(toast_activation_action(Some("allow;other")), "open");
+    }
+
+    /// 启动一个只接受一条健康检查连接的本地测试服务：
+    /// `Some(response)` 立即回写；`None` 保持连接但故意不返回状态行。
+    fn spawn_health_test_server(response: Option<&'static str>) -> std::net::SocketAddr {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            match response {
+                Some(response) => {
+                    use std::io::Read;
+                    // Windows can reset a short-lived connection with unread
+                    // request data, discarding the response sent by the fixture.
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    let mut headers = Vec::new();
+                    let mut buffer = [0u8; 128];
+                    while !headers.windows(4).any(|part| part == b"\r\n\r\n") {
+                        match stream.read(&mut buffer) {
+                            Ok(read) if read > 0 && headers.len() + read <= 8192 => {
+                                headers.extend_from_slice(&buffer[..read]);
+                            }
+                            _ => return,
+                        }
+                    }
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+                None => {
+                    use std::io::Read;
+                    // 读走请求后不回应，直到客户端超时关闭连接才退出。
+                    let mut buffer = [0u8; 128];
+                    while matches!(stream.read(&mut buffer), Ok(read) if read > 0) {}
+                }
+            }
+        });
+        address
+    }
+
+    fn spawn_test_sleeper() -> Child {
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("ping");
+            command.args(["-n", "60", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = Command::new("sleep");
+            command.arg("60");
+            command
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn idle test process")
+    }
+
+    fn test_sidecar(address: std::net::SocketAddr) -> RunningSidecar {
+        RunningSidecar {
+            child: spawn_test_sleeper(),
+            api_base: format!("http://{address}"),
+            session_token: "test-session-token".to_string(),
+            local_agent_token: String::new(),
+        }
+    }
+
+    #[test]
+    fn health_check_times_out_and_reclaims_sidecar_when_peer_stalls() {
+        let address = spawn_health_test_server(None);
+        let mut sidecar = test_sidecar(address);
+        let started = Instant::now();
+        let result = wait_for_health_or_stop(&mut sidecar, Duration::from_millis(600));
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err(), "对端接受连接却不回状态行时必须报超时");
+        assert!(
+            elapsed >= Duration::from_millis(500),
+            "不应早于检查预算失败：{elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "应在检查预算内失败：{elapsed:?}"
+        );
+        assert!(
+            matches!(sidecar.child.try_wait(), Ok(Some(_))),
+            "健康检查失败后应回收子进程"
+        );
+    }
+
+    #[test]
+    fn health_check_accepts_200_response_and_keeps_sidecar() {
+        let address = spawn_health_test_server(Some(
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ));
+        let mut sidecar = test_sidecar(address);
+        let result = wait_for_health_or_stop(&mut sidecar, Duration::from_secs(2));
+
+        assert!(result.is_ok(), "正常 200 响应应通过健康检查：{result:?}");
+        assert!(
+            matches!(sidecar.child.try_wait(), Ok(None)),
+            "健康检查成功后不应杀掉子进程"
+        );
+        let _ = sidecar.child.kill();
+        let _ = sidecar.child.wait();
     }
 }

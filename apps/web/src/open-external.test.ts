@@ -158,7 +158,6 @@ test("外链调用点都接了 ExternalLink / openExternal，没有留在裸锚�
   const cases = [
     { file: "components/ConversationMessage.tsx", wired: /<ExternalLink[^>]*href=\{href\}/, why: "对话消息的 Markdown 正文" },
     { file: "components/ConversationMessage.tsx", wired: /<ExternalLink[^>]*href=\{externalImage\}/, why: "对话消息里的外链图片" },
-    { file: "pages/OrchestrationPage.tsx", wired: /<ExternalLink[^>]*href=\{href\}/, why: "编排页的消息正文" },
     { file: "components/ConversationMessage.tsx", wired: /<ExternalLink[^>]*href=\{href\}/, why: "托管过程里的消息正文" },
     { file: "features/files/FileViewer.tsx", wired: /<ExternalLink[^>]*href=\{safeHref\(href\)\}/, why: "文件页的 Markdown" },
     { file: "features/run/ProjectRunPanel.tsx", wired: /<ExternalLink[^>]*href=\{part\.url\}/, why: "运行日志里的链接" },

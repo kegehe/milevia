@@ -44,6 +44,8 @@ func gitEnvExports() string {
 		"GIT_CONFIG_VALUE_0=never",
 		"GIT_CONFIG_KEY_1=protocol.file.allow",
 		"GIT_CONFIG_VALUE_1=never",
+		// 固定英文诊断输出，与本地 Git 一致；上层按 stderr 文案分类。
+		"LC_ALL=C",
 	}
 	var b strings.Builder
 	for _, p := range parts {

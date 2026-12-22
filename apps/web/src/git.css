@@ -88,6 +88,126 @@
 .git-bar-actions button { white-space: nowrap; }
 .git-workbench-progress { display: none; flex: none; color: #3c5c74; font-size: 12px; }
 
+.github-ci { container: github-ci / inline-size; display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+.github-ci-toolbar, .github-ci-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+}
+.github-ci-toolbar > :first-child { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
+.github-ci-repository label { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.github-ci-repository label > span { flex: none; color: #4a685d; font-size: 13px; font-weight: 650; }
+.github-ci-repository select {
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 13rem;
+  border: 1px solid #c7d9ce;
+  border-radius: 8px;
+  padding: 7px 9px;
+  color: #21483d;
+  background: #fff;
+  font: inherit;
+  font-size: 13px;
+  text-overflow: ellipsis;
+}
+.github-ci a { color: #216451; font-size: 13px; text-underline-offset: 3px; }
+.github-ci-toolbar button, .github-ci-actions button, .github-ci-check-row button, .github-ci-load { white-space: nowrap; }
+.github-ci-grid { display: grid; grid-template-columns: minmax(13rem, 1fr) minmax(0, 2fr); gap: 14px; align-items: start; }
+.github-ci-pulls, .github-ci-checks, .github-ci-placeholder, .github-ci-setup {
+  border: 1px solid #dce9e1;
+  border-radius: 12px;
+  background: #fff;
+}
+.github-ci-pulls { position: sticky; top: 0; display: grid; min-width: 0; }
+.github-ci h2 { margin: 0; overflow-wrap: anywhere; color: #21483d; font-size: 15px; }
+.github-ci-pulls h2 { padding: 12px 12px 9px; }
+.github-ci-list { max-height: min(44vh, 19rem); margin: 0; padding: 0; overflow: auto; list-style: none; }
+.github-ci-pull {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  border-top: 1px solid #edf3ef;
+  padding: 9px 12px;
+  text-align: left;
+  color: #21483d;
+  background: transparent;
+  cursor: pointer;
+}
+.github-ci-pull strong { display: -webkit-box; overflow: hidden; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-size: 13px; }
+.github-ci-pull:hover, .github-ci-pull[aria-pressed="true"] { background: #eaf5ee; }
+.github-ci-pull[aria-pressed="true"] { box-shadow: inset 3px 0 #328068; }
+.github-ci-pull:focus-visible { outline-offset: -3px; }
+.github-ci small { color: #547367; overflow-wrap: anywhere; }
+.github-ci-pull small { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; min-width: 0; }
+.github-ci-pull small span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.github-ci-pull small b { color: #3f6457; font-weight: 600; }
+.github-ci-toolbar small, .github-ci-statuses small { display: block; }
+.github-ci-load { justify-self: start; margin: 9px 12px; }
+.github-ci-checks { container: github-ci-checks / inline-size; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; padding: 12px; }
+.github-ci-pr-heading { display: grid; gap: 4px; }
+.github-ci-statuses { padding: 0; margin: 0; list-style: none; }
+.github-ci-check-row {
+  display: grid;
+  grid-template-columns: 3.5rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid #edf3ef;
+  padding: 8px 2px;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.github-ci-check-row > span:first-child { color: #547367; font-size: 12px; }
+.github-ci-check-row > span.github-ci-failed { color: #a13034; font-weight: 700; }
+.github-ci-check-row button[aria-expanded="true"] { border-color: #76aa95; background: #eaf5ee; }
+.github-ci-note { margin: 0; padding: 10px 12px; color: #4a685d; overflow-wrap: anywhere; }
+.github-ci-placeholder { margin: 0; padding: 22px 16px; color: #4a685d; }
+.github-ci [role="alert"] { color: #9a3034; }
+.github-ci-preview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin: 0 0 8px;
+  border: 1px solid #d6e5dc;
+  border-radius: 8px;
+  padding: 12px;
+  background: #f5f9f6;
+}
+.github-ci-preview[hidden] { display: none; }
+.github-ci-preview p, .github-ci-steps { margin: 0; overflow-wrap: anywhere; }
+.github-ci-preview .github-ci-note { padding: 0; }
+.github-ci-steps { padding-inline-start: 1.3em; }
+.github-ci-preview pre {
+  max-height: min(18rem, 36vh);
+  margin: 0;
+  overflow: auto;
+  border: 1px solid #dce9e1;
+  border-radius: 6px;
+  padding: 10px;
+  background: #fff;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: break-spaces;
+  overflow-wrap: anywhere;
+}
+.github-ci-setup { display: grid; gap: 10px; justify-items: start; width: min(100%, 38rem); padding: 16px; color: #4a685d; }
+.github-ci-setup p { margin: 0; overflow-wrap: anywhere; }
+.github-ci-code { user-select: all; padding: 5px 9px; border-radius: 5px; background: #eaf5ee; color: #21483d; font-size: 18px; font-weight: 700; }
+
+@container github-ci (max-width: 42rem) {
+  .github-ci-grid { grid-template-columns: minmax(0, 1fr); }
+  .github-ci-pulls { position: static; }
+  .github-ci-list { max-height: min(27vh, 12.5rem); }
+}
+
+@container github-ci-checks (max-width: 30rem) {
+  .github-ci-toolbar > .github-ci-pr-heading { flex-basis: 100%; }
+  .github-ci-check-row { grid-template-columns: 3rem minmax(0, 1fr) auto; gap: 6px; }
+}
+
 /* 远端操作（获取 / 拉取 / 推送）的结果读数 —— 就在工具栏下面，工作台内部。
    为什么不用页面级那条红条：它在窗口右上角、6 秒后自动消失，而远端失败的善后
    （先 fetch 再推送、去配凭据、处理历史分叉）要花几分钟；而且确认框开着时
@@ -903,12 +1023,12 @@ code.git-oid .git-oid-copied { border-radius: 4px; padding: 1px 6px; color: #fff
    ⚠️ 每一条都用 `:not([data-mobile="true"])` 限定。上方手机端段落的规矩是
    「两段选择器、特异性定胜负、与书写位置无关」—— 本段根本不命中手机端，
    所以手机端一个像素都不变；改这页之前先读 docs/41 §6.2。 */
-.git-workbench:not([data-mobile="true"]) { background: #f2f6f3; }
+.git-workbench:not([data-mobile="true"]) { container: desktop-git / inline-size; background: #f2f6f3; }
 
 /* 顶栏：透明融进底色，徽标与按钮都是浮起的白胶囊。 */
 .git-workbench:not([data-mobile="true"]) .git-bar { justify-content: flex-start; gap: 12px; border-bottom: 0; background: transparent; padding: 12px 20px 10px; }
 .git-workbench:not([data-mobile="true"]) .git-bar-ref { margin-right: auto; }
-.git-workbench:not([data-mobile="true"]) .git-bar-label { color: #7d948a; }
+.git-workbench:not([data-mobile="true"]) .git-bar-label { color: #7d948a; white-space: nowrap; }
 .git-workbench:not([data-mobile="true"]) .git-bar-name { gap: 8px; border-radius: 999px; padding: 6px 14px; background: #fff; box-shadow: 0 2px 8px rgb(19 46 37 / 8%); }
 .git-workbench:not([data-mobile="true"]) .git-bar-name b { font: 700 13px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .git-workbench:not([data-mobile="true"]) .git-sync-badge { border: 0; background: #e7f4ec; }
@@ -937,6 +1057,18 @@ code.git-oid .git-oid-copied { border-radius: 4px; padding: 1px 6px; color: #fff
 .git-workbench:not([data-mobile="true"]) .git-tabs button:hover:not(:disabled) { background: rgb(255 255 255 / 55%); }
 .git-workbench:not([data-mobile="true"]) .git-tabs button.active { border: 0; background: #fff; box-shadow: 0 1px 3px rgb(19 46 37 / 14%); }
 .git-workbench:not([data-mobile="true"]) .git-tabs b { color: #2f8f68; background: #e7f4ec; }
+
+@container desktop-git (max-width: 55rem) {
+  .git-workbench:not([data-mobile="true"]) .git-bar { flex-flow: row wrap; gap: 8px 12px; }
+  .git-workbench:not([data-mobile="true"]) .git-bar-ref { flex-basis: 100%; }
+  .git-workbench:not([data-mobile="true"]) .git-bar-actions { width: auto; max-width: 100%; flex: 0 1 auto; flex-wrap: wrap; }
+}
+
+@container desktop-git (max-width: 32rem) {
+  .git-workbench:not([data-mobile="true"]) .git-bar { padding-inline: 12px; }
+  .git-workbench:not([data-mobile="true"]) .git-tabs { max-width: 100%; }
+  .git-workbench:not([data-mobile="true"]) .git-tab-list { flex: 1; overflow-x: auto; }
+}
 
 /* 概览统计卡（.git-stats 只在桌面端渲染，见 GitWorkbench.tsx）。 */
 .git-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; padding: 2px 20px 0; }

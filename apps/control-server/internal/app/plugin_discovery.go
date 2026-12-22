@@ -45,7 +45,7 @@ func configuredOpenCodePlugins(paths []string) []DiscoveredPlugin {
 		if err != nil {
 			continue
 		}
-		clean, err := supervisionJSONC(raw)
+		clean, err := stripJSONC(raw)
 		if err != nil {
 			continue
 		}

@@ -18,7 +18,6 @@ const SOURCES = {
   "pages/ConversationPage.tsx": await readFile(new URL("./pages/ConversationPage.tsx", import.meta.url), "utf8"),
   "pages/AgentProfilesPage.tsx": await readFile(new URL("./pages/AgentProfilesPage.tsx", import.meta.url), "utf8"),
   "pages/ScheduledTasksPage.tsx": await readFile(new URL("./pages/ScheduledTasksPage.tsx", import.meta.url), "utf8"),
-  "pages/OrchestrationPage.tsx": await readFile(new URL("./pages/OrchestrationPage.tsx", import.meta.url), "utf8"),
   "features/run/ProjectAiConfigDialog.tsx": await readFile(new URL("./features/run/ProjectAiConfigDialog.tsx", import.meta.url), "utf8"),
   "features/insights/InsightsPanel.tsx": await readFile(new URL("./features/insights/InsightsPanel.tsx", import.meta.url), "utf8"),
   "features/git/ConflictSolveView.tsx": await readFile(new URL("./features/git/ConflictSolveView.tsx", import.meta.url), "utf8"),

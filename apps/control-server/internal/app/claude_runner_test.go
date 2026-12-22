@@ -38,10 +38,7 @@ func (*claudeOutputTestSink) SessionIdentified(string) {}
 func (*claudeOutputTestSink) SessionInitialized()      {}
 
 func TestIndependentReviewClaudeRequestUsesExecutableReadOnlyMode(t *testing.T) {
-	tools := orchestrationReviewReadOnlyTools("claude-code")
-	if len(tools) == 0 {
-		t.Fatal("Claude independent review must restrict tools")
-	}
+	tools := []string{"Read", "Glob", "Grep"}
 	runner := &claudeCLIRunner{config: Config{PermissionMode: "acceptEdits"}}
 	args, err := runner.args(AgentRunRequest{
 		SessionID:      "review-session",
@@ -1015,6 +1012,30 @@ func writeNpmClaudeInstall(t *testing.T, dir, version string, executable bool) {
 	}
 	if err := os.WriteFile(filepath.Join(dir, "bin", "claude.exe"), []byte("test binary"), mode); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestClaudeExecutionBinaryResolvesWindowsNpmShim(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows npm shim")
+	}
+	prefix := t.TempDir()
+	packageRoot := filepath.Join(claudeNpmCLIInstall.packageRoot(prefix), claudeNpmCLIInstall.packageName)
+	writeNpmClaudeInstall(t, packageRoot, "2.1.346", true)
+	if err := ensureNpmClaudeCommand(prefix); err != nil {
+		t.Fatal(err)
+	}
+	shim := filepath.Join(prefix, "claude.cmd")
+	runner := &claudeCLIRunner{config: Config{ClaudePath: shim}}
+	native := filepath.Join(packageRoot, "bin", "claude.exe")
+	if got := runner.claudeExecutionBinary(); got != native {
+		t.Fatalf("execution binary = %q, want %q", got, native)
+	}
+	if err := os.WriteFile(shim, []byte("@echo custom wrapper\r\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := runner.claudeExecutionBinary(); got != shim {
+		t.Fatalf("custom execution binary = %q, want %q", got, shim)
 	}
 }
 

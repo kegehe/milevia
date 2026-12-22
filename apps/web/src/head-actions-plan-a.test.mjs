@@ -8,26 +8,31 @@ import test from "node:test";
 // display:none 的文字不进无障碍树，所以图标钮必须自带 aria-label。
 const conversationPage = await readFile(new URL("./pages/ConversationPage.tsx", import.meta.url), "utf8");
 const conversationStyles = await readFile(new URL("./conversation.css", import.meta.url), "utf8");
+const workspaceManager = await readFile(new URL("./features/workspaces/WorkspaceManagerDialog.tsx", import.meta.url), "utf8");
 const dashboardPage = await readFile(new URL("./pages/DashboardPage.tsx", import.meta.url), "utf8");
 const globalStyles = await readFile(new URL("./style.css", import.meta.url), "utf8");
 const notificationStyles = await readFile(new URL("./notification.css", import.meta.url), "utf8");
 
 test("对话页次要操作收成图标方钮，文字留给窄屏菜单与读屏", () => {
-  // 历史 / 新建工作区 / 移除工作区 / AI 配置 四个次要操作都挂 .icon-action。
+  // 历史 / 新建 Worktree / 管理工作区 / AI 配置 次要操作都挂 .icon-action。
   assert.match(conversationPage, /className="conversation-head-action secondary icon-action"[^>]*onClick=\{openConversationHistory\}[^>]*title="历史" aria-label="会话历史"/);
   assert.match(conversationPage, /className="conversation-head-action secondary workspace-create-action icon-action"/);
-  assert.match(conversationPage, /className="conversation-head-action secondary workspace-remove-action icon-action"/);
+  assert.match(conversationPage, /className="conversation-head-action secondary workspace-manage-action icon-action"/);
   assert.match(conversationPage, /className="conversation-head-action secondary icon-action"[^>]*onClick=\{openAiConfig\}[^>]*title="AI 配置" aria-label="AI 配置"/);
   // 文字都在 .action-label 里（display:none 后不进无障碍树，读屏靠 aria-label）。
   assert.match(conversationPage, /<HistoryIcon \/><span className="action-label">历史<\/span>/);
   assert.match(conversationPage, /<ProjectConfigIcon \/><span className="action-label">AI 配置<\/span>/);
-  assert.match(conversationPage, /<WorkspaceCreateIcon \/><span className="action-label">\{workspaceBusy \? "处理中" : "新建工作区"\}<\/span>/);
-  assert.match(conversationPage, /<WorkspaceRemoveIcon \/><span className="action-label">移除工作区<\/span>/);
-  // 新会话是「新建对话」不是「新建目录」：主按钮用加号，文件夹加号让给新建工作区。
+  assert.match(conversationPage, /<WorkspaceCreateIcon \/><span className="action-label">\{workspaceBusy \? "处理中" : "新建 Worktree"\}<\/span>/);
+  assert.match(conversationPage, /<WorkspaceManageIcon \/><span className="action-label">管理工作区<\/span>/);
+  // 顶部不再常驻第二组「移除目标 + 移除工作区」控件，清理统一放进管理工作区弹层。
+  assert.doesNotMatch(conversationPage, /移除目标|workspace-remove-action|archiveWorkspaceID/);
+  assert.match(workspaceManager, /移除闲置 Worktree/);
+  // 新会话是「新建对话」不是「新建目录」：主按钮用加号，文件夹加号让给新建 Worktree。
   assert.match(conversationPage, /<PlusIcon \/><span>新会话<\/span>/);
   assert.doesNotMatch(conversationPage, /<NewConversationIcon \/>/);
-  // 工作区紧凑芯片带文件夹图标。
-  assert.match(conversationPage, /<label className="conversation-workspace-picker"><WorkspaceFolderIcon \/><span>工作区<\/span><select/);
+  // 工作区紧凑芯片带文件夹图标，选项显示项目主目录 / worktree 分支名。
+  assert.match(conversationPage, /<label className="conversation-workspace-picker"[^>]*><WorkspaceFolderIcon \/><span>工作区<\/span><select/);
+  assert.match(conversationPage, /workspaceDisplayLabel\(item\)/);
 });
 
 test("conversation.css 承载 34px 档与图标方钮判据", () => {
@@ -39,7 +44,7 @@ test("conversation.css 承载 34px 档与图标方钮判据", () => {
   assert.match(conversationStyles, /\.head-actions-menu \.conversation-head-action\.icon-action \{ width: auto; min-width: 0; justify-content: flex-start; \}/);
   // 工作区芯片降到 34px 档，select 高度随行收窄。
   assert.match(conversationStyles, /\.project-head \.conversation-workspace-picker \{ position: relative; min-height: 34px;[^}]*padding: 3px 6px 3px 9px;/s);
-  assert.match(conversationStyles, /\.project-head \.conversation-workspace-picker select \{ min-width: 118px; max-width: 170px; height: 26px;/);
+  assert.match(conversationStyles, /\.project-head \.conversation-workspace-picker select \{ min-width: 150px; max-width: 240px; height: 26px;/);
 });
 
 test("总览页与对话页共用同一套 34px 图标化规范", () => {

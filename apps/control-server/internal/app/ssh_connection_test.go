@@ -282,6 +282,33 @@ func TestSSHConnectionDeleteWaitsForProjectLifecycle(t *testing.T) {
 	}
 }
 
+func TestRejectedSSHConnectionDeleteKeepsTerminalsOpen(t *testing.T) {
+	server := newTestServer(t)
+	connection := seedSSHConnectionForTest(t, server, "disconnected")
+	runnerID := "ssh-" + connection.ID
+	if _, err := server.db.Exec(`insert into projects (id,name,path,runner,git_branch,claude_ready,created_at) values ('p1','p1',?,?,'main',1,?)`, t.TempDir(), runnerID, time.Now().UTC()); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+	session := &testTerminalSession{id: "terminal-1", ready: make(chan error, 1)}
+	record := &terminalRecord{session: session, projectID: "p1", runnerID: runnerID, state: "running"}
+	server.terminals.sessions[session.ID()] = record
+
+	response := httptest.NewRecorder()
+	server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodDelete, "/api/ssh-connections/"+connection.ID, nil))
+	if response.Code != http.StatusConflict {
+		t.Fatalf("delete status=%d, want %d; body=%s", response.Code, http.StatusConflict, response.Body.String())
+	}
+	session.mu.Lock()
+	closed := session.closeCount
+	session.mu.Unlock()
+	if closed != 0 {
+		t.Fatalf("terminal session was closed %d time(s) despite rejected delete", closed)
+	}
+	if _, ok := server.terminals.get(session.ID()); !ok {
+		t.Fatal("terminal was removed from the manager despite rejected delete")
+	}
+}
+
 func TestRemoteProjectCreationWaitsForSSHConnectionLifecycle(t *testing.T) {
 	server := newTestServer(t)
 	runnerID := "ssh-test"

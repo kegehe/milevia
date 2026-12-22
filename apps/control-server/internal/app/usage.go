@@ -12,6 +12,13 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+type claudeResultTokenUsage struct {
+	InputTokens         int64 `json:"input_tokens"`
+	OutputTokens        int64 `json:"output_tokens"`
+	CacheReadTokens     int64 `json:"cache_read_input_tokens"`
+	CacheCreationTokens int64 `json:"cache_creation_input_tokens"`
+}
+
 type ModelUsage struct {
 	Model               string  `json:"model"`
 	InputTokens         int64   `json:"inputTokens"`
@@ -296,18 +303,13 @@ func (accumulator *runUsageAccumulator) collect(eventType string, payload json.R
 		return changed
 	case "result":
 		var event struct {
-			NumTurns       int64   `json:"num_turns"`
-			DurationMS     int64   `json:"duration_ms"`
-			TTFTMS         int64   `json:"ttft_ms"`
-			TotalCostUSD   float64 `json:"total_cost_usd"`
-			TerminalReason string  `json:"terminal_reason"`
-			Usage          *struct {
-				InputTokens         int64 `json:"input_tokens"`
-				OutputTokens        int64 `json:"output_tokens"`
-				CacheReadTokens     int64 `json:"cache_read_input_tokens"`
-				CacheCreationTokens int64 `json:"cache_creation_input_tokens"`
-			} `json:"usage"`
-			ModelUsage map[string]struct {
+			NumTurns       int64                   `json:"num_turns"`
+			DurationMS     int64                   `json:"duration_ms"`
+			TTFTMS         int64                   `json:"ttft_ms"`
+			TotalCostUSD   float64                 `json:"total_cost_usd"`
+			TerminalReason string                  `json:"terminal_reason"`
+			Usage          *claudeResultTokenUsage `json:"usage"`
+			ModelUsage     map[string]struct {
 				InputTokens         int64   `json:"inputTokens"`
 				OutputTokens        int64   `json:"outputTokens"`
 				CacheReadTokens     int64   `json:"cacheReadInputTokens"`

@@ -7,7 +7,6 @@ import { createWebSocket } from "../../lib/runtime";
 import { ExternalLink } from "../../components/ExternalLink";
 
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
-type OrchestrationWorktree = { taskId: string; jobId: string; taskBranch: string; worktreePath: string; status: string };
 
 const MAX_LOG_ENTRIES = 2_000;
 const LOG_BOTTOM_THRESHOLD = 64;
@@ -160,8 +159,6 @@ function LogSegment({ segment }: { segment: AnsiSegment }) {
 export function ProjectRunPanel({ projectID, conversationId, request, fail, active, isRemote = false, wslProject = false }: { projectID: string; conversationId?: string; request: Request; fail: (message: string) => void; active: boolean; isRemote?: boolean; wslProject?: boolean }) {
 	const [config, setConfig] = useState<RunConfig>(emptyRunConfig);
 	const [status, setStatus] = useState<RunStatusResponse | null>(null);
-	const [worktrees, setWorktrees] = useState<OrchestrationWorktree[]>([]);
-	const [worktreeSelection, setWorktreeSelection] = useState("");
 	const [logs, setLogs] = useState<LogEntry[]>([]);
 	const [hasNewLogs, setHasNewLogs] = useState(false);
 	const [busy, setBusy] = useState("");
@@ -210,13 +207,6 @@ export function ProjectRunPanel({ projectID, conversationId, request, fail, acti
 			if (activeProjectIDRef.current === projectID && workspaceGeneration === workspaceGenerationRef.current) fail(cause instanceof Error ? cause.message : "加载配置失败");
 		}
 	}, [basePath, request, fail, projectID, conversationId]);
-	const loadWorktrees = useCallback(async () => {
-		const workspaceGeneration = workspaceGenerationRef.current;
-		try {
-			const items = await request<OrchestrationWorktree[]>(withWorkspace(`${basePath}/worktrees`));
-			if (activeProjectIDRef.current === projectID && workspaceGeneration === workspaceGenerationRef.current) setWorktrees(items);
-		} catch { /* 普通项目仍可使用项目根目录启动。 */ }
-	}, [basePath, request, projectID, conversationId]);
 	const updateConfig = (next: RunConfig) => {
 		configDirtyRef.current = true;
 		configRevisionRef.current += 1;
@@ -247,12 +237,7 @@ export function ProjectRunPanel({ projectID, conversationId, request, fail, acti
 		logNearBottomRef.current = true;
 		setConfig(emptyRunConfig());
 		setConfigDirty(false);
-		// worktrees 必须清空：普通项目的 /worktrees 请求会失败且静默吞错，
-		// 不清空的话上一个（自动编排）项目的 worktree 选项会残留，选中就把它的
-		// 路径写进当前项目的 workDir。退避计数同理，别把上一次的断连情绪带过来。
-		setWorktrees([]);
 		reconnectAttemptRef.current = 0;
-		setWorktreeSelection("");
 		setStatus(null);
 		setLogs([]);
 		setHasNewLogs(false);
@@ -267,7 +252,6 @@ export function ProjectRunPanel({ projectID, conversationId, request, fail, acti
 		activeProjectIDRef.current = projectID;
 		void loadConfig();
 		void loadStatus();
-		void loadWorktrees();
 
 		const connect = () => {
 			if (disposed) return;
@@ -309,7 +293,7 @@ export function ProjectRunPanel({ projectID, conversationId, request, fail, acti
 			wsRef.current = null;
 			if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
 		};
-	}, [projectID, active, loadConfig, loadStatus, loadWorktrees, mergeIncomingLogs]);
+	}, [projectID, active, loadConfig, loadStatus, mergeIncomingLogs]);
 
 	// 过滤是纯展示层的裁剪：mergeLogs / clearedThroughLogIDRef 仍以全量 logs 为准，
 	// 切换过滤不会漏掉或误清任何一条服务端日志。
@@ -584,8 +568,7 @@ export function ProjectRunPanel({ projectID, conversationId, request, fail, acti
 						</div>
 						<div className="run-config-row">
 							<label>工作目录</label>
-							<input type="text" value={config.workDir} placeholder={isRemote ? "远程工作目录，例如 /srv/app" : "留空使用项目根目录，也可填写项目子目录"} onChange={(e) => { setWorktreeSelection(""); updateConfig({ ...config, workDir: e.target.value }); }} />
-							{!isRemote && worktrees.length > 0 && <><select value={worktreeSelection} onChange={(e) => { const value = e.target.value; setWorktreeSelection(value); if (value) updateConfig({ ...config, workDir: value }); }}><option value="">选择自动编排 worktree 进行验收</option>{worktrees.map((worktree) => <option key={worktree.jobId} value={worktree.worktreePath}>{worktree.taskBranch || `任务 ${worktree.taskId.slice(0, 8)}`}{worktree.status === "released_to_main" ? "（已合并）" : ""}</option>)}</select><p className="run-config-hint">选择后会写入上方目录；也可继续填写项目内子目录。</p></>}
+							<input type="text" value={config.workDir} placeholder={isRemote ? "远程工作目录，例如 /srv/app" : "留空使用项目根目录，也可填写项目子目录"} onChange={(e) => updateConfig({ ...config, workDir: e.target.value })} />
 						</div>
 						<div className="run-config-row">
 							<label>启动命令</label>

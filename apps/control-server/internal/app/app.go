@@ -32,9 +32,9 @@ import (
 )
 
 type Config struct {
-	WorkspaceGuardDir        string
-	SupervisionTargetsDir    string
-	DisableSupervisionWorker bool
+	WorkspaceGuardDir       string
+	SupervisionTargetsDir   string
+	DisableProjectBotWorker bool
 	// DisableWSLProbe 跳过 Windows 下的 WSL 自动探测、wsl-local 注册与保活。
 	// 测试用例默认置 true：单测夹具每建一个 Server 都要跑两条 wsl.exe（实测每条 0.1~0.2s，
 	// 冷启动可达数秒），全量用例累计约 1200 次探测、折合四五分钟。
@@ -437,25 +437,20 @@ type Server struct {
 	workspaceScopes        map[string]workspaceScope
 	workspaceOperations    map[string]workspaceOperation
 	workspaceAdmissions    map[string]WorkspaceAdmission
-	supervisionMu          sync.Mutex
-	supervisionCompletions map[string]chan struct{}
+	workspaceGuardTargetMu sync.Mutex
 	// 同一会话的目录保护记录（reserve/own/release/discard）在本进程内串行：释放、
 	// 重新申请和准入都会改同一条以会话 ID 为键的记录。它不跨进程——共用同一数据
 	// 目录的两个实例之间只靠日志文件锁保护每一次单独变更。
-	supervisionGuardMu    sync.Mutex
-	supervisionGuardLocks map[string]*supervisionGuardLock
+	workspaceGuardRecoveryDone chan struct{}
 	// 有删除留下的墓碑待清理（产物被占用、目录保护记录删不掉）。worker 只在置位时
 	// 才去补做：平时每轮维护不为此多查一次库、不碰目录保护日志。
-	supervisionCleanupPending atomic.Bool
-	supervisionWG             sync.WaitGroup
-	supervisionWorker         *supervisionWorker
-	supervisionTargets        *supervisionTargetConnections
-	workspaceGuardTargets     *supervisionTargetConnections
-	gitIndexLocks             map[string]*sync.Mutex
-	gitIndexActive            map[string]bool
-	runWorkspaceReleases      map[string]func()
-	nonStreamingLaunches      map[string]*nonStreamingRunLaunch
-	stoppingQueuedRuns        map[string]struct{} // queued runs claimed by force-stop, protected by mu
+	projectBot            *projectBotRuntime
+	workspaceGuardTargets *workspaceGuardConnections
+	gitIndexLocks         map[string]*sync.Mutex
+	gitIndexActive        map[string]bool
+	runWorkspaceReleases  map[string]func()
+	nonStreamingLaunches  map[string]*nonStreamingRunLaunch
+	stoppingQueuedRuns    map[string]struct{} // queued runs claimed by force-stop, protected by mu
 	// stopDeadlines 是每轮"已经受理停止、但还没进终态"的兜底计时器（见 armStopDeadline）。
 	// 它不是主路径：正常停止由终结事件 / 进程退出收尾；只有两者都没发生时才会到点强制收尾。
 	stopDeadlines map[string]*time.Timer
@@ -465,6 +460,8 @@ type Server struct {
 	// finishRetries 记录终态落库失败后的重试次数（最多 3 次），见 scheduleFinishRetry。
 	finishRetries  map[string]int
 	gitStateTokens map[string]gitStateToken
+	githubEvidence map[string]githubCIEvidence
+	githubLogin    *githubLoginAttempt
 	sessions       map[string]*activeAgentSession
 	sessionManager *conversationSessionManager
 	sessionMu      sync.Mutex
@@ -505,12 +502,6 @@ type Server struct {
 	stateEventSubMu        sync.Mutex
 	notificationMu         sync.Mutex
 	remoteCommandWake      chan struct{}
-	orchestrationMu        sync.Mutex
-	orchestrationActive    map[string]bool
-	orchestrationCancels   map[string]context.CancelFunc
-	orchestrationDone      map[string]chan struct{}
-	orchestrationWG        sync.WaitGroup
-	orchestrationOwner     string
 	insightMu              sync.Mutex
 	insightActive          map[string]bool               // 键为 insightRunKey(projectID, kind)：扫描与复核各自独立占用
 	insightCancels         map[string]context.CancelFunc // 同上；运行中的扫描/复核按项目+种类可取消
@@ -659,8 +650,9 @@ type nonStreamingRunLaunch struct {
 }
 
 type projectWorkspaceLease struct {
-	owner   string
-	holders int
+	owner     string
+	holders   int
+	exclusive bool
 	// teardown 表示项目删除已经加入这个租约。AI 运行之间可以共享租约，此时
 	// owner 仍是第一个持有者（通常是 AI），光看 owner 无法知道删除正在进行；
 	// Git / 文件等改写操作必须据此拒绝，否则会与删除过程中的 worktree 清理竞态。
@@ -689,7 +681,7 @@ type Project struct {
 	// LocalRunner 表示项目跑在**服务端本机**的 runner 上（isLocalRunnerID：Windows
 	// 服务端为 ""/windows-local，其余平台为 ""/wsl-local）。前端不能自己按 runner id
 	// 拼这个判据——那是按平台的，Windows 服务端上的 wsl-local 项目会被误判成"本机"，
-	// 而自动编排在派发时只认本机 runner（orchestration.go 的派发前置检查）。
+	// 而旧调度器已停止，Runner 选择由普通会话处理。
 	LocalRunner bool      `json:"localRunner"`
 	GitBranch   string    `json:"gitBranch"`
 	ClaudeReady bool      `json:"claudeReady"`
@@ -749,17 +741,21 @@ type RecentConversation struct {
 // execution directory. Multiple conversations may reference the same
 // physical path; cleanup therefore checks live references before deleting it.
 type ConversationWorkspace struct {
-	ID             string     `json:"id"`
-	ConversationID string     `json:"conversationId"`
-	Generation     int        `json:"generation"`
-	Mode           string     `json:"mode"`
-	Path           string     `json:"path"`
-	Branch         string     `json:"branch,omitempty"`
-	BaseRevision   string     `json:"baseRevision,omitempty"`
-	State          string     `json:"state"`
-	Active         bool       `json:"active"`
-	CreatedAt      time.Time  `json:"createdAt"`
-	ArchivedAt     *time.Time `json:"archivedAt,omitempty"`
+	ID             string `json:"id"`
+	ConversationID string `json:"conversationId"`
+	Generation     int    `json:"generation"`
+	Mode           string `json:"mode"`
+	Path           string `json:"path"`
+	Branch         string `json:"branch,omitempty"`
+	BaseRevision   string `json:"baseRevision,omitempty"`
+	State          string `json:"state"`
+	Active         bool   `json:"active"`
+	// CanRemove / RemoveReason 只对「非当前、已就绪的隔离 worktree」计算，供管理面板提前展示
+	// 能否移除及原因；真正删除时 archiveConversationWorkspace 仍会在锁内重新校验。
+	CanRemove    bool       `json:"canRemove,omitempty"`
+	RemoveReason string     `json:"removeReason,omitempty"`
+	CreatedAt    time.Time  `json:"createdAt"`
+	ArchivedAt   *time.Time `json:"archivedAt,omitempty"`
 }
 
 type runWorkspaceSnapshot struct {
@@ -811,12 +807,11 @@ type ShortcutRun struct {
 }
 
 type runStartRecord struct {
-	Shortcut        *ShortcutRun
-	Task            *TaskRun
-	Scheduled       *ScheduledTaskRun
-	Handoff         *conversationHandoffRun
-	WorktreePath    string
-	ExecutionSource taskExecutionSource
+	Shortcut  *ShortcutRun
+	Task      *TaskRun
+	Scheduled *ScheduledTaskRun
+	Handoff   *conversationHandoffRun
+	GitHub    *githubRunAdmission
 }
 
 type conversationHandoffRun struct{ ID string }
@@ -1014,7 +1009,7 @@ func NewWithRunner(ctx context.Context, config Config, runner AgentRunner) (*Ser
 	opencodeRunner := newOpenCodeManageRunner(config, paths)
 	cursorRunner := newCursorCLIRunner(config, paths)
 	runtimeCtx, runtimeStop := context.WithCancel(context.Background())
-	s := &Server{db: pool, config: config, paths: paths, runtimes: newNodeRuntimeManager(), dataLock: dataLock, runner: runner, codexRunner: codexRunner, codebuddyRunner: codebuddyRunner, qoderRunner: qoderRunner, opencodeRunner: opencodeRunner, cursorRunner: cursorRunner, runnerRegistry: newRunnerRegistry(), runnerUpdating: map[runnerAgentKey]bool{}, runnerUpdateExecuting: map[string]bool{}, runtimeCtx: runtimeCtx, runtimeStop: runtimeStop, subscribers: map[string]map[*websocket.Conn]*subscriber{}, cancels: map[string]context.CancelFunc{}, runTokens: map[string]string{}, runContexts: map[string]string{}, profileAdmissions: newProfileRevisionAdmissionGate(), profileRunCancels: map[string]map[string]context.CancelFunc{}, quotaLeaseStops: map[string]context.CancelFunc{}, streamingSetups: map[string]*streamingSetup{}, projectWorkspaceLeases: map[string]*projectWorkspaceLease{}, gitIndexLocks: map[string]*sync.Mutex{}, runWorkspaceReleases: map[string]func(){}, nonStreamingLaunches: map[string]*nonStreamingRunLaunch{}, gitStateTokens: map[string]gitStateToken{}, sessions: map[string]*activeAgentSession{}, approvals: map[string]*approvalWaiter{}, asks: map[string]*askWaiter{}, askBudgets: map[string]*askBudget{}, mcpAutoApprove: map[string][]string{}, mcpOAuthFlows: map[string]*mcpOAuthFlow{}, mcpLastInject: map[string]projectMCPStatus{}, runUsage: map[string]*runUsageAccumulator{}, runManagers: map[string]projectRunnerInterface{}, runLogSubscribers: map[string]map[*websocket.Conn]*runLogSubscriber{}, notificationSubs: map[*websocket.Conn]*notificationSubscriber{}, processStatusSubs: map[*websocket.Conn]*processStatusSubscriber{}, processStatusSequences: map[string]uint64{}, processStatusEpoch: uint64(time.Now().UnixMicro()), stateEventSubs: map[*websocket.Conn]*stateEventSubscriber{}, orchestrationActive: map[string]bool{}, orchestrationCancels: map[string]context.CancelFunc{}, orchestrationDone: map[string]chan struct{}{}, orchestrationOwner: uuid.NewString(), insightActive: map[string]bool{}, insightCancels: map[string]context.CancelFunc{}, codexProbeCache: map[string]codexProbeCacheEntry{}, conflictSuggestions: map[string]*gitConflictSuggestion{}, conflictSuggestActive: map[string]bool{}}
+	s := &Server{db: pool, config: config, paths: paths, runtimes: newNodeRuntimeManager(), dataLock: dataLock, runner: runner, codexRunner: codexRunner, codebuddyRunner: codebuddyRunner, qoderRunner: qoderRunner, opencodeRunner: opencodeRunner, cursorRunner: cursorRunner, runnerRegistry: newRunnerRegistry(), runnerUpdating: map[runnerAgentKey]bool{}, runnerUpdateExecuting: map[string]bool{}, runtimeCtx: runtimeCtx, runtimeStop: runtimeStop, subscribers: map[string]map[*websocket.Conn]*subscriber{}, cancels: map[string]context.CancelFunc{}, runTokens: map[string]string{}, runContexts: map[string]string{}, profileAdmissions: newProfileRevisionAdmissionGate(), profileRunCancels: map[string]map[string]context.CancelFunc{}, quotaLeaseStops: map[string]context.CancelFunc{}, streamingSetups: map[string]*streamingSetup{}, projectWorkspaceLeases: map[string]*projectWorkspaceLease{}, gitIndexLocks: map[string]*sync.Mutex{}, runWorkspaceReleases: map[string]func(){}, nonStreamingLaunches: map[string]*nonStreamingRunLaunch{}, gitStateTokens: map[string]gitStateToken{}, sessions: map[string]*activeAgentSession{}, approvals: map[string]*approvalWaiter{}, asks: map[string]*askWaiter{}, askBudgets: map[string]*askBudget{}, mcpAutoApprove: map[string][]string{}, mcpOAuthFlows: map[string]*mcpOAuthFlow{}, mcpLastInject: map[string]projectMCPStatus{}, runUsage: map[string]*runUsageAccumulator{}, runManagers: map[string]projectRunnerInterface{}, runLogSubscribers: map[string]map[*websocket.Conn]*runLogSubscriber{}, notificationSubs: map[*websocket.Conn]*notificationSubscriber{}, processStatusSubs: map[*websocket.Conn]*processStatusSubscriber{}, processStatusSequences: map[string]uint64{}, processStatusEpoch: uint64(time.Now().UnixMicro()), stateEventSubs: map[*websocket.Conn]*stateEventSubscriber{}, insightActive: map[string]bool{}, insightCancels: map[string]context.CancelFunc{}, codexProbeCache: map[string]codexProbeCacheEntry{}, conflictSuggestions: map[string]*gitConflictSuggestion{}, conflictSuggestActive: map[string]bool{}}
 	s.historyPruneRevision.Store(uint64(time.Now().UnixNano()))
 	s.checkpointSweepDelay = checkpointSweepStartDelay
 	s.checkpointCleanupWait = checkpointCleanupIdleWait
@@ -1049,18 +1044,6 @@ func NewWithRunner(ctx context.Context, config Config, runner AgentRunner) (*Ser
 		_ = dataLock.close()
 		return nil, fmt.Errorf("restore workspace admission protection: %w", err)
 	}
-	if err := s.recoverSupervisionSessions(ctx, time.Now().UTC()); err != nil {
-		runtimeStop()
-		pool.Close()
-		_ = dataLock.close()
-		return nil, fmt.Errorf("restore supervision state: %w", err)
-	}
-	// 上次删除若在“删库”与“删产物文件”之间中断，这里补做清理。失败不阻断启动：
-	// 墓碑留着，下次启动再试。
-	if err := s.sweepSupervisionDeletedSessions(ctx); err != nil {
-		log.Printf("[supervision] 补做已删除会话的产物清理失败：%v", err)
-		s.supervisionCleanupPending.Store(true)
-	}
 	// 把登记表里的实测路径载入解析器。顺序在 migrate 之后：表是 migrate 建的。
 	// 载入失败不阻断启动（解析器还有 PATH 与平台兜底两级），但要如实记下来，
 	// 否则"装过的东西忽然找不到了"会没有任何线索。
@@ -1074,6 +1057,12 @@ func NewWithRunner(ctx context.Context, config Config, runner AgentRunner) (*Ser
 		pool.Close()
 		_ = dataLock.close()
 		return nil, err
+	}
+	if err := s.retireLegacyOrchestrationClaims(ctx); err != nil {
+		runtimeStop()
+		pool.Close()
+		_ = dataLock.close()
+		return nil, fmt.Errorf("retire legacy orchestration claims: %w", err)
 	}
 	if err := s.recoverInterruptedConversationHandoffs(ctx); err != nil {
 		runtimeStop()
@@ -1119,12 +1108,13 @@ func NewWithRunner(ctx context.Context, config Config, runner AgentRunner) (*Ser
 	if err := s.recoverSSHConnections(ctx); err != nil {
 		log.Printf("[ssh] failed to recover SSH connections: %v", err)
 	}
-	s.recoverOrchestration(ctx)
+	s.startWorkspaceGuardRecovery()
 	s.startScheduledTaskLoop()
 	s.sessionManager.start()
-	if !s.config.DisableSupervisionWorker {
-		s.startSupervisionWorkerLoop()
+	if err := s.recoverProjectBotApplyOperations(ctx); err != nil {
+		log.Printf("[project bot] recover apply operations: %v", err)
 	}
+	s.startProjectBot()
 	return s, nil
 }
 
@@ -1174,17 +1164,19 @@ func (s *Server) Close() {
 			_ = httpServer.Close()
 		}
 		s.runtimeStop()
-		s.closeSupervisionTargetConnections()
+		s.closeWorkspaceGuardTargets()
+		if s.workspaceGuardRecoveryDone != nil {
+			<-s.workspaceGuardRecoveryDone
+		}
 		for _, cancel := range cancels {
 			cancel()
 		}
 		for _, session := range sessions {
 			session.Stop()
 		}
-		// 与 worker 的 Add 共用 gate；数据库关闭前等待托管进程和领域事实收口。
-		s.supervisionMu.Lock()
-		s.supervisionMu.Unlock()
-		s.supervisionWG.Wait()
+		if s.projectBot != nil {
+			<-s.projectBot.done
+		}
 		// 长驻登录进程（Qoder）也要收掉：Windows 上父进程退出不会带走子进程，
 		// 留下一个还在等浏览器授权的 node 进程，既占资源又会让下一次登录撞上
 		// "已经有一次在进行中"的假象。
@@ -1194,14 +1186,6 @@ func (s *Server) Close() {
 		if stopper, ok := s.cursorRunner.(loginProcessStopper); ok {
 			stopper.stopLogin()
 		}
-		// No new orchestration worker may start once closing is set. Wait for
-		// existing workers before releasing their fenced leases to another server.
-		s.orchestrationMu.Lock()
-		s.orchestrationMu.Unlock()
-		s.orchestrationWG.Wait()
-		s.releaseOrchestrationLeases()
-		// 与 orchestration 同理：先取 insightMu 与请求侧的 Add(1) 建立次序，
-		// 再 Wait 以避免 WaitGroup 在计数为 0 时 Add/Wait 竞态。
 		s.insightMu.Lock()
 		s.insightMu.Unlock()
 		s.insightWG.Wait()
@@ -1411,7 +1395,7 @@ func (s *Server) detachWriteContext(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions ||
 			websocket.IsWebSocketUpgrade(r) || strings.HasPrefix(r.URL.Path, "/api/internal/") ||
-			taskDraftRequest(r) {
+			taskDraftRequest(r) || githubPreviewRequest(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -1559,6 +1543,14 @@ func (s *Server) routes() http.Handler {
 	r.Patch("/api/projects/{projectID}/agent-profile", s.setProjectDefaultProfile)
 	r.Get("/api/projects/{projectID}/agent-config", s.getProjectAgentConfig)
 	r.Get("/api/projects/{projectID}/git/summary", s.gitSummary)
+	r.Get("/api/projects/{projectID}/github/remotes", s.githubProjectRemotes)
+	r.Get("/api/projects/{projectID}/github/pulls", s.githubProjectPulls)
+	r.Get("/api/projects/{projectID}/github/pulls/{number}/checks", s.githubProjectChecks)
+	r.Post("/api/projects/{projectID}/github/pulls/{number}/preview", s.githubPreviewFailure)
+	r.Post("/api/projects/{projectID}/github/send", s.githubSendFailure)
+	r.Get("/api/github/login", s.githubLoginStatus)
+	r.Post("/api/github/login", s.githubStartLogin)
+	r.Delete("/api/github/login", s.githubCancelLogin)
 	r.Get("/api/projects/{projectID}/git/changes", s.gitChanges)
 	r.Get("/api/projects/{projectID}/git/diff", s.gitDiff)
 	r.Get("/api/projects/{projectID}/git/log", s.gitLog)
@@ -1623,22 +1615,7 @@ func (s *Server) routes() http.Handler {
 	r.Post("/api/projects/{projectID}/insights/{findingID}/dismiss", s.setInsightDismissed)
 	r.Delete("/api/projects/{projectID}/insights/{findingID}/dismiss", s.clearInsightDismissed)
 	r.Get("/api/projects/{projectID}/input-history", s.listProjectInputHistory)
-	r.Get("/api/projects/{projectID}/orchestration/config", s.getOrchestrationConfig)
-	s.registerSupervisionRoutes(r)
-	r.Put("/api/projects/{projectID}/orchestration/config", s.updateOrchestrationConfig)
-	r.Get("/api/projects/{projectID}/orchestration", s.listOrchestrationJobs)
-	// 发布快照：把开发分支当前 HEAD 固定成 release/<sha> 供人工验收，并在用户确认
-	// main 已包含该快照后，把快照内已集成的任务标记为已发布。
-	r.Get("/api/projects/{projectID}/orchestration/releases", s.listReleaseSnapshots)
-	r.Post("/api/projects/{projectID}/orchestration/releases", s.createReleaseSnapshot)
-	r.Post("/api/projects/{projectID}/orchestration/releases/{releaseID}/confirm", s.confirmReleaseMergedToMain)
-	r.Get("/api/projects/{projectID}/orchestration/batches", s.listOrchestrationBatches)
-	r.Post("/api/projects/{projectID}/orchestration/batches", s.createOrchestrationBatch)
-	r.Post("/api/projects/{projectID}/orchestration/batches/{batchID}/tasks", s.addTasksToOrchestrationBatch)
-	r.Post("/api/projects/{projectID}/orchestration/batches/{batchID}/start", s.startOrchestrationBatch)
-	r.Delete("/api/projects/{projectID}/orchestration/batches/{batchID}", s.deleteOrchestrationBatch)
-	r.Post("/api/projects/{projectID}/orchestration/enqueue-batch", s.enqueueBatchForOrchestration)
-	r.Patch("/api/projects/{projectID}/orchestration/order", s.reorderOrchestrationJobs)
+	s.registerProjectBotRoutes(r)
 	r.Get("/api/tasks/{taskID}", s.getTask)
 	r.Patch("/api/tasks/{taskID}", s.updateTask)
 	r.Delete("/api/tasks/{taskID}", s.deleteTask)
@@ -1648,14 +1625,6 @@ func (s *Server) routes() http.Handler {
 	r.Get("/api/tasks/{taskID}/runs", s.listTaskRuns)
 	r.Get("/api/tasks/{taskID}/events", s.listTaskEvents)
 	r.Post("/api/tasks/{taskID}/dispatch", s.dispatchTask)
-	r.Post("/api/tasks/{taskID}/orchestration/enqueue", s.enqueueTaskForOrchestration)
-	r.Post("/api/tasks/{taskID}/orchestration/merge-main", s.mergeTaskBranchToMain)
-	r.Post("/api/tasks/{taskID}/orchestration/pause", s.pauseOrchestrationJob)
-	r.Post("/api/tasks/{taskID}/orchestration/stop", s.stopOrchestrationJob)
-	r.Post("/api/tasks/{taskID}/orchestration/resume", s.resumeOrchestrationJob)
-	r.Post("/api/tasks/{taskID}/orchestration/decision", s.submitOrchestrationDecision)
-	r.Post("/api/tasks/{taskID}/orchestration/cleanup", s.cleanupOrchestrationResources)
-	r.Delete("/api/tasks/{taskID}/orchestration/dequeue", s.dequeueTaskFromOrchestration)
 	r.Post("/api/tasks/{taskID}/review", s.reviewTask)
 	r.Post("/api/tasks/{taskID}/reopen", s.reopenTask)
 	r.Post("/api/tasks/{taskID}/stop", s.stopTask)
@@ -1705,6 +1674,8 @@ func (s *Server) routes() http.Handler {
 	r.Get("/api/conversations/{conversationID}/workspaces", s.listConversationWorkspaces)
 	r.Post("/api/conversations/{conversationID}/workspaces", s.createConversationWorktree)
 	r.Post("/api/conversations/{conversationID}/workspaces/{workspaceID}/activate", s.activateConversationWorkspace)
+	r.Get("/api/projects/{projectID}/workspace-operations", s.workspaceGuardOperationsHTTP)
+	r.Post("/api/projects/{projectID}/workspace-operations/{operationID}/reconcile", s.reconcileWorkspaceGuardOperationHTTP)
 	r.Delete("/api/conversations/{conversationID}/workspaces/{workspaceID}", s.archiveConversationWorkspace)
 	r.Post("/api/conversations/{conversationID}/messages", s.sendMessage)
 	r.Post("/api/conversations/{conversationID}/shortcuts/{shortcutID}/preview", s.previewShortcut)
@@ -1719,7 +1690,6 @@ func (s *Server) routes() http.Handler {
 	r.Get("/ws/conversations/{conversationID}", s.subscribe)
 	r.Route("/api/projects/{projectID}/run", func(r chi.Router) {
 		r.Get("/config", s.getRunConfig)
-		r.Get("/worktrees", s.listProjectRunWorktrees)
 		r.Put("/config", s.updateRunConfig)
 		r.Post("/start", s.startProjectRun)
 		r.Post("/stop", s.stopProjectRun)
@@ -1751,7 +1721,7 @@ func (s *Server) cors(next http.Handler) http.Handler {
 		if origin := r.Header.Get("Origin"); s.allowedOrigin(origin) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 		}
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Milevia-Session, "+supervisionIdempotencyHeader)
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Milevia-Session")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -2414,7 +2384,7 @@ create index if not exists messages_conversation_primary_created on messages(con
 	if err := s.migrateScheduledTasks(ctx); err != nil {
 		return err
 	}
-	if err := s.migrateOrchestration(ctx); err != nil {
+	if err := s.migrateLegacyTaskHistory(ctx); err != nil {
 		return err
 	}
 	if err := s.migrateTaskExecution(ctx); err != nil {
@@ -2426,7 +2396,10 @@ create index if not exists messages_conversation_primary_created on messages(con
 	if err := s.migrateSupervisionRuns(ctx); err != nil {
 		return err
 	}
-	if err := s.migrateSupervision(ctx); err != nil {
+	if err := s.migrateProjectBot(ctx); err != nil {
+		return fmt.Errorf("migrate project bot: %w", err)
+	}
+	if err := s.migrateWorkspaceGuardRoutes(ctx); err != nil {
 		return err
 	}
 	if err := s.migrateNotifications(ctx); err != nil {
@@ -2525,7 +2498,7 @@ func (s *Server) recoverInterruptedRuns(ctx context.Context) error {
 			if err := s.finishTaskRunTx(ctx, tx, run.id, "interrupted", "控制服务在任务完成前已重启，任务已中断。", now); err != nil {
 				return fmt.Errorf("mark interrupted task run: %w", err)
 			}
-			if err := s.finishScheduledTaskRunTx(ctx, tx, run.id, "interrupted", "Milevia was closed before the scheduled task completed.", now); err != nil {
+			if err := s.finishScheduledTaskRunTx(ctx, tx, run.id, "interrupted", "Milevia 在定时任务完成前已关闭，任务已中断。", now); err != nil {
 				return fmt.Errorf("mark interrupted scheduled task run: %w", err)
 			}
 		}
@@ -3098,6 +3071,11 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 func (s *Server) deleteProjectLocked(ctx context.Context, projectID string) (runners []projectRunnerInterface, conversationIDs map[string]struct{}, status int, resultErr error) {
 	s.projectLifecycleMu.Lock()
 	defer s.projectLifecycleMu.Unlock()
+	if active, err := s.projectBotHasActiveTurns(ctx, projectID); err != nil {
+		return nil, nil, http.StatusInternalServerError, err
+	} else if active {
+		return nil, nil, http.StatusConflict, errors.New("项目有尚未退出的 Bot 执行，请先在 Bot 标签页停止")
+	}
 	var supervised bool
 	if err := s.db.QueryRowContext(ctx, `select exists(select 1 from task_execution_claims c join tasks t on t.id=c.task_id where t.project_id=? and c.owner_kind='supervision')`, projectID).Scan(&supervised); err != nil {
 		return nil, nil, http.StatusInternalServerError, err
@@ -3551,7 +3529,7 @@ func (s *Server) decorateProjectPresentation(project *Project) {
 	project.Environment = string(s.resolveAgentTargetEnv(project.Runner, project.Path))
 	// LocalRunner 与编排派发用的是同一个函数：前端只做展示与前置禁用，判据必须与
 	// 服务端**逐字同源**，否则用户在界面上选完、建出计划，直到派发才 needs_human
-	// 并冻结整个项目队列（orchestration.go 的 prepareAndDispatchOrchestrationJob）。
+	// 并保护当前项目队列。
 	project.LocalRunner = isLocalRunnerID(project.Runner)
 	if !strings.HasPrefix(project.Runner, "ssh-") {
 		return
@@ -3568,13 +3546,13 @@ func (s *Server) decorateProjectPresentation(project *Project) {
 type projectStatusItem struct {
 	ID                string `json:"id"`
 	Running           int    `json:"running"`
+	BotActivity       string `json:"botActivity,omitempty"`
 	ConversationCount int    `json:"conversationCount"`
 	ActiveTitle       string `json:"activeTitle"`
 	// 优化建议分析中（项目总览卡片闪烁状态用）。InsightsMessage 取该 running 扫描的
 	// 最新一条进度消息，让卡片能展示"正在做什么"。
-	InsightsRunning  int    `json:"insightsRunning"`
-	InsightsMessage  string `json:"insightsMessage"`
-	SupervisionState string `json:"supervisionState,omitempty"`
+	InsightsRunning int    `json:"insightsRunning"`
+	InsightsMessage string `json:"insightsMessage"`
 }
 
 const maxConversationHistoryPerProject = 100
@@ -3745,15 +3723,21 @@ func (s *Server) listProjectStatuses(w http.ResponseWriter, r *http.Request) {
 			case when exists(select 1 from conversations c where c.project_id = p.id and c.status = 'running'
 				and not exists(select 1 from supervision_conversation_links l where l.conversation_id = c.id)) then 1 else 0 end,
 			(select count(*) from conversations c where c.project_id = p.id and not exists(select 1 from supervision_conversation_links l where l.conversation_id = c.id)),
-			coalesce((select c.title from conversations c where c.project_id = p.id and not exists(select 1 from supervision_conversation_links l where l.conversation_id = c.id) order by c.last_activity_at desc,c.id desc limit 1), ''),
+			coalesce((select c.title from conversations c where c.project_id = p.id and c.status = 'running'
+				and not exists(select 1 from supervision_conversation_links l where l.conversation_id = c.id) order by c.last_activity_at desc,c.id desc limit 1),
+				(select c.title from conversations c where c.project_id = p.id and not exists(select 1 from supervision_conversation_links l where l.conversation_id = c.id) order by c.last_activity_at desc,c.id desc limit 1), ''),
 			case when exists(select 1 from project_insight_scans sc where sc.project_id = p.id and sc.status = 'running')
 				or exists(select 1 from project_insight_verification_runs vr where vr.project_id = p.id and vr.status = 'running') then 1 else 0 end,
 			coalesce((select e.message from project_insight_events e join project_insight_scans sc on e.scan_id = sc.id
 				where sc.project_id = p.id and sc.status = 'running' order by e.seq desc limit 1),
 				(select vr.message from project_insight_verification_runs vr where vr.project_id = p.id and vr.status = 'running' order by vr.created_at desc limit 1), ''),
-			coalesce((select ss.state from supervision_sessions ss where ss.project_id = p.id
-				and ss.state not in ('draft','stopped','completed','completed_with_issues','failed')
-				order by ss.updated_at desc, ss.id desc limit 1), '')
+			coalesce((select min(case
+				when a.state='stop_uncertain' then 4
+				when a.state='stopping' then 3
+				when a.state<>'uncertain' and (a.active<>'' or exists(select 1 from project_bot_candidates c join project_bot_checks k on k.candidate_id=c.id
+					where c.assignment_id=a.id and k.state='running')) then 1
+				when a.chat_active<>'' and not exists(select 1 from project_bot_turns t where t.id=a.chat_active and t.state='unknown') then 2
+				else 4 end) from project_bot_assignments a where a.project_id=p.id and `+projectBotAssignmentActive+`), 0)
 		from projects p
 		order by p.created_at desc`)
 	if err != nil {
@@ -3764,9 +3748,20 @@ func (s *Server) listProjectStatuses(w http.ResponseWriter, r *http.Request) {
 	var items []projectStatusItem
 	for rows.Next() {
 		var item projectStatusItem
-		if err := rows.Scan(&item.ID, &item.Running, &item.ConversationCount, &item.ActiveTitle, &item.InsightsRunning, &item.InsightsMessage, &item.SupervisionState); err != nil {
+		var botActivity int
+		if err := rows.Scan(&item.ID, &item.Running, &item.ConversationCount, &item.ActiveTitle, &item.InsightsRunning, &item.InsightsMessage, &botActivity); err != nil {
 			writeError(w, 500, err)
 			return
+		}
+		switch botActivity {
+		case 1:
+			item.BotActivity = "working"
+		case 2:
+			item.BotActivity = "replying"
+		case 3:
+			item.BotActivity = "stopping"
+		case 4:
+			item.BotActivity = "checking_exit"
 		}
 		items = append(items, item)
 	}
@@ -6011,7 +6006,7 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	if content == "" && len(attachments) == 0 {
 		return Message{}, "", nil, http.StatusBadRequest, errors.New("message is required")
 	}
-	if s.isOrchestrationConversation(ctx, conversationID) && (record == nil || record.ExecutionSource != taskSourceOrchestration) {
+	if s.isOrchestrationConversation(ctx, conversationID) {
 		return Message{}, "", nil, http.StatusConflict, errors.New("automatic orchestration conversations are read-only")
 	}
 	if s.isScheduledConversation(ctx, conversationID) && (record == nil || record.Scheduled == nil) {
@@ -6209,11 +6204,17 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	if err != nil {
 		return Message{}, "", nil, http.StatusConflict, err
 	}
-	if record != nil && record.WorktreePath != "" {
-		// Automatic orchestration owns an independent task worktree outside the
-		// conversation-workspace model. Preserve its actual path in the Run
-		// snapshot until orchestration adopts versioned workspaces as well.
-		workspace = runWorkspaceSnapshot{Path: record.WorktreePath}
+	var github *githubRunAdmission
+	if record != nil {
+		github = record.GitHub
+	}
+	if github != nil {
+		if conversation.Status != "idle" {
+			return Message{}, "", nil, http.StatusConflict, errors.New("会话正在运行，请在空闲后重新发送 CI 失败。")
+		}
+		if github.ProjectID != conversation.ProjectID || github.WorkspaceID != workspace.ID || github.Path != workspace.Path || github.RunnerID != projectRunner {
+			return Message{}, "", nil, http.StatusConflict, githubError(http.StatusConflict, "github_workspace_changed", "会话工作区已变化，请重新打开预览。")
+		}
 	}
 	projectRoot := projectPath
 	projectPath = workspace.Path
@@ -6223,8 +6224,8 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	workspaceOwner := "conversation:" + conversation.ID
 	workspaceKey := workspaceLeaseKey(Project{ID: conversation.ProjectID, Path: projectRoot}, ConversationWorkspace{ID: workspace.ID, Path: workspace.Path})
 	s.rememberWorkspaceScope(workspaceKey, workspace.Path, projectRunner)
-	releaseWorkspace, acquired := s.acquireWorkspaceMode(workspaceKey, workspaceOwner, false)
-	if !acquired {
+	releaseWorkspace, workspaceErr := s.admitWorkspace(workspaceKey, workspaceOwner, false, github != nil)
+	if workspaceErr != nil {
 		return Message{}, "", nil, http.StatusConflict, s.workspaceOccupiedError(workspaceKey)
 	}
 	workspaceAdmitted := false
@@ -6370,6 +6371,11 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	if conversation.AgentID == "cursor" && !runnerObj.Ready(ctx) {
 		return Message{}, "", nil, http.StatusServiceUnavailable, agentTargetEnvUnavailable(target, "Cursor CLI")
 	}
+	if github != nil {
+		if err := github.verifyBeforeStart(ctx); err != nil {
+			return Message{}, "", nil, http.StatusConflict, err
+		}
+	}
 	streamingRunner, streaming := runnerObj.(StreamingAgentRunner)
 	// Codex/OpenCode/Cursor run one-shot turns (non-streaming) even on SSH runners,
 	// which otherwise implement StreamingAgentRunner for Claude Code.
@@ -6433,14 +6439,22 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	if handingOff && (record == nil || record.Handoff == nil) {
 		return Message{}, "", nil, http.StatusConflict, errors.New("context handoff is in progress")
 	}
+	if github != nil && (currentStatus != "idle" || s.finalizingRunIDForConversation(conversationID) != "") {
+		return Message{}, "", nil, http.StatusConflict, errors.New("会话仍在运行或收尾，请在空闲后重新发送 CI 失败。")
+	}
+	if github != nil && github.Evidence != nil {
+		if err := github.Evidence.checkExpiry(); err != nil {
+			return Message{}, "", nil, http.StatusConflict, err
+		}
+	}
 	if !streaming {
 		queuedNonStreaming = currentStatus != "idle" || s.finalizingRunIDForConversation(conversationID) != ""
 	}
 	if record != nil && record.Task != nil {
-		if err := s.validateTaskDispatchTx(ctx, tx, *record.Task, conversation, record.ExecutionSource == taskSourceOrchestration); err != nil {
+		if err := s.validateTaskDispatchTx(ctx, tx, *record.Task, conversation); err != nil {
 			return Message{}, "", nil, http.StatusConflict, err
 		}
-		if err := admitTaskExecutionTx(ctx, tx, record.Task, record.ExecutionSource, m.CreatedAt); err != nil {
+		if err := admitTaskExecutionTx(ctx, tx, record.Task, m.CreatedAt); err != nil {
 			return Message{}, "", nil, http.StatusConflict, err
 		}
 	}
@@ -6503,17 +6517,6 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 		if err == nil {
 			record.Task.Sequence = sequence
 			_, err = tx.ExecContext(ctx, `insert into task_runs (id,task_id,conversation_id,run_id,sequence,status,prompt_snapshot,acceptance_snapshot,failure_reason,created_at,started_at,execution_source,execution_owner_id) values (?,?,?,?,?,?,?,?,?,?,?,?,?)`, record.Task.ID, record.Task.TaskID, record.Task.ConversationID, record.Task.RunID, record.Task.Sequence, record.Task.Status, record.Task.PromptSnapshot, record.Task.AcceptanceSnapshot, record.Task.FailureReason, record.Task.CreatedAt, record.Task.StartedAt, record.Task.ExecutionSource, record.Task.ExecutionOwnerID)
-		}
-		if err == nil && record.Task.ExecutionIntentID != "" {
-			var result sql.Result
-			result, err = tx.ExecContext(ctx, `update task_execution_intents set run_id=?,status='started',updated_at=? where id=? and run_id=''`, runID, m.CreatedAt, record.Task.ExecutionIntentID)
-			if err == nil {
-				var changed int64
-				changed, err = result.RowsAffected()
-				if err == nil && changed != 1 {
-					err = errors.New("task execution intent was already linked to a run")
-				}
-			}
 		}
 		if err == nil {
 			_, err = tx.ExecContext(ctx, `update tasks set status=?,last_task_run_id=?,updated_at=? where id=? and status in ('todo','action_required','awaiting_review')`, taskRunning, record.Task.ID, m.CreatedAt, record.Task.TaskID)
@@ -6724,9 +6727,12 @@ func (s *Server) acquireWorkspaceMode(workspaceKey, owner string, shared bool) (
 
 var errProjectWorkspaceBusy = errors.New("项目工作区正在被其他任务修改，请稍候再试")
 
-// acquireWorkspaceWithReason 保留被拒原因：调用方需要区分“目录正由任务托管持有”
-// 与普通占用，前者的出路是到任务托管页停止会话。
+// acquireWorkspaceWithReason 保留目录保护与普通占用的不同拒绝原因。
 func (s *Server) acquireWorkspaceWithReason(workspaceKey, owner string, shared bool) (func(), error) {
+	return s.admitWorkspace(workspaceKey, owner, shared, false)
+}
+
+func (s *Server) admitWorkspace(workspaceKey, owner string, shared, exclusive bool) (func(), error) {
 	releaseAdmission, err := s.beginWorkspaceOperationMode(workspaceKey, owner, shared)
 	if err != nil {
 		return nil, err
@@ -6735,7 +6741,7 @@ func (s *Server) acquireWorkspaceWithReason(workspaceKey, owner string, shared b
 	if s.projectWorkspaceLeases == nil {
 		s.projectWorkspaceLeases = make(map[string]*projectWorkspaceLease)
 	}
-	if s.gitIndexActive[workspaceKey] && !isAIWorkspaceOwner(owner) {
+	if s.gitIndexActive[workspaceKey] && (exclusive || !isAIWorkspaceOwner(owner)) {
 		s.mu.Unlock()
 		releaseAdmission()
 		return nil, errProjectWorkspaceBusy
@@ -6747,13 +6753,13 @@ func (s *Server) acquireWorkspaceWithReason(workspaceKey, owner string, shared b
 	// teardown 必须单独判断：删除加入共享租约时 owner 仍写着先到的 AI，此时任何
 	// 新持有者（包括新的 AI 运行）都不该再进来。释放路径不做这个判断，否则正在
 	// 退出的旧持有者会释放失败、租约永久卡住。
-	if lease != nil && ((lease.teardown && owner != projectDeleteWorkspaceOwner) || !workspaceLeaseCompatible(lease.owner, owner)) {
+	if lease != nil && (exclusive || ((lease.exclusive || lease.teardown) && owner != projectDeleteWorkspaceOwner) || !workspaceLeaseCompatible(lease.owner, owner)) {
 		s.mu.Unlock()
 		releaseAdmission()
 		return nil, errProjectWorkspaceBusy
 	}
 	if lease == nil {
-		lease = &projectWorkspaceLease{owner: owner}
+		lease = &projectWorkspaceLease{owner: owner, exclusive: exclusive}
 		s.projectWorkspaceLeases[workspaceKey] = lease
 	}
 	if owner == projectDeleteWorkspaceOwner {
@@ -7716,18 +7722,9 @@ func (s *Server) finishRun(runID, conversationID, status string, runErr error) {
 	payload := map[string]any{"status": status, "error": errorText(runErr)}
 	// Attach taskId so the frontend can link error cards to the task detail page.
 	{
-		var payloadTaskID, payloadBatchID, payloadProjectID, payloadProjectName string
-		if err := s.db.QueryRowContext(s.runtimeCtx, `select tr.task_id,coalesce(job.batch_id,''),coalesce(job.project_id,''),coalesce(project.name,'') from task_runs tr left join task_orchestration_jobs job on job.task_id=tr.task_id left join projects project on project.id=job.project_id where tr.run_id=?`, runID).Scan(&payloadTaskID, &payloadBatchID, &payloadProjectID, &payloadProjectName); err == nil && payloadTaskID != "" {
-			payload["taskId"] = payloadTaskID
-			if payloadBatchID != "" {
-				payload["batchId"] = payloadBatchID
-			}
-			if payloadProjectID != "" {
-				payload["projectId"] = payloadProjectID
-			}
-			if payloadProjectName != "" {
-				payload["projectName"] = payloadProjectName
-			}
+		var taskID string
+		if err := s.db.QueryRowContext(s.runtimeCtx, "select task_id from task_runs where run_id=?", runID).Scan(&taskID); err == nil && taskID != "" {
+			payload["taskId"] = taskID
 		}
 	}
 	if details, ok := runErr.(interface{ ErrorDetails() map[string]string }); ok {
@@ -7743,8 +7740,6 @@ func (s *Server) finishRun(runID, conversationID, status string, runErr error) {
 	s.releaseRunWorkspace(runID)
 	if committed {
 		s.startNextNonStreamingRun(conversationID)
-		s.kickOrchestratorForRun(runID)
-		s.notifyCompletedOrchestrationBatch(runID, conversationID)
 		// 通知：任务运行结束后的状态变更（awaiting_review 或 action_required）
 		var taskID string
 		if err := s.db.QueryRowContext(s.runtimeCtx, `select task_id from task_runs where run_id=?`, runID).Scan(&taskID); err == nil && taskID != "" {
@@ -7764,70 +7759,6 @@ func (s *Server) finishRun(runID, conversationID, status string, runErr error) {
 	}
 }
 
-// notifyCompletedOrchestrationBatch emits one project-level event after every
-// task in the same started batch has reached a terminal run state. The check
-// is deliberately based on task runs rather than orchestration job status:
-// the orchestrator may still be cleaning up a worktree after the actual task
-// run has finished, and that cleanup must not make the phone report late.
-func (s *Server) notifyCompletedOrchestrationBatch(runID, conversationID string) {
-	ctx := s.runtimeCtx
-	var taskID, batchID, projectID string
-	if err := s.db.QueryRowContext(ctx, `select tr.task_id,coalesce(job.batch_id,''),coalesce(job.project_id,'') from task_runs tr left join task_orchestration_jobs job on job.task_id=tr.task_id where tr.run_id=?`, runID).Scan(&taskID, &batchID, &projectID); err != nil || taskID == "" || batchID == "" || projectID == "" {
-		return
-	}
-	s.notifyCompletedOrchestrationBatchByID(batchID, projectID, conversationID)
-}
-
-func (s *Server) notifyCompletedOrchestrationBatchByID(batchID, projectID, conversationID string) {
-	ctx := s.runtimeCtx
-	if batchID == "" || projectID == "" {
-		return
-	}
-	now := time.Now().UTC()
-	var projectName, batchName string
-	if err := s.db.QueryRowContext(ctx, `select project.name,batch.name from orchestration_batches batch join projects project on project.id=batch.project_id where batch.id=?`, batchID).Scan(&projectName, &batchName); err != nil {
-		return
-	}
-	var needsAction int
-	if err := s.db.QueryRowContext(ctx, `select count(*) from task_orchestration_jobs job where job.batch_id=? and job.status in ('needs_human','stopped','removing')`, batchID).Scan(&needsAction); err != nil {
-		return
-	}
-	// 多个任务可以几乎同时结束。把「是否全部结束」和「标记已通知」合成一次条件更新，
-	// 只有抢到这一行的调用才能广播，避免同一批次被重复通知。
-	claim, err := s.db.ExecContext(ctx, `update orchestration_batches set completion_notified_at=? where id=? and completion_notified_at is null and exists(select 1 from task_orchestration_jobs where batch_id=?) and not exists(select 1 from task_orchestration_jobs job where job.batch_id=? and (exists(select 1 from task_runs active where active.task_id=job.task_id and active.status in ('queued','running')) or (job.status in ('queued','paused','preparing','implementing','checking') and not exists(select 1 from task_runs succeeded where succeeded.task_id=job.task_id and succeeded.status='succeeded'))))`, now, batchID, batchID, batchID)
-	if err != nil {
-		return
-	}
-	claimed, err := claim.RowsAffected()
-	if err != nil || claimed != 1 {
-		return
-	}
-	body := "项目「" + projectName + "」的本次任务已全部完成"
-	if needsAction > 0 {
-		body = "项目「" + projectName + "」的本次任务已结束，有任务需要处理"
-	}
-	payload, _ := json.Marshal(map[string]any{
-		"projectId": projectID, "projectName": projectName, "batchId": batchID,
-		"batchName": batchName, "summary": body, "conversationId": conversationID,
-	})
-	// Keep the event identity stable across a retry. A transient relay failure
-	// must not permanently suppress the notification.
-	if err := s.broadcastConversationEventWithError(Event{ID: "orchestration-batch-completed:" + batchID, ConversationID: conversationID, Type: "project.batch_completed", Payload: payload, CreatedAt: now}); err != nil {
-		// Keep the batch retryable when the durable mobile relay could not be
-		// written. A later terminal-state check can retry it; the stable event ID
-		// makes that retry idempotent.
-		_, _ = s.db.ExecContext(ctx, `update orchestration_batches set completion_notified_at=null where id=? and completion_notified_at is not null`, batchID)
-		return
-	}
-}
-
-func (s *Server) notifyCompletedOrchestrationBatchForTask(taskID string) {
-	var batchID, projectID, conversationID string
-	if err := s.db.QueryRowContext(s.runtimeCtx, `select coalesce(job.batch_id,''),coalesce(job.project_id,''),coalesce((select tr.conversation_id from task_runs tr where tr.task_id=job.task_id order by tr.created_at desc,tr.id desc limit 1),'') from task_orchestration_jobs job where job.task_id=?`, taskID).Scan(&batchID, &projectID, &conversationID); err != nil {
-		return
-	}
-	s.notifyCompletedOrchestrationBatchByID(batchID, projectID, conversationID)
-}
 func (s *Server) stopRun(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "runID")
 	var conversationID string
@@ -8380,12 +8311,7 @@ var errActiveRunsPresent = errors.New("当前会话还有排队或运行中的�
 // 它只在 run.stopped 事件的 error 字段里出现；中文原文与其它停止原因同型。
 var errQueuedRunStopped = errors.New("排队中的任务已停止")
 
-// errOrchestrationStopRestricted 是"这条对话由自动编排接管，不能在这里停"的哨兵。
-//
-// 抽成哨兵而不是两处各写一句英文：按 run 停（stopRun）与按会话停（stopConversationRuns）
-// 撞的是同一件事，文案与状态码必须只留一份解释。原文留在英文是因为它同时是
-// localizedErrorText 翻译表的键（表按原文精确匹配），改一个字就会退回"未翻译"那条路。
-var errOrchestrationStopRestricted = errors.New("stop automatic orchestration from the orchestration controls")
+var errOrchestrationStopRestricted = errors.New("legacy orchestration conversation cannot be stopped")
 
 // activeRunIDForConversation 取这条会话当前**活跃的那一轮**。
 //
@@ -9057,7 +8983,7 @@ func projectWorkspaceOwnerSummary(owner string) (kind, summary string) {
 //
 // 它不只是文案，还是**契约**：localizedErrorText 在翻不出来时会拼成
 // `taskFailureFallbackPrefix + 英文原文`，而有两处要把这层前缀剥掉——
-// orchestration.go 把 task_runs.failure_reason 提升成作业 last_error 时剥一次，
+// 旧错误记录在迁移时保留原始原因。
 // insights.go 让优化建议扫描的原因直接可见时又剥一次。
 //
 // 那两处原先各自硬编码了一份字面量。这里改一个字、那边不会报错，只会静默失配，
@@ -9117,72 +9043,10 @@ func localizedErrorText(err error, fallback string) string {
 		return fallback
 	}
 	if strings.Contains(message, errTaskExecutionClaimed.Error()) {
-		return "任务已由其他执行来源管理，请先结束原执行或显式移出原队列。"
-	}
-	// 托管基线的两类错误已经写清了原因与可执行的出路（超限、忽略目录无法核对），
-	// 忽略目录的保存校验同理。它们同样以 409/400 返回，且可能经过目标协议包装，
-	// 不能再套上“操作冲突”兜底句。只认稳定哨兵：哈希不匹配、目标侧其它原因等
-	// 仍走正常兜底与内部错误过滤。
-	for _, prefix := range []string{supervisionSnapshotLimitPrefix, supervisionIgnoredProbePrefix, supervisionIgnoreRejectPrefix} {
-		if index := strings.Index(message, prefix); index >= 0 {
-			return message[index:]
-		}
+		return "任务已有执行归属，请结束原执行后重试。"
 	}
 	if strings.HasPrefix(message, "project workspace is occupied") {
 		return "项目工作区正被其他 AI 任务或 Git 操作占用，请等待当前操作完成后重试。"
-	}
-	if strings.Contains(message, "orchestration worktree is still in use") {
-		return "自动编排工作区仍被进程占用。已停止任务并等待释放；请关闭仍打开该工作区的终端、编辑器或 AI CLI 后重试清理。"
-	}
-	if strings.Contains(message, "wait for task execution to stop before cleanup") {
-		return "任务进程尚未完全退出，暂时无法清理工作区。请稍后重试；若持续出现，请停止相关 AI CLI 后重试。"
-	}
-	if strings.Contains(message, "close processes locking task worktree") && strings.Contains(message, "access is denied") {
-		return "无法关闭占用自动编排工作区的高权限进程。请以管理员身份关闭对应程序，或以管理员身份启动 Milevia 后重试。"
-	}
-	if strings.Contains(message, `exec: "sh": executable file not found`) {
-		return "自动编排无法执行验证命令：系统找不到 sh。请升级服务端到支持 Windows 命令解释器的版本后，恢复队列并重试。"
-	}
-	if strings.Contains(message, "'ls' is not recognized as an internal or external command") || strings.Contains(message, "'ls' 不是内部或外部命令") {
-		return "自动编排验证命令 ls 在当前 Windows 命令解释器中不可用。请重启应用以加载 PowerShell 验证支持后，再恢复队列重试。"
-	}
-	if strings.Contains(message, "orchestration batch still has unfinished tasks") {
-		return "该编排任务还有未结束的子任务，暂时不能删除。请先在下方子任务列表里处理它们：可移出队列的先移出，执行中的先停止；若状态显示「待合并」，则需先合并至目标分支。"
-	}
-	// 直接模式（直接在已有分支上跑）的错误都带这段稳定哨兵。分支名（main/master/…）
-	// 会被 containsUntranslatedEnglish 判成英文，所以必须在翻译表之前单独拦住，
-	// 否则用户看到的是一句被套上通用前缀的、指不到分支名的提示。
-	if strings.Contains(message, "direct mode ") {
-		switch {
-		case strings.Contains(message, "requires the project worktree to be on"):
-			return "直接模式要求项目工作区正检出计划选定的分支。请先在项目目录里切到该分支（Milevia 不会替你切换），再重试。"
-		case strings.Contains(message, "requires an existing local branch"):
-			return "直接模式要求目标分支已存在于本地。请先在项目目录里创建该分支，再新建编排任务。"
-		case strings.Contains(message, "requires a project on the server's own runner"):
-			// 派发前置检查只认服务端本机 runner（isLocalRunnerID），所以这里能提前拦住
-			// 的正是"项目跑在别的运行器上"这一种（Windows 服务端上的 WSL 项目是最常见的一例）。
-			// 措辞与派发期那条（下面 translations 里的 automatic orchestration …）保持一致：
-			// 同一件事在建计划与派发两个时点被看到，说法不该变。
-			return "直接模式只支持运行在服务端本机运行器上的项目。当前项目不在本机运行器上（例如 Windows 服务端上的 WSL 项目），请更换项目运行器后再新建编排任务。"
-		case strings.Contains(message, "target branch check"):
-			return "直接模式的目标分支在项目仓库中不存在。请检查分支名后重建编排任务。"
-		case strings.Contains(message, "target branch is missing"):
-			return "直接模式没有指定目标分支。请重新新建编排任务并选定一个已存在的分支。"
-		case strings.Contains(message, "target branch is invalid"):
-			return "直接模式的目标分支名不合法。请重新新建编排任务并选定一个已存在的分支。"
-		case strings.Contains(message, "task ended on"):
-			return "直接模式的任务结束时工作区不在计划选定的分支上（Agent 可能自行切换了分支）。请确认改动落在哪个分支上，再决定如何处理这次任务。"
-		}
-		return "直接模式执行失败：请确认项目工作区正检出计划选定的分支后重试。"
-	}
-
-	// 隔离工作树模式的实现守卫：Agent 一轮跑完，工作树里却没有任何改动，就没有可提交、
-	// 可合并的东西。原文是英文的，任它落到通用 fallback 上会变成「请查看任务日志后重试」
-	// ——没有日志可看，而且同一条任务重试必然同样失败。这里如实说明，并把用户真正该看的
-	// 地方（编排对话里 Agent 的回复）指出来。用 Contains 而不是精确匹配：这条错误的调用
-	// 链只有一处，但包装一次就会让精确匹配静默失效，退回原来那句误导文案。
-	if strings.Contains(message, "implementation produced no changes to commit") {
-		return "Agent 在实现阶段没有产生任何文件改动，本次编排没有可提交的内容。请检查任务说明是否是一条可实施的改动要求，并到编排对话中查看 Agent 的回复。"
 	}
 
 	// 会话回退（rewindConversation）的拒绝原因。原文都是英文，不翻译的话用户看到的是
@@ -9203,27 +9067,16 @@ func localizedErrorText(err error, fallback string) string {
 	}
 
 	translations := map[string]string{
-		"project not found":             "项目不存在或已被删除。",
-		"project worktree is not clean": "项目工作区存在未提交或未跟踪的更改。请提交、暂存或清理这些更改后重试任务编排。",
-		"automatic orchestration branch already exists for this task": "该任务当天的自动编排分支已存在。请确认是否为上次任务遗留的分支，处理后再重试。",
-		"orchestration batch not found":                               "编排任务不存在或已被删除。",
-		// 停止被拒（stopRun / stopConversationRuns）。手机端的"停止"按钮是它唯一能碰到的停止入口，
-		// 原文是英文，不翻译的话用户看到的是"当前操作与进行中的操作冲突，请稍后重试。：stop automatic
-		// orchestration from the orchestration controls" —— 既没说清发生了什么，也没说该去哪停。
-		// 这句同时点明"为什么"与"该去哪"：编排对话的队列由编排面板接管（暂停/停止队列）。
-		"stop automatic orchestration from the orchestration controls": "这条对话由自动编排任务接管，请在编排面板里暂停或停止它的队列。",
-		"executionMode must be worktree or branch":                     "执行方式只能是「隔离工作树」或「直接写入已有分支」。",
-		"task branch is not ready to confirm":                          "该任务分支尚未完成验证，暂时不能确认合并。",
-		"main does not contain this task branch commit":                "main 尚未包含该任务分支的提交。请先合并分支，再确认完成。",
-		"task branch status changed before confirmation":               "任务分支状态已变化，请刷新后重试确认。",
-		"conversation not found":                                       "会话不存在或已被删除。",
-		"checkpoint not found":                                         "该节点已不存在（可能已被清理），请刷新后重试。",
-		"checkpointId is required":                                     "缺少要回退的节点，请刷新页面后重试。",
-		"invalid rewind request":                                       "回退请求无效，请刷新页面后重试。",
-		"mode must be conversation, code, or conversation_and_code":    "回退方式只能是「恢复对话」「恢复代码」或「恢复全部」。",
-		"native agent session is still stopping":                       "会话正在重启，请稍后重试。",
-		"run not found":                                                "任务运行记录不存在。",
-		"invalid JSON request":                                         "请求内容不是有效的 JSON。",
+		"project not found": "项目不存在或已被删除。",
+		"legacy orchestration conversation cannot be stopped":       "这条历史对话为只读。",
+		"conversation not found":                                    "会话不存在或已被删除。",
+		"checkpoint not found":                                      "该节点已不存在（可能已被清理），请刷新后重试。",
+		"checkpointId is required":                                  "缺少要回退的节点，请刷新页面后重试。",
+		"invalid rewind request":                                    "回退请求无效，请刷新页面后重试。",
+		"mode must be conversation, code, or conversation_and_code": "回退方式只能是「恢复对话」「恢复代码」或「恢复全部」。",
+		"native agent session is still stopping":                    "会话正在重启，请稍后重试。",
+		"run not found":                                             "任务运行记录不存在。",
+		"invalid JSON request":                                      "请求内容不是有效的 JSON。",
 		// 任务导出/导入（task_transfer.go）。文案必须是固定短句：这张表是精确匹配。
 		"unsupported task export scope":                                         "任务导出范围只能是「仅未完成」或「全部任务」。",
 		"unsupported task export file":                                          "无法识别的任务导出文件，请确认文件来自 Milevia 的任务导出。",
@@ -9255,13 +9108,6 @@ func localizedErrorText(err error, fallback string) string {
 		"runner not found":                                                      "运行器不存在。",
 		"runner is not an SSH runner":                                           "当前运行器不是 SSH 运行器。",
 		"another AI CLI is already being updated on this runner":                "该运行器上已有 AI CLI 正在更新。",
-		// 派发前置检查（orchestration.go prepareAndDispatchOrchestrationJob）的原文。建计划时
-		// 只拦掉了直接模式的这一类项目；隔离工作树模式的计划、任务页的单条「加入自动队列」，
-		// 以及升级前就躺在队列里的作业都还会走到这里，而这条路径的代价是 needs_human 加整个
-		// 项目队列冻结——所以文案必须说清是哪一侧的"本机"，否则 Windows 用户看着自己的
-		// WSL 项目只会一头雾水。注意 projects.runner 建后不可改（全库没有 update 它的语句），
-		// 所以这里不是"计划建完又被改坏"的场景。
-		"automatic orchestration currently requires a local runner": "自动编排只支持运行在服务端本机运行器上的项目。当前项目不在本机运行器上（例如 Windows 服务端上的 WSL 项目），请更换项目运行器后再恢复队列。",
 	}
 	if translated, ok := translations[message]; ok {
 		return translated
@@ -9480,6 +9326,7 @@ func (s *Server) listRunners(w http.ResponseWriter, r *http.Request) {
 				"environment":       m.Environment,
 				"root":              m.Root,
 				"roots":             m.Roots,
+				"local":             isLocalRunnerID(m.ID),
 				"profileManagement": s.canManageProfileRunner(m.ID),
 			}
 			if m.Host != "" {
@@ -10040,7 +9887,7 @@ func (s *Server) preflightWSLProjectRun(project Project, workspacePath string) e
 // （503）。后者包括 WSL 未安装、目标辅助程序构建产物缺失 —— 报成冲突会让用户以为是
 // 瞬时占用而反复重试，而真正的原因（以及 manager 里准备好的诊断）永远不会出现。
 func projectRunAdmissionStatus(err error) int {
-	if errors.Is(err, errSupervisionProcessUnsupported) || errors.Is(err, errSupervisionTargetUnavailable) {
+	if errors.Is(err, errSupervisionProcessUnsupported) || errors.Is(err, errWorkspaceGuardTargetUnavailable) {
 		return http.StatusServiceUnavailable
 	}
 	return http.StatusConflict
@@ -10229,46 +10076,6 @@ func (s *Server) getRunConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	c.ExecutionTarget = normalizeRunExecutionTarget(c.ExecutionTarget)
 	writeJSON(w, 200, c)
-}
-
-// listProjectRunWorktrees exposes only orchestration worktrees that belong to
-// this project. The launcher still validates the chosen relative path, but the
-// selector prevents users from needing to discover internal worktree paths.
-func (s *Server) listProjectRunWorktrees(w http.ResponseWriter, r *http.Request) {
-	projectID := chi.URLParam(r, "projectID")
-	project, err := s.getProjectByID(r.Context(), projectID)
-	if errors.Is(err, sql.ErrNoRows) {
-		writeError(w, http.StatusNotFound, errors.New("项目不存在"))
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if !isLocalRunnerID(project.Runner) {
-		writeJSON(w, http.StatusOK, []OrchestrationWorktree{})
-		return
-	}
-	rows, err := s.db.QueryContext(r.Context(), `select job.task_id,job.id,record.task_branch,record.worktree_path,job.status from task_orchestration_jobs job join git_task_records record on record.job_id=job.id where job.project_id=? and record.worktree_path<>'' and record.resources_cleaned_at is null order by job.queue_position`, projectID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	defer rows.Close()
-	items := []OrchestrationWorktree{}
-	for rows.Next() {
-		var item OrchestrationWorktree
-		if err := rows.Scan(&item.TaskID, &item.JobID, &item.TaskBranch, &item.WorktreePath, &item.Status); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		items = append(items, item)
-	}
-	if err := rows.Err(); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, items)
 }
 
 func (s *Server) updateRunConfig(w http.ResponseWriter, r *http.Request) {

@@ -44,6 +44,12 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: pnpm --filter @milevia/web exec tsc --noEmit -p ../../packages/sdk/tsconfig.json
 
+      - name: 安装 Bot 验收浏览器
+        run: pnpm --filter @milevia/web exec playwright install --with-deps chromium
+
+      - name: 项目 Bot 浏览器验收
+        run: pnpm --filter @milevia/web test:project-bot
+
   control-server:
     name: 本地控制服务 (${{ matrix.os }})
     strategy:
@@ -83,8 +89,27 @@ jobs:
     name: 云端中继服务
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: milevia
+          POSTGRES_PASSWORD: milevia_test
+          POSTGRES_DB: milevia_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U milevia -d milevia_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       CGO_ENABLED: '1'
+      # 两个测试入口分别读取不同变量；都指向本次运行的临时测试库。
+      MILEVIA_CLOUD_TEST_DATABASE_URL: postgres://milevia:milevia_test@127.0.0.1:5432/milevia_test?sslmode=disable
+      MILEVIA_TEST_DATABASE_URL: postgres://milevia:milevia_test@127.0.0.1:5432/milevia_test?sslmode=disable
+      # 数据库未配置时让数据库测试硬失败，而不是静默跳过。
+      MILEVIA_REQUIRE_DATABASE_TESTS: '1'
     defaults:
       run:
         working-directory: apps/cloud-control
@@ -98,8 +123,11 @@ jobs:
           go-version-file: apps/cloud-control/go.mod
           cache-dependency-path: apps/cloud-control/go.sum
 
+      - name: 初始化云端测试数据库架构
+        run: go test -count=1 -v -run '^TestMigrateTestDatabase$' ./internal/cloud
+
       - name: 云端中继服务回归测试（含 race 检查）
-        run: go test -race -count=1 ./...
+        run: go test -race -count=1 -v ./...
 
       - name: 云端中继服务静态检查
         if: ${{ !cancelled() && steps.go.outcome == 'success' }}

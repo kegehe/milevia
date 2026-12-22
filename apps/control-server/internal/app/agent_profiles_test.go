@@ -102,6 +102,42 @@ func TestValidateCLIManagedProfileDoesNotRequireExternalConnectivity(t *testing.
 	}
 }
 
+func TestValidateAPIKeyProfileReportsStoredSecretAndEndpointWithoutExternalConnectivity(t *testing.T) {
+	server := newTestServer(t)
+	for _, testCase := range []struct {
+		name         string
+		baseURL      string
+		wantEndpoint string
+	}{
+		{"configured endpoint", "https://api.example.com/v1", "configured"},
+		{"default endpoint", "", "default"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			created := httptest.NewRecorder()
+			body := `{"agentId":"claude-code","name":"` + testCase.name + `","model":"claude-test","baseUrl":"` + testCase.baseURL + `","authMode":"api_key","apiKey":"sk-test-managed-key"}`
+			server.routes().ServeHTTP(created, httptest.NewRequest(http.MethodPost, "/api/runners/"+server.localRunnerID()+"/agent-profiles", strings.NewReader(body)))
+			if created.Code != http.StatusCreated {
+				t.Fatalf("create api_key profile status=%d body=%s", created.Code, created.Body.String())
+			}
+			var createdResult struct {
+				Profile AgentProfile `json:"profile"`
+			}
+			if err := json.NewDecoder(created.Body).Decode(&createdResult); err != nil || createdResult.Profile.ID == "" {
+				t.Fatalf("decode created profile err=%v result=%#v", err, createdResult)
+			}
+			response := httptest.NewRecorder()
+			server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/agent-profiles/"+createdResult.Profile.ID+"/validate", nil))
+			if response.Code != http.StatusOK {
+				t.Fatalf("validate profile status=%d body=%s", response.Code, response.Body.String())
+			}
+			var result map[string]string
+			if err := json.NewDecoder(response.Body).Decode(&result); err != nil || result["structure"] != "ok" || result["credential"] != "stored" || result["endpoint"] != testCase.wantEndpoint {
+				t.Fatalf("validate result=%#v err=%v", result, err)
+			}
+		})
+	}
+}
+
 func TestClaudeCLIManagedProfileLaunchHasNoCredentialOrEndpointInjection(t *testing.T) {
 	profile := &AgentRuntimeProfile{RevisionID: "9c70a9bd-89f7-4ebd-94fb-809a872f8b", AgentID: "claude-code", Model: "claude-test", AuthMode: "cli_managed"}
 	claude := &claudeCLIRunner{config: Config{}}
@@ -543,6 +579,78 @@ func TestProjectDefaultProfileAppliesToNewConversations(t *testing.T) {
 	_ = tx.Rollback()
 	if err != nil || revisionID != "" {
 		t.Fatalf("cleared default revision=%q err=%v", revisionID, err)
+	}
+}
+
+func TestSharedProfileUpdateKeepsOtherPinnedProjectsAdmissible(t *testing.T) {
+	server := newTestServer(t)
+	profile := createCLIManagedProfile(t, server, "claude-code", "shared-before")
+	now := time.Now().UTC()
+	for _, projectID := range []string{"shared-a", "shared-b"} {
+		if _, err := server.db.Exec(`insert into projects (id,name,path,runner,git_branch,claude_ready,created_at) values (?,?,?,?,?,?,?)`, projectID, projectID, t.TempDir(), server.localRunnerID(), "main", true, now); err != nil {
+			t.Fatalf("insert project %s: %v", projectID, err)
+		}
+		set := httptest.NewRecorder()
+		server.routes().ServeHTTP(set, httptest.NewRequest(http.MethodPatch, "/api/projects/"+projectID+"/agent-profile", strings.NewReader(`{"agentId":"claude-code","profileId":"`+profile.ID+`"}`)))
+		if set.Code != http.StatusOK {
+			t.Fatalf("attach shared profile to %s: status=%d body=%s", projectID, set.Code, set.Body.String())
+		}
+	}
+	// Conversation admitted before the shared profile changes stays on its
+	// original revision snapshot.
+	before := httptest.NewRecorder()
+	server.routes().ServeHTTP(before, httptest.NewRequest(http.MethodPost, "/api/projects/shared-a/conversations?new=true", strings.NewReader(`{"agentId":"claude-code"}`)))
+	if before.Code != http.StatusCreated {
+		t.Fatalf("create conversation before update: status=%d body=%s", before.Code, before.Body.String())
+	}
+	var admitted Conversation
+	if err := json.NewDecoder(before.Body).Decode(&admitted); err != nil || admitted.AgentProfileRevisionID != profile.CurrentRevisionID {
+		t.Fatalf("admitted conversation=%#v err=%v", admitted, err)
+	}
+
+	update := httptest.NewRecorder()
+	server.routes().ServeHTTP(update, httptest.NewRequest(http.MethodPatch, "/api/agent-profiles/"+profile.ID, strings.NewReader(`{"model":"shared-after"}`)))
+	if update.Code != http.StatusOK {
+		t.Fatalf("update shared profile: status=%d body=%s", update.Code, update.Body.String())
+	}
+	var updated struct {
+		Profile  AgentProfile         `json:"profile"`
+		Revision AgentProfileRevision `json:"revision"`
+	}
+	if err := json.NewDecoder(update.Body).Decode(&updated); err != nil {
+		t.Fatalf("decode updated profile: %v", err)
+	}
+	if updated.Revision.ID == "" || updated.Revision.ID == profile.CurrentRevisionID {
+		t.Fatalf("profile update did not rotate revision: %#v", updated)
+	}
+
+	// Both projects must be able to start new conversations with the saved
+	// revision - the updating project and the project that shares the profile.
+	for _, projectID := range []string{"shared-a", "shared-b"} {
+		response := httptest.NewRecorder()
+		server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/projects/"+projectID+"/conversations?new=true", strings.NewReader(`{"agentId":"claude-code"}`)))
+		if response.Code != http.StatusCreated {
+			t.Fatalf("new conversation in %s after shared update: status=%d body=%s", projectID, response.Code, response.Body.String())
+		}
+		var conversation Conversation
+		if err := json.NewDecoder(response.Body).Decode(&conversation); err != nil {
+			t.Fatalf("decode conversation in %s: %v", projectID, err)
+		}
+		if conversation.AgentProfileRevisionID != updated.Revision.ID {
+			t.Fatalf("%s conversation revision=%q want %q", projectID, conversation.AgentProfileRevisionID, updated.Revision.ID)
+		}
+	}
+
+	// The already-admitted conversation keeps reading its original revision,
+	// even though that revision is now deprecated.
+	tx, err := server.db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("begin runtime profile tx: %v", err)
+	}
+	defer tx.Rollback()
+	runtimeProfile, err := server.runtimeProfileTx(context.Background(), tx, admitted.AgentProfileRevisionID, server.localRunnerID(), "claude-code")
+	if err != nil || runtimeProfile == nil || runtimeProfile.Model != "shared-before" {
+		t.Fatalf("admitted conversation runtime profile=%#v err=%v", runtimeProfile, err)
 	}
 }
 

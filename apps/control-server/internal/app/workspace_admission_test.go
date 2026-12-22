@@ -4,8 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func admissionProjectForTest(t *testing.T) (*Server, Project, string) {
@@ -209,7 +209,7 @@ func TestWorkspaceAdmissionConcurrentClaimHasSingleWinner(t *testing.T) {
 }
 
 func TestWorkspaceAdmissionDirectoryReplacementCannotBeReleased(t *testing.T) {
-	s, p, conversation := admissionProjectForTest(t)
+	s, p, _ := admissionProjectForTest(t)
 	p.Path = filepath.Join(t.TempDir(), "workspace")
 	if err := os.Mkdir(p.Path, 0700); err != nil {
 		t.Fatal(err)
@@ -230,18 +230,6 @@ func TestWorkspaceAdmissionDirectoryReplacementCannotBeReleased(t *testing.T) {
 	if err := s.transitionWorkspaceAdmission(context.Background(), a.ID, a.OwnerID, a.Epoch, "releasing"); err == nil {
 		t.Fatal("replaced directory was released")
 	}
-	if _, err := s.db.Exec(`insert into runs(id,conversation_id,status,workspace_path,created_at) values ('changed-directory-run',?,'completed',?,?)`, conversation, p.Path, time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
-	tx, err := s.db.BeginTx(context.Background(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = linkSupervisionRunTx(context.Background(), tx, supervisionRunOwnership{SessionID: a.OwnerID, WorkItemID: "item", Role: "scheduler", Attempt: 1, AdmissionID: a.ID, Epoch: a.Epoch, RunID: "changed-directory-run", ConversationID: conversation})
-	_ = tx.Rollback()
-	if err == nil {
-		t.Fatal("same pathname with a different directory identity was accepted for launch")
-	}
 	if err := s.recoverWorkspaceAdmissions(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -251,66 +239,12 @@ func TestWorkspaceAdmissionDirectoryReplacementCannotBeReleased(t *testing.T) {
 	}
 }
 
-func linkAdmissionRunForTest(t *testing.T, s *Server, a WorkspaceAdmission, conversationID string) supervisionRunOwnership {
-	t.Helper()
-	runID := "supervised-run"
-	if _, err := s.db.Exec(`insert into runs(id,conversation_id,status,workspace_path,created_at) values (?,?,'running',?,?)`, runID, conversationID, a.CanonicalPath, time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
-	link := supervisionRunOwnership{SessionID: a.OwnerID, WorkItemID: "work-item", Role: "scheduler", Attempt: 1, AdmissionID: a.ID, Epoch: a.Epoch, RunID: runID, ConversationID: conversationID}
-	for range 2 {
-		tx, err := s.db.BeginTx(context.Background(), nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = linkSupervisionRunTx(context.Background(), tx, link)
-		if err != nil {
-			_ = tx.Rollback()
-			t.Fatal(err)
-		}
-		if err := tx.Commit(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return link
-}
-
-func TestWorkspaceAdmissionRecoveryPreservesSupervisionRunAndBlocksRelease(t *testing.T) {
-	s, p, conversation := admissionProjectForTest(t)
-	a := reserveAdmissionForTest(t, s, p, "session")
-	ownAdmissionForTest(t, s, a)
-	linkAdmissionRunForTest(t, s, a, conversation)
-	if _, err := s.db.Exec(`update conversations set status='running' where id=?`, conversation); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.recoverWorkspaceAdmissions(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.recoverInterruptedRuns(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	var process, outcome, status, convStatus, recovery string
-	var epoch int64
-	err := s.db.QueryRow(`select l.process_state,l.outcome_state,r.status,c.status,a.recovery_state,a.epoch from supervision_run_links l join runs r on r.id=l.run_id join conversations c on c.id=l.conversation_id join workspace_admissions a on a.id=l.admission_id`).Scan(&process, &outcome, &status, &convStatus, &recovery, &epoch)
-	if err != nil || process != "unknown" || outcome != "unknown" || status != "running" || convStatus != "running" || recovery != "reconciling" || epoch != 2 {
-		t.Fatalf("recovery=%s/%s/%s/%s/%s/%d err=%v", process, outcome, status, convStatus, recovery, epoch, err)
-	}
-	if err := s.transitionWorkspaceAdmission(context.Background(), a.ID, a.OwnerID, epoch, "releasing"); !errors.Is(err, errWorkspaceNotQuiescent) {
-		t.Fatalf("unknown released: %v", err)
-	}
-	if err := s.transitionWorkspaceAdmission(context.Background(), a.ID, a.OwnerID, a.Epoch, "releasing"); !errors.Is(err, errWorkspaceAdmissionStale) {
-		t.Fatalf("old epoch accepted: %v", err)
-	}
-	if release, err := s.beginWorkspaceOperation(p.ID, "file"); err == nil {
-		release()
-		t.Fatal("recovery bypassed")
-	}
-}
-
 func TestWorkspaceAdmissionRecoveryCleansReleasingResidue(t *testing.T) {
 	s, p, _ := admissionProjectForTest(t)
 	taskID := createTaskForTest(t, s.routes(), p.ID, "release residue")
-	claimSupervisionTasksForTest(t, s, p.ID, "session", taskID)
+	if _, err := s.db.Exec("insert into task_execution_claims(task_id,owner_kind,owner_id,created_at) values (?,'supervision','session',?)", taskID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
 	a := reserveAdmissionForTest(t, s, p, "session")
 	if err := s.transitionWorkspaceAdmission(context.Background(), a.ID, a.OwnerID, a.Epoch, "releasing"); err != nil {
 		t.Fatal(err)
@@ -328,164 +262,21 @@ func TestWorkspaceAdmissionRecoveryCleansReleasingResidue(t *testing.T) {
 	release()
 }
 
-func TestWorkspaceAdmissionRecoveryDoesNotCleanUnconfirmedReleasingRun(t *testing.T) {
-	s, p, conversation := admissionProjectForTest(t)
-	a := reserveAdmissionForTest(t, s, p, "session")
-	ownAdmissionForTest(t, s, a)
-	linkAdmissionRunForTest(t, s, a, conversation)
-	if _, err := s.db.Exec(`update workspace_admissions set state='releasing' where id=?;update runs set status='completed' where id='supervised-run'`, a.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.recoverWorkspaceAdmissions(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	var count int
-	if err := s.db.QueryRow(`select count(*) from workspace_admissions where id=?`, a.ID).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("unconfirmed releasing owner was erased: %d %v", count, err)
-	}
-	if release, err := s.beginWorkspaceOperation(p.ID, "file"); err == nil {
-		release()
-		t.Fatal("unknown process lost protection")
-	}
-}
-
-func TestWorkspaceAdmissionSelectionRollbackIncludesTaskClaims(t *testing.T) {
-	s, p, _ := admissionProjectForTest(t)
-	taskID := createTaskForTest(t, s.routes(), p.ID, "atomic start")
-	cause := errors.New("start failed after both reservations")
-	err := s.withWorkspaceAdmissionTx(context.Background(), func(tx *sql.Tx, next map[string]WorkspaceAdmission) error {
-		if err := claimSupervisionTasksTx(context.Background(), tx, p.ID, "session", []string{taskID}, time.Now().UTC()); err != nil {
-			return err
-		}
-		if _, err := s.reserveWorkspaceAdmissionTx(context.Background(), tx, next, p, "session"); err != nil {
-			return err
-		}
-		return cause
-	})
-	if !errors.Is(err, cause) {
-		t.Fatal(err)
-	}
-	assertExecutionClaimForTest(t, s, taskID, "", "")
-	release, err := s.beginWorkspaceOperation(p.ID, "file")
-	if err != nil {
-		t.Fatal(err)
-	}
-	release()
-}
-
-func TestWorkspaceAdmissionRoleAndDirectSideEffectEntrypointsAreProtected(t *testing.T) {
-	s, p, conversation := admissionProjectForTest(t)
-	a := reserveAdmissionForTest(t, s, p, "session")
-	ownAdmissionForTest(t, s, a)
-	linkAdmissionRunForTest(t, s, a, conversation)
-	for _, tc := range []struct{ method, path, body string }{
-		{http.MethodDelete, "/api/conversations/" + conversation, ""},
-		{http.MethodPost, "/api/conversations/" + conversation + "/clear", "{}"},
-		{http.MethodPost, "/api/conversations/" + conversation + "/stop", "{}"},
-		{http.MethodPost, "/api/runs/supervised-run/stop", "{}"},
-		{http.MethodPost, "/api/conversations/" + conversation + "/messages", `{"content":"change code"}`},
-		{http.MethodPost, "/api/conversations/" + conversation + "/model", `{"model":""}`},
-		{http.MethodPost, "/api/conversations/" + conversation + "/permission-mode", `{"permissionMode":"acceptEdits"}`},
-		{http.MethodPost, "/api/conversations/" + conversation + "/reasoning-effort", `{"reasoningEffort":"high"}`},
-		{http.MethodPost, "/api/conversations/" + conversation + "/workspaces", "{}"},
-		{http.MethodPost, "/api/conversations/" + conversation + "/handoff", "{}"},
-		{http.MethodPost, "/api/conversations/" + conversation + "/rewind", `{"checkpointId":"checkpoint","mode":"conversation"}`},
-		{http.MethodPut, "/api/projects/" + p.ID + "/fs/write", `{"path":"protected.txt","content":"changed"}`},
-		{http.MethodPost, "/api/projects/" + p.ID + "/git/init", "{}"},
-	} {
-		w := httptest.NewRecorder()
-		s.routes().ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
-		if w.Code != http.StatusConflict {
-			t.Errorf("%s %s status=%d body=%s", tc.method, tc.path, w.Code, w.Body.String())
-		}
-	}
-	if _, err := s.gitOutput(context.Background(), p.Path, "init"); !errors.Is(err, errWorkspaceSupervised) {
-		t.Fatalf("internal Git bypassed: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(p.Path, ".git")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("Git side effect occurred: %v", err)
-	}
-	if _, _, _, err := s.createWorkspaceSnapshot(context.Background(), p.ID, p.Path, p.Runner, conversation); !errors.Is(err, errWorkspaceSupervised) {
-		t.Fatalf("checkpoint bypassed: %v", err)
-	}
-	snapshot := t.TempDir()
-	if err := os.WriteFile(filepath.Join(snapshot, "protected.txt"), []byte("old"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(p.Path, "protected.txt"), []byte("new"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.restoreCheckpointCode(context.Background(), checkpointRestoreRequest{ProjectID: p.ID, ProjectPath: p.Path, Runner: p.Runner, SnapshotDir: snapshot}); !errors.Is(err, errWorkspaceSupervised) {
-		t.Fatalf("restore bypassed: %v", err)
-	}
-	if content, err := os.ReadFile(filepath.Join(p.Path, "protected.txt")); err != nil || string(content) != "new" {
-		t.Fatalf("restore changed protected code: %q %v", content, err)
-	}
-	manager := newTerminalManager(s)
-	defer manager.closeAll()
-	manager.factory = staticTerminalFactory{session: &testTerminalSession{id: "forbidden", ready: make(chan error, 1)}}
-	if _, err := manager.create(context.Background(), p, 80, 24); !errors.Is(err, errWorkspaceSupervised) {
-		t.Fatalf("terminal bypassed: %v", err)
-	}
-}
-
-func TestWorkspaceAdmissionRoleIsProtectedBeforeFirstRun(t *testing.T) {
-	s, p, conversation := admissionProjectForTest(t)
-	reserveAdmissionForTest(t, s, p, "session")
-	tx, err := s.db.BeginTx(context.Background(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := linkSupervisionConversationTx(context.Background(), tx, conversation, "session", "scheduler"); err != nil {
-		_ = tx.Rollback()
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if err := rejectActiveSupervisionConversation(context.Background(), s.db, conversation); err == nil {
-		t.Fatal("role without a Run is unprotected")
-	}
-	if _, _, _, code, err := s.startMessage(context.Background(), conversation, "change code", "", nil); code != http.StatusConflict || err == nil {
-		t.Fatalf("empty role admitted an ordinary Run: %d %v", code, err)
-	}
-	if _, err := s.db.Exec(`update conversations set is_current=0 where id=?`, conversation); err != nil {
-		t.Fatal(err)
-	}
-	for i := range maxConversationHistoryPerProject + 1 {
-		if _, err := s.db.Exec(`insert into conversations(id,project_id,claude_session_id,status,is_current,created_at) values (?,?,?,'idle',0,?)`, "history-"+string(rune('a'+i)), p.ID, "session-"+string(rune('a'+i)), time.Now().UTC().Add(time.Hour)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	tx, err = s.db.BeginTx(context.Background(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pruneConversationHistoryTx(context.Background(), tx, p.ID); err != nil {
-		_ = tx.Rollback()
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	var count int
-	if err := s.db.QueryRow(`select count(*) from conversations where id=?`, conversation).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("history pruning deleted the role: %d %v", count, err)
-	}
-}
-
 func TestWorkspaceAdmissionRunTerminalStatusDoesNotProveProcessExit(t *testing.T) {
 	s, p, conversation := admissionProjectForTest(t)
 	a := reserveAdmissionForTest(t, s, p, "session")
 	ownAdmissionForTest(t, s, a)
-	link := linkAdmissionRunForTest(t, s, a, conversation)
-	if _, err := s.db.Exec(`update runs set status='completed' where id=?`, link.RunID); err != nil {
+	const runID = "legacy-supervision-run"
+	now := time.Now().UTC()
+	if _, err := s.db.Exec(`insert into runs(id,conversation_id,status,created_at) values (?,?,'completed',?);
+ insert into supervision_run_links(run_id,conversation_id,session_id,work_item_id,role,attempt,admission_id,epoch,process_state,outcome_state,created_at)
+ values (?,?,?,'item','scheduler',1,?,?,'unknown','unknown',?)`, runID, conversation, now, runID, conversation, a.OwnerID, a.ID, a.Epoch, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.transitionWorkspaceAdmission(context.Background(), a.ID, a.OwnerID, a.Epoch, "releasing"); !errors.Is(err, errWorkspaceNotQuiescent) {
 		t.Fatalf("transport terminal status released unconfirmed process: %v", err)
 	}
-	if _, err := s.db.Exec(`update supervision_run_links set process_state='quiescent',outcome_state='known' where run_id=?`, link.RunID); err != nil {
+	if _, err := s.db.Exec(`update supervision_run_links set process_state='quiescent',outcome_state='known' where run_id=?`, runID); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.transitionWorkspaceAdmission(context.Background(), a.ID, a.OwnerID, a.Epoch, "releasing"); err != nil {
@@ -619,39 +410,76 @@ func (r *admissionStreamingRunner) StartSession(context.Context, AgentSessionReq
 	return r.session, nil
 }
 
-func TestWorkspaceAdmissionRunOwnershipRejectsChangedRoleOwnerAndWorkspace(t *testing.T) {
-	s, p, conversation := admissionProjectForTest(t)
-	a := reserveAdmissionForTest(t, s, p, "session")
-	ownAdmissionForTest(t, s, a)
-	link := linkAdmissionRunForTest(t, s, a, conversation)
-	for _, mutate := range []func(*supervisionRunOwnership){
-		func(l *supervisionRunOwnership) { l.Epoch++ },
-		func(l *supervisionRunOwnership) { l.SessionID = "other" },
-		func(l *supervisionRunOwnership) { l.Role = "implementation" },
-		func(l *supervisionRunOwnership) { l.WorkItemID = "another-item" },
-		func(l *supervisionRunOwnership) { l.ConversationID = "foreign" },
-	} {
-		changed := link
-		mutate(&changed)
-		tx, err := s.db.BeginTx(context.Background(), nil)
+// Simulate an admission created by a previous application version.
+func (s *Server) reserveWorkspaceAdmissionTx(ctx context.Context, tx *sql.Tx, next map[string]WorkspaceAdmission, project Project, ownerID string) (WorkspaceAdmission, error) {
+	if strings.TrimSpace(ownerID) == "" {
+		return WorkspaceAdmission{}, errWorkspaceAdmissionStale
+	}
+	route := s.projectWorkspaceGuardRoute(project)
+	domain, canonical, identity := "local", "", ""
+	if route.local() {
+		var err error
+		canonical, err = canonicalWorkspacePath(project.Path)
 		if err != nil {
-			t.Fatal(err)
+			return WorkspaceAdmission{}, err
 		}
-		err = linkSupervisionRunTx(context.Background(), tx, changed)
-		_ = tx.Rollback()
-		if err == nil {
-			t.Fatalf("changed ownership was accepted: %+v", changed)
+		if runtime.GOOS == "windows" && isWSLUncPath(canonical) {
+			return WorkspaceAdmission{}, errors.New("项目实际指向 WSL 目录，请选择对应 WSL Runner 后托管")
+		}
+		identity, err = workspaceDirectoryIdentity(canonical)
+		if err != nil {
+			return WorkspaceAdmission{}, err
+		}
+		if runtime.GOOS != "windows" && !s.projectWorkspaceGuardRoute(Project{Runner: project.Runner, Path: canonical}).local() {
+			return WorkspaceAdmission{}, errors.New("项目实际指向 Windows 共享目录，请使用实际 Windows 路径建立项目后托管")
+		}
+	} else {
+		domain = route.Key
+	}
+	for _, admission := range next {
+		if admission.OwnerID == ownerID && admission.ProjectID == project.ID && admission.CanonicalPath == canonical && admission.DirectoryIdentity == identity {
+			return admission, nil
+		}
+		if admission.OwnerID == ownerID || admission.ProjectID == project.ID || (canonical != "" && s.admissionOverlapsLocked(admission, workspaceScope{Path: canonical, Domain: domain})) {
+			return WorkspaceAdmission{}, errWorkspaceSupervised
 		}
 	}
-	tx, err := s.db.BeginTx(context.Background(), nil)
+	now := time.Now().UTC()
+	admission := WorkspaceAdmission{Domain: domain, ID: uuid.NewString(), ProjectID: project.ID, OwnerID: ownerID, OriginalPath: project.Path, CanonicalPath: canonical, DirectoryIdentity: identity, State: "pending", Epoch: 1, RecoveryState: "ready", CreatedAt: now, UpdatedAt: now}
+	_, err := tx.ExecContext(ctx, `insert into workspace_admissions(id,project_id,owner_id,original_path,canonical_path,directory_identity,state,epoch,recovery_state,created_at,updated_at,domain) values (?,?,?,?,?,?,?,?,?,?,?,?)`, admission.ID, project.ID, ownerID, project.Path, canonical, identity, admission.State, admission.Epoch, admission.RecoveryState, now, now, domain)
 	if err != nil {
-		t.Fatal(err)
+		return WorkspaceAdmission{}, err
 	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`update runs set workspace_path=? where id=?`, t.TempDir(), link.RunID); err != nil {
-		t.Fatal(err)
-	}
-	if err := linkSupervisionRunTx(context.Background(), tx, link); err == nil {
-		t.Fatal("idempotent replay accepted a different workspace")
-	}
+	next[admission.ID] = admission
+	return admission, nil
+}
+
+func (s *Server) transitionWorkspaceAdmission(ctx context.Context, id, ownerID string, epoch int64, target string) error {
+	return s.withWorkspaceAdmissionTx(ctx, func(tx *sql.Tx, next map[string]WorkspaceAdmission) error {
+		admission, exists := next[id]
+		if !exists || admission.OwnerID != ownerID || admission.Epoch != epoch {
+			return errWorkspaceAdmissionStale
+		}
+		if admission.RecoveryState != "ready" || s.admissionHasOperationsLocked(admission) {
+			return errWorkspaceNotQuiescent
+		}
+		if target != "owned" && target != "releasing" {
+			return errors.New("unsupported workspace admission transition")
+		}
+		if (target == "owned" && admission.State != "pending") || (target == "releasing" && admission.State != "owned" && admission.State != "pending") {
+			return errWorkspaceAdmissionStale
+		}
+		if err := verifyWorkspaceAdmissionPath(admission); err != nil {
+			return err
+		}
+		if err := supervisionRunsQuiescentTx(ctx, tx, ownerID); err != nil {
+			return err
+		}
+		admission.State, admission.UpdatedAt = target, time.Now().UTC()
+		if _, err := tx.ExecContext(ctx, `update workspace_admissions set state=?,updated_at=? where id=?`, target, admission.UpdatedAt, id); err != nil {
+			return err
+		}
+		next[id] = admission
+		return nil
+	})
 }

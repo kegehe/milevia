@@ -13,28 +13,18 @@ import (
 
 // hydrationSnapshot 只保留列表接口批量补齐的派生字段，用来和单任务详情逐字段对照。
 type hydrationSnapshot struct {
-	DependsOn                 []TaskDependency
-	BlockedBy                 []TaskBlocker
-	Blocks                    []TaskDependency
-	LastRun                   *TaskRun
-	OrchestrationStatus       string
-	OrchestrationTargetBranch string
-	OrchestrationPending      bool
-	OrchestrationUpdatedAt    string
+	DependsOn []TaskDependency
+	BlockedBy []TaskBlocker
+	Blocks    []TaskDependency
+	LastRun   *TaskRun
 }
 
 func snapshotTaskHydration(task Task) hydrationSnapshot {
 	snapshot := hydrationSnapshot{
-		DependsOn:                 task.DependsOn,
-		BlockedBy:                 task.BlockedBy,
-		Blocks:                    task.Blocks,
-		LastRun:                   task.LastRun,
-		OrchestrationStatus:       task.OrchestrationStatus,
-		OrchestrationTargetBranch: task.OrchestrationTargetBranch,
-		OrchestrationPending:      task.OrchestrationPending,
-	}
-	if task.OrchestrationUpdatedAt != nil {
-		snapshot.OrchestrationUpdatedAt = task.OrchestrationUpdatedAt.UTC().Format(time.RFC3339Nano)
+		DependsOn: task.DependsOn,
+		BlockedBy: task.BlockedBy,
+		Blocks:    task.Blocks,
+		LastRun:   task.LastRun,
 	}
 	return snapshot
 }
@@ -63,7 +53,7 @@ func fetchTasksForTest(t *testing.T, handler http.Handler, path string) []Task {
 }
 
 // TestTaskListHydrationMatchesTaskDetail 保证任务列表（看板 / 会话侧栏每 10 秒轮询的那条路径）
-// 批量补齐的依赖、最近一次执行、编排状态与单任务详情完全一致。批量查询最容易错在两处：
+// 批量补齐的依赖、最近一次执行与单任务详情完全一致。批量查询最容易错在两处：
 // 跨任务的 join 把顺序打乱、以及每条任务只取到"随便一次执行"。
 func TestTaskListHydrationMatchesTaskDetail(t *testing.T) {
 	server, projectID, conversationID := seedTaskConversation(t)
@@ -98,14 +88,6 @@ func TestTaskListHydrationMatchesTaskDetail(t *testing.T) {
 		}
 	}
 
-	// C 有进行中的编排（策略快照指定了 release 分支）；B 的编排已合并结束，不该出现在状态里。
-	if _, err := server.db.Exec(`insert into task_orchestration_jobs (id,project_id,task_id,queue_position,status,lease_token,policy_snapshot,created_at,updated_at) values ('job-c',?,?,1,'implementing',7,'{"mainBranch":"release"}',?,?)`, projectID, taskC, now, now); err != nil {
-		t.Fatalf("insert orchestration job: %v", err)
-	}
-	if _, err := server.db.Exec(`insert into task_orchestration_jobs (id,project_id,task_id,queue_position,status,lease_token,policy_snapshot,created_at,updated_at) values ('job-b',?,?,1,'released_to_main',7,'{}',?,?)`, projectID, taskB, now, now); err != nil {
-		t.Fatalf("insert orchestration job: %v", err)
-	}
-
 	listed := fetchTasksForTest(t, handler, "/api/projects/"+projectID+"/tasks")
 	if len(listed) != 3 {
 		t.Fatalf("listed tasks: got %d want 3", len(listed))
@@ -115,7 +97,7 @@ func TestTaskListHydrationMatchesTaskDetail(t *testing.T) {
 		byID[task.ID] = task
 	}
 
-	// 显式断言关键形态：顺序、被挡关系、最近一次执行、编排状态。
+	// 显式断言关键形态：顺序、被挡关系、最近一次执行。
 	if got := byID[taskC].DependsOn; len(got) != 2 || got[0].TaskID != taskA || got[1].TaskID != taskB {
 		t.Fatalf("task C dependsOn: %+v want [A B] in created_at order", got)
 	}
@@ -136,12 +118,6 @@ func TestTaskListHydrationMatchesTaskDetail(t *testing.T) {
 	}
 	if byID[taskB].LastRun != nil {
 		t.Fatalf("task B lastRun: %+v want nil", byID[taskB].LastRun)
-	}
-	if byID[taskC].OrchestrationStatus != "implementing" || byID[taskC].OrchestrationTargetBranch != "release" {
-		t.Fatalf("task C orchestration: status=%q branch=%q", byID[taskC].OrchestrationStatus, byID[taskC].OrchestrationTargetBranch)
-	}
-	if byID[taskB].OrchestrationStatus != "" {
-		t.Fatalf("task B orchestration status: %q want empty for released_to_main", byID[taskB].OrchestrationStatus)
 	}
 
 	// 列表与详情不能分叉。注意两边如今共用 hydrateTasks，所以这条对照主要守的是

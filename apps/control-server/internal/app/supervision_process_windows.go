@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -154,7 +155,9 @@ func supervisionNativeClaudeBinary(binary string) (string, error) {
 				return strings.Join(lines, "\n")
 			}
 			const npmShim = "@ECHO off\nGOTO start\n:find_dp0\nSET dp0=%~dp0\nEXIT /b\n:start\nSETLOCAL\nCALL :find_dp0\n\"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\"   %*"
-			if normalize(string(raw)) == normalize(npmShim) {
+			const repairedShim = "@echo off\n\"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\" %*"
+			shim := normalize(string(raw))
+			if shim == normalize(npmShim) || shim == normalize(repairedShim) {
 				target = filepath.Join(filepath.Dir(binary), "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe")
 			}
 		}
@@ -172,6 +175,16 @@ func supervisionNativeClaudeBinary(binary string) (string, error) {
 }
 
 func startSupervisionContainedProcess(cmd *exec.Cmd, container string) (supervisionContainedProcess, error) {
+	return startWindowsContainedProcess(cmd, container, nil)
+}
+
+func startWindowsContainedProcess(cmd *exec.Cmd, container string, appContainer *windows.SID) (result supervisionContainedProcess, resultErr error) {
+	stage := "容器身份"
+	defer func() {
+		if appContainer != nil && resultErr != nil {
+			resultErr = fmt.Errorf("AppContainer %s: %w", stage, resultErr)
+		}
+	}()
 	if !validSupervisionContainer(container) {
 		return nil, errors.New("托管容器身份无效")
 	}
@@ -182,33 +195,56 @@ func startSupervisionContainedProcess(cmd *exec.Cmd, container string) (supervis
 	if err != nil {
 		return nil, err
 	}
-	createdJob, _, callErr := supervisionCreateJobObject.Call(0, uintptr(unsafe.Pointer(name)))
+	stage = "创建作业对象"
+	createdJob, _, callErr := syscall.SyscallN(supervisionCreateJobObject.Addr(), 0, uintptr(unsafe.Pointer(name)))
 	job := windows.Handle(createdJob)
 	if job == 0 || errors.Is(callErr, windows.ERROR_ALREADY_EXISTS) {
 		if job != 0 {
 			windows.CloseHandle(job)
 		}
-		return nil, callErr // x/sys 的封装会吞掉 ERROR_ALREADY_EXISTS，因此使用原始调用。
+		return nil, fmt.Errorf("创建命名进程容器: %w", callErr) // 原始调用保留 ERROR_ALREADY_EXISTS。
 	}
 	p := &supervisionWindowsProcess{job: job, id: supervisionProcessIdentity{Container: container, Executable: cmd.Path, Directory: cmd.Dir}}
 	limits := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{LimitFlags: windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE}}
+	if appContainer != nil {
+		limits.BasicLimitInformation.LimitFlags |= windows.JOB_OBJECT_LIMIT_ACTIVE_PROCESS | windows.JOB_OBJECT_LIMIT_JOB_MEMORY
+		limits.BasicLimitInformation.ActiveProcessLimit = 96
+		limits.JobMemoryLimit = uintptr(3 << 30)
+	}
 	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
 		p.close()
-		return nil, err
+		return nil, fmt.Errorf("设置进程容器限制: %w", err)
 	}
 	// JOB_LIST 在 CreateProcess 时原子归组。只在 Start 后 Assign 仍存在服务崩溃留下
 	// 未登记挂起进程的窗口，不能用它证明“命名容器不存在就没有残留进程”。
-	attributes, err := windows.NewProcThreadAttributeList(2)
+	attributeCount := uint32(2)
+	if appContainer != nil {
+		attributeCount++
+	}
+	stage = "进程属性"
+	attributes, err := windows.NewProcThreadAttributeList(attributeCount)
 	if err != nil {
 		p.close()
-		return nil, err
+		return nil, fmt.Errorf("创建进程启动属性: %w", err)
 	}
 	defer attributes.Delete()
 	jobList := []windows.Handle{job}
 	const jobListAttribute = 0x0002000D // PROC_THREAD_ATTRIBUTE_JOB_LIST (Windows 10+)
 	if err := attributes.Update(jobListAttribute, unsafe.Pointer(&jobList[0]), unsafe.Sizeof(jobList[0])); err != nil {
 		p.close()
-		return nil, err
+		return nil, fmt.Errorf("设置进程容器启动属性: %w", err)
+	}
+	if appContainer != nil {
+		const securityCapabilitiesAttribute = 0x00020009
+		capabilities := struct {
+			SID             *windows.SID
+			Capabilities    *windows.SIDAndAttributes
+			Count, Reserved uint32
+		}{SID: appContainer}
+		if err := attributes.Update(securityCapabilitiesAttribute, unsafe.Pointer(&capabilities), unsafe.Sizeof(capabilities)); err != nil {
+			p.close()
+			return nil, fmt.Errorf("设置 AppContainer 启动属性: %w", err)
+		}
 	}
 	var parents, children []*os.File
 	var handles []windows.Handle
@@ -223,6 +259,7 @@ func startSupervisionContainedProcess(cmd *exec.Cmd, container string) (supervis
 		}
 		p.close()
 	}
+	stage = "进程管道"
 	for index := 0; index < 3; index++ {
 		reader, writer, err := os.Pipe()
 		if err != nil {
@@ -237,14 +274,15 @@ func startSupervisionContainedProcess(cmd *exec.Cmd, container string) (supervis
 		handle := windows.Handle(child.Fd())
 		if err := windows.SetHandleInformation(handle, windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {
 			cleanup()
-			return nil, err
+			return nil, fmt.Errorf("设置管道继承权限: %w", err)
 		}
 		handles = append(handles, handle)
 	}
 	if err := attributes.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&handles[0]), uintptr(len(handles))*unsafe.Sizeof(handles[0])); err != nil {
 		cleanup()
-		return nil, err
+		return nil, fmt.Errorf("设置进程继承句柄: %w", err)
 	}
+	stage = "命令参数"
 	app, err := windows.UTF16PtrFromString(cmd.Path)
 	if err != nil {
 		cleanup()
@@ -273,12 +311,27 @@ func startSupervisionContainedProcess(cmd *exec.Cmd, container string) (supervis
 	environment := utf16.Encode([]rune(strings.Join(env, "\x00") + "\x00\x00"))
 	startup := windows.StartupInfoEx{StartupInfo: windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfoEx{})), Flags: windows.STARTF_USESTDHANDLES | windows.STARTF_USESHOWWINDOW, ShowWindow: windows.SW_HIDE, StdInput: handles[0], StdOutput: handles[1], StdErr: handles[2]}, ProcThreadAttributeList: attributes.List()}
 	var createdProcess windows.ProcessInformation
+	stage = "创建进程"
 	err = windows.CreateProcess(app, command, nil, nil, true, windows.CREATE_SUSPENDED|windows.CREATE_UNICODE_ENVIRONMENT|windows.EXTENDED_STARTUPINFO_PRESENT|windows.CREATE_NO_WINDOW, &environment[0], dir, &startup.StartupInfo, &createdProcess)
 	if err != nil {
 		cleanup()
+		if appContainer != nil {
+			return nil, fmt.Errorf("创建 AppContainer 验证进程: %w", err)
+		}
 		return nil, err
 	}
 	p.process, p.thread, p.id.PID = createdProcess.Process, createdProcess.Thread, int(createdProcess.ProcessId)
+	stage = "核对进程令牌"
+	if appContainer != nil {
+		if err := verifyBotAppContainerToken(p.process, appContainer); err != nil {
+			for _, pipe := range append(parents, children...) {
+				_ = pipe.Close()
+			}
+			p.ioDone = make(chan struct{})
+			close(p.ioDone)
+			return p, err // Let the caller terminate the suspended process and confirm exit.
+		}
+	}
 	p.pipes, p.ioDone = parents, make(chan struct{})
 	var copies sync.WaitGroup
 	// stdin can remain open throughout a persistent session. Its blocked copy

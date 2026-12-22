@@ -1,0 +1,231 @@
+/* 管理工作区弹层样式。仅作用于 .workspace-manager-dialog 内部。 */
+
+.workspace-manager-dialog {
+  width: min(720px, calc(100vw - 32px));
+  max-height: min(82vh, 820px);
+}
+
+.workspace-manager-dialog > header {
+  align-items: flex-start;
+  gap: 16px;
+  padding: 18px 20px 12px;
+}
+
+.workspace-manager-dialog > header h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.workspace-manager-dialog > header small {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted-foreground, #7b8d84);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.workspace-manager-close {
+  flex: none;
+  border: none;
+  border-radius: 6px;
+  padding: 4px 8px;
+  color: inherit;
+  background: transparent;
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.workspace-manager-close:hover:not(:disabled) {
+  background: #edf5ef;
+}
+
+.workspace-manager-close:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+
+.wm-error,
+.wm-capability-note {
+  margin: 0 20px 10px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.wm-error {
+  border: 1px solid #efb8aa;
+  color: #9d4431;
+  background: #fff5f1;
+}
+
+.wm-capability-note {
+  border: 1px solid #e5d8b5;
+  color: #7a5b17;
+  background: #fffaee;
+}
+
+.wm-list {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  gap: 10px;
+  overflow: auto;
+  padding: 0 20px 20px;
+}
+
+.wm-empty {
+  margin: 12px 0;
+  color: #7b8d84;
+  font-size: 13px;
+  text-align: center;
+}
+
+.wm-item {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border: 1px solid #d9e5dc;
+  border-radius: 9px;
+  background: #fbfefc;
+}
+
+.wm-item.active {
+  border-color: #9bc7b2;
+  background: #f1faf5;
+}
+
+.wm-item-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.wm-item-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.wm-kind {
+  color: #31594f;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.wm-kind.worktree {
+  color: #1e624d;
+}
+
+.wm-badge {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.wm-badge.current {
+  color: #1f6a52;
+  background: #d9f1e4;
+}
+
+.wm-badge.idle {
+  color: #7b6b45;
+  background: #f5eedb;
+}
+
+.wm-generation {
+  color: #81948a;
+  font-size: 11px;
+}
+
+.wm-branch {
+  margin-top: 7px;
+  color: #244c40;
+  font-size: 12px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.wm-branch code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+}
+
+.wm-branch span {
+  color: #7b8d84;
+  font-weight: 400;
+}
+
+.wm-path {
+  margin-top: 5px;
+  overflow: hidden;
+  color: #81948a;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wm-meta {
+  margin-top: 5px;
+  color: #81948a;
+  font-size: 11px;
+}
+
+.wm-meta code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.wm-reason {
+  margin: 7px 0 0;
+  color: #9a5a1a;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.wm-actions {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.wm-actions button {
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.wm-remove-btn:disabled {
+  cursor: not-allowed;
+  opacity: .55;
+}
+
+@media (max-width: 620px) {
+  .workspace-manager-dialog {
+    width: calc(100vw - 20px);
+    max-height: calc(100dvh - 20px);
+  }
+
+  .wm-list {
+    padding: 0 12px 14px;
+  }
+
+  .wm-item {
+    flex-direction: column;
+  }
+
+  .wm-actions {
+    width: 100%;
+    flex-direction: row;
+    justify-content: flex-end;
+  }
+}

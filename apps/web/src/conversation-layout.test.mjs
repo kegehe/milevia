@@ -19,7 +19,6 @@ const taskStyles = await readFile(new URL("./tasks.css", import.meta.url), "utf8
 const gitWorkbench = await readFile(new URL("./features/git/GitWorkbench.tsx", import.meta.url), "utf8");
 const runPanel = await readFile(new URL("./features/run/ProjectRunPanel.tsx", import.meta.url), "utf8");
 const runStyles = await readFile(new URL("./run.css", import.meta.url), "utf8");
-const orchestrationPage = await readFile(new URL("./pages/OrchestrationPage.tsx", import.meta.url), "utf8");
 const runIndicatorStyles = await readFile(new URL("./run-indicator.css", import.meta.url), "utf8");
 
 const workspaceStyles = stylesheet.slice(stylesheet.indexOf("/* Desktop conversation workspace:"));
@@ -573,14 +572,12 @@ test("approval and task-board views keep working inside the workspace", () => {
 
 test("Git workbench, project runner, and terminal are first-class workspace tabs", () => {
   // Types 在 lib/types.ts
-  assert.match(types, /type WorkspaceTab = "conversation" \| "tasks" \| "orchestration" \| "supervision" \| "files" \| "git" \| "run" \| "terminal" \| "insights";/);
+  assert.match(types, /type WorkspaceTab = "conversation" \| "tasks" \| "files" \| "git" \| "run" \| "terminal" \| "insights" \| "bots";/);
   // ProjectLayout 管理 workspace tabs
   assert.match(projectLayout, /const \[workspaceTab, setWorkspaceTab\] = useState<WorkspaceTab>/);
   assert.match(projectLayout, /<nav className="workspace-tabs" role="tablist" aria-label="项目工作区" onKeyDown=\{navigateWorkspaceTabs\}>/);
   assert.match(projectLayout, /role="tab" aria-controls="workspace-panel-git"/);
-  assert.match(projectLayout, /role="tab" aria-controls="workspace-panel-orchestration"/);
   assert.match(projectLayout, /role="tab" aria-controls="workspace-panel-terminal"/);
-  assert.match(orchestrationPage, /id="workspace-panel-orchestration"[\s\S]*?role="tabpanel"[\s\S]*?aria-labelledby="workspace-tab-orchestration"/);
   assert.match(projectLayout, /const navigateWorkspaceTabs = \(event: React\.KeyboardEvent<HTMLElement>\) => \{/);
   assert.match(projectLayout, /\["ArrowLeft", "ArrowRight", "Home", "End"\]/);
   assert.doesNotMatch(projectLayout, /const \[showGit, setShowGit\]/);
@@ -621,8 +618,6 @@ test("Git workbench, project runner, and terminal are first-class workspace tabs
   assert.match(runPanel, /const applyLogFilter = useCallback\(\(filter: LogFilter\)/);
   assert.match(runPanel, /const visibleSignature = /);
   assert.doesNotMatch(runPanel, /\}, \[visibleLogs\]\);/);
-  // 切项目/会话必须清空 worktrees（普通项目请求失败静默吞错，上一项目的选项不得残留）。
-  assert.match(runPanel, /setWorktrees\(\[\]\);/);
   // 清除日志的水位线推进用发起时的 maxClearedId 快照，updater 里不得再按 prev 推进。
   assert.match(runPanel, /const maxClearedId = logs\.reduce/);
   assert.match(runPanel, /entry\.id <= 0 \|\| entry\.id > maxClearedId/);
@@ -772,7 +767,7 @@ test("history dialog deletes one conversation and clears all history", () => {
   assert.match(conversationPage, /const deleteHistoryConversationConfirmed = async \(conversationID: string\) => \{/);
   assert.match(conversationPage, /apiWithTimeout\(`\/api\/conversations\/\$\{conversationID\}`, \{ method: "DELETE" \}, 0, 120_000\)/);
   assert.match(conversationPage, /removeUnavailableConversationTabs\(\[conversationID\]\);/);
-  // 自动编排会话是只读系统会话，不渲染删除按钮。
+  // 历史系统会话是只读记录，不渲染删除按钮。
   assert.match(conversationPage, /!orchestration && <button type="button" className="history-item-delete"/);
   assert.match(conversationPage, /title="删除此会话"/);
 
@@ -783,7 +778,7 @@ test("history dialog deletes one conversation and clears all history", () => {
   assert.match(conversationPage, /holdMs: 1200,/);
   assert.match(conversationPage, /holdLabel: "按住 1\.2 秒确认清除",/);
   assert.match(conversationPage, /\{ tone: "del", text: <>永久删除项目下全部会话历史，<b>包含所有消息与运行记录<\/b>，无法恢复<\/> \}/);
-  assert.match(conversationPage, /\{ tone: "keep", text: "自动编排会话保留（只读）" \}/);
+  assert.match(conversationPage, /\{ tone: "keep", text: "历史系统会话保留（只读）" \}/);
   // 计数诚实性：搜索态下列表是过滤结果不代表总量（DELETE 删的是项目下全部），必须不给数字。
   assert.match(conversationPage, /const searching = historyQuery\.trim\(\) !== "";/);
   assert.match(conversationPage, /const meta = searching \? undefined :/);

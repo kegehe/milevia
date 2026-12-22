@@ -331,6 +331,20 @@ try {
     fallback: page.getByRole("searchbox", { name: "搜索任务" }), deletePath: "/api/tasks/task",
     refreshPath: "/api/projects/p/tasks", verifyFailure: true,
   });
+  const managedReview = { ...task, id: "managed-review", title: "Bot 复核任务", status: "awaiting_review",
+    bot: { state: "review", url: "/projects/p/bots/assignment" } };
+  tasks = [managedReview, { ...task, id: "manual-review", title: "人工待验收任务", status: "awaiting_review" }];
+  await page.reload();
+  const managedRow = page.locator(".task-queue-row").filter({ hasText: managedReview.title });
+  await managedRow.getByText("等待 Bot 复核", { exact: true }).waitFor();
+  assert.equal(await managedRow.getByRole("button", { name: "验收", exact: true }).count(), 0);
+  assert.equal(await managedRow.getByRole("button", { name: "重新下发任务", exact: true }).count(), 0);
+  await managedRow.locator(".task-queue-open").click();
+  const botLink = managedRow.getByRole("link", { name: "在 Bot 对话中查看任务" });
+  await botLink.waitFor();
+  assert.equal(await botLink.getAttribute("href"), managedReview.bot.url);
+  assert.equal(await managedRow.getByRole("button", { name: "确认完成", exact: true }).count(), 0);
+  assert.equal(await page.getByRole("button", { name: "一键验收人工待验收任务" }).locator("b").textContent(), "1");
   tasks = [inlineTask];
   await page.reload();
   await page.locator(".task-queue-open").press("Enter");
@@ -394,7 +408,8 @@ try {
     fallback: insightsHeading, deletePath: "/api/projects/p/insights/insight",
     refreshPath: "/api/projects/p/insights", refreshStatus: 409,
   });
-  await page.getByRole("alert").filter({ hasText: "模拟列表刷新失败" }).waitFor();
+  await page.getByRole("alert").filter({ hasText: "建议已删除，刷新列表失败：模拟列表刷新失败" }).waitFor();
+  await page.getByRole("button", { name: "重试读取", exact: true }).waitFor();
   await page.getByText("共 2 条有效建议", { exact: true }).waitFor();
   await assertFocus(insightsHeading, "建议列表刷新失败后应保留焦点");
   await insightCard(editableInsight.title).getByRole("button", { name: "编辑", exact: true }).click();

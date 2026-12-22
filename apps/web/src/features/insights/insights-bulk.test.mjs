@@ -76,19 +76,19 @@ test("筛选生效时界面必须说明范围被改小了", () => {
 test("两条删除路径走同一个端点、但请求体必须分得开", () => {
   assert.equal(count(panel, /\/insights\/delete`/g), 2);
   assert.match(panel, /body: JSON\.stringify\(\{ findingIds: ids \}\)/);
-  assert.match(panel, /body: JSON\.stringify\(\{ scope: "open" \}\)/);
+  assert.match(panel, /body: JSON\.stringify\(\{ scope: "open", expectedOpenRevision: allDelete\.revision \}\)/);
   // 「全部删除」绝不能退化成"把当前看到的 id 全发过去"——截断时那样删不干净。
   assert.doesNotMatch(code, /scope: "all"|scope: "dismissed"|scope: "invalidated"/);
   // 0 条不发请求（按钮虽然禁用，函数自身也要拦一道）。空选择集那一支要连 return 一起在
   // （少了 return 就会带着空数组发请求，确认框还挂着"删除 0 条"）—— 见下面那条整块断言。
-  assert.match(panel, /if \(bulkDeleting\) return;/);
+  assert.match(panel, /if \(bulkDeleting \|\| !allDelete\) return;/);
 });
 
 test("复核进行中不给「全部删除」，但逐条级别的删除照旧", () => {
   // 「全部添加为任务」在扫描进行中就是这个待遇；「全部删除」在复核进行中同理：
   // 复核 worker 已经按批次把建议送给 agent 了，删掉它们既停不下来也已经花掉，
   // 而进度条还会继续数到 N（用户看到"复核 300/500"而列表是空的）。
-  assert.match(panel, /disabled=\{bulkDeleting \|\| openCount === 0 \|\| anyVerifying\}/);
+  assert.match(panel, /disabled=\{bulkDeleting \|\| openCount === 0 \|\| anyVerifying \|\| !openRevision\}/);
   assert.match(panel, /title=\{anyVerifying\s*\n?\s*\? "复核进行中：先停止复核（或等它跑完）再全部删除，否则这些建议会被白核一遍"/);
   // 「删除选中」不能被一起闸掉：它等价于逐张点卡片上的「删除」，本来就是允许的。
   assert.match(panel, /disabled=\{bulkDeleting \|\| selected\.size === 0\}/);
@@ -96,14 +96,15 @@ test("复核进行中不给「全部删除」，但逐条级别的删除照旧",
 
 test("两个确认框各自独立，且条数来自真实读数", () => {
   assert.match(panel, /\{confirmBulkDelete === "selected" && createPortal\(/);
-  assert.match(panel, /\{confirmBulkDelete === "all" && createPortal\(/);
+  assert.match(panel, /\{allDelete && createPortal\(/);
   assert.match(panel, /确定删除选中的 <b>\{selected\.size\}<\/b> 条建议/);
-  assert.match(panel, /确定删除当前全部 <b>\{openCount\}<\/b> 条有效建议/);
+  assert.match(panel, /setConfirmBulkDelete\(\{ revision: openRevision, count: openCount,/);
+  assert.match(panel, /确定删除当前全部 <b>\{allDelete\.count\}<\/b> 条有效建议/);
   // "其中 N 条来自折叠区"必须是真的算出来的（selectedFoldedCount），不是固定文案。
   assert.match(panel, /const selectedFoldedCount =/);
   assert.match(panel, /\{selectedFoldedCount > 0 && <>其中 \{selectedFoldedCount\} 条来自/);
   // 截断时要说清"会一并删掉没显示的那些"。
-  assert.match(panel, /\{truncated && <>列表当前只显示前 \{findingsLimit\} 条/);
+  assert.match(panel, /\{allDelete\.hidden > 0 && <>其中 \{allDelete\.hidden\} 条未在列表中显示/);
 });
 
 test("卡片点选是「控件优先」：整卡可点但按钮/链接/输入框不受影响", () => {

@@ -12,7 +12,7 @@ func TestHelperBundleBindsPlatformContentAndLaunchMode(t *testing.T) {
 	dir := t.TempDir()
 	body := []byte("fixture executable")
 	artifact := HelperArtifact{OS: "linux", Arch: "amd64", File: "milevia-supervision-target-linux-amd64", Size: int64(len(body)), SHA256: hashBytes(body)}
-	bundle := HelperBundle{Protocol: ProtocolVersion, Fingerprint: strings.Repeat("a", 64), GoVersion: "fixture", LaunchArgs: []string{"--mode", "supervision-target"}, Artifacts: []HelperArtifact{artifact}}
+	bundle := HelperBundle{Protocol: ProtocolVersion, Fingerprint: strings.Repeat("a", 64), GoVersion: "fixture", LaunchArgs: []string{"--mode", "workspace-guard"}, Artifacts: []HelperArtifact{artifact}}
 	write := func(value HelperBundle) {
 		t.Helper()
 		raw, _ := json.Marshal(value)

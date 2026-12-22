@@ -366,6 +366,36 @@ func TestPluginScopesMatchCLIReality(t *testing.T) {
 	}
 }
 
+func TestPluginProjectPathRestrictsLegacyProjectToLocalRunner(t *testing.T) {
+	server := newTestServer(t)
+	ctx := context.Background()
+	projectPath := t.TempDir()
+	if _, err := server.db.ExecContext(ctx, `insert into projects (id,name,path,runner,git_branch,claude_ready,created_at) values ('legacy-project','Legacy project',?,'','main',1,?)`, projectPath, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	localRunnerID := server.localRunnerID()
+	if got, err := server.pluginProjectPath(ctx, localRunnerID, "legacy-project"); err != nil || got != projectPath {
+		t.Fatalf("local plugin project path = %q, %v; want %q", got, err, projectPath)
+	}
+	router := server.routes()
+	for _, tc := range []struct {
+		endpoint string
+		body     string
+	}{
+		{"plugins/install", `{"agentId":"claude-code","scope":"project","projectId":"legacy-project","plugin":"demo@catalog"}`},
+		{"plugin-marketplaces", `{"agentId":"claude-code","scope":"project","projectId":"legacy-project","source":"example/catalog"}`},
+	} {
+		t.Run(tc.endpoint, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "/api/runners/ssh-other/"+tc.endpoint, strings.NewReader(tc.body))
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "项目不在该执行环境上") {
+				t.Fatalf("expected runner mismatch, got HTTP %d: %s", response.Code, response.Body.String())
+			}
+		})
+	}
+}
+
 // TestPluginListAndInstallViaFakeCLI 用假 CLI 跑通「列表 → 市场 → 安装参数」整条链。
 // 只在类 Unix 上跑：夹具是一个 #!/bin/sh 脚本，Windows 不适用。
 func TestPluginListAndInstallViaFakeCLI(t *testing.T) {

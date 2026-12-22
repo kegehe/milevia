@@ -9,13 +9,14 @@ import { markdownCodeComponents } from "./components/MarkdownCodeBlock.tsx";
 import { isOversizedPlainTextMessage, LargeMessageText, MARKDOWN_MESSAGE_CHAR_LIMIT } from "./components/LargeMessageText.tsx";
 
 const stylesheet = await readFile(new URL("./markdown.css", import.meta.url), "utf8");
+const externalSessionsStyles = await readFile(new URL("./features/external-sessions/external-sessions.css", import.meta.url), "utf8");
 
 // 四个 Markdown 渲染入口都要带上代码块复制按钮；少一处就会出现"某些界面没有按钮"。
 const entryPoints = {
   "桌面聊天消息": await readFile(new URL("./components/ConversationMessage.tsx", import.meta.url), "utf8"),
-  "自动编排": await readFile(new URL("./pages/OrchestrationPage.tsx", import.meta.url), "utf8"),
   "手机端": await readFile(new URL("./pages/MobileRemotePage.tsx", import.meta.url), "utf8"),
   "文件预览": await readFile(new URL("./features/files/FileViewer.tsx", import.meta.url), "utf8"),
+  "终端会话预览": await readFile(new URL("./features/external-sessions/ExternalSessionsDialog.tsx", import.meta.url), "utf8"),
 };
 
 test("markdown keeps ordinary unordered-list markers while preserving task-list layout", () => {
@@ -97,6 +98,15 @@ test("every markdown entry point wires the code block components", () => {
   }
 });
 
+test("terminal transcript preview renders message bodies as Markdown", () => {
+  const source = entryPoints["终端会话预览"];
+  // 预览消息必须解析 Markdown，不能把源码（# / ** / 代码围栏 / 表格）原样铺出来。
+  assert.match(source, /<div className="xs-text markdown"><PreviewMarkdown content=\{clampText\(item\.message\.content\)\} \/><\/div>/);
+  assert.doesNotMatch(source, /className="xs-text">\{clampText\(/);
+  // 气泡里的正文要能被压缩并允许换行，否则表格/代码块会把气泡撑出弹窗。
+  assert.match(externalSessionsStyles, /\.xs-text \{[^}]*flex:\s*1;[^}]*min-width:\s*0;[^}]*white-space:\s*normal;[^}]*overflow-wrap:\s*anywhere;/s);
+});
+
 test("code copy button reports the real outcome and resets itself", async () => {
   const source = await readFile(new URL("./components/MarkdownCodeBlock.tsx", import.meta.url), "utf8");
   // 点击必须把真实结果（成功 / 失败）落到状态上，而不是「点了没反应」。
@@ -132,7 +142,7 @@ test("oversized messages fall back to collapsed plain text instead of Markdown",
   assert.match(rendered, /<pre># 标题 \*\*不是 Markdown\*\*<\/pre><\/details>/);
   assert.doesNotMatch(rendered, /<h1>/);
   // 三个展示消息的 Markdown 入口都必须接上兜底。
-  for (const name of ["桌面聊天消息", "自动编排", "手机端"]) {
+  for (const name of ["桌面聊天消息", "手机端"]) {
     const source = entryPoints[name];
     assert.match(source, /isOversizedPlainTextMessage\(/, `${name} 缺少超长消息兜底`);
     assert.match(source, /<LargeMessageText content=\{/, `${name} 未把超长消息交给纯文本渲染`);

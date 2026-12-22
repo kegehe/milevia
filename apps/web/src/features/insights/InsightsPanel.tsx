@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
@@ -36,6 +36,7 @@ import {
   type InsightFilter,
   type InsightFinding,
   type InsightScan,
+  type InsightsResponse,
   type InsightTheme,
   type InsightType,
   type InsightVerificationResult,
@@ -107,7 +108,9 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
   const [agentRunnerLoading, setAgentRunnerLoading] = useState(true);
   const [agentRunnerError, setAgentRunnerError] = useState("");
   const [scan, setScan] = useState<InsightScan | null>(null);
-  const [{ findings, openCount }, setOpenFindings] = useState<{ findings: InsightFinding[]; openCount: number }>({ findings: [], openCount: 0 });
+  const [{ findings, openCount, openRevision }, setOpenFindings] = useState<{ findings: InsightFinding[]; openCount: number; openRevision?: string }>({ findings: [], openCount: 0 });
+  const [listLoaded, setListLoaded] = useState(false);
+  const [listError, setListError] = useState("");
   const [events, setEvents] = useState<InsightEvent[]>([]);
   const [hasScan, setHasScan] = useState(false);
   const [suppressed, setSuppressed] = useState(0);
@@ -142,17 +145,21 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
   // 「全部添加为任务」的确认框：批量转换会一次硬删全部建议，误触成本高，需确认。
   const [confirmAddAll, setConfirmAddAll] = useState(false);
   // 批量删除：选择模式 + 选择集（跨有效 / 已失效 / 已忽略三个列表共用一份 id 集）。
-  // 确认框用 null | "selected" | "all" 表达"没弹 / 删选中的 / 删全部有效"，避免两个 boolean
-  // 同时为真的歧义。
+  // 记录打开确认框时的范围，后续列表刷新不会替用户确认新范围。
   const [selectMode, setSelectMode] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkDeleting, setBulkDeleting] = useState(false);
-  const [confirmBulkDelete, setConfirmBulkDelete] = useState<null | "selected" | "all">(null);
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState<null | "selected" | { revision: string; count: number; hidden: number }>(null);
+  const allDelete = confirmBulkDelete === "selected" ? null : confirmBulkDelete;
   // 验证中的建议 id 集合：驱动轮询。即使 POST 后的立即刷新失败，轮询仍会继续
   // 直到结果落库（loadInsights 会把它同步为"当前确实 pending 的 id"）。
   const [verifyInFlight, setVerifyInFlight] = useState<Set<string>>(new Set());
   const verifySubmitting = useRef<Set<string> | null>(null);
   const mountedRef = useRef(true);
+  // 异步回调可能跨越项目切换；用当前渲染的 projectID 拦住旧项目请求回写界面。
+  // 在 layout effect 而不是 render 里更新：并发渲染被中断时不会把 ref 提前改成未提交的项目。
+  const activeProjectRef = useRef(projectID);
+  const isActiveProject = () => mountedRef.current && projectID === activeProjectRef.current;
   const agentSelectionInitializedRef = useRef(false);
   const requestVersion = useRef(0);
   const listRequestPending = useRef(false);
@@ -200,6 +207,8 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
   }, [agent, agentRunnerLoading, availableAgentOptions]);
 
   const loadInsights = useCallback(async () => {
+    // 旧项目挂起动作在切换后仍可能调用到这里；不能让它抢走新项目的请求版本或把旧数据写回界面。
+    if (projectID !== activeProjectRef.current) return undefined;
     const version = ++requestVersion.current;
     listRequestPending.current = true;
     // 增量拉取进度事件：把「上一次拿到事件的扫描 id + 该扫描的最大 seq」一起交给服务端，
@@ -210,12 +219,19 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
     const cursorQuery = cursorScan !== null && sinceSeq > 0
       ? `?sinceScan=${encodeURIComponent(cursorScan)}&sinceSeq=${sinceSeq}`
       : "";
-    const res = await request<{ defaultAgent?: string; scan: InsightScan | null; findings: InsightFinding[]; events: InsightEvent[]; hasScan: boolean; suppressedCount: number; openCount: number; invalidated?: InsightFinding[]; dismissed?: InsightFinding[]; truncated?: boolean; findingsLimit?: number; foldedTruncated?: boolean; verification?: InsightVerificationRun | null }>(
+    const res = await request<InsightsResponse>(
       `/api/projects/${projectID}/insights${cursorQuery}`,
-    ).finally(() => {
+    ).catch((cause) => {
+      if (mountedRef.current && projectID === activeProjectRef.current && version === requestVersion.current) {
+        setListError(cause instanceof Error && cause.message ? cause.message : "请稍后重试");
+      }
+      throw cause;
+    }).finally(() => {
       if (version === requestVersion.current) listRequestPending.current = false;
     });
-    if (!mountedRef.current || version !== requestVersion.current) return;
+    if (!mountedRef.current || projectID !== activeProjectRef.current || version !== requestVersion.current) return undefined;
+    setListLoaded(true);
+    setListError("");
     setScan(res.scan);
     if (!agentSelectionInitializedRef.current) {
       agentSelectionInitializedRef.current = true;
@@ -225,7 +241,7 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
         setAgent(initialAgent as InsightAgent);
       }
     }
-    setOpenFindings({ findings: res.findings, openCount: res.openCount ?? res.findings.length });
+    setOpenFindings({ findings: res.findings, openCount: res.openCount ?? res.findings.length, openRevision: res.openRevision });
     setInvalidated(res.invalidated ?? []);
     setDismissed(res.dismissed ?? []);
     // 选择集跟着刷新收敛：被删掉 / 已转任务 / 刚被判失效的建议不该继续挂在选择集里，
@@ -243,9 +259,11 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
     setVerification(res.verification ?? null);
     // 提交中的复核可能还没有写入服务端。旧列表只能更新已提交的复核状态。
     const pending = new Set(verifySubmitting.current ?? []);
-    for (const f of res.findings) if (f.verificationResult === "pending") pending.add(f.id);
-    for (const f of res.invalidated ?? []) if (f.verificationResult === "pending") pending.add(f.id);
-    for (const f of res.dismissed ?? []) if (f.verificationResult === "pending") pending.add(f.id);
+    for (const list of [res.findings, res.invalidated, res.dismissed]) {
+      for (const f of list ?? []) {
+        if (f.verificationResult === "pending" && !f.verificationInterrupted) pending.add(f.id);
+      }
+    }
     setVerifyInFlight(pending);
     // 进度事件：切换了扫描（scan id 变化）则整体替换，避免新旧日志混排。服务端在
     // sinceScan 与当前扫描不符时会返回全量，因此替换用的 incoming 一定是完整的。
@@ -270,13 +288,13 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
   }, [defaultAgentID, projectID, request]);
 
   const refreshAfterFindingChange = (removedID?: string) => {
-    if (!mountedRef.current) return;
+    if (!isActiveProject()) return;
     if (removedID) {
       const keep = (finding: InsightFinding) => finding.id !== removedID;
       setOpenFindings((current) => {
         const remaining = current.findings.filter(keep);
         const removed = current.findings.length - remaining.length;
-        return removed ? { findings: remaining, openCount: Math.max(0, current.openCount - removed) } : current;
+        return removed ? { ...current, findings: remaining, openCount: Math.max(0, current.openCount - removed) } : current;
       });
       setInvalidated((current) => current.filter(keep));
       setDismissed((current) => current.filter(keep));
@@ -286,7 +304,7 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
     const refresh = loadInsights();
     const version = requestVersion.current;
     void refresh.catch((cause) => {
-      if (!mountedRef.current || version !== requestVersion.current) return;
+      if (!isActiveProject() || version !== requestVersion.current) return;
       const detail = cause instanceof Error && cause.message ? `：${cause.message}` : "";
       const message = removedID ? "建议已删除，刷新列表失败" : "刷新建议列表失败";
       fail(`${message}${detail}`);
@@ -304,27 +322,50 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
     agentSelectionInitializedRef.current = false;
     setAgent(defaultAgentID ?? "claude-code");
     setFocusTypes([...insightTypeOrder]);
-    // 切换项目：清掉上一个项目的事件游标与日志，避免把两个项目的进度混排。
+    // 切换项目：清掉上一个项目的列表数据、事件游标与日志，避免在新列表返回前
+    // 还显示旧项目的扫描/建议，也保证新项目走「正在读取优化建议…」的加载态。
+    setScan(null);
+    setOpenFindings({ findings: [], openCount: 0 });
+    setListLoaded(false);
+    setHasScan(false);
+    setInvalidated([]);
+    setDismissed([]);
+    setVerification(null);
+    setSuppressed(0);
+    setTruncated(false);
+    setFindingsLimit(0);
+    setFoldedTruncated(false);
+    setVerifyInFlight(new Set());
+    verifySubmitting.current = null;
+    setIsSubmittingVerification(false);
+    setBusy(false);
+    setAddAllBusy(false);
+    setBulkDeleting(false);
+    setShowInvalidated(false);
+    setShowDismissed(false);
+    setShowRejected(false);
     scanIdRef.current = null;
     eventSeqRef.current = 0;
     setEvents([]);
     // 选择集是"上一个项目的 id"，留着必然全部失配（删除按钮还会带着它们发出去）。
     setSelectMode(false);
     setSelected(new Set());
+    setConfirmBulkDelete(null);
+    setConfirmAddAll(false);
+    setListError("");
   }, [defaultAgentID, projectID]);
 
+  useLayoutEffect(() => {
+    activeProjectRef.current = projectID;
+  }, [projectID]);
+
   useEffect(() => {
-    void loadInsights().catch((cause) => { if (mountedRef.current) fail(cause instanceof Error ? cause.message : "无法加载优化建议"); });
-  }, [loadInsights, fail]);
+    void loadInsights().catch(() => undefined);
+  }, [loadInsights]);
 
   // 扫描/复核及关联任务进行中时保持读数更新。否则任务完成后，旧的关联状态
   // 会让「添加到任务」一直禁用，直到用户重新打开面板。
-  const anyVerifying =
-    isSubmittingVerification || verification?.status === "running" ||
-    verifyInFlight.size > 0 ||
-    findings.some((f) => f.verificationResult === "pending") ||
-    invalidated.some((f) => f.verificationResult === "pending") ||
-    dismissed.some((f) => f.verificationResult === "pending");
+  const anyVerifying = isSubmittingVerification || verification?.status === "running" || verifyInFlight.size > 0;
   const canStartScan = !busy && !agentRunnerLoading && !agentRunnerError && availableAgentOptions.length > 0;
   const canStartVerification = canStartScan && !anyVerifying;
   const hasActiveLinkedTask = findings.some((finding) =>
@@ -338,13 +379,13 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
     const becameVisible = documentVisible && !prevDocumentVisible.current;
     prevDocumentVisible.current = documentVisible;
     if (!documentVisible) return;
-    if (becameVisible) void loadInsights().catch(() => undefined);
-    if (scan?.status !== "running" && !anyVerifying && !hasActiveLinkedTask) return;
+    if (becameVisible && !listRequestPending.current) void loadInsights().catch(() => undefined);
+    const active = scan?.status === "running" || anyVerifying || hasActiveLinkedTask;
     const interval = window.setInterval(() => {
       // 请求比轮询间隔慢时，连续发新请求会让每份响应都因版本过期被丢弃。
       if (listRequestPending.current) return;
       void loadInsights().catch(() => undefined);
-    }, 2_000);
+    }, active ? 2_000 : 8_000);
     return () => window.clearInterval(interval);
   }, [documentVisible, scan?.status, anyVerifying, hasActiveLinkedTask, loadInsights]);
 
@@ -383,7 +424,7 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ agent, theme, types: focusTypes }),
       });
-      if (!mountedRef.current) return;
+      if (!isActiveProject()) return;
       // 启动响应已包含新扫描。立即显示进度并启用轮询，列表暂时读不到时也能继续同步。
       setScan(startedScan);
       setHasScan(true);
@@ -394,7 +435,7 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
       setStartDrawerOpen(false);
       void loadInsights().catch(() => undefined);
     } catch (cause) {
-      if (!mountedRef.current) return;
+      if (!isActiveProject()) return;
       // 启动响应可能在服务端接受扫描后丢失。先同步实际状态，已开始时由进度面板接管。
       let currentScan: InsightScan | null | undefined;
       let loadFailed = false;
@@ -403,14 +444,14 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
       } catch {
         loadFailed = true;
       }
-      if (!mountedRef.current) return;
+      if (!isActiveProject()) return;
       // undefined 表示这次读取被更新的请求取代；结论交给那次请求，不能据此报失败。
       if (!loadFailed && currentScan === undefined) return;
       if (loadFailed || currentScan?.status !== "running") {
         fail(cause instanceof Error ? cause.message : "启动分析失败，请重试");
       }
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (isActiveProject()) setBusy(false);
     }
   };
 
@@ -427,12 +468,12 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ kind }),
       });
-      if (!mountedRef.current) return;
+      if (!isActiveProject()) return;
       await loadInsights().catch(() => undefined);
     } catch (cause) {
-      if (mountedRef.current) fail(cause instanceof Error ? cause.message : "停止分析失败，请重试");
+      if (isActiveProject()) fail(cause instanceof Error ? cause.message : "停止分析失败，请重试");
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (isActiveProject()) setBusy(false);
     }
   };
 
@@ -464,7 +505,7 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
         body: JSON.stringify({ agent, findingIds }),
       });
     } catch (cause) {
-      if (mountedRef.current) {
+      if (mountedRef.current && projectID === activeProjectRef.current) {
         setVerifyInFlight((prev) => {
           const next = new Set(prev);
           for (const id of targets) next.delete(id);
@@ -473,10 +514,10 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
         fail(cause instanceof Error ? cause.message : "验证启动失败，请重试");
       }
     } finally {
-      verifySubmitting.current = null;
-      if (mountedRef.current) setIsSubmittingVerification(false);
+      if (verifySubmitting.current === submitting) verifySubmitting.current = null;
+      if (mountedRef.current && projectID === activeProjectRef.current) setIsSubmittingVerification(false);
     }
-    if (!mountedRef.current) return;
+    if (!mountedRef.current || projectID !== activeProjectRef.current) return;
     // 刷新失败也保留 in-flight：轮询会持续，直到 loadInsights 同步为"实际 pending"。
     await loadInsights().catch(() => undefined);
   };
@@ -492,6 +533,7 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
+      if (!isActiveProject()) return;
       if (res.created > 0) {
         const parts = [`已将 ${res.created} 条建议添加为任务`];
         if (res.skipped > 0) parts.push(`跳过 ${res.skipped} 条当前不可转换的建议`);
@@ -509,9 +551,9 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
       setConfirmAddAll(false); // 后端已返回（含 created=0）：关闭确认框，toast 已说明结果
       await loadInsights().catch(() => undefined);
     } catch (cause) {
-      if (mountedRef.current) throw cause instanceof Error ? cause : new Error("批量添加任务失败，请重试");
+      if (isActiveProject()) throw cause instanceof Error ? cause : new Error("批量添加任务失败，请重试");
     } finally {
-      if (mountedRef.current) setAddAllBusy(false);
+      if (isActiveProject()) setAddAllBusy(false);
     }
   };
 
@@ -548,6 +590,7 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ findingIds: ids }),
       });
+      if (!isActiveProject()) return;
       // 一条都没删掉（全被别处删过了）不能说成"成功删除 0 条"——那是"没做成"。
       if (res.deleted > 0) {
         const parts = [`已删除 ${res.deleted} 条建议`];
@@ -562,32 +605,38 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
     } catch (cause) {
       // 失败时**保留选择集**并把确认框留在屏上：后端把整批包在一个事务里，失败即一条都没删，
       // 所以"还能再点一次"是真的。若后端改成部分成功（分批不包事务），这里就必须改成重新拉列表。
-      if (mountedRef.current) throw cause instanceof Error ? cause : new Error("批量删除失败，请重试");
+      if (isActiveProject()) throw cause instanceof Error ? cause : new Error("批量删除失败，请重试");
     } finally {
-      if (mountedRef.current) setBulkDeleting(false);
+      if (isActiveProject()) setBulkDeleting(false);
     }
   };
 
   // 删全部有效建议：范围由后端按与列表同一套谓词解析（未失效且未被「不再提示」），
   // 所以截断（>findingsLimit）时也能一次删干净，不会只删掉看得见的那部分。
   const deleteAllOpen = async () => {
-    if (bulkDeleting) return;
+    if (bulkDeleting || !allDelete) return;
+    if (allDelete.revision !== openRevision || anyVerifying) {
+      throw new Error("有效建议或复核状态已变化，请关闭确认框后重新确认");
+    }
     setBulkDeleting(true);
     try {
       const res = await request<{ deleted: number; skipped: number }>(`/api/projects/${projectID}/insights/delete`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ scope: "open" }),
+        body: JSON.stringify({ scope: "open", expectedOpenRevision: allDelete.revision }),
       });
+      if (!isActiveProject()) return;
       if (res.deleted > 0) toast.success(`已删除全部 ${res.deleted} 条有效建议`);
       else toast.info("当前没有可删除的有效建议");
       setConfirmBulkDelete(null);
       setSelected(new Set());
       await loadInsights().catch(() => undefined);
     } catch (cause) {
-      if (mountedRef.current) throw cause instanceof Error ? cause : new Error("批量删除失败，请重试");
+      if (!isActiveProject()) return;
+      await loadInsights().catch(() => undefined);
+      throw cause instanceof Error ? cause : new Error("批量删除失败，请重试");
     } finally {
-      if (mountedRef.current) setBulkDeleting(false);
+      if (isActiveProject()) setBulkDeleting(false);
     }
   };
 
@@ -600,10 +649,10 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
         headers: { "Content-Type": "application/json" },
         body: nextDismissed ? "{}" : undefined,
       });
-      if (!mountedRef.current) return;
+      if (!isActiveProject()) return;
       await loadInsights().catch(() => undefined);
     } catch (cause) {
-      if (mountedRef.current) fail(cause instanceof Error ? cause.message : "操作失败，请重试");
+      if (isActiveProject()) fail(cause instanceof Error ? cause.message : "操作失败，请重试");
     }
   };
   // 空 = 全查（后端语义），故 "全部分类" 是一个单向"全选"动作而非可切换的开关——
@@ -613,6 +662,7 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
 
   const running = scan?.status === "running";
   const failed = scan?.status === "failed";
+  const hasStoredFindings = openCount > 0 || invalidated.length > 0 || dismissed.length > 0 || foldedTruncated;
   const counts = insightFindingCounts(findings);
   // 横幅统计 chip 用：高严重度条数（severity 可能是线上原值，过一遍归一）。
   const highCount = findings.filter((f) => normalizeInsightSeverity(f.severity) === "high").length;
@@ -831,7 +881,19 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
         </section>
       )}
 
-      {!hasScan && !running && (
+      {listError && (
+        <section className="insights-failed" role="alert">
+          <b>无法读取优化建议</b>
+          <span>{listError}</span>
+          <button type="button" className="secondary" onClick={() => {
+            if (!listRequestPending.current) void loadInsights().catch(() => undefined);
+          }}>重试读取</button>
+        </section>
+      )}
+
+      {!listLoaded && !listError && !running && <section className="insights-empty" role="status">正在读取优化建议…</section>}
+
+      {listLoaded && !listError && !hasScan && !running && (
         <section className="insights-empty">
           <p>还没有分析记录。点击「开始分析」，AI 会主动审视项目并列出值得改进的地方（只读、不改动你的代码）。</p>
         </section>
@@ -915,6 +977,13 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
         );
       })()}
 
+      {verification?.status === "failed" && !anyVerifying && (
+        <section className="insights-failed" role="alert">
+          <b>建议复核未完成</b>
+          <span>{verification.error || verification.message || "请重新验证"}</span>
+        </section>
+      )}
+
       {failed && scan?.error && (
         <section className="insights-failed" role="alert">
           <b>分析未完成</b>
@@ -931,7 +1000,7 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
 
       {/* 扫描进行中同样展示既有建议列表：复核与扫描可以并行，而"验证"入口就在卡片上，
           把列表藏起来会让这次能力在实际界面上到不了手。 */}
-      {hasScan && !failed && (
+      {hasScan && (!failed || hasStoredFindings) && (
         <>
           <div className="insights-summary">
             {/* 有效数是动作行的锚（「全部…」都作用于它）；新增/聚焦已在横幅 chip 上，不再重复。 */}
@@ -1056,13 +1125,15 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
               <button
                 type="button"
                 className="danger ghost"
-                disabled={bulkDeleting || openCount === 0 || anyVerifying}
-                onClick={() => setConfirmBulkDelete("all")}
+                disabled={bulkDeleting || openCount === 0 || anyVerifying || !openRevision}
+                onClick={() => {
+                  if (openRevision) setConfirmBulkDelete({ revision: openRevision, count: openCount, hidden: Math.max(0, openCount - findings.length) });
+                }}
                 title={anyVerifying
                   ? "复核进行中：先停止复核（或等它跑完）再全部删除，否则这些建议会被白核一遍"
-                  : "删除当前全部有效建议（不含「已失效 / 已忽略」折叠区；硬删，无法恢复）"}
+                  : openRevision ? "删除全部有效建议" : "无法确认完整删除范围，可用多选删除已查看的建议"}
               >
-                {bulkDeleting && confirmBulkDelete === "all" ? "删除中…" : "全部删除"}
+                {bulkDeleting && allDelete ? "删除中…" : "全部删除"}
               </button>
             </section>
           )}
@@ -1180,13 +1251,13 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
         document.body,
       )}
 
-      {confirmBulkDelete === "all" && createPortal(
+      {allDelete && createPortal(
         <ConfirmDialog
           title="删除全部有效建议"
           message={<>
-            确定删除当前全部 <b>{openCount}</b> 条有效建议？删除后无法恢复，下次扫描时这些问题可能重新出现（如果它们还没被修好）。「已失效 / 已忽略」折叠区里的建议不受影响。
-            {truncated && <>列表当前只显示前 {findingsLimit} 条，本次会一并删除列表之外的有效建议。</>}
-            {running && <>分析仍在进行，结束后新发现的建议仍会出现在列表里。</>}
+            确定删除当前全部 <b>{allDelete.count}</b> 条有效建议？删除后无法恢复。
+            {allDelete.hidden > 0 && <>其中 {allDelete.hidden} 条未在列表中显示。</>}
+            {(allDelete.revision !== openRevision || anyVerifying) && <>有效建议或复核状态已变化，请关闭确认框后重新确认。</>}
           </>}
           confirmLabel="全部删除"
           danger
@@ -1359,12 +1430,14 @@ export function InsightsFindingCard({ finding, projectID, request, onChanged, fa
 }) {
   const type = normalizeInsightType(finding.type);
   const severity = normalizeInsightSeverity(finding.severity);
-  const verificationResult = normalizeInsightVerification(finding.verificationResult);
+  const verificationResult = finding.verificationInterrupted && !verifying ? "failed" : normalizeInsightVerification(finding.verificationResult);
+  const verificationNote = finding.verificationInterrupted && !verifying ? "上次复核结果未能保存，请重新验证" : finding.verificationNote;
   const isVerifying = verifying || verificationResult === "pending";
   const linkedLabel = insightLinkedTaskLabel(finding);
   const [editing, setEditing] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [draft, setDraft] = useState({ title: finding.title, summary: finding.summary, evidence: finding.evidence ?? "", acceptanceCriteria: finding.acceptanceCriteria ?? "", severity, type });
+  const editBaseline = useRef(draft);
   const [saving, setSaving] = useState(false);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -1373,7 +1446,9 @@ export function InsightsFindingCard({ finding, projectID, request, onChanged, fa
   }, []);
 
   const beginEdit = () => {
-    setDraft({ title: finding.title, summary: finding.summary, evidence: finding.evidence ?? "", acceptanceCriteria: finding.acceptanceCriteria ?? "", severity, type });
+    const current = { title: finding.title, summary: finding.summary, evidence: finding.evidence ?? "", acceptanceCriteria: finding.acceptanceCriteria ?? "", severity, type };
+    editBaseline.current = current;
+    setDraft(current);
     setEditing(true);
   };
 
@@ -1383,12 +1458,19 @@ export function InsightsFindingCard({ finding, projectID, request, onChanged, fa
       fail("标题不能为空");
       return;
     }
+    // 未改动的字段不发送，避免把旧建议的列表预览覆盖到数据库。
+    const edited = { ...draft, title, summary: draft.summary.trim(), evidence: draft.evidence.trim(), acceptanceCriteria: draft.acceptanceCriteria.trim() };
+    const changed = (Object.keys(edited) as (keyof typeof edited)[]).filter((key) => edited[key] !== editBaseline.current[key].trim());
+    if (changed.length === 0) {
+      setEditing(false);
+      return;
+    }
     setSaving(true);
     try {
       await request(`/api/projects/${projectID}/insights/${finding.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title, summary: draft.summary.trim(), evidence: draft.evidence.trim(), acceptanceCriteria: draft.acceptanceCriteria.trim(), severity: draft.severity, type: draft.type }),
+        body: JSON.stringify(Object.fromEntries(changed.map((key) => [key, edited[key]]))),
       });
       setEditing(false);
       onChanged();
@@ -1438,6 +1520,7 @@ export function InsightsFindingCard({ finding, projectID, request, onChanged, fa
     return (
       <li className={`insight-card editing`}>
         <span className={`insight-card-type insight-type-${type}`}><TypeIcon type={type} />{insightTypeLabels[type]}</span>
+        {finding.contentTruncated && <small>这条旧建议内容较长，输入框显示摘要。保存时只替换你编辑过的字段。</small>}
         <label className="insight-edit-field">
           <span>标题</span>
           <input autoFocus value={draft.title} onChange={(e) => setDraft((d) => ({ ...d, title: e.target.value }))} placeholder="一句话标题" />
@@ -1501,6 +1584,7 @@ export function InsightsFindingCard({ finding, projectID, request, onChanged, fa
       </div>
       <b>{finding.title}</b>
       <p>{finding.summary}</p>
+      {finding.contentTruncated && <small>内容较长，此处显示摘要。</small>}
       {(finding.evidence || finding.acceptanceCriteria) && (
         <details className="insight-details">
           <summary>依据与验收要点</summary>
@@ -1511,9 +1595,9 @@ export function InsightsFindingCard({ finding, projectID, request, onChanged, fa
         </details>
       )}
       {/* AI 验证的判断依据：仍存在/失效/失败的说明。失败 note 已自带失败语义，不再加前缀。 */}
-      {(verificationResult === "valid" || verificationResult === "failed") && finding.verificationNote && (
+      {(verificationResult === "valid" || verificationResult === "failed") && verificationNote && (
         <p className={`insight-verify-reason${verificationResult === "failed" ? " failed" : ""}`}>
-          {verificationResult === "valid" ? "复核：" : ""}{finding.verificationNote}
+          {verificationResult === "valid" ? "复核：" : ""}{verificationNote}
         </p>
       )}
       {invalidated && finding.verificationNote && (
@@ -1527,7 +1611,7 @@ export function InsightsFindingCard({ finding, projectID, request, onChanged, fa
             : <span className="insight-file" title={finding.fileHint}>{finding.fileHint}</span>
         )}
         {linkedLabel && <span className={`insight-linked-task${finding.linkedTaskStatus === "done" || finding.linkedTaskStatus === "cancelled" ? " terminal" : ""}`} title={finding.linkedTaskTitle || undefined}>{linkedLabel}</span>}
-        <InsightVerifyBadge result={verificationResult} note={finding.verificationNote} verifiedAt={finding.verifiedAt} />
+        <InsightVerifyBadge result={verificationResult} note={verificationNote} verifiedAt={finding.verifiedAt} />
       </div>
       <div className="insight-card-actions">
         {!dismissed && (
@@ -1543,7 +1627,7 @@ export function InsightsFindingCard({ finding, projectID, request, onChanged, fa
           </button>
         )}
         {!invalidated && !dismissed && (
-          <button type="button" className="insight-action" onClick={() => void addToTask()} disabled={saving || isVerifying || (!!finding.linkedTaskStatus && finding.linkedTaskStatus !== "done" && finding.linkedTaskStatus !== "cancelled")} title={linkedLabel && finding.linkedTaskStatus !== "done" && finding.linkedTaskStatus !== "cancelled" ? linkedLabel : "添加到任务，通过任务下发执行（复核中暂不可转）"}><AddTaskIcon />添加到任务</button>
+          <button type="button" className="insight-action" onClick={() => void addToTask()} disabled={saving || isVerifying || finding.verificationInterrupted || (!!finding.linkedTaskStatus && finding.linkedTaskStatus !== "done" && finding.linkedTaskStatus !== "cancelled")} title={finding.verificationInterrupted ? "上次复核结果未能保存，请重新验证" : linkedLabel && finding.linkedTaskStatus !== "done" && finding.linkedTaskStatus !== "cancelled" ? linkedLabel : "添加到任务，通过任务下发执行（复核中暂不可转）"}><AddTaskIcon />添加到任务</button>
         )}
         {!invalidated && (
           <button type="button" className="insight-action" onClick={beginEdit} disabled={saving} title="编辑此建议">编辑</button>

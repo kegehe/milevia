@@ -400,8 +400,6 @@ test("其余逐条确证过的长任务端点也在表里", async () => {
     ["POST", "/api/projects/p1/git/fetch"],
     ["POST", "/api/projects/p1/git/stage-all"],
     ["POST", "/api/projects/p1/git/commits"],
-    ["POST", "/api/tasks/t1/orchestration/merge-main"],
-    ["POST", "/api/tasks/t1/orchestration/cleanup"],
     // 同族的 pause/resume/stop 是单条事务，**故意**不进表：它们要保留 15 秒的假死探测。
-  ], { controlMethod: "POST", controlPath: "/api/tasks/t1/orchestration/stop" });
+  ], { controlMethod: "POST", controlPath: "/api/tasks/t1/stop" });
 });

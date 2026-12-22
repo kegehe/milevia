@@ -1106,7 +1106,8 @@ func (collector *gitOutputCollector) Exceeded() bool {
 func (collector *gitOutputCollector) Overflowed() <-chan struct{} { return collector.overflow }
 
 func gitCommandEnvironment(base []string) []string {
-	blocked := map[string]bool{"SSH_ASKPASS": true}
+	// LC_ALL 由下方固定为 C，丢弃父进程继承的值（含 Windows 的本地化配置）。
+	blocked := map[string]bool{"SSH_ASKPASS": true, "LC_ALL": true}
 	env := make([]string, 0, len(base)+8)
 	for _, entry := range base {
 		key, _, found := strings.Cut(entry, "=")
@@ -1116,6 +1117,9 @@ func gitCommandEnvironment(base []string) []string {
 		env = append(env, entry)
 	}
 	return append(env,
+		// 固定英文诊断输出：上层会按 stderr 文案（如 not a git repository、
+		// non-fast-forward）分类，不能随宿主机的 locale 变。
+		"LC_ALL=C",
 		"GIT_ASKPASS=",
 		"SSH_ASKPASS=",
 		"GIT_TERMINAL_PROMPT=0",

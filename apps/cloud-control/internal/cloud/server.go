@@ -1436,29 +1436,21 @@ func (s *Server) drainInstanceEvents(ctx context.Context, instanceID, tokenHash 
 		if err != nil {
 			return false, false
 		}
-		batch := 0
-		for rows.Next() {
-			var event eventEnvelope
-			var payload []byte
-			if err := rows.Scan(&event.EventID, &event.AgentSequence, &event.Type, &event.TaskID, &event.TaskRunID, &payload, &event.CreatedAt); err != nil {
-				rows.Close()
-				return false, false
-			}
-			event.InstanceID = instanceID
-			event.Payload = json.RawMessage(payload)
+		// Read the whole batch and release the pooled connection before any
+		// network write: a slow mobile client must not hold a database
+		// connection while it drains the batch frame by frame.
+		events, err := readEventBatch(rows, instanceID)
+		if err != nil {
+			return false, false
+		}
+		batch := len(events)
+		for _, event := range events {
 			if err := writeEvent(event); err != nil {
-				rows.Close()
 				return false, false
 			}
 			sentSequences[event.AgentSequence] = struct{}{}
 			*lastSequence = event.AgentSequence
-			batch++
 			delivered++
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return false, false
 		}
 		if batch < cloudEventBatchSize {
 			break
@@ -1485,27 +1477,42 @@ func (s *Server) drainInstanceEvents(ctx context.Context, instanceID, tokenHash 
 	if err != nil {
 		return false, false
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var event eventEnvelope
-		var payload []byte
-		if err := rows.Scan(&event.EventID, &event.AgentSequence, &event.Type, &event.TaskID, &event.TaskRunID, &payload, &event.CreatedAt); err != nil {
-			return false, false
-		}
+	backfill, err := readEventBatch(rows, instanceID)
+	if err != nil {
+		return false, false
+	}
+	for _, event := range backfill {
 		if _, alreadySent := sentSequences[event.AgentSequence]; alreadySent {
 			continue
 		}
-		event.InstanceID = instanceID
-		event.Payload = json.RawMessage(payload)
 		if err := writeEvent(event); err != nil {
 			return false, false
 		}
 		sentSequences[event.AgentSequence] = struct{}{}
 	}
-	if err := rows.Err(); err != nil {
-		return false, false
-	}
 	return true, pending
+}
+
+// readEventBatch consumes every row of an event query into memory so the
+// caller can close the result set (returning the pooled connection) before
+// writing anything to the client. It always closes rows.
+func readEventBatch(rows pgx.Rows, instanceID string) ([]eventEnvelope, error) {
+	defer rows.Close()
+	var events []eventEnvelope
+	for rows.Next() {
+		var event eventEnvelope
+		var payload []byte
+		if err := rows.Scan(&event.EventID, &event.AgentSequence, &event.Type, &event.TaskID, &event.TaskRunID, &payload, &event.CreatedAt); err != nil {
+			return nil, err
+		}
+		event.InstanceID = instanceID
+		event.Payload = json.RawMessage(payload)
+		events = append(events, event)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return events, nil
 }
 
 func (s *Server) userAuth(next http.Handler) http.Handler {

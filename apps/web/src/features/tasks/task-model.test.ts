@@ -4,7 +4,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { anchorForSlot, canOfferDispatch, canRedispatch, compareTaskOrder, filterQueueTasks, isSameSlot, isTaskAwaitingMainMerge, isTaskOrchestrating, positionForMove, sortByPosition, sortQueueTasks, taskDisplayStatus, taskDisplayStatusClass, taskQueueNote, taskRunStatusLabel, taskRunStatusTone, type Task } from "./task-model.ts";
+import { anchorForSlot, canOfferDispatch, canOfferReview, canRedispatch, compareTaskOrder, filterQueueTasks, isSameSlot, positionForMove, sortByPosition, sortQueueTasks, taskDisplayStatus, taskDisplayStatusClass, taskQueueNote, taskRunStatusLabel, taskRunStatusTone, type Task } from "./task-model.ts";
 
 // 全仓 CSS 扫描：用来钉住"同一件事只能写一处"这类跨文件约定（同一份样式写两遍时，
 // 后写的那份会静默压掉前面的）。
@@ -323,23 +323,15 @@ test("shows awaiting review note", () => {
   const review = makeTask("review", { status: "awaiting_review" });
   assert.match(taskQueueNote(review), /执行完成，等待人工确认/);
   assert.equal(canRedispatch(review), true);
+  assert.equal(canOfferReview(review), true);
 });
 
-test("blocks redispatch while awaiting_review task is under orchestration", () => {
-  const checking = makeTask("checking", { status: "awaiting_review", orchestrationStatus: "checking" });
-  assert.equal(isTaskOrchestrating(checking), true);
-  assert.equal(canRedispatch(checking), false);
-
-  const awaitingMain = makeTask("merge", { status: "awaiting_review", orchestrationStatus: "awaiting_main", orchestrationTargetBranch: "release/2026.08" });
-  assert.equal(isTaskAwaitingMainMerge(awaitingMain), true);
-  assert.equal(canRedispatch(awaitingMain), false);
-
-  // 暂停/待人工决策/清理中……任何编排状态都禁止手动重新下发，
-  // 防止与编排收尾互相覆盖任务状态（后端同规则）。
-  for (const orchestrationStatus of ["paused", "needs_human", "stopped", "removing"]) {
-    const task = makeTask("orch", { status: "awaiting_review", orchestrationStatus });
-    assert.equal(canRedispatch(task), false);
-  }
+test("keeps Bot-owned work in the Bot conversation", () => {
+  const task = makeTask("managed", { status: "awaiting_review", bot: { state: "review", url: "/projects/p/bots/a" } });
+  assert.equal(canOfferReview(task), false);
+  assert.equal(canRedispatch(task), false);
+  assert.equal(canOfferDispatch({ ...task, status: "todo" }), false);
+  assert.equal(taskQueueNote(task), "等待 Bot 复核");
 });
 
 test("blocks redispatch when awaiting_review task has unfinished predecessors", () => {
@@ -348,39 +340,6 @@ test("blocks redispatch when awaiting_review task has unfinished predecessors", 
     blockedBy: [{ taskId: "predecessor", title: "完成接口设计", status: "action_required" }],
   });
   assert.equal(canRedispatch(blocked), false);
-});
-
-test("marks verified orchestration branches as awaiting main merge", () => {
-  for (const orchestrationStatus of ["awaiting_main", "integrated_to_dev"]) {
-    const task = makeTask(orchestrationStatus, { status: "awaiting_review", orchestrationStatus });
-    assert.equal(isTaskAwaitingMainMerge(task), true);
-    assert.equal(taskDisplayStatus(task), "待合并 目标分支");
-    assert.match(taskQueueNote(task), /可合并至 目标分支/);
-  }
-});
-
-test("shows the orchestration snapshot target branch", () => {
-  const task = makeTask("release", { orchestrationStatus: "awaiting_main", orchestrationTargetBranch: "release/2026.08" });
-  assert.equal(taskDisplayStatus(task), "待合并 release/2026.08");
-  assert.match(taskQueueNote(task), /可合并至 release\/2026\.08/);
-});
-
-test("makes an active orchestration checkout visible ahead of manual review", () => {
-  const review = makeTask("review", { status: "awaiting_review", orchestrationStatus: "checking", orchestrationUpdatedAt: "2026-07-20T00:01:00Z" });
-
-  assert.equal(taskDisplayStatus(review), "编排收尾中");
-  assert.equal(taskDisplayStatusClass(review), "orchestration-checking");
-  assert.equal(isTaskOrchestrating(review), true);
-  assert.match(taskQueueNote(review), /正在提交实现，等待人工验证/);
-});
-
-test("shows orchestration cleanup as an active state", () => {
-  const task = makeTask("cleanup", { status: "action_required", orchestrationStatus: "removing" });
-
-  assert.equal(taskDisplayStatus(task), "自动编排清理中");
-  assert.equal(taskDisplayStatusClass(task), "orchestration-removing");
-  assert.equal(isTaskOrchestrating(task), true);
-  assert.match(taskQueueNote(task), /正在停止执行并清理工作区/);
 });
 
 test("orders equal-priority tasks by position before creation time", () => {
@@ -493,21 +452,6 @@ test("keeps file tabs in sync with renamed and removed paths", () => {
   assert.match(source, /prev\.filter\(\(file\) => file\.movePathUnconfirmed \|\| !isPathAtOrBelow\(file\.path, removedPath\)\)/);
 });
 
-test("loads orchestration configuration for single-task enqueue", () => {
-  const source = readFileSync(new URL("./TaskBoard.tsx", import.meta.url), "utf8");
-
-  assert.match(source, /request<OrchestrationConfig>\(`\/api\/projects\/\$\{projectID\}\/orchestration\/config`\)/);
-  assert.match(source, /await Promise\.all\(\[refresh\(detail\.id\), loadOrchestration\(\)\]\)/);
-  assert.match(source, /taskDisplayStatus\(task\)/);
-});
-
-test("keeps automatic orchestration as a dedicated workspace", () => {
-  const source = readFileSync(new URL("./TaskBoard.tsx", import.meta.url), "utf8");
-
-  assert.match(source, /navigate\(`\/projects\/\$\{projectID\}\/orchestration`\)/);
-  assert.doesNotMatch(source, /编排设置/);
-});
-
 test("prevents duplicate task review submissions", () => {
   const source = readFileSync(new URL("./TaskBoard.tsx", import.meta.url), "utf8");
 
@@ -594,16 +538,12 @@ test("详情面板：一排操作条 + 图标工具按钮 + 状态单一来源",
   assert.match(detail, /taskDisplayStatus\(detail\)/);
   assert.doesNotMatch(detail, /statusLabels\[detail\.status\]/);
   assert.doesNotMatch(detail, /\{queued \? "队列中" : taskDisplayStatus\(detail\)\}/);
-  // 「能不能就地验收」只有一处判据，且必须和队列行的验收入口同口径（含 isTaskOrchestrating）：
-  // 否则会出现"行里不给验收、点进详情却能确认完成"，与编排收尾互相覆盖。
-  assert.match(detail, /const canReviewInline = detail\.status === "awaiting_review" && !isTaskAwaitingMainMerge\(detail\) && !isTaskOrchestrating\(detail\);/);
+  // 队列行和详情共用验收判据，Bot 复核中的任务在详情里提供对话入口。
+  assert.match(detail, /const canReviewInline = canOfferReview\(detail\);/);
   assert.equal((detail.match(/canReviewInline &&/g) || []).length, 2, "输入框与两个验收按钮共用同一个判据");
-  assert.equal((detail.match(/detail\.status === "awaiting_review"/g) || []).length, 2, "只有「验收判据」与「暂不可验收的原因」两处按这个状态分支");
-  // 暂不可验收时要说出原因，不能静默把按钮拿掉。
-  assert.match(detail, /reviewUnavailable/);
-  assert.match(styles, /\.task-inline-review-blocked \{/);
+  assert.match(detail, /<Link to=\{detail\.bot\.url\}>在 Bot 对话中查看任务<\/Link>/);
   // 「内容块要不要渲染」的判据只有一处，且在 JSX 里（交给 CSS :empty 会被 React 的空文本节点废掉）。
-  assert.match(detail, /const hasBody = hasDescription \|\| detail\.runs\.length > 0 \|\| Boolean\(detail\.blockReason\);/);
+  assert.match(detail, /const hasBody = hasDescription \|\| detail\.runs\.length > 0 \|\| Boolean\(detail\.blockReason \|\| detail\.bot\);/);
   assert.match(detail, /\{hasBody && <div className="task-inline-detail-body">/);
   assert.doesNotMatch(styles, /\.task-inline-detail-body:empty/);
   // 头部分隔线必须是「头部之后」才出现：加载态/失败态复用同一个 .task-inline-detail-body 容器，

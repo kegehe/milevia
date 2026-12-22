@@ -19,7 +19,7 @@ import (
 	"github.com/google/uuid"
 )
 
-var errWorkspaceSupervised = errors.New("该目录正由任务托管持有，请在任务托管页停止并接管，或等待托管结束")
+var errWorkspaceSupervised = errors.New("该目录仍有旧托管记录占用，执行退出状态待确认")
 var errWorkspaceAdmissionStale = errors.New("workspace admission version or owner changed")
 var errWorkspaceNotQuiescent = errors.New("workspace still has active or unconfirmed execution")
 
@@ -183,6 +183,12 @@ func (s *Server) beginWorkspaceOperationMode(key, owner string, shared bool) (fu
 	if s.workspaceOperations == nil {
 		s.workspaceOperations = make(map[string]workspaceOperation)
 	}
+	for _, operation := range s.workspaceOperations {
+		if (owner == projectBotApplyOwner || operation.Owner == projectBotApplyOwner) && workspaceScopesOverlap(scope, operation.Scope) {
+			s.workspaceAdmissionMu.Unlock()
+			return nil, errors.New("项目目录正在被其他操作使用")
+		}
+	}
 	id := uuid.NewString()
 	s.workspaceOperations[id] = workspaceOperation{Scope: scope, Owner: owner}
 	s.workspaceAdmissionMu.Unlock()
@@ -299,49 +305,6 @@ func (s *Server) withWorkspaceAdmissionTx(ctx context.Context, fn func(*sql.Tx, 
 	return nil
 }
 
-func (s *Server) reserveWorkspaceAdmissionTx(ctx context.Context, tx *sql.Tx, next map[string]WorkspaceAdmission, project Project, ownerID string) (WorkspaceAdmission, error) {
-	if strings.TrimSpace(ownerID) == "" {
-		return WorkspaceAdmission{}, errWorkspaceAdmissionStale
-	}
-	route := s.supervisionProjectRoute(project)
-	domain, canonical, identity := "local", "", ""
-	if route.local() {
-		var err error
-		canonical, err = canonicalWorkspacePath(project.Path)
-		if err != nil {
-			return WorkspaceAdmission{}, err
-		}
-		if runtime.GOOS == "windows" && isWSLUncPath(canonical) {
-			return WorkspaceAdmission{}, errors.New("项目实际指向 WSL 目录，请选择对应 WSL Runner 后托管")
-		}
-		identity, err = workspaceDirectoryIdentity(canonical)
-		if err != nil {
-			return WorkspaceAdmission{}, err
-		}
-		if runtime.GOOS != "windows" && !s.supervisionProjectRoute(Project{Runner: project.Runner, Path: canonical}).local() {
-			return WorkspaceAdmission{}, errors.New("项目实际指向 Windows 共享目录，请使用实际 Windows 路径建立项目后托管")
-		}
-	} else {
-		domain = route.Key
-	}
-	for _, admission := range next {
-		if admission.OwnerID == ownerID && admission.ProjectID == project.ID && admission.CanonicalPath == canonical && admission.DirectoryIdentity == identity {
-			return admission, nil
-		}
-		if admission.OwnerID == ownerID || admission.ProjectID == project.ID || (canonical != "" && s.admissionOverlapsLocked(admission, workspaceScope{Path: canonical, Domain: domain})) {
-			return WorkspaceAdmission{}, errWorkspaceSupervised
-		}
-	}
-	now := time.Now().UTC()
-	admission := WorkspaceAdmission{Domain: domain, ID: uuid.NewString(), ProjectID: project.ID, OwnerID: ownerID, OriginalPath: project.Path, CanonicalPath: canonical, DirectoryIdentity: identity, State: "pending", Epoch: 1, RecoveryState: "ready", CreatedAt: now, UpdatedAt: now}
-	_, err := tx.ExecContext(ctx, `insert into workspace_admissions(id,project_id,owner_id,original_path,canonical_path,directory_identity,state,epoch,recovery_state,created_at,updated_at,domain) values (?,?,?,?,?,?,?,?,?,?,?,?)`, admission.ID, project.ID, ownerID, project.Path, canonical, identity, admission.State, admission.Epoch, admission.RecoveryState, now, now, domain)
-	if err != nil {
-		return WorkspaceAdmission{}, err
-	}
-	next[admission.ID] = admission
-	return admission, nil
-}
-
 func (s *Server) admissionHasOperationsLocked(admission WorkspaceAdmission) bool {
 	for _, operation := range s.workspaceOperations {
 		if s.admissionOverlapsLocked(admission, operation.Scope) {
@@ -349,36 +312,6 @@ func (s *Server) admissionHasOperationsLocked(admission WorkspaceAdmission) bool
 		}
 	}
 	return false
-}
-
-func (s *Server) transitionWorkspaceAdmission(ctx context.Context, id, ownerID string, epoch int64, target string) error {
-	return s.withWorkspaceAdmissionTx(ctx, func(tx *sql.Tx, next map[string]WorkspaceAdmission) error {
-		admission, exists := next[id]
-		if !exists || admission.OwnerID != ownerID || admission.Epoch != epoch {
-			return errWorkspaceAdmissionStale
-		}
-		if admission.RecoveryState != "ready" || s.admissionHasOperationsLocked(admission) {
-			return errWorkspaceNotQuiescent
-		}
-		if target != "owned" && target != "releasing" {
-			return errors.New("unsupported workspace admission transition")
-		}
-		if (target == "owned" && admission.State != "pending") || (target == "releasing" && admission.State != "owned" && admission.State != "pending") {
-			return errWorkspaceAdmissionStale
-		}
-		if err := verifyWorkspaceAdmissionPath(admission); err != nil {
-			return err
-		}
-		if err := supervisionRunsQuiescentTx(ctx, tx, ownerID); err != nil {
-			return err
-		}
-		admission.State, admission.UpdatedAt = target, time.Now().UTC()
-		if _, err := tx.ExecContext(ctx, `update workspace_admissions set state=?,updated_at=? where id=?`, target, admission.UpdatedAt, id); err != nil {
-			return err
-		}
-		next[id] = admission
-		return nil
-	})
 }
 
 func verifyWorkspaceAdmissionPath(admission WorkspaceAdmission) error {
@@ -408,19 +341,35 @@ func (s *Server) releaseWorkspaceAdmission(ctx context.Context, id, ownerID stri
 		if admission.OwnerID != ownerID || admission.Epoch != epoch || admission.State != "releasing" {
 			return errWorkspaceAdmissionStale
 		}
-		var liveSession, terminalSession bool
-		if err := tx.QueryRowContext(ctx, `select exists(select 1 from supervision_sessions where id=? and state not in ('stopped','completed','completed_with_issues','failed')),exists(select 1 from supervision_sessions where id=? and state in ('stopped','completed','completed_with_issues','failed'))`, ownerID, ownerID).Scan(&liveSession, &terminalSession); err != nil {
+		liveSession, err := legacyTableHasRows(ctx, tx, "supervision_sessions",
+			`select exists(select 1 from supervision_sessions where id=? and state not in ('stopped','completed','completed_with_issues','failed'))`, ownerID)
+		if err != nil {
 			return err
 		}
 		if liveSession {
 			return errWorkspaceNotQuiescent
 		}
-		var targetReleasePending bool
-		if err := tx.QueryRowContext(ctx, `select exists(select 1 from supervision_target_controls c where c.session_id=? and not exists(select 1 from supervision_target_releases r where r.session_id=c.session_id and r.target_id=json_extract(c.control_json,'$.targetId') and r.workspace_id=? and r.admission_epoch=?))`, ownerID, admission.DirectoryIdentity, admission.Epoch).Scan(&targetReleasePending); err != nil {
+		terminalSession, err := legacyTableHasRows(ctx, tx, "supervision_sessions",
+			`select exists(select 1 from supervision_sessions where id=? and state in ('stopped','completed','completed_with_issues','failed'))`, ownerID)
+		if err != nil {
 			return err
 		}
-		if targetReleasePending {
-			return errWorkspaceNotQuiescent
+		targetBound, err := legacyTableHasRows(ctx, tx, "supervision_target_controls",
+			`select exists(select 1 from supervision_target_controls where session_id=?)`, ownerID)
+		if err != nil {
+			return err
+		}
+		if targetBound {
+			released, err := legacyTableHasRows(ctx, tx, "supervision_target_releases",
+				`select exists(select 1 from supervision_target_releases r join supervision_target_controls c on c.session_id=r.session_id
+    where r.session_id=? and r.target_id=json_extract(c.control_json,'$.targetId') and r.workspace_id=? and r.admission_epoch=?)`,
+				ownerID, admission.DirectoryIdentity, admission.Epoch)
+			if err != nil {
+				return err
+			}
+			if !released {
+				return errWorkspaceNotQuiescent
+			}
 		}
 		if s.admissionHasOperationsLocked(admission) {
 			return errWorkspaceNotQuiescent
@@ -459,7 +408,7 @@ func (s *Server) releaseWorkspaceAdmission(ctx context.Context, id, ownerID stri
 		if admission.Domain == "" || admission.Domain == "local" {
 			// 目录保护靠文件锁串行化：等待必须有上限，不能在持有唯一 SQLite 连接
 			// 时无限等。超时即回滚，由下一轮维护在事务外幂等清理。
-			guardCtx, cancel := context.WithTimeout(ctx, supervisionGuardReleaseTimeout)
+			guardCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			_, err := changeWorkspaceGuard(guardCtx, s.config, "release", workspaceGuardRecord{ID: ownerID, Kind: "supervision"})
 			cancel()
 			if err != nil {
@@ -475,7 +424,7 @@ func (s *Server) releaseWorkspaceAdmission(ctx context.Context, id, ownerID stri
 }
 
 // recoverWorkspaceAdmissions 必须在通用 Run 恢复和所有 worker 之前运行。
-// owned/pending 一律保留保护、增加 epoch 并要求专属核对，不能凭内存操作为空即继续。
+// 旧记录在退出状态得到确认前继续保护目录。
 func (s *Server) recoverWorkspaceAdmissions(ctx context.Context) error {
 	// These are operations from a previous controller lifetime. No in-memory
 	// reader/waiter can certify their exit after restart.
@@ -523,13 +472,13 @@ func (s *Server) recoverWorkspaceAdmissions(ctx context.Context) error {
 	rows.Close()
 	err = s.withWorkspaceAdmissionTx(ctx, func(tx *sql.Tx, next map[string]WorkspaceAdmission) error {
 		for _, a := range admissions {
-			a.Epoch++
 			a.RecoveryState, a.UpdatedAt = "reconciling", time.Now().UTC()
-			_, targetErr := loadSupervisionTargetControl(ctx, tx, a.OwnerID)
-			if targetErr != nil && !errors.Is(targetErr, sql.ErrNoRows) {
-				return targetErr
+			targetBound, err := legacyTableHasRows(ctx, tx, "supervision_target_controls",
+				"select exists(select 1 from supervision_target_controls where session_id=?)", a.OwnerID)
+			if err != nil {
+				return err
 			}
-			if errors.Is(targetErr, sql.ErrNoRows) && (a.Domain == "" || a.Domain == "local") && verifyWorkspaceAdmissionPath(a) != nil {
+			if !targetBound && (a.Domain == "" || a.Domain == "local") && verifyWorkspaceAdmissionPath(a) != nil {
 				a.RecoveryState = "path_changed"
 			}
 			if _, err := tx.ExecContext(ctx, `update workspace_admissions set epoch=?,recovery_state=?,updated_at=? where id=?`, a.Epoch, a.RecoveryState, a.UpdatedAt, a.ID); err != nil {
@@ -549,7 +498,7 @@ func (s *Server) recoverWorkspaceAdmissions(ctx context.Context) error {
 	// 清理失败保留保护，不能凭传输终态释放 unknown。
 	for _, a := range admissions {
 		if a.State == "releasing" && verifyWorkspaceAdmissionPath(a) == nil {
-			_ = s.releaseWorkspaceAdmission(ctx, a.ID, a.OwnerID, a.Epoch+1)
+			_ = s.releaseWorkspaceAdmission(ctx, a.ID, a.OwnerID, a.Epoch)
 		}
 	}
 	return nil

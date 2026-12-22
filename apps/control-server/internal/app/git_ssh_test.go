@@ -1,11 +1,31 @@
 package app
 
 import (
+	"context"
 	"os/exec"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
 )
+
+func TestSSHGitCanonicalPathPreservesSpacesAndIgnoresStderr(t *testing.T) {
+	const expected = "/srv/repositories/project "
+	client := workspaceSSHClientForTest(t, func(channel ssh.Channel, req *ssh.Request) {
+		_ = req.Reply(true, nil)
+		_, _ = channel.Stderr().Write([]byte("SSH session warning\n"))
+		_, _ = channel.Write([]byte(expected + "\n"))
+		_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{0}))
+	})
+	runner := &sshRunner{client: client, rootPath: "/srv/repositories"}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if got, err := runner.canonicalProjectPath(ctx, "/srv/repositories/alias"); err != nil || got != expected {
+		t.Fatalf("canonicalProjectPath = %q, %v, want %q", got, err, expected)
+	}
+}
 
 // TestSSHGitBuildGitShellSeparatesExportsFromCd 是回归测试：gitEnvExports 与
 // "cd <repo>" 之间必须有命令分隔符。此前全部 export 与 cd 连在一起，shell 会把
@@ -18,6 +38,9 @@ func TestSSHGitBuildGitShellSeparatesExportsFromCd(t *testing.T) {
 	// export 必须各自成命令并由 && 连接；cd 前同样要有命令分隔符。
 	if !strings.HasPrefix(command, "export GIT_ASKPASS='' && export SSH_ASKPASS=''") {
 		t.Fatalf("env exports must be chained as separate commands: %s", command)
+	}
+	if !strings.Contains(command, "export LC_ALL='C' && cd '/srv/repo'") {
+		t.Fatalf("Git diagnostics must use the C locale: %s", command)
 	}
 	if !strings.Contains(command, "&& cd '/srv/repo' && git 'status'") {
 		t.Fatalf("cd must be separated from env exports by a command separator: %s", command)

@@ -7,6 +7,13 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
+)
+
+const (
+	insightTitleRunes    = 500
+	insightSummaryRunes  = 12000
+	insightFileHintRunes = 1024
 )
 
 // Keep discovery and its format-repair retry on the same analysis contract.
@@ -113,6 +120,9 @@ func parseInsightScanCandidates(raw string, opts scanOpts) ([]pendingInsight, er
 	for _, c := range items {
 		if strings.TrimSpace(c.Evidence) == "" || strings.TrimSpace(c.AcceptanceCriteria) == "" {
 			return nil, fmt.Errorf("候选缺少分析依据或验收要点")
+		}
+		if utf8.RuneCountInString(strings.TrimSpace(c.Title)) > insightTitleRunes || utf8.RuneCountInString(strings.TrimSpace(c.Summary)) > insightSummaryRunes {
+			return nil, fmt.Errorf("候选标题或说明过长")
 		}
 	}
 	return items, nil
@@ -265,6 +275,26 @@ func insightReferenceStillApplies(ctx context.Context, tx *sql.Tx, projectID str
 	return err == nil && insightFingerprint(title, description) == ref.Fingerprint && (ref.Kind != "finding" || ref.UpdatedAt.Equal(updatedAt)), err
 }
 
+// Use a bounded preview for legacy cards that could otherwise consume the list
+// budget on their own. Mutations and duplicate checks still use the stored card.
+func insightFindingPreview(finding InsightFinding) InsightFinding {
+	data, _ := json.Marshal(finding)
+	if len(data) <= 128<<10 {
+		return finding
+	}
+	finding.ContentTruncated = true
+	finding.Title = truncateInsightRunes(finding.Title, insightTitleRunes)
+	finding.Summary = truncateInsightRunes(finding.Summary, insightSummaryRunes)
+	finding.Evidence = truncateInsightRunes(finding.Evidence, 2000)
+	finding.AcceptanceCriteria = truncateInsightRunes(finding.AcceptanceCriteria, 2000)
+	finding.VerificationNote = truncateInsightLog(finding.VerificationNote, 300)
+	finding.LinkedTaskTitle = truncateInsightRunes(finding.LinkedTaskTitle, 500)
+	if utf8.RuneCountInString(finding.FileHint) > insightFileHintRunes {
+		finding.FileHint = ""
+	}
+	return finding
+}
+
 // Rich evidence can exceed the mobile relay's 320 KiB frame budget even below
 // the row-count limit. Keep whole cards, retain database totals, and expose any
 // truncation. Progress uses a prefix so the next cursor poll gets the rest.
@@ -294,9 +324,11 @@ func capInsightResponse(resp *insightsResponse) {
 	for index, list := range []*[]InsightFinding{&resp.Findings, &resp.Invalidated, &resp.Dismissed} {
 		kept := 0
 		for _, finding := range *list {
+			finding = insightFindingPreview(finding)
 			if !reserve(finding) {
 				break
 			}
+			(*list)[kept] = finding
 			kept++
 		}
 		if kept < len(*list) {

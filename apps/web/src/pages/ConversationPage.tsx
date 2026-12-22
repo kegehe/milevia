@@ -17,6 +17,8 @@ import { attachmentMessageBody, looksLikeAttachmentPath, mergeMessageAttachments
 import { TaskQueue } from "../features/tasks/TaskQueue";
 import { ProjectAiConfigDialog } from "../features/run/ProjectAiConfigDialog";
 import { ExternalSessionsDialog } from "../features/external-sessions/ExternalSessionsDialog";
+import { WorkspaceManagerDialog } from "../features/workspaces/WorkspaceManagerDialog";
+import { activeWorkspaceTitle, conversationWorkspaceLabel, workspaceDisplayLabel } from "../features/workspaces/workspace-view";
 import { ConfirmDialog, type ConfirmImpactItem } from "../components/ConfirmDialog";
 import { AgentLogo } from "../components/AgentLogo";
 import { ConversationMessage } from "../components/ConversationMessage";
@@ -25,7 +27,7 @@ import { useProjectContext } from "../stores/useProjectStore";
 import { useUIPreferences, type AppPreferences } from "../stores/useUIPreferences";
 import type {
   Conversation, Message, MessageAttachment, Event, Shortcut, ShortcutEditorState,
-  ConversationWorkspace,
+  ConversationWorkspace, ConversationWorkspaceCapabilities, ConversationWorkspaceList,
   ConversationCheckpoint,
   PermissionMode, AgentID, AgentStatus, TimelineItem, ToolAction, AgentNode, AgentLog,
   AgentExecution, ConversationUsageResponse, ConversationModels, AgentModelOption,
@@ -105,7 +107,7 @@ function RewindInlineIcon() {
 
 // 方案 A「图标化降噪」：头部次要操作在桌面端只露图标（文字保留在 DOM 里，供
 // ≤820px 的「操作」菜单显示与读屏使用）。新会话语义是「新建对话」而非「新建目录」，
-// 主按钮改用加号；文件夹加号让给「新建工作区」。
+// 主按钮改用加号；文件夹加号让给「新建 Worktree」。
 function PlusIcon() {
   return <svg className="conversation-head-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>;
 }
@@ -118,8 +120,8 @@ function WorkspaceCreateIcon() {
   return <svg className="conversation-head-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.2c0-1 .8-1.8 1.8-1.8h4l2 2.2h7.4c1 0 1.8.8 1.8 1.8v9.4c0 1-.8 1.8-1.8 1.8H5.3c-1 0-1.8-.8-1.8-1.8V6.2Z" /><path d="M12 10.4v5M9.5 12.9h5" /></svg>;
 }
 
-function WorkspaceRemoveIcon() {
-  return <svg className="conversation-head-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.2c0-1 .8-1.8 1.8-1.8h4l2 2.2h7.4c1 0 1.8.8 1.8 1.8v9.4c0 1-.8 1.8-1.8 1.8H5.3c-1 0-1.8-.8-1.8-1.8V6.2Z" /><path d="M9.5 13.5h5" /></svg>;
+function WorkspaceManageIcon() {
+  return <svg className="conversation-head-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.2c0-1 .8-1.8 1.8-1.8h4l2 2.2h7.4c1 0 1.8.8 1.8 1.8v9.4c0 1-.8 1.8-1.8 1.8H5.3c-1 0-1.8-.8-1.8-1.8V6.2Z" /><path d="M8.5 11.5h7M8.5 15h5" /></svg>;
 }
 
 // 新会话起点（2026-10-28 方案 A）的四个建议胶囊图标：主色描边 + 浅绿填充面
@@ -1406,7 +1408,7 @@ function ConversationHistoryDialog({ conversations, historyQuery, loading, error
   useEffect(() => { setSelected(0); }, [conversations, query]);
   const select = (item: Conversation) => {
     if (busyID || item.id === activeID) return;
-    // 自动编排会话是后台只读会话，不能切换为当前会话，始终以只读方式查看。
+    // 历史系统会话不能切换为当前会话，始终以只读方式查看。
     if (item.isOrchestration) { view(item); return; }
     if (item.status === "running") { view(item); return; }
     void activate(item);
@@ -1425,14 +1427,14 @@ function ConversationHistoryDialog({ conversations, historyQuery, loading, error
   return <div className="backdrop history-backdrop" role="dialog" aria-modal="true" aria-labelledby="conversation-history-title"><section className="modal conversation-history"><header><div className="conversation-history-heading"><span className="conversation-history-mark"><HistoryIcon /></span><div><h2 id="conversation-history-title">会话历史</h2></div></div><button type="button" className="conversation-history-close" title="关闭" aria-label="关闭" onClick={close}><DialogCloseIcon /></button></header><div className="history-toolbar"><label className="history-search"><HistorySearchIcon /><input autoFocus value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={keyDown} placeholder="搜索会话标题或内容" /></label><span>{statusText || (query ? `${conversations.length} 个匹配` : `${conversations.length} 个会话`)}</span></div><div className="history-list">{conversations.length === 0 ? <p className={emptyClass}>{emptyText}</p> : conversations.map((item, index) => {
     const orchestration = item.isOrchestration === true;
     const runningElsewhere = item.status === "running" && item.id !== activeID;
-    const state = busyID === item.id ? "切换中" : item.id === activeID ? "当前会话" : runningElsewhere ? "运行中" : orchestration ? "自动编排" : "";
+    const state = busyID === item.id ? "切换中" : item.id === activeID ? "当前会话" : runningElsewhere ? "运行中" : orchestration ? "历史记录" : "";
     const isDeleting = deletingID === item.id;
     const rowDisabled = Boolean(busyID) || isDeleting || Boolean(deleteAllBusy);
-    return <div key={item.id} className={`history-item ${busyID === item.id ? "activating" : ""} ${item.id === activeID ? "active" : ""} ${index === selected ? "selected" : ""} ${runningElsewhere ? "running" : ""}`} onMouseEnter={() => setSelected(index)}><button type="button" className="history-item-select" disabled={rowDisabled} onClick={() => runningElsewhere || orchestration ? view(item) : select(item)}><span className="history-item-main"><span className="history-item-title"><b>{item.title || "新会话"}</b><span className={`history-item-agent ${item.agentId}`}>{agentDisplayName(item.agentId)}</span>{orchestration && <span className="history-item-orchestration">自动编排</span>}</span><small>{item.preview || "尚未发送消息"}</small></span><span className="history-item-meta">{state && <em>{state}</em>}<time>{formatHistoryTime(item.lastActivityAt)}</time></span></button>{!orchestration && <button type="button" className="history-item-delete" title="删除此会话" aria-label={`删除会话 ${item.title || "新会话"}`} disabled={rowDisabled} onClick={() => deleteOne(item)}><ConversationDeleteIcon /></button>}</div>;
+    return <div key={item.id} className={`history-item ${busyID === item.id ? "activating" : ""} ${item.id === activeID ? "active" : ""} ${index === selected ? "selected" : ""} ${runningElsewhere ? "running" : ""}`} onMouseEnter={() => setSelected(index)}><button type="button" className="history-item-select" disabled={rowDisabled} onClick={() => runningElsewhere || orchestration ? view(item) : select(item)}><span className="history-item-main"><span className="history-item-title"><b>{item.title || "新会话"}</b><span className={`history-item-agent ${item.agentId}`}>{agentDisplayName(item.agentId)}</span>{orchestration && <span className="history-item-orchestration">历史记录</span>}</span><small>{item.preview || "尚未发送消息"}</small></span><span className="history-item-meta">{state && <em>{state}</em>}<time>{formatHistoryTime(item.lastActivityAt)}</time></span></button>{!orchestration && <button type="button" className="history-item-delete" title="删除此会话" aria-label={`删除会话 ${item.title || "新会话"}`} disabled={rowDisabled} onClick={() => deleteOne(item)}><ConversationDeleteIcon /></button>}</div>;
   })}</div>{hasMore && <button className="secondary load-earlier-history" type="button" disabled={loadingMore} onClick={loadMore}>{loadingMore ? "加载中" : "加载更多会话"}</button>}<footer><span>{busyID ? "正在切换会话" : statusText || `${conversations.length} 条记录`}</span><div className="history-footer-actions"><button className="secondary" type="button" onClick={openExternalSessions}>来自终端</button><button className="secondary history-delete-all" type="button" title="清除全部历史对话" disabled={Boolean(busyID) || deletingID !== "" || deleteAllBusy} onClick={deleteAll}>清除全部</button><button className="secondary" type="button" onClick={close}>关闭</button></div></footer></section></div>;
 }
 
-// 版本号展示口径见 lib/cli-tools-view.ts 的 formatToolVersion（与任务托管的工具卡共用）。
+// 版本号展示口径见 lib/cli-tools-view.ts 的 formatToolVersion。
 
 function NewConversationDialog({ runnerID, defaults, defaultsLoading, defaultsError, close, create }: { runnerID: string; defaults: AppPreferences; defaultsLoading: boolean; defaultsError: string; close: () => void; create: (agentId: AgentID, permissionMode: PermissionMode, profileID?: string) => Promise<void> }) {
   // 每个工具的默认权限模式由服务端偏好给出（agentPermissionModes 按工具目录索引）。
@@ -1681,12 +1683,6 @@ function AgentExecutionDialog({ execution, close }: { execution: AgentExecution;
 function AgentTree({ agent, selectedID, select, depth }: { agent: AgentNode; selectedID: string; select: (id: string) => void; depth: number }) {
   const cappedDepth = Math.min(depth, 6);
   return <div className="agent-tree-branch"><button className={`agent-tree-row ${agent.id === selectedID ? "selected" : ""}`} style={{ paddingLeft: `${12 + cappedDepth * 16}px` }} onClick={() => select(agent.id)}><span className={`agent-status ${agent.status}`}></span><span><b>{agent.summary}</b><small>{agentStatusLabel(agent.status)} · {agent.logs.length} 条记录</small></span></button>{agent.children.map((child) => <AgentTree key={child.id} agent={child} selectedID={selectedID} select={select} depth={depth + 1} />)}</div>;
-}
-
-function conversationWorkspaceLabel(items: ConversationWorkspace[]): string {
-  const active = items.find((item) => item.active && item.state === "ready");
-  if (!active) return "工作区";
-  return active.mode === "isolated_worktree" ? `工作区 #${active.generation}` : "项目工作区";
 }
 
 function ConversationTabStrip({ state, conversations, workspaceLabels, select, close, create, openHistory }: {
@@ -2110,17 +2106,23 @@ export default function ConversationPage() {
   useLayoutEffect(() => {
     workspaceLabelsRef.current = conversationWorkspaceLabels;
   }, [conversationWorkspaceLabels]);
-  const workspaceRequests = useRef(new Map<string, Promise<ConversationWorkspace[]>>());
+  const workspaceRequests = useRef(new Map<string, Promise<ConversationWorkspaceList>>());
   const loadConversationWorkspaces = useCallback((conversationID: string) => {
     const requests = workspaceRequests.current;
     const pending = requests.get(conversationID);
     if (pending) return pending;
-    const request = projectApi<ConversationWorkspace[]>(`/api/conversations/${conversationID}/workspaces`)
+    const request = projectApi<ConversationWorkspaceList>(`/api/conversations/${conversationID}/workspaces`)
       .finally(() => { requests.delete(conversationID); });
     requests.set(conversationID, request);
     return request;
   }, [projectApi]);
-  const [archiveWorkspaceID, setArchiveWorkspaceID] = useState("");
+  const rememberWorkspaceLabel = useCallback((conversationID: string, items: ConversationWorkspace[]) => {
+    const label = conversationWorkspaceLabel(items);
+    setConversationWorkspaceLabels((current) => current[conversationID] === label ? current : { ...current, [conversationID]: label });
+  }, []);
+  const [workspaceCapabilities, setWorkspaceCapabilities] = useState<ConversationWorkspaceCapabilities | null>(null);
+  const [showWorkspaceManager, setShowWorkspaceManager] = useState(false);
+  useEffect(() => { setShowWorkspaceManager(false); }, [conversation?.id]);
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [conversationHistory, setConversationHistory] = useState<Conversation[]>([]);
   const [historyQuery, setHistoryQuery] = useState("");
@@ -2147,24 +2149,29 @@ export default function ConversationPage() {
   useEffect(() => {
     if (!conversation) {
       setConversationWorkspaces([]);
+      setWorkspaceCapabilities(null);
       return;
     }
+    setConversationWorkspaces([]);
+    setWorkspaceCapabilities(null);
     let cancelled = false;
     void loadConversationWorkspaces(conversation.id)
-      .then((items) => {
+      .then((list) => {
         if (cancelled) return;
+        const items = list?.items ?? [];
         setConversationWorkspaces(items);
-        const label = conversationWorkspaceLabel(items);
-        setConversationWorkspaceLabels((current) => current[conversation.id] === label ? current : { ...current, [conversation.id]: label });
+        setWorkspaceCapabilities(list?.capabilities ?? null);
+        rememberWorkspaceLabel(conversation.id, items);
       })
       .catch((cause) => {
         if (cancelled) return;
         setConversationWorkspaces([]);
+        setWorkspaceCapabilities({ canCreateIsolated: false, createReason: "无法读取工作区能力，请刷新页面后重试" });
         fail(cause instanceof Error ? cause.message : "无法读取会话工作区");
       })
       .finally(() => { if (!cancelled) setWorkspaceLookupConversationID(conversation.id); });
     return () => { cancelled = true; };
-  }, [conversation?.id, fail, loadConversationWorkspaces]);
+  }, [conversation?.id, fail, loadConversationWorkspaces, rememberWorkspaceLabel]);
 
   useEffect(() => {
     if (!conversation?.id) {
@@ -2187,9 +2194,9 @@ export default function ConversationPage() {
     }
     for (const id of openIDs) {
       if (id === activeID || labels[id] !== undefined) continue;
-      void loadConversationWorkspaces(id).then((items) => {
+      void loadConversationWorkspaces(id).then((list) => {
         if (cancelled) return;
-        const label = conversationWorkspaceLabel(items);
+        const label = conversationWorkspaceLabel(list?.items ?? []);
         setConversationWorkspaceLabels((current) =>
           current[id] === undefined ? { ...current, [id]: label } : current);
       }).catch(() => { /* 标签页选择变化时会重试。 */ });
@@ -2197,29 +2204,57 @@ export default function ConversationPage() {
     return () => { cancelled = true; };
   }, [openWorkspaceTabIDs, conversation?.id, loadConversationWorkspaces]);
 
-  useEffect(() => {
-    const candidates = conversationWorkspaces.filter((item) => item.mode === "isolated_worktree" && item.state === "ready" && !item.active);
-    if (!candidates.some((item) => item.id === archiveWorkspaceID)) {
-      setArchiveWorkspaceID(candidates[0]?.id || "");
+  // 操作完成后以服务端列表为准刷新：active、canRemove / removeReason 和标签一起更新。
+  const refreshConversationWorkspaces = useCallback(async (conversationID: string) => {
+    const pending = workspaceRequests.current.get(conversationID);
+    if (pending) await pending.catch(() => undefined);
+    const list = await loadConversationWorkspaces(conversationID);
+    const items = list?.items ?? [];
+    if (conversationRef.current?.id === conversationID) {
+      setConversationWorkspaces(items);
+      setWorkspaceCapabilities(list?.capabilities ?? null);
     }
-  }, [archiveWorkspaceID, conversationWorkspaces]);
+    rememberWorkspaceLabel(conversationID, items);
+    return items;
+  }, [loadConversationWorkspaces, rememberWorkspaceLabel]);
+
+  const fallbackWorkspaceList = (workspace: ConversationWorkspace, activeID: string): ConversationWorkspace[] => {
+    const updated = conversationWorkspaces.map((item) => {
+      const active = item.id === activeID;
+      const staleIdleReason = !active && item.mode === "isolated_worktree" && !item.canRemove && !item.removeReason;
+      return {
+        ...item,
+        active,
+        canRemove: active ? false : item.canRemove,
+        removeReason: active ? "" : staleIdleReason ? "正在刷新移除条件，请重新打开管理工作区后再试" : item.removeReason,
+      };
+    }).map((item) => item.id === workspace.id ? { ...item, ...workspace, active: item.id === activeID } : item);
+    return updated.some((item) => item.id === workspace.id)
+      ? updated
+      : [{ ...workspace, active: workspace.id === activeID }, ...updated];
+  };
 
   const createIsolatedWorkspace = async () => {
     if (!conversation || workspaceBusy || attachmentBusy || pendingSendContent !== null || run || clearing || stopping || handingOff || readOnlyConversation) return;
+    if (!workspaceCapabilities?.canCreateIsolated) return;
+    const conversationID = conversation.id;
     setWorkspaceBusy(true);
     try {
-      const workspace = await projectApi<ConversationWorkspace>(`/api/conversations/${conversation.id}/workspaces`, { method: "POST" });
+      const workspace = await projectApi<ConversationWorkspace>(`/api/conversations/${conversationID}/workspaces`, { method: "POST" });
       if (!workspace) return;
-      await projectApi(`/api/conversations/${conversation.id}/workspaces/${workspace.id}/activate`, { method: "POST" });
+      await projectApi(`/api/conversations/${conversationID}/workspaces/${workspace.id}/activate`, { method: "POST" });
       updateAttachments([]);
-      if (conversationRef.current?.id !== conversation.id) return;
-      setConversationWorkspaces((items) => [
-        { ...workspace, active: true },
-        ...items.filter((item) => item.id !== workspace.id).map((item) => ({ ...item, active: false })),
-      ]);
-      setConversationWorkspaceLabels((current) => ({ ...current, [conversation.id]: `工作区 #${workspace.generation}` }));
+      if (conversationRef.current?.id !== conversationID) return;
+      try {
+        await refreshConversationWorkspaces(conversationID);
+      } catch {
+        // 已经创建并激活成功；回读失败时先用本地结果更新，避免误报失败。
+        const fallback = fallbackWorkspaceList(workspace, workspace.id);
+        setConversationWorkspaces(fallback);
+        rememberWorkspaceLabel(conversationID, fallback);
+      }
     } catch (cause) {
-      fail(cause instanceof Error ? cause.message : "无法创建工作区");
+      fail(cause instanceof Error ? cause.message : "无法创建隔离 Worktree");
     } finally {
       setWorkspaceBusy(false);
     }
@@ -2227,49 +2262,46 @@ export default function ConversationPage() {
 
   const activateWorkspace = async (workspace: ConversationWorkspace) => {
     if (!conversation || workspaceBusy || attachmentBusy || pendingSendContent !== null || workspace.active || run || clearing || stopping || handingOff || readOnlyConversation) return;
+    const conversationID = conversation.id;
     setWorkspaceBusy(true);
     try {
-      await projectApi(`/api/conversations/${conversation.id}/workspaces/${workspace.id}/activate`, { method: "POST" });
+      await projectApi(`/api/conversations/${conversationID}/workspaces/${workspace.id}/activate`, { method: "POST" });
       updateAttachments([]);
-      if (conversationRef.current?.id !== conversation.id) return;
-      setConversationWorkspaces((items) => items.map((item) => ({ ...item, active: item.id === workspace.id })));
-      setConversationWorkspaceLabels((current) => ({ ...current, [conversation.id]: workspace.mode === "isolated_worktree" ? `工作区 #${workspace.generation}` : "项目工作区" }));
-    } catch (cause) {
-      fail(cause instanceof Error ? cause.message : "无法切换会话工作区");
+      if (conversationRef.current?.id !== conversationID) return;
+      try {
+        await refreshConversationWorkspaces(conversationID);
+      } catch {
+        const fallback = fallbackWorkspaceList(workspace, workspace.id);
+        setConversationWorkspaces(fallback);
+        rememberWorkspaceLabel(conversationID, fallback);
+      }
     } finally {
       setWorkspaceBusy(false);
     }
   };
 
-  const archiveWorkspace = (workspace: ConversationWorkspace) => {
-    if (!conversation || workspaceBusy || workspace.active || workspace.mode !== "isolated_worktree" || run || clearing || stopping || handingOff || readOnlyConversation) return;
-    // 目标会话在打开确认层时就钉死：确认层不是模态阻塞的，期间用户完全可能切走。
-    const targetConversationID = conversation.id;
-    const token = openPendingConfirm({
-      title: "移除工作区",
-      message: `移除工作区 #${workspace.generation}？仅当没有未提交变更且专用分支已合并时才能移除。该目录和专用分支将被移除，历史运行记录会保留。`,
-      confirmLabel: "移除工作区",
-      danger: true,
-      onConfirm: () => {
-        if (pendingConfirmBusyRef.current) return;
-        pendingConfirmBusyRef.current = true;
-        setPendingConfirmBusy(true);
-        void archiveWorkspaceConfirmed(targetConversationID, workspace).finally(() => closePendingConfirm(token));
-      },
-      onCancel: () => { if (!pendingConfirmBusyRef.current) closePendingConfirm(token); },
-    });
+  const openWorkspaceManager = () => {
+    if (!conversation) return;
+    setShowWorkspaceManager(true);
+    // 打开时重取一次，清理资格可能因工作区变脏、分支合并或终端占用而变化。
+    void refreshConversationWorkspaces(conversation.id).catch(() => { /* 保留当前列表，服务端删除时仍会校验。 */ });
   };
 
-  const archiveWorkspaceConfirmed = async (conversationID: string, workspace: ConversationWorkspace) => {
-    // 往返期间用户可能已经切到别的会话：绝不能拿旧工作区去删新会话的目录。
-    if (conversationRef.current?.id !== conversationID) return;
+  const removeWorkspace = async (workspace: ConversationWorkspace) => {
+    if (!conversation) throw new Error("会话不存在或已被删除");
+    if (workspace.active || workspace.mode !== "isolated_worktree" || workspace.state !== "ready") {
+      throw new Error("当前正在使用的工作区不能移除");
+    }
+    const conversationID = conversation.id;
     setWorkspaceBusy(true);
     try {
       await projectApi(`/api/conversations/${conversationID}/workspaces/${workspace.id}`, { method: "DELETE" });
-      setConversationWorkspaces((items) => items.map((item) => item.id === workspace.id ? { ...item, state: "archived", archivedAt: new Date().toISOString() } : item));
-      setArchiveWorkspaceID((current) => current === workspace.id ? "" : current);
-    } catch (cause) {
-      fail(cause instanceof Error ? cause.message : "无法移除工作区");
+      if (conversationRef.current?.id !== conversationID) return;
+      try {
+        await refreshConversationWorkspaces(conversationID);
+      } catch {
+        setConversationWorkspaces((items) => items.map((item) => item.id === workspace.id ? { ...item, state: "archived", archivedAt: new Date().toISOString(), canRemove: false, removeReason: "" } : item));
+      }
     } finally {
       setWorkspaceBusy(false);
     }
@@ -2561,7 +2593,7 @@ export default function ConversationPage() {
 
   // 确认层挂在"当前这条会话"上：切走时收掉，否则旧会话的回退/移除确认会浮在新会话上。
   // 必须走一遍 onCancel：强制停止那条靠它复位 stopping，直接清空会让页面级标志漏成 true。
-  // 真正执行前还会再校验会话 id（见 archiveWorkspaceConfirmed / rewindToCheckpointConfirmed）。
+  // 真正执行前还会再校验会话 id（见 removeWorkspace / rewindToCheckpointConfirmed）。
   useEffect(() => {
     const orphaned = pendingConfirmRef.current;
     pendingConfirmTokenRef.current += 1; // 作废在飞行的 finally
@@ -4328,7 +4360,7 @@ export default function ConversationPage() {
     const files = pendingSendAttachmentsRef.current;
     // draft 为空但带着技能引用，同样是一条可发的消息（点技能就能发）。
     if (!conversationID || (!draft && refs.length === 0 && files.length === 0) || !clientRequestId) return false;
-    if (readOnlyConversation) return false; // 会话变为只读（编排/readonly）时不能发送，保留预约不丢失
+    if (readOnlyConversation) return false; // 会话变为只读（历史系统会话）时不能发送，保留预约不丢失
     if (sending || clearing || stopping || handingOff || shortcutBusy || attachmentBusy || workspaceBusy || savingCheckpoint) return false;
     if (conversationRef.current?.id !== conversationID) return false; // 切换会话后不越界发送
     if (!isConversationIdle()) return false; // 延迟期间又有了新的运行，继续等待
@@ -4775,7 +4807,7 @@ export default function ConversationPage() {
 			meta,
 			impact: [
 				{ tone: "del", text: <>永久删除项目下全部会话历史，<b>包含所有消息与运行记录</b>，无法恢复</> },
-				{ tone: "keep", text: "自动编排会话保留（只读）" },
+				{ tone: "keep", text: "历史系统会话保留（只读）" },
 				{ tone: "keep", text: "项目文件与工作区不受影响" },
 			],
 			holdMs: 1200,
@@ -5464,9 +5496,9 @@ export default function ConversationPage() {
               仍随回合刷新（refreshConversationCheckpoints），只是不再有第二个入口。
               代价（已与用户确认）：「分支 / 恢复代码 / 恢复对话」三种变体动作随列表
               一并撤下 —— 需要时要按变体 C 加第三颗虚线图标钮或恢复精简列表。 */}
-          {conversationWorkspaces.length > 0 && <label className="conversation-workspace-picker"><WorkspaceFolderIcon /><span>工作区</span><select aria-label="会话工作区" value={conversationWorkspaces.find((item) => item.active)?.id || ""} disabled={workspaceBusy || attachmentBusy || pendingSendContent !== null || Boolean(run) || clearing || stopping || handingOff || readOnlyConversation} onChange={(event) => { const selected = conversationWorkspaces.find((item) => item.id === event.target.value); if (selected) void activateWorkspace(selected); }}><option value="" disabled>选择工作区</option>{conversationWorkspaces.filter((item) => item.state === "ready").map((item) => <option key={item.id} value={item.id}>{item.mode === "isolated_worktree" ? `工作区 #${item.generation}` : "项目工作区"}</option>)}</select></label>}
-          <button className="conversation-head-action secondary workspace-create-action icon-action" type="button" disabled={workspaceBusy || attachmentBusy || pendingSendContent !== null || Boolean(run) || clearing || stopping || handingOff || readOnlyConversation} onClick={() => void createIsolatedWorkspace()} title={workspaceBusy ? "正在创建工作区…" : "创建会话级 Git 工作区"} aria-label={workspaceBusy ? "正在创建工作区" : "创建会话级 Git 工作区"}><WorkspaceCreateIcon /><span className="action-label">{workspaceBusy ? "处理中" : "新建工作区"}</span></button>
-          {conversationWorkspaces.some((item) => item.mode === "isolated_worktree" && item.state === "ready" && !item.active) && <><label className="conversation-workspace-picker workspace-remove-picker"><span>移除目标</span><select aria-label="移除工作区" value={archiveWorkspaceID} disabled={workspaceBusy || attachmentBusy || pendingSendContent !== null || Boolean(run) || clearing || stopping || handingOff || readOnlyConversation} onChange={(event) => setArchiveWorkspaceID(event.target.value)}>{conversationWorkspaces.filter((item) => item.mode === "isolated_worktree" && item.state === "ready").map((item) => <option key={item.id} value={item.id}>工作区 #{item.generation}</option>)}</select></label><button className="conversation-head-action secondary workspace-remove-action icon-action" type="button" disabled={!archiveWorkspaceID || workspaceBusy || Boolean(run) || clearing || stopping || handingOff || readOnlyConversation} onClick={() => { const workspace = conversationWorkspaces.find((item) => item.id === archiveWorkspaceID); if (workspace) void archiveWorkspace(workspace); }} title="移除选中的闲置工作区" aria-label="移除选中的闲置工作区"><WorkspaceRemoveIcon /><span className="action-label">移除工作区</span></button></>}
+          {conversationWorkspaces.length > 0 && <label className="conversation-workspace-picker" title={activeWorkspaceTitle(conversationWorkspaces)}><WorkspaceFolderIcon /><span>工作区</span><select aria-label="会话工作区" value={conversationWorkspaces.find((item) => item.active)?.id || ""} disabled={workspaceBusy || attachmentBusy || pendingSendContent !== null || Boolean(run) || clearing || stopping || handingOff || readOnlyConversation} onChange={(event) => { const selected = conversationWorkspaces.find((item) => item.id === event.target.value); if (!selected) return; void activateWorkspace(selected).catch((cause) => fail(cause instanceof Error ? cause.message : "无法切换会话工作区")); }}><option value="" disabled>选择工作区</option>{conversationWorkspaces.filter((item) => item.state === "ready").map((item) => <option key={item.id} value={item.id}>{workspaceDisplayLabel(item)}</option>)}</select></label>}
+          <button className="conversation-head-action secondary workspace-create-action icon-action" type="button" disabled={workspaceBusy || workspaceCapabilities === null || !workspaceCapabilities.canCreateIsolated || attachmentBusy || pendingSendContent !== null || Boolean(run) || clearing || stopping || handingOff || readOnlyConversation} onClick={() => void createIsolatedWorkspace()} title={workspaceBusy ? "正在处理工作区…" : workspaceCapabilities === null ? "正在检查是否可创建隔离 Worktree…" : !workspaceCapabilities.canCreateIsolated ? workspaceCapabilities.createReason || "当前项目不支持创建隔离 Worktree" : run || handingOff || clearing || stopping ? "当前会话正在运行或切换中，完成后再创建隔离 Worktree" : pendingSendContent !== null || attachmentBusy ? "请等待当前操作完成后再创建隔离 Worktree" : "创建会话级 Git worktree 与专用分支"} aria-label={workspaceBusy ? "正在处理工作区" : "新建隔离 Worktree"}><WorkspaceCreateIcon /><span className="action-label">{workspaceBusy ? "处理中" : "新建 Worktree"}</span></button>
+          {conversationWorkspaces.some((item) => item.mode === "isolated_worktree" && item.state === "ready") && <button className="conversation-head-action secondary workspace-manage-action icon-action" type="button" disabled={workspaceBusy || attachmentBusy || pendingSendContent !== null || Boolean(run) || clearing || stopping || handingOff || readOnlyConversation} onClick={openWorkspaceManager} title="管理工作区（查看分支、切换与清理闲置 Worktree）" aria-label="管理工作区"><WorkspaceManageIcon /><span className="action-label">管理工作区</span></button>}
           <button className="conversation-head-action secondary icon-action" type="button" disabled={readOnlyConversation} onClick={openAiConfig} title="AI 配置" aria-label="AI 配置"><ProjectConfigIcon /><span className="action-label">AI 配置</span></button>
           <div className="permission-menu">
           <button className={`permission-trigger ${conversation?.permissionMode === "full_control" ? "full" : ""}`} type="button" aria-haspopup="menu" aria-expanded={showPermissionMenu} disabled={readOnlyConversation || !!run || clearing || stopping || handingOff || changingPermission} onClick={() => setShowPermissionMenu((open) => !open)}><PermissionModeIcon /><span>{permissionLabel}</span></button>
@@ -5568,8 +5600,8 @@ export default function ConversationPage() {
         contentEditable={!(readOnlyConversation || sending || clearing || handingOff || changingModel || Boolean(shortcutBusy))}
         role="textbox"
         aria-multiline="true"
-        aria-label={readOnlyConversation ? "自动编排执行中，仅供查看" : `描述希望 ${activeAgentName} 在当前项目中完成的工作`}
-        data-placeholder={readOnlyConversation ? "自动编排执行中，仅供查看" : `描述希望 ${activeAgentName} 在当前项目中完成的工作...`}
+        aria-label={readOnlyConversation ? "历史会话，仅供查看" : `描述希望 ${activeAgentName} 在当前项目中完成的工作`}
+        data-placeholder={readOnlyConversation ? "历史会话，仅供查看" : `描述希望 ${activeAgentName} 在当前项目中完成的工作...`}
         data-disabled={(readOnlyConversation || sending || clearing || handingOff || changingModel || Boolean(shortcutBusy)) || undefined}
         onInput={handleComposerInput}
         onPaste={handleComposerPaste}
@@ -5609,6 +5641,7 @@ export default function ConversationPage() {
     {showNewConversation && <NewConversationDialog runnerID={project.runner} defaults={appPreferences} defaultsLoading={appPreferencesLoading} defaultsError={appPreferencesError} close={closeNewConversation} create={newConversation} />}
     {showHistory && <ConversationHistoryDialog conversations={conversationHistory} historyQuery={historyQuery} loading={historyLoading} error={historyError} activeID={conversation?.id || ""} busyID={activatingConversation} deletingID={deletingConversation} deleteAllBusy={deleteAllConversationsBusy} close={closeHistory} activate={activateConversation} view={viewConversation} search={searchConversationHistory} deleteOne={deleteHistoryConversation} deleteAll={deleteAllHistoryConversations} hasMore={Boolean(conversationHistoryCursor)} loadingMore={loadingMoreConversationHistory} loadMore={loadMoreConversationHistory} openExternalSessions={() => { closeHistory(); setShowExternalSessions(true); }} />}
     {showExternalSessions && <ExternalSessionsDialog projectId={project.id} close={() => setShowExternalSessions(false)} onAdopted={(conversationID) => { setShowExternalSessions(false); void selectConversationTab(conversationID); }} />}
+    {showWorkspaceManager && <WorkspaceManagerDialog items={conversationWorkspaces} capabilities={workspaceCapabilities} busy={workspaceBusy || attachmentBusy || pendingSendContent !== null || Boolean(run) || clearing || stopping || handingOff || readOnlyConversation} onActivate={activateWorkspace} onRemove={removeWorkspace} onClose={() => setShowWorkspaceManager(false)} />}
     {showFullControlConfirmation && <FullControlConfirmationDialog close={() => setShowFullControlConfirmation(false)} confirm={confirmFullControl} changing={changingPermission} agentID={conversation?.agentId || ""} />}
     {showAgentExecution && agentExecutions.find((execution) => execution.runId === showAgentExecution) && <AgentExecutionDialog execution={agentExecutions.find((execution) => execution.runId === showAgentExecution)!} close={closeAgentExecution} />}
     {showUsage && <UsageDialog agentID={conversation?.agentId || "claude-code"} usage={usageIsDetailed ? usage : null} close={closeUsage} />}

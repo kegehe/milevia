@@ -49,35 +49,6 @@ func remoteOutboxIDs(t *testing.T, server *Server) []string {
 //
 // "不投递过期事件"改由清理删除保证（见下面几条）。这里钉住查询形状，防止有人
 // 出于好意再把过滤条件加回来。
-func TestReadRemoteOutboxQueryStaysFreeOfTimeFilters(t *testing.T) {
-	raw, err := os.ReadFile("remote_control.go")
-	if err != nil {
-		t.Fatalf("read remote_control.go: %v", err)
-	}
-	body := string(raw)
-	start := strings.Index(body, "func (s *Server) readRemoteOutbox(")
-	if start < 0 {
-		t.Fatal("找不到 readRemoteOutbox")
-	}
-	rest := body[start:]
-	end := strings.Index(rest, "\n}\n")
-	if end < 0 {
-		t.Fatal("找不到 readRemoteOutbox 的函数结尾")
-	}
-	fn := rest[:end]
-	query := regexp.MustCompile(`(?s)select event_id,agent_sequence.*?limit \?`).FindString(fn)
-	if query == "" {
-		t.Fatal("找不到 readRemoteOutbox 里的查询语句")
-	}
-	// 只看 WHERE 里的比较：created_at 出现在 select 列表里是正常的。
-	if comparison := regexp.MustCompile(`created_at\s*(>=|<=|>|<|=)`).FindString(query); comparison != "" {
-		t.Fatalf("读取查询的 WHERE 里又出现了时间比较（%s），会退化成全表扫描：\n%s", comparison, query)
-	}
-	if !strings.Contains(query, "order by agent_sequence") {
-		t.Fatalf("读取查询必须按 agent_sequence 顺序取最老的几条：\n%s", query)
-	}
-}
-
 // 顺序保证：先投最老的。中继的语义是"按时间补齐"，顺序错了手机端的实时流就乱了。
 func TestReadRemoteOutboxReturnsOldestRowsFirst(t *testing.T) {
 	server := newTestServer(t)
@@ -211,5 +182,34 @@ func TestPruneRemoteOutboxIsIdempotent(t *testing.T) {
 	}
 	if ids := remoteOutboxIDs(t, server); len(ids) != 1 || ids[0] != "event-fresh" {
 		t.Fatalf("after two prunes = %v, want [event-fresh]", ids)
+	}
+}
+
+func TestReadRemoteOutboxQueryStaysFreeOfTimeFilters(t *testing.T) {
+	raw, err := os.ReadFile("remote_control.go")
+	if err != nil {
+		t.Fatalf("read remote_control.go: %v", err)
+	}
+	body := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	start := strings.Index(body, "func (s *Server) readRemoteOutbox(")
+	if start < 0 {
+		t.Fatal("找不到 readRemoteOutbox")
+	}
+	rest := body[start:]
+	end := strings.Index(rest, "\n}\n")
+	if end < 0 {
+		t.Fatal("找不到 readRemoteOutbox 的函数结尾")
+	}
+	fn := rest[:end]
+	query := regexp.MustCompile(`(?s)select event_id,agent_sequence.*?limit \?`).FindString(fn)
+	if query == "" {
+		t.Fatal("找不到 readRemoteOutbox 里的查询语句")
+	}
+	// 只看 WHERE 里的比较：created_at 出现在 select 列表里是正常的。
+	if comparison := regexp.MustCompile(`created_at\s*(>=|<=|>|<|=)`).FindString(query); comparison != "" {
+		t.Fatalf("读取查询的 WHERE 里又出现了时间比较（%s），会退化成全表扫描：\n%s", comparison, query)
+	}
+	if !strings.Contains(query, "order by agent_sequence") {
+		t.Fatalf("读取查询必须按 agent_sequence 顺序取最老的几条：\n%s", query)
 	}
 }

@@ -21,8 +21,7 @@ const ProjectLayout = lazy(loadProjectLayout);
 const ConversationPage = lazyWorkspacePage(loadConversationPage);
 const TaskBoardPage = lazyWorkspacePage(() => import("./pages/TaskBoardPage"));
 const ScheduledTasksPage = lazyWorkspacePage(() => import("./pages/ScheduledTasksPage"));
-const OrchestrationPage = lazyWorkspacePage(() => import("./pages/OrchestrationPage"));
-const SupervisionPage = lazyWorkspacePage(() => import("./pages/SupervisionPage"));
+const ProjectBotPage = lazyWorkspacePage(() => import("./pages/ProjectBotPage"));
 const GitWorkbenchPage = lazyWorkspacePage(() => import("./pages/GitWorkbenchPage"));
 const ProjectRunPage = lazyWorkspacePage(() => import("./pages/ProjectRunPage"));
 const InsightsPage = lazyWorkspacePage(() => import("./pages/InsightsPage"));
@@ -113,8 +112,8 @@ export default function DesktopApp() {
                   <Route path="tasks/schedules" element={<ScheduledTasksPage />} />
                   <Route path="tasks/schedules/:scheduledTaskId" element={<ScheduledTasksPage />} />
                   <Route path="tasks/:taskId" element={<TaskBoardPage />} />
-                  <Route path="orchestration" element={<OrchestrationPage />} />
-                  <Route path="supervision" element={<SupervisionPage />} />
+                  <Route path="bots" element={<ProjectBotPage />} />
+                  <Route path="bots/:assignmentId" element={<ProjectBotPage />} />
                   <Route path="files" element={<FilesPage />} />
                   <Route path="git" element={<GitWorkbenchPage />} />
                   <Route path="run" element={<ProjectRunPage />} />

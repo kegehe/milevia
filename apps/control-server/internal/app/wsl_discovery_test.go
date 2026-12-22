@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -187,6 +188,12 @@ func TestResolvePathUNCNormalizedPaths(t *testing.T) {
 			}
 			if isWSLUncPath(tc.root) {
 				got, err = fs.resolvePath(tc.input)
+				if isWSLUncPath(tc.input) && !wslInstalled() {
+					if got != "" || !errors.Is(err, errWSLUncHostAccess) {
+						t.Fatalf("resolvePath(%q) = %q, %v; want WSL host access blocked", tc.input, got, err)
+					}
+					return
+				}
 				if (err != nil) != tc.wantError || got != tc.want {
 					t.Fatalf("resolvePath(%q) = %q, %v; want %q, error=%v", tc.input, got, err, tc.want, tc.wantError)
 				}

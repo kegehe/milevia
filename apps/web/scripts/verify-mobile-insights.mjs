@@ -19,11 +19,29 @@ const findings = mode === "slow-verify"
   ? [finding, { ...finding, id: "00000000-0000-0000-0000-000000000002", title: "另一条建议" }]
   : [finding];
 const state = window.__insights = { calls: [], errors: [], scan: null, pendingLists: [] };
+if (mode === "list-retry" || mode === "stale-delete") {
+  state.scan = { id: "s", projectId: "p", status: "completed", findingsCount: 1, suppressedCount: 0, createdAt: now };
+  state.failNextList = mode === "list-retry";
+  state.openRevision = "original";
+  state.changeScope = () => {
+    findings.push({ ...finding, id: "00000000-0000-0000-0000-000000000002", title: "另一端新增建议" });
+    state.openRevision = "changed";
+  };
+  state.startElsewhere = () => {
+    state.scan = { ...state.scan, id: "other-scan", status: "running" };
+  };
+}
 if (mode === "linked") {
   state.scan = { id: "s", projectId: "p", status: "completed", findingsCount: 1, suppressedCount: 0, createdAt: now };
   finding.linkedTaskStatus = "running";
   finding.linkedTaskTitle = "关联任务";
   state.finishLinkedTask = () => { finding.linkedTaskStatus = "done"; };
+}
+if (mode === "failed-with-history") {
+  state.scan = { id: "new-scan", projectId: "p", status: "failed", error: "项目代码在分析中发生变化", findingsCount: 0, suppressedCount: 0, createdAt: now };
+  state.verification = { id: "v", status: "failed", error: "写入分析结果失败，请重试", totalCount: 1, processedCount: 1, createdAt: now };
+  finding.verificationResult = "pending";
+  finding.verificationInterrupted = true;
 }
 const entries = [
   { id: "claude-code", name: "Claude Code", supportsProjectInsights: true },
@@ -50,7 +68,13 @@ const adapter = createMobileInsightsRequest({ transport: async (op, params, time
     const events = (mode === "refresh-error" || mode === "slow-list") && state.scan
       ? [{ id: "e", seq: 1, level: "info", ts: now, message: "分析日志已恢复" }]
       : [];
-    data = { defaultAgent: "codex", scan: state.scan, findings, events, hasScan: !!state.scan, suppressedCount: 0, openCount: findings.length, verification: state.verification };
+    data = { defaultAgent: "codex", scan: state.scan, findings, events, hasScan: !!state.scan, suppressedCount: 0, openCount: findings.length, openRevision: state.openRevision, verification: state.verification };
+  } else if (op === "insights.delete") {
+    if (params.scope !== "open" || params.expectedOpenRevision !== state.openRevision) {
+      return { ok: false, status: 409, error: "有效建议已发生变化，请刷新后重新确认删除范围" };
+    }
+    data = { deleted: findings.length, skipped: 0 };
+    findings.length = 0;
   } else if (op === "insights.scan") {
     if (mode === "scan-rejected") return { ok: false, status: 409, error: "项目当前无法开始分析" };
     state.scan = { id: "s", projectId: "p", status: "running", findingsCount: 0, suppressedCount: 0, createdAt: now };
@@ -60,7 +84,7 @@ const adapter = createMobileInsightsRequest({ transport: async (op, params, time
   } else if (op === "insights.cancel") {
     state.scan.status = "cancelled";
   } else if (op === "insights.verify") {
-    if (state.verification || state.verifySubmitting) return { ok: false, status: 409, error: "该项目正在复核建议，请稍候再试" };
+    if (state.verification?.status === "running" || state.verifySubmitting) return { ok: false, status: 409, error: "该项目正在复核建议，请稍候再试" };
     if (mode === "slow-verify" && params.findingIds.length === 1) {
       state.verifySubmitting = true;
       await new Promise(resolve => { state.releaseVerify = resolve; });
@@ -70,8 +94,12 @@ const adapter = createMobileInsightsRequest({ transport: async (op, params, time
       state.finishVerify = () => { state.verification = null; };
     }
     for (const item of findings) {
-      if (params.findingIds.length === 0 || params.findingIds.includes(item.id)) item.verificationResult = "valid";
+      if (params.findingIds.length === 0 || params.findingIds.includes(item.id)) {
+        item.verificationResult = "valid";
+        item.verificationInterrupted = false;
+      }
     }
+    if (mode === "failed-with-history") state.verification = { ...state.verification, status: "completed", error: "" };
   } else throw new Error("unexpected operation: " + op);
   return { ok: true, status: 200, data: structuredClone(data) };
 } });
@@ -203,11 +231,11 @@ try {
       assert.equal(await verifyAll.isDisabled(), true);
       assert.equal(await page.getByRole("radio").count(), 0);
     } else {
-      // agent 归一化（codex→首个可用引擎）有一帧过渡会直接渲染 radio 组、没有摘要行；
-      // 等摘要行稳定出现再点它的「更改」，避免 first() 落到查找类型的「更改」上。
-      const engineSummary = page.locator(".insights-drawer-summary").first();
-      await engineSummary.waitFor({ state: "attached" });
-      await engineSummary.locator(".insights-drawer-edit").click();
+      // 引擎探测期间查找类型的更改按钮会先出现，限定到引擎区再等待按钮。
+      const engineBlock = page.locator(".insights-drawer-block").filter({
+        has: page.getByText("分析引擎", { exact: true }),
+      });
+      await engineBlock.getByRole("button", { name: "更改", exact: true }).click();
       await page.locator('input[name="insight-agent"][value="claude-code"]').waitFor({ state: "attached" });
       assert.equal(await page.getByRole("radio").count(), mode === "ssh" ? 1 : 2);
       assert.equal(await page.locator('input[value="codex"]').count(), 0, "不可用工具不出现");
@@ -283,6 +311,52 @@ try {
     console.log(`PASS mobile insights: ${mode}`);
     await page.close();
   }
+  const recoveryPage = await browser.newPage({ viewport: { width: 412, height: 915 } });
+  recoveryPage.on("pageerror", error => pageErrors.push(error.message));
+  await recoveryPage.clock.install();
+  const probeURL = `http://127.0.0.1:${server.httpServer.address().port}/__mobile_insights`;
+  await recoveryPage.goto(`${probeURL}?mode=list-retry`);
+  await recoveryPage.getByText("无法读取优化建议").waitFor();
+  assert.equal(await recoveryPage.getByText(/还没有分析记录/).count(), 0);
+  await recoveryPage.getByRole("button", { name: "重试读取", exact: true }).click();
+  await recoveryPage.getByText("回归建议", { exact: true }).waitFor();
+  await recoveryPage.evaluate(() => window.__insights.startElsewhere());
+  await recoveryPage.clock.runFor(8_100);
+  await recoveryPage.getByRole("button", { name: "停止分析", exact: true }).waitFor();
+  console.log("PASS mobile insights: initial list recovery and idle scan discovery");
+
+  await recoveryPage.goto(`${probeURL}?mode=stale-delete`);
+  await recoveryPage.getByText("回归建议", { exact: true }).waitFor();
+  await recoveryPage.getByRole("button", { name: "多选", exact: true }).click();
+  await recoveryPage.getByRole("button", { name: "全部删除", exact: true }).click();
+  const dialog = recoveryPage.getByRole("dialog", { name: "删除全部有效建议" });
+  await dialog.getByText(/确定删除当前全部 1 条/).waitFor();
+  await recoveryPage.evaluate(() => window.__insights.changeScope());
+  await dialog.getByRole("button", { name: "全部删除", exact: true }).click();
+  await dialog.getByText("有效建议已发生变化，请刷新后重新确认删除范围").waitFor();
+  await dialog.getByText(/确定删除当前全部 1 条/).waitFor();
+  await dialog.getByRole("button", { name: "取消", exact: true }).click();
+  await recoveryPage.getByText("另一端新增建议", { exact: true }).waitFor();
+  await recoveryPage.getByRole("button", { name: "全部删除", exact: true }).click();
+  await dialog.getByText(/确定删除当前全部 2 条/).waitFor();
+  await dialog.getByRole("button", { name: "全部删除", exact: true }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await recoveryPage.getByText("共 0 条有效建议", { exact: true }).waitFor();
+  console.log("PASS mobile insights: stale destructive confirmation and fresh retry");
+
+  await recoveryPage.goto(`${probeURL}?mode=failed-with-history`);
+  await recoveryPage.getByText("分析未完成", { exact: true }).waitFor();
+  await recoveryPage.getByText("建议复核未完成", { exact: true }).waitFor();
+  const historicalCard = recoveryPage.locator(".insight-card").filter({ hasText: "回归建议" });
+  await historicalCard.waitFor();
+  assert.equal(await historicalCard.getByRole("button", { name: "添加到任务", exact: true }).isDisabled(), true);
+  await recoveryPage.waitForFunction(() => typeof window.__insights.releaseEngines === "function");
+  await recoveryPage.evaluate(() => window.__insights.releaseEngines());
+  await historicalCard.getByRole("button", { name: "重新验证", exact: true }).click();
+  await historicalCard.getByRole("button", { name: "添加到任务", exact: true }).and(recoveryPage.locator(":enabled")).waitFor();
+  assert.equal(await recoveryPage.getByText("建议复核未完成", { exact: true }).count(), 0);
+  console.log("PASS mobile insights: scan failure preserves history and interrupted verification can be retried");
+  await recoveryPage.close();
   assert.deepEqual(forbidden, [], "手机面板不得依赖同源桌面 API");
   assert.deepEqual(pageErrors, []);
 } finally {

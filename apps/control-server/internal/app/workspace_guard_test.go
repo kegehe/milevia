@@ -185,8 +185,8 @@ func TestWorkspaceGuardRemoteBeginUsesFreshBoundedTargetClock(t *testing.T) {
 	if _, err := client.Call(context.Background(), targetexec.Request{ID: "hello", Method: "hello"}); err != nil {
 		t.Fatal(err)
 	}
-	link := &supervisionTargetLink{Client: client, TargetID: "clock-guard"}
-	s.workspaceGuardTargets = newSupervisionTargetConnections(s.runtimeCtx, func(context.Context, string) (*supervisionTargetLink, error) { return link, nil })
+	link := &workspaceGuardLink{Client: client, TargetID: "clock-guard"}
+	s.workspaceGuardTargets = newWorkspaceGuardConnections(s.runtimeCtx, func(context.Context, string) (*workspaceGuardLink, error) { return link, nil })
 	t.Cleanup(func() { s.workspaceGuardTargets.Close(); client.Close(); <-done })
 	for i := 0; i < 2; i++ {
 		release, err := s.beginWorkspaceOperationAtPath(Project{Runner: "ssh-clock"}, "/project", "writer")
@@ -224,43 +224,4 @@ func TestWorkspaceGuardRemoteBeginUsesFreshBoundedTargetClock(t *testing.T) {
 			t.Fatal("WSL wrapper failure released target protection", retained, releases.Load(), err)
 		}
 	}
-}
-
-func TestWorkspaceGuardPublicNativeAdmissionSharesAcrossDatabases(t *testing.T) {
-	s, p, _, draft, now := supervisionFixture(t, defaultSupervisionBudget())
-	other := newTestServer(t)
-	other.config.WorkspaceGuardDir = s.config.WorkspaceGuardDir
-	writer, err := other.beginWorkspaceOperationAtPath(p, p.Path, "other-database-writer")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer writer()
-	ctx := context.Background()
-	if err := s.startSupervisionSession(ctx, draft.ID, draft.StateVersion, now); err != nil {
-		t.Fatal(err)
-	}
-	ss := supervisionSessionForTest(t, s, draft.ID)
-	if err := s.admitSupervisionWorkspace(ctx, ss.ID, ss.StateVersion, time.Now().UTC()); !errors.Is(err, errWorkspaceNotQuiescent) {
-		t.Fatal("a separate database bypassed its existing ordinary writer", err)
-	}
-	writer()
-	if err := s.admitSupervisionWorkspace(ctx, ss.ID, ss.StateVersion, time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
-	if release, err := other.beginWorkspaceOperationAtPath(p, filepath.Join(p.Path, "new-child"), "child-writer"); err == nil {
-		release()
-		t.Fatal("ordinary operation in another database bypassed owned parent protection")
-	}
-	ss = supervisionSessionForTest(t, s, ss.ID)
-	if err := s.requestSupervisionControl(ctx, ss.ID, ss.StateVersion, "stop", time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.settleSupervisionControl(ctx, ss.ID, time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
-	release, err := other.beginWorkspaceOperationAtPath(p, p.Path, "after-release")
-	if err != nil {
-		t.Fatal("confirmed release stranded the other controller", err)
-	}
-	release()
 }

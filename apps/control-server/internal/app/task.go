@@ -24,28 +24,24 @@ const (
 )
 
 type Task struct {
-	ID                        string              `json:"id"`
-	ProjectID                 string              `json:"projectId"`
-	Title                     string              `json:"title"`
-	Description               string              `json:"description"`
-	Priority                  string              `json:"priority"`
-	Pinned                    bool                `json:"pinned"`
-	Position                  float64             `json:"position"`
-	Status                    string              `json:"status"`
-	DependsOn                 []TaskDependency    `json:"dependsOn"`
-	BlockedBy                 []TaskBlocker       `json:"blockedBy"`
-	Blocks                    []TaskDependency    `json:"blocks"`
-	LastRun                   *TaskRun            `json:"lastRun,omitempty"`
-	ExecutionClaim            *TaskExecutionClaim `json:"executionClaim,omitempty"`
-	OrchestrationStatus       string              `json:"orchestrationStatus,omitempty"`
-	OrchestrationTargetBranch string              `json:"orchestrationTargetBranch,omitempty"`
-	// OrchestrationPending 表示该任务所属的编排任务还没点「开始执行」，所以在队列里等着。
-	OrchestrationPending   bool       `json:"orchestrationPending,omitempty"`
-	OrchestrationUpdatedAt *time.Time `json:"orchestrationUpdatedAt,omitempty"`
-	CreatedAt              time.Time  `json:"createdAt"`
-	UpdatedAt              time.Time  `json:"updatedAt"`
-	CompletedAt            *time.Time `json:"completedAt,omitempty"`
-	CancelledAt            *time.Time `json:"cancelledAt,omitempty"`
+	ID             string                 `json:"id"`
+	ProjectID      string                 `json:"projectId"`
+	Title          string                 `json:"title"`
+	Description    string                 `json:"description"`
+	Priority       string                 `json:"priority"`
+	Pinned         bool                   `json:"pinned"`
+	Position       float64                `json:"position"`
+	Status         string                 `json:"status"`
+	DependsOn      []TaskDependency       `json:"dependsOn"`
+	BlockedBy      []TaskBlocker          `json:"blockedBy"`
+	Blocks         []TaskDependency       `json:"blocks"`
+	LastRun        *TaskRun               `json:"lastRun,omitempty"`
+	Bot            *projectBotBoardStatus `json:"bot,omitempty"`
+	ExecutionClaim *TaskExecutionClaim    `json:"executionClaim,omitempty"`
+	CreatedAt      time.Time              `json:"createdAt"`
+	UpdatedAt      time.Time              `json:"updatedAt"`
+	CompletedAt    *time.Time             `json:"completedAt,omitempty"`
+	CancelledAt    *time.Time             `json:"cancelledAt,omitempty"`
 }
 
 type TaskDependency struct {
@@ -73,7 +69,6 @@ type TaskRun struct {
 	CreatedAt          time.Time           `json:"createdAt"`
 	StartedAt          *time.Time          `json:"startedAt,omitempty"`
 	FinishedAt         *time.Time          `json:"finishedAt,omitempty"`
-	ExecutionIntentID  string              `json:"-"`
 	ExecutionSource    taskExecutionSource `json:"executionSource"`
 	ExecutionOwnerID   string              `json:"executionOwnerId,omitempty"`
 }
@@ -553,7 +548,7 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	detail := TaskDetail{Task: task, Runs: []TaskRun{}, Events: []TaskEvent{}, VerificationRuns: []VerificationRun{}}
-	detail.CanDispatch, detail.BlockReason, err = s.taskDispatchEligibility(r.Context(), task, false)
+	detail.CanDispatch, detail.BlockReason, err = s.taskDispatchEligibility(r.Context(), task)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -593,7 +588,8 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	descriptionChanged := task.Description != input.Description
+	originalDescription := task.Description
+	descriptionChanged := originalDescription != input.Description
 	originalStatus := task.Status
 	if input.Status != "" {
 		if !validTaskStatus(input.Status) {
@@ -628,13 +624,26 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request) {
 		writeTaskExecutionError(w, err)
 		return
 	}
+	if descriptionChanged || originalStatus != task.Status || input.PredecessorTaskIDs != nil {
+		if err := rejectProjectBotBoardMutation(r.Context(), tx, task.ID); err != nil {
+			writeTaskExecutionError(w, err)
+			return
+		}
+	}
 	if input.PredecessorTaskIDs != nil {
 		if err := rejectSupervisedDependencyMutation(r.Context(), tx, task.ID, (*input.PredecessorTaskIDs)...); err != nil {
 			writeTaskExecutionError(w, err)
 			return
 		}
 	}
-	result, err := tx.ExecContext(r.Context(), `update tasks set title=?,description=?,priority=?,pinned=?,position=?,status=?,updated_at=? where id=? and status=?`, task.Title, task.Description, task.Priority, task.Pinned, task.Position, task.Status, task.UpdatedAt, task.ID, originalStatus)
+	if !descriptionChanged && originalStatus == task.Status && input.PredecessorTaskIDs == nil {
+		if err := carryProjectBotBoardTaskStamp(r.Context(), tx, task); err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
+	result, err := tx.ExecContext(r.Context(), `update tasks set title=?,description=?,priority=?,pinned=?,position=?,status=?,updated_at=?
+ where id=? and status=? and description=?`, task.Title, task.Description, task.Priority, task.Pinned, task.Position, task.Status, task.UpdatedAt, task.ID, originalStatus, originalDescription)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -645,7 +654,7 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if changed != 1 {
-		writeError(w, http.StatusConflict, errors.New("task started before execution content could be updated"))
+		writeError(w, http.StatusConflict, errors.New("task changed before the update was saved"))
 		return
 	}
 	if input.PredecessorTaskIDs != nil {
@@ -744,10 +753,6 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, errors.New("stop the active task before deleting it"))
 		return
 	}
-	if s.hasActiveOrchestrationJob(r.Context(), task.ID) {
-		writeError(w, http.StatusConflict, errors.New("pause or resolve the active orchestration job before deleting the task"))
-		return
-	}
 	var hasOrchestrationHistory bool
 	if err := s.db.QueryRowContext(r.Context(), `select exists(select 1 from task_orchestration_jobs where task_id=?)`, task.ID).Scan(&hasOrchestrationHistory); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -765,6 +770,15 @@ func (s *Server) deleteTask(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback()
 	if err := rejectSupervisedTaskDeletionTx(r.Context(), tx, task.ID); err != nil {
 		writeTaskExecutionError(w, err)
+		return
+	}
+	owned, err := projectBotOwnsBoardTask(r.Context(), tx, task.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if owned {
+		writeError(w, http.StatusConflict, errors.New("该任务由 Bot 托管，请前往 Bot 对话停止或完成后再删除"))
 		return
 	}
 	if _, err := tx.ExecContext(r.Context(), `delete from task_dependencies where task_id=? or predecessor_task_id=?`, task.ID, task.ID); err != nil {
@@ -836,6 +850,10 @@ func (s *Server) addTaskDependency(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 	if err := rejectSupervisedDependencyMutation(r.Context(), tx, task.ID, predecessor.ID); err != nil {
+		writeTaskExecutionError(w, err)
+		return
+	}
+	if err := rejectProjectBotBoardMutation(r.Context(), tx, task.ID); err != nil {
 		writeTaskExecutionError(w, err)
 		return
 	}
@@ -917,6 +935,10 @@ func (s *Server) deleteTaskDependency(w http.ResponseWriter, r *http.Request) {
 		writeTaskExecutionError(w, err)
 		return
 	}
+	if err := rejectProjectBotBoardMutation(r.Context(), tx, task.ID); err != nil {
+		writeTaskExecutionError(w, err)
+		return
+	}
 	var status string
 	if err := tx.QueryRowContext(r.Context(), `select status from tasks where id=?`, task.ID).Scan(&status); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -992,6 +1014,10 @@ func (s *Server) replaceTaskDependencies(w http.ResponseWriter, r *http.Request)
 	}
 	defer tx.Rollback()
 	if err := rejectSupervisedDependencyMutation(r.Context(), tx, task.ID, ids...); err != nil {
+		writeTaskExecutionError(w, err)
+		return
+	}
+	if err := rejectProjectBotBoardMutation(r.Context(), tx, task.ID); err != nil {
 		writeTaskExecutionError(w, err)
 		return
 	}
@@ -1115,7 +1141,7 @@ func (s *Server) hydrateTask(ctx context.Context, task *Task) error {
 // hydrateTasks 一次性补齐一批任务的派生字段（依赖、最近一次执行、编排状态）。
 // 任务看板与会话侧栏的任务队列都是整表读、每 10 秒一轮，而控制服务只有一条 SQLite 连接，
 // 早先"每条任务再查 4 次"的写法会让刷新耗时随任务数线性增长、并长时间占住连接。
-// 这里改成每批固定 5 条查询（predecessors、dependents、latest run、orchestration job、execution claim）。
+// 这里改成每批固定 4 条查询（predecessors、dependents、latest run、execution claim）。
 func (s *Server) hydrateTasks(ctx context.Context, tasks []*Task) error {
 	if len(tasks) == 0 {
 		return nil
@@ -1125,9 +1151,8 @@ func (s *Server) hydrateTasks(ctx context.Context, tasks []*Task) error {
 	for _, task := range tasks {
 		task.DependsOn, task.BlockedBy, task.Blocks = []TaskDependency{}, []TaskBlocker{}, []TaskDependency{}
 		task.LastRun = nil
+		task.Bot = nil
 		task.ExecutionClaim = nil
-		task.OrchestrationStatus, task.OrchestrationTargetBranch = "", ""
-		task.OrchestrationPending, task.OrchestrationUpdatedAt = false, nil
 		byID[task.ID] = task
 		ids = append(ids, task.ID)
 	}
@@ -1138,10 +1163,10 @@ func (s *Server) hydrateTasks(ctx context.Context, tasks []*Task) error {
 		if err := s.hydrateTaskLastRuns(ctx, byID, placeholders, args); err != nil {
 			return err
 		}
-		if err := s.hydrateTaskOrchestration(ctx, byID, placeholders, args); err != nil {
+		if err := s.hydrateTaskExecutionClaims(ctx, byID, placeholders, args); err != nil {
 			return err
 		}
-		return s.hydrateTaskExecutionClaims(ctx, byID, placeholders, args)
+		return s.hydrateProjectBotBoardStatus(ctx, byID, placeholders, args)
 	})
 }
 
@@ -1215,41 +1240,6 @@ func (s *Server) hydrateTaskLastRuns(ctx context.Context, byID map[string]*Task,
 			lastRun := item
 			task.LastRun = &lastRun
 		}
-	}
-	return rows.Err()
-}
-
-// hydrateTaskOrchestration 填编排状态。
-// OrchestrationPending 单独一个字段、不改 OrchestrationStatus 的取值：闸门未开的子任务
-// 仍然是 queued（队列里的位置、能否重下发这些判断都依赖这个值），只是"还没被计划放行"，
-// 任务看板需要把这层区别说出来。
-// 两个终态刻意不在这个列表里：released_to_main（已合并）与 applied_to_branch（直接模式
-// 已把改动写进工作目录、编排已结束）。前端 canRedispatch 只看本字段是否非空，把它加进来
-// 会让「重新下发」按钮消失，而后端 orchestrationOwnsTask 同样排除这两个终态、是允许重下发的
-// ——多一个少一个都会造成前后端不一致。已结束的编排任务在任务页看起来就是普通「待验收」。
-func (s *Server) hydrateTaskOrchestration(ctx context.Context, byID map[string]*Task, ids string, args []any) error {
-	rows, err := s.db.QueryContext(ctx, `select job.task_id,job.status,job.updated_at,job.policy_snapshot,(job.status='queued' and job.batch_id<>'' and exists (select 1 from orchestration_batches batch where batch.id=job.batch_id and batch.started_at is null)) from task_orchestration_jobs job where job.task_id in (`+ids+`) and job.status in ('queued','preparing','implementing','checking','paused','needs_human','stopped','removing','awaiting_main','integrated_to_dev') order by job.task_id,job.updated_at desc`, args...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var taskID, status, policySnapshot string
-		var updatedAt time.Time
-		var pending bool
-		if err := rows.Scan(&taskID, &status, &updatedAt, &policySnapshot, &pending); err != nil {
-			return err
-		}
-		task, ok := byID[taskID]
-		if !ok || task.OrchestrationStatus != "" {
-			// 已填过就跳过：job 表按 task_id 唯一，这只是防御历史库里的重复行，
-			// 排序保证第一次扫到的是 updated_at 最新的那条。
-			continue
-		}
-		task.OrchestrationStatus = status
-		task.OrchestrationUpdatedAt = &updatedAt
-		task.OrchestrationPending = pending
-		task.OrchestrationTargetBranch = orchestrationTargetBranch(task.ProjectID, policySnapshot)
 	}
 	return rows.Err()
 }
@@ -1376,48 +1366,24 @@ func taskPrompt(task Task) string {
 	return task.Description
 }
 
-func (s *Server) taskDispatchEligibility(ctx context.Context, task Task, orchestrated bool) (bool, string, error) {
+func (s *Server) taskDispatchEligibility(ctx context.Context, task Task) (bool, string, error) {
+	if owned, err := projectBotOwnsBoardTask(ctx, s.db, task.ID); err != nil || owned {
+		return false, "任务由 Bot 托管，请在 Bot 对话中继续", err
+	}
 	claim, claimed, err := taskExecutionClaim(ctx, s.db, task.ID)
 	if err != nil {
 		return false, "", err
 	}
-	if claimed && !(orchestrated && claim.OwnerKind == string(taskSourceOrchestration)) {
+	if claimed {
 		if claim.OwnerKind == string(taskSourceSupervision) {
 			return false, errTaskSupervised.Error(), nil
 		}
-		if claim.OwnerKind == string(taskSourceOrchestration) {
-			return false, "自动编排尚未结束此任务，无法重新下发", nil
-		}
-		return false, "任务已有执行归属，请先结束原执行或显式移出旧编排", nil
+		return false, "任务已有执行归属，请先结束原执行", nil
 	}
 	if task.Status != taskTodo && task.Status != taskActionRequired && task.Status != taskAwaitingReview {
 		return false, "任务当前状态不可下发", nil
 	}
-	// 待验收任务若仍被活跃的自动编排 job 持有执行上下文（未合并），不可手动重新下发：
-	// 新起的手动 run 会与编排收尾互相覆盖任务状态，应走 resume/验收/要求修改等编排感知
-	// 路径。已合并（released_to_main）的 job 是终态，编排已结束，不阻止手动重下发。
-	if task.Status == taskAwaitingReview && !orchestrated {
-		owns, err := orchestrationOwnsTask(ctx, s.db, task.ID)
-		if err != nil {
-			return false, "", err
-		}
-		if owns {
-			return false, "自动编排尚未结束此任务，无法重新下发", nil
-		}
-	}
-	blocked := len(task.BlockedBy) > 0
-	if blocked {
-		if orchestrated {
-			ready, err := s.orchestrationDependenciesIntegrated(ctx, task.ID)
-			if err != nil {
-				return false, "", err
-			}
-			if ready {
-				blocked = false
-			}
-		}
-	}
-	if blocked {
+	if len(task.BlockedBy) > 0 {
 		titles := make([]string, 0, len(task.BlockedBy))
 		for _, blocker := range task.BlockedBy {
 			titles = append(titles, blocker.Title)
@@ -1464,38 +1430,6 @@ type taskDispatchResult struct {
 // 它取代了原来那个"不给目标"的包装（dispatchTaskByID）：后者唯一的调用者是手机端的
 // task.dispatch 命令，留着只会把下一个人引回上面那个坑。
 func (s *Server) dispatchTaskByIDForConversation(ctx context.Context, taskID, conversationID string) (taskDispatchResult, int, error) {
-	return s.dispatchTaskWithOptions(ctx, taskID, taskDispatchOptions{Source: taskSourceManual, ConversationID: conversationID})
-}
-
-func (s *Server) dispatchTaskByIDInWorkspaceWithContext(ctx context.Context, taskID, worktreePath, repairContext string) (taskDispatchResult, int, error) {
-	return s.dispatchTaskByIDInWorkspaceWithExecutionIntent(ctx, taskID, worktreePath, repairContext, "")
-}
-
-func (s *Server) dispatchTaskByIDInWorkspaceWithExecutionIntent(ctx context.Context, taskID, worktreePath, repairContext, executionIntentID string) (taskDispatchResult, int, error) {
-	return s.dispatchTaskByIDInWorkspaceWithExecutionIntentForConversation(ctx, taskID, worktreePath, repairContext, executionIntentID, "", "")
-}
-
-func (s *Server) dispatchTaskByIDInWorkspaceWithExecutionIntentForConversation(ctx context.Context, taskID, worktreePath, repairContext, executionIntentID, expectedConversationID, workspaceInstruction string) (taskDispatchResult, int, error) {
-	// 保留旧编排调用适配层；身份来自调用方，绝不再通过目录是否为空推断。
-	return s.dispatchTaskWithOptions(ctx, taskID, taskDispatchOptions{Source: taskSourceOrchestration, WorkspacePath: worktreePath, RepairContext: repairContext, ExecutionIntentID: executionIntentID, ConversationID: expectedConversationID, WorkspaceInstruction: workspaceInstruction})
-}
-
-type taskDispatchOptions struct {
-	Source               taskExecutionSource
-	WorkspacePath        string
-	RepairContext        string
-	ExecutionIntentID    string
-	ConversationID       string
-	WorkspaceInstruction string
-}
-
-func (s *Server) dispatchTaskWithOptions(ctx context.Context, taskID string, options taskDispatchOptions) (taskDispatchResult, int, error) {
-	if options.Source == "" {
-		options.Source = taskSourceManual
-	}
-	if options.Source != taskSourceManual && options.Source != taskSourceOrchestration {
-		return taskDispatchResult{}, http.StatusConflict, errors.New("task execution source is not available")
-	}
 	task, err := s.taskByID(ctx, taskID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return taskDispatchResult{}, http.StatusNotFound, errors.New("task not found")
@@ -1503,22 +1437,19 @@ func (s *Server) dispatchTaskWithOptions(ctx context.Context, taskID string, opt
 	if err != nil {
 		return taskDispatchResult{}, http.StatusInternalServerError, err
 	}
-	orchestrated := options.Source == taskSourceOrchestration
-	allowed, reason, err := s.taskDispatchEligibility(ctx, task, orchestrated)
+
+	allowed, reason, err := s.taskDispatchEligibility(ctx, task)
 	if err != nil {
 		return taskDispatchResult{}, http.StatusInternalServerError, err
 	}
 	if !allowed {
 		return taskDispatchResult{}, http.StatusConflict, errors.New(reason)
 	}
-	conversationID := options.ConversationID
 	if conversationID == "" {
 		// A task request without a target is legacy input. Choose a deterministic
 		// most-recent idle conversation instead of a browser-global selection.
 		err = s.db.QueryRowContext(ctx, `select id from conversations where project_id=? and status in ('idle','running') order by case when status='idle' then 0 else 1 end,last_activity_at desc,id desc limit 1`, task.ProjectID).Scan(&conversationID)
 	} else {
-		// Orchestrated dispatch targets a dedicated background conversation;
-		// regular dispatch likewise validates its explicit target by ownership.
 		err = s.db.QueryRowContext(ctx, `select id from conversations where id=? and project_id=? and status in ('idle','running')`, conversationID, task.ProjectID).Scan(&conversationID)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1529,19 +1460,10 @@ func (s *Server) dispatchTaskWithOptions(ctx context.Context, taskID string, opt
 	}
 	now := time.Now().UTC()
 	prompt := taskPrompt(task)
-	// workspaceInstruction 是执行方式自带的硬约束说明（当前只有编排的"直接在已有分支上跑"
-	// 会传）：它讲的是"这次在哪干活、不要做什么"，与 repairContext 的"上一轮哪里错了"
-	// 不是一回事，所以单独一段、独立于修复提示词。
-	if strings.TrimSpace(options.WorkspaceInstruction) != "" {
-		prompt += "\n\n" + strings.TrimSpace(options.WorkspaceInstruction)
-	}
-	if strings.TrimSpace(options.RepairContext) != "" {
-		prompt += "\n\n上轮检查或审查发现的问题：\n" + strings.TrimSpace(options.RepairContext) + "\n\n请只修复这些问题，并重新运行相关检查。"
-	}
 	// 验收条件已从产品移除，task_runs.acceptance_snapshot 仅保留旧 run 的历史快照；
 	// 新 run 一律快照空值（prompt 也不再包含验收条件段）。
-	taskRun := &TaskRun{ID: uuid.NewString(), TaskID: task.ID, ConversationID: conversationID, PromptSnapshot: prompt, AcceptanceSnapshot: "", CreatedAt: now, ExecutionIntentID: options.ExecutionIntentID}
-	message, runID, record, status, err := s.startMessage(ctx, conversationID, taskRun.PromptSnapshot, "", &runStartRecord{Task: taskRun, WorktreePath: options.WorkspacePath, ExecutionSource: options.Source})
+	taskRun := &TaskRun{ID: uuid.NewString(), TaskID: task.ID, ConversationID: conversationID, PromptSnapshot: prompt, AcceptanceSnapshot: "", CreatedAt: now}
+	message, runID, record, status, err := s.startMessage(ctx, conversationID, taskRun.PromptSnapshot, "", &runStartRecord{Task: taskRun})
 	if err != nil {
 		return taskDispatchResult{}, status, err
 	}
@@ -1596,7 +1518,16 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 		writeTaskExecutionError(w, err)
 		return
 	}
-	result, err := tx.ExecContext(r.Context(), `update tasks set status=?,updated_at=?,completed_at=case when ?='done' then ? else null end where id=? and status=? and not exists(select 1 from task_orchestration_jobs where task_id=? and status in ('queued','preparing','implementing','checking','awaiting_main','integrated_to_dev'))`, nextStatus, now, nextStatus, now, task.ID, taskAwaitingReview, task.ID)
+	owned, err := projectBotOwnsBoardTask(r.Context(), tx, task.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if owned {
+		writeError(w, http.StatusConflict, errors.New("该任务由 Bot 复核，请前往 Bot 对话查看进度"))
+		return
+	}
+	result, err := tx.ExecContext(r.Context(), `update tasks set status=?,updated_at=?,completed_at=case when ?='done' then ? else null end where id=? and status=?`, nextStatus, now, nextStatus, now, task.ID, taskAwaitingReview)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -1632,9 +1563,7 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 }
 
 // reviewAllTasks accepts every task in a project that is currently awaiting
-// review. Tasks that a live automatic-orchestration job is still verifying are
-// skipped so an in-flight review is not overwritten. The response reports how
-// many tasks were accepted and how many were skipped.
+// review and available for manual acceptance. The response includes skipped tasks.
 func (s *Server) reviewAllTasks(w http.ResponseWriter, r *http.Request) {
 	projectID := chi.URLParam(r, "projectID")
 	if !s.projectExists(r.Context(), projectID) {
@@ -1658,11 +1587,9 @@ func (s *Server) reviewAllTasks(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"accepted": 0, "skipped": 0, "total": 0})
 		return
 	}
-	// 选出本次可实际验收的任务：仍在自动编排验证（queued/preparing/implementing/checking）中的
-	// 一律排除。该筛选与下方 UPDATE 处于同一事务、同一 Snapshot 连接（SQLite 写事务持有数据库锁），
-	// 从而把“检查编排状态”与“写入验收”放进同一个原子窗口，消除二者间的 TOCTOU 间隙。
-	// 全程只使用事务连接 tx，避免在 SQLite 单连接下对 s.db 再发查询导致死锁。
-	rows, err := tx.QueryContext(r.Context(), `select id from tasks where project_id=? and status=? and not exists(select 1 from task_execution_claims c where c.task_id=tasks.id and c.owner_kind='supervision') and not exists(select 1 from task_orchestration_jobs oc where oc.task_id=tasks.id and oc.status in ('queued','preparing','implementing','checking','awaiting_main','integrated_to_dev'))`, projectID, taskAwaitingReview)
+	const reviewable = `status=? and not ` + projectBotBoardOwned + `
+and not exists(select 1 from task_execution_claims c where c.task_id=tasks.id and c.owner_kind='supervision')`
+	rows, err := tx.QueryContext(r.Context(), `select id from tasks where project_id=? and `+reviewable, projectID, taskAwaitingReview)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -1698,7 +1625,7 @@ func (s *Server) reviewAllTasks(w http.ResponseWriter, r *http.Request) {
 	for _, id := range accepted {
 		args = append(args, id)
 	}
-	query := `update tasks set status=?,updated_at=?,completed_at=? where id in (` + placeholders + `) and status=? and not exists(select 1 from task_execution_claims c where c.task_id=tasks.id and c.owner_kind='supervision') and not exists(select 1 from task_orchestration_jobs oc where oc.task_id=tasks.id and oc.status in ('queued','preparing','implementing','checking','awaiting_main','integrated_to_dev'))`
+	query := `update tasks set status=?,updated_at=?,completed_at=? where id in (` + placeholders + `) and ` + reviewable
 	args = append(args, taskAwaitingReview)
 	result, err := tx.ExecContext(r.Context(), query, args...)
 	if err != nil {
@@ -1830,17 +1757,17 @@ func (s *Server) stopTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, code, map[string]string{"status": status})
 }
 
-func (s *Server) validateTaskDispatchTx(ctx context.Context, tx *sql.Tx, taskRun TaskRun, conversation Conversation, orchestrated bool) error {
+func (s *Server) validateTaskDispatchTx(ctx context.Context, tx *sql.Tx, taskRun TaskRun, conversation Conversation) error {
+	if owned, err := projectBotOwnsBoardTask(ctx, tx, taskRun.TaskID); err != nil || owned {
+		return errors.Join(err, errTaskExecutionClaimed)
+	}
 	claim, claimed, err := taskExecutionClaim(ctx, tx, taskRun.TaskID)
 	if err != nil {
 		return err
 	}
-	if claimed && !(orchestrated && claim.OwnerKind == string(taskSourceOrchestration)) {
+	if claimed {
 		if claim.OwnerKind == string(taskSourceSupervision) {
 			return errTaskSupervised
-		}
-		if claim.OwnerKind == string(taskSourceOrchestration) {
-			return errors.New("自动编排尚未结束此任务，无法重新下发")
 		}
 		return errTaskExecutionClaimed
 	}
@@ -1857,29 +1784,9 @@ func (s *Server) validateTaskDispatchTx(ctx context.Context, tx *sql.Tx, taskRun
 	if status != taskTodo && status != taskActionRequired && status != taskAwaitingReview {
 		return errors.New("task current status cannot be dispatched")
 	}
-	// 待验收任务在同一事务内复核活跃编排 job（排除已合并终态 released_to_main）：
-	// 关闭 eligibility 检查到本事务之间的 TOCTOU 窗口（并发编排入队与手动重下发），
-	// 避免新 run 与编排收尾互相覆盖。
-	if status == taskAwaitingReview && !orchestrated {
-		owns, err := orchestrationOwnsTask(ctx, tx, taskRun.TaskID)
-		if err != nil {
-			return err
-		}
-		if owns {
-			return errors.New("自动编排尚未结束此任务，无法重新下发")
-		}
-	}
 	var blockers int
 	dependencyQuery := `select count(*) from task_dependencies dependency join tasks predecessor on predecessor.id=dependency.predecessor_task_id where dependency.task_id=? and predecessor.status<>?`
 	dependencyArgs := []any{taskRun.TaskID, taskDone}
-	if orchestrated {
-		// 与 orchestrationDependenciesIntegrated 共用同一份终态集合，见该常量的注释：
-		// 只改一处会让编排放行而这里拒绝，用户拿到一句看不出根因的冲突。
-		dependencyQuery = `select count(*) from task_dependencies dependency
-			left join task_orchestration_jobs predecessor on predecessor.task_id=dependency.predecessor_task_id and predecessor.status in (` + orchestrationIntegratedStatuses + `)
-			where dependency.task_id=? and predecessor.id is null`
-		dependencyArgs = []any{taskRun.TaskID}
-	}
 	if err := tx.QueryRowContext(ctx, dependencyQuery, dependencyArgs...).Scan(&blockers); err != nil {
 		return err
 	}
@@ -1936,15 +1843,7 @@ func (s *Server) finishTaskRunTx(ctx context.Context, tx *sql.Tx, runID, runStat
 			return err
 		}
 		if autoReview && !supervised {
-			// 与 reviewTask 的守卫一致：仍有自动编排作业在进行（含等待合并）时
-			// 不允许验收，回退为待验收，交由后续手动/编排流程处理。
-			var busy bool
-			if err := tx.QueryRowContext(ctx, `select exists(select 1 from task_orchestration_jobs where task_id=? and status in ('queued','preparing','implementing','checking','awaiting_main','integrated_to_dev'))`, taskID).Scan(&busy); err != nil {
-				return err
-			}
-			if !busy {
-				taskStatus = taskDone
-			}
+			taskStatus = taskDone
 		}
 	case "failed", "stopped", "interrupted":
 		taskRunTerminalStatus, taskStatus = runStatus, taskActionRequired

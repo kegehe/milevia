@@ -77,7 +77,6 @@ import { MobileGitPanel, type MobileGitPanelHandle } from "../features/git/Mobil
 // 优化建议：面板整块复用桌面端 InsightsPanel，错误经 toast 落地（`.mobile-error` 在
 // 这张 inset:0 的面板遮罩之下，用户看不到 —— 与 MobileGitPanel 头注同一个成因）。
 import { MobileOptimizationPanel } from "../features/optimization/MobileOptimizationPanel";
-import { MobileSupervisionPanel } from "../features/supervision/MobileSupervisionPanel";
 import { toast } from "sonner";
 import { projectFileReference } from "../lib/project-path";
 import type { NavigationGuard } from "../components/ProjectLayout";
@@ -1150,7 +1149,6 @@ export default function MobileRemotePage() {
   // 优化建议是 inset:0 的整页浮层（z-index 60），与任务队列同一形态：不是会话视图的
   // 子态槽位（sessionSub），不参与顶栏子标题，返回键直接收掉整层。
   const [optimizationOpen, setOptimizationOpen] = useState(false);
-  const [supervisionScope, setSupervisionScope] = useState("");
   // 扫描工具的用户选择。null = 还没选过，回落到当前会话的工具。
   const [optimizationAgent, setOptimizationAgent] = useState<AgentID | null>(null);
   // 会话视图的顶栏：返回 + 会话名 + 刷新 + 新会话 + ⋯。刷新和新会话是高频入口，
@@ -2339,8 +2337,6 @@ export default function MobileRemotePage() {
     // 依赖只写 snapshot：待确认表在 ref 里，快照每前进一次就重新对一遍账。
   }, [snapshot]);
   const project = projects.find((item) => item.id === selectedProject);
-  const supervisionProjectKey = JSON.stringify([instanceID, project?.id]);
-  const supervisionOpen = supervisionScope === supervisionProjectKey;
   // Keep the agent visible wherever the mobile conversation title is shown.
   // The API title remains untouched; this is presentation-only decoration.
   const snapshotConversations = project?.conversations || [];
@@ -2831,7 +2827,6 @@ export default function MobileRemotePage() {
       if (tasksOpen) { setTasksOpen(false); return true; }
       // 优化建议同样是整页 fixed 浮层，排在 tasksOpen 之后（两者同层，先收先开的语义不受影响）。
       if (optimizationOpen) { setOptimizationOpen(false); return true; }
-      if (supervisionOpen) { setSupervisionScope(""); return true; }
       // 展开着的消息图标行虽然不是浮层（它就在气泡里、不遮任何东西），返回键也先收它：
       // 返回的语义是"收掉当前这一层动作"，直接退出会话视图等于把用户刚展开的状态丢掉。
       // ⚠️ 判据用 `messageActionOpen`（**界面上真的有这一排**），不能用 `messageActionId`：
@@ -4013,7 +4008,7 @@ export default function MobileRemotePage() {
   //
   // 目标会话由手机端显式指给电脑端，与桌面端那颗下发键完全一致（TaskQueue 也是带上
   // 它正在看的那条会话）。不带的话电脑端会自己挑"项目里最近活跃的空闲会话"，可能挑中
-  // 编排用的后台会话（is_current=0，见 orchestration.go 的 createOrchestrationConversation）
+  // 旧后台会话（is_current=0）
   // —— 手机端快照每个项目只带一条会话，那种会话它根本渲染不出来：症状就是
   // "点了下发，屏幕上什么都没发生，人还钉在任务队列上"。
   //
@@ -4289,7 +4284,7 @@ export default function MobileRemotePage() {
     // 「引用」与「技能」一样不计入 draft：它是一颗可以单独摘掉的胶囊，不是用户写的正文。
     if (!draft && refs.length === 0 && !quote && files.length === 0) return;
     if (target.isOrchestration) {
-      setError("编排任务会话只能查看，请在任务队列中继续处理");
+      setError("历史系统会话只能查看");
       return;
     }
     // 先拼引用块再交给 composeSkillMessage，得到的顺序是「技能指令 → 引用块 → 正文」：
@@ -5138,7 +5133,6 @@ export default function MobileRemotePage() {
   function leaveConversationView() {
     setMobileView("projects");
     setTasksOpen(false);
-    setSupervisionScope("");
     // 优化建议浮层的渲染条件含 mobileView === "conversation"，但状态要在这里一起收：
     // 换项目 / 侧滑回列表后留着它，下次进任何一个项目它又会自己冒出来（与文件面板同一条纪律）。
     setOptimizationOpen(false);
@@ -5266,7 +5260,7 @@ export default function MobileRemotePage() {
   }
 
   // 会话视图专属的顶栏内容：标题固定用**项目名**。会话名不是"名字"而是**首条用户消息截出来的
-  // 前 80 字**（编排会话更是直接拿任务标题拼的），它会随对话内容变、长度不受控 —— 挂在顶栏这行
+  // 前 80 字**（历史系统会话更是直接拿任务标题拼的），它会随对话内容变、长度不受控 —— 挂在顶栏这行
   // 最大的字上，用户读到的是一句半截的话，而不是"我在哪儿"。项目名才是这一屏要回答的问题；
   // 具体是哪条会话，⋯ 菜单里的「历史会话」已经能看。
   // 三个会话入口与刷新收进 ⋯ 菜单。未完成任务数做成 ⋯ 上的小角标 —— 它是"一眼可见的状态"，
@@ -5481,7 +5475,7 @@ export default function MobileRemotePage() {
           {/* 交接上下文与旧药丸行同条件：只有 codex 会话出现（其它 CLI 没有这条能力）。 */}
           {conversation.agentId === "codex" && <button type="button" role="menuitem" disabled={conversationPending || conversationProcessing || handingOff || Boolean(conversation.isOrchestration)} onClick={() => { setHeaderMenuOpen(false); void startContextHandoff(); }}><HeaderMenuItemIcon kind="handoff" /><span>{handingOff ? "交接中…" : "交接上下文"}</span><span className="mobile-header-menu-aside"><small>接续到新会话</small></span></button>}
         </>}
-        <button type="button" role="menuitem" onClick={() => { setHeaderMenuOpen(false); setSupervisionScope(supervisionProjectKey); }}><HeaderMenuItemIcon kind="queue" /><span>任务托管</span></button><button type="button" role="menuitem" onClick={() => { setHeaderMenuOpen(false); setOptimizationOpen(true); }}><HeaderMenuItemIcon kind="spark" /><span>优化建议</span><span className="mobile-header-menu-aside"><small>分析与建议</small><HeaderMenuItemIcon kind="chevron" /></span></button></div>}</div></>}</div></header> : <header className="desktop-remote-header">
+        <button type="button" role="menuitem" onClick={() => { setHeaderMenuOpen(false); setOptimizationOpen(true); }}><HeaderMenuItemIcon kind="spark" /><span>优化建议</span><span className="mobile-header-menu-aside"><small>分析与建议</small><HeaderMenuItemIcon kind="chevron" /></span></button></div>}</div></>}</div></header> : <header className="desktop-remote-header">
       <div className="desktop-remote-head-main">
         <button className="desktop-remote-back" type="button" onClick={goBack} aria-label="返回项目总览" title="返回项目总览"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M19 12H5" /><path d="M11 18l-6-6 6-6" /></svg></button>
         <div className="desktop-remote-head-text">
@@ -5920,7 +5914,6 @@ export default function MobileRemotePage() {
     {/* 优化建议入口在顶栏 ⋯ 菜单的「会话设置」分组里（2026-11-18 方案F）。
         原先悬浮在输入条右上方的胶囊已删：它压在消息流最后一行上，且是全页唯一的
         绿色悬浮物。面板本身仍是会话视图上的整页浮层，开关走同一个 optimizationOpen。 */}
-    {mobileApp && mobileView === "conversation" && project && supervisionOpen && <MobileSupervisionPanel key={supervisionProjectKey} instanceId={instanceID} projectId={project.id} projectName={project.name} tasks={project.tasks} transport={projectRPC} onClose={() => setSupervisionScope("")} />}
     {mobileApp && mobileView === "conversation" && project && optimizationOpen && optimizationProject && <MobileOptimizationPanel
       project={optimizationProject}
       // 默认工具 = 用户上次在面板里选的 > 当前会话的 > claude-code。**不能**过
@@ -6030,6 +6023,6 @@ export default function MobileRemotePage() {
     </section></div>}
     {modelSheet !== false && <MobileModelSheet models={modelSheet} busy={sessionControlBusy === "model"} onClose={() => { if (sessionControlBusy !== "model") setModelSheet(false); }} onSelect={(model) => void applyModel(model)} onReasoning={(effort) => void applyReasoning(effort)} />}
     {permissionSheetOpen && <MobilePermissionSheet agentName={MOBILE_AGENTS.find((agent) => agent.id === conversation?.agentId)?.name || "Agent"} modes={MOBILE_AGENTS.find((agent) => agent.id === conversation?.agentId)?.permissionModes || []} current={conversation?.permissionMode || ""} busy={sessionControlBusy === "permission"} confirmingFullControl={confirmingFullControl} onClose={() => { if (sessionControlBusy === "permission") return; setConfirmingFullControl(false); setPermissionSheetOpen(false); }} onSelect={(mode) => void applyPermission(mode)} onConfirmFullControl={() => void applyPermission("full_control", true)} />}
-    {conversationHistoryOpen && <div className="mobile-conversation-history-backdrop" role="dialog" aria-modal="true" aria-labelledby="mobile-conversation-history-title" onClick={(event) => { if (event.target === event.currentTarget) setConversationHistoryOpen(false); }}><section className="mobile-conversation-history-dialog"><header><div><h2 id="mobile-conversation-history-title">历史会话</h2><small>{historyDirectoryProjectID === project?.id && historyDirectory ? `${historyDirectory.length} 个会话` : "正在同步目录"}</small></div><button type="button" onClick={() => setConversationHistoryOpen(false)} aria-label="关闭历史会话">×</button></header>{historyDirectoryLoading && <p className="mobile-empty">正在从电脑端读取全部会话...</p>}{historyDirectoryError && <p className="mobile-empty" role="status">{historyDirectoryError}</p>}{!historyDirectoryLoading && conversations.length === 0 ? <p className="mobile-empty">该项目还没有会话。</p> : <ul className="mobile-conversation-history-list">{conversations.map((item) => <li key={item.id}><button type="button" className={`mobile-conversation-history-item${item.id === conversation?.id ? " active" : ""}`} aria-current={item.id === conversation?.id ? "true" : undefined} onClick={() => { if (!project?.id || item.isOrchestration) return; void activateSharedConversation(project.id, item.id).then((activated) => { if (activated) { setConversationHistoryOpen(false); void loadConversationHistory(project.id, item.id); } }).catch((cause) => setError(cause instanceof Error ? cause.message : "无法切换当前会话")); }}><strong>{item.title || "未命名会话"}</strong><small>{conversationStatusLabel(item.status)}{item.isOrchestration ? " · 编排任务（只读）" : ""}{item.lastActivityAt ? ` · ${new Date(item.lastActivityAt).toLocaleString()}` : ""}</small></button></li>)}</ul>}</section></div>}
+    {conversationHistoryOpen && <div className="mobile-conversation-history-backdrop" role="dialog" aria-modal="true" aria-labelledby="mobile-conversation-history-title" onClick={(event) => { if (event.target === event.currentTarget) setConversationHistoryOpen(false); }}><section className="mobile-conversation-history-dialog"><header><div><h2 id="mobile-conversation-history-title">历史会话</h2><small>{historyDirectoryProjectID === project?.id && historyDirectory ? `${historyDirectory.length} 个会话` : "正在同步目录"}</small></div><button type="button" onClick={() => setConversationHistoryOpen(false)} aria-label="关闭历史会话">×</button></header>{historyDirectoryLoading && <p className="mobile-empty">正在从电脑端读取全部会话...</p>}{historyDirectoryError && <p className="mobile-empty" role="status">{historyDirectoryError}</p>}{!historyDirectoryLoading && conversations.length === 0 ? <p className="mobile-empty">该项目还没有会话。</p> : <ul className="mobile-conversation-history-list">{conversations.map((item) => <li key={item.id}><button type="button" className={`mobile-conversation-history-item${item.id === conversation?.id ? " active" : ""}`} aria-current={item.id === conversation?.id ? "true" : undefined} onClick={() => { if (!project?.id || item.isOrchestration) return; void activateSharedConversation(project.id, item.id).then((activated) => { if (activated) { setConversationHistoryOpen(false); void loadConversationHistory(project.id, item.id); } }).catch((cause) => setError(cause instanceof Error ? cause.message : "无法切换当前会话")); }}><strong>{item.title || "未命名会话"}</strong><small>{conversationStatusLabel(item.status)}{item.isOrchestration ? " · 历史记录（只读）" : ""}{item.lastActivityAt ? ` · ${new Date(item.lastActivityAt).toLocaleString()}` : ""}</small></button></li>)}</ul>}</section></div>}
   </main>;
 }

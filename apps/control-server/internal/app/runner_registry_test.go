@@ -113,7 +113,8 @@ func TestListRunnersEndpointKeepsEnvironmentOrder(t *testing.T) {
 			t.Fatalf("GET /api/runners 状态码 %d body=%s", recorder.Code, recorder.Body.String())
 		}
 		var payload []struct {
-			ID string `json:"id"`
+			ID    string `json:"id"`
+			Local *bool  `json:"local"`
 		}
 		if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
 			t.Fatalf("解析 /api/runners 响应失败：%v", err)
@@ -121,6 +122,9 @@ func TestListRunnersEndpointKeepsEnvironmentOrder(t *testing.T) {
 		ids := make([]string, 0, len(payload))
 		for _, item := range payload {
 			ids = append(ids, item.ID)
+			if item.Local == nil || *item.Local != (item.ID == server.localRunnerID()) {
+				t.Fatalf("runner %q 的本机标记错误：%s", item.ID, recorder.Body.String())
+			}
 		}
 		if !equalIDs(ids, want) {
 			t.Fatalf("第 %d 次 GET /api/runners 的顺序是 %v，期望 %v", attempt+1, ids, want)

@@ -365,11 +365,13 @@ func (s *Server) setScheduledTaskEnabled(w http.ResponseWriter, r *http.Request,
 	}
 	now := time.Now().UTC()
 	if enabled {
-		if task.ScheduleType == scheduledTaskOnce && (task.RunAt == nil || !task.RunAt.After(now)) {
-			writeError(w, http.StatusConflict, errors.New("a past one-time schedule cannot be resumed"))
-			return
-		}
-		if task.ScheduleType != scheduledTaskOnce {
+		if task.ScheduleType == scheduledTaskOnce {
+			if task.RunAt == nil || !task.RunAt.After(now) {
+				writeError(w, http.StatusConflict, errors.New("a past one-time schedule cannot be resumed"))
+				return
+			}
+			task.NextRunAt = task.RunAt
+		} else {
 			next, nextErr := nextScheduledTaskOccurrence(task, now)
 			if nextErr != nil {
 				writeError(w, http.StatusBadRequest, nextErr)
@@ -1095,13 +1097,45 @@ func (s *Server) claimDueScheduledTaskRuns(ctx context.Context, now time.Time) (
 		return nil, err
 	}
 	claimed := make([]ScheduledTaskRun, 0, len(tasks))
+	failedRunIDs := []string{}
 	for _, task := range tasks {
 		if task.NextRunAt == nil {
 			continue
 		}
 		selection, profileErr := s.scheduledRunProfileRevisionTx(ctx, tx, task)
 		if profileErr != nil {
-			return nil, profileErr
+			// A broken route/profile must fail only this occurrence. Returning the
+			// error here would roll back the whole claim transaction and block every
+			// other due task in this round (and every later round, since the broken
+			// task is still due). Record a failed run for the user to inspect and
+			// advance the task so other tasks proceed normally.
+			finishedAt := now
+			failedRun := ScheduledTaskRun{
+				ID:                     uuid.NewString(),
+				ScheduledTaskID:        task.ID,
+				ScheduledFor:           *task.NextRunAt,
+				Status:                 scheduledRunFailed,
+				TitleSnapshot:          task.Title,
+				AgentIDSnapshot:        task.AgentID,
+				PermissionModeSnapshot: task.PermissionMode,
+				PromptSnapshot:         scheduledTaskPrompt(task.Prompt, task.Skills),
+				SkillsSnapshot:         task.Skills,
+				FailureReason:          errorText(profileErr),
+				CreatedAt:              now,
+				FinishedAt:             &finishedAt,
+			}
+			skills, marshalErr := json.Marshal(failedRun.SkillsSnapshot)
+			if marshalErr != nil {
+				return nil, marshalErr
+			}
+			if _, err := tx.ExecContext(ctx, `insert into scheduled_task_runs (id,scheduled_task_id,scheduled_for,status,title_snapshot,agent_id_snapshot,permission_mode_snapshot,prompt_snapshot,skills_snapshot,failure_reason,created_at,finished_at) values (?,?,?,?,?,?,?,?,?,?,?,?)`, failedRun.ID, failedRun.ScheduledTaskID, failedRun.ScheduledFor, failedRun.Status, failedRun.TitleSnapshot, failedRun.AgentIDSnapshot, failedRun.PermissionModeSnapshot, failedRun.PromptSnapshot, string(skills), failedRun.FailureReason, failedRun.CreatedAt, *failedRun.FinishedAt); err != nil {
+				return nil, err
+			}
+			if err := s.advanceScheduledTaskAfterClaimTx(ctx, tx, task, now, true); err != nil {
+				return nil, err
+			}
+			failedRunIDs = append(failedRunIDs, failedRun.ID)
+			continue
 		}
 		run := ScheduledTaskRun{
 			ID:                      uuid.NewString(),
@@ -1124,17 +1158,7 @@ func (s *Server) claimDueScheduledTaskRuns(ctx context.Context, now time.Time) (
 		if _, err := tx.ExecContext(ctx, `insert into scheduled_task_runs (id,scheduled_task_id,scheduled_for,status,title_snapshot,agent_id_snapshot,permission_mode_snapshot,profile_revision_snapshot,route_revision_snapshot,prompt_snapshot,skills_snapshot,created_at) values (?,?,?,?,?,?,?,?,?,?,?,?)`, run.ID, run.ScheduledTaskID, run.ScheduledFor, run.Status, run.TitleSnapshot, run.AgentIDSnapshot, run.PermissionModeSnapshot, run.ProfileRevisionSnapshot, run.RouteRevisionSnapshot, run.PromptSnapshot, string(skills), run.CreatedAt); err != nil {
 			return nil, err
 		}
-		var next *time.Time
-		enabled := task.Enabled
-		if task.ScheduleType == scheduledTaskOnce {
-			enabled = false
-		} else {
-			next, err = nextScheduledTaskOccurrence(task, now)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `update scheduled_tasks set enabled=?,next_run_at=?,updated_at=? where id=? and enabled=1 and next_run_at=?`, boolToInt(enabled), next, now, task.ID, task.NextRunAt); err != nil {
+		if err := s.advanceScheduledTaskAfterClaimTx(ctx, tx, task, now, false); err != nil {
 			return nil, err
 		}
 		claimed = append(claimed, run)
@@ -1150,7 +1174,34 @@ func (s *Server) claimDueScheduledTaskRuns(ctx context.Context, now time.Time) (
 	for projectID := range broadcastProjectIDs {
 		s.broadcastStateEvent(stEvScheduledTasks, projectID)
 	}
+	for _, runID := range failedRunIDs {
+		s.notifyScheduledTaskRun(runID)
+	}
 	return claimed, nil
+}
+
+// advanceScheduledTaskAfterClaimTx moves a due task past the occurrence that was
+// just claimed. A failed claim also stamps last_run_at so the task list reflects
+// the attempt and the fetch-next / once-disable transition is identical to a
+// successfully queued run.
+func (s *Server) advanceScheduledTaskAfterClaimTx(ctx context.Context, tx *sql.Tx, task ScheduledTask, now time.Time, failed bool) error {
+	var next *time.Time
+	enabled := task.Enabled
+	if task.ScheduleType == scheduledTaskOnce {
+		enabled = false
+	} else {
+		var err error
+		next, err = nextScheduledTaskOccurrence(task, now)
+		if err != nil {
+			return err
+		}
+	}
+	if failed {
+		_, err := tx.ExecContext(ctx, `update scheduled_tasks set enabled=?,next_run_at=?,last_run_at=?,updated_at=? where id=? and enabled=1 and next_run_at=?`, boolToInt(enabled), next, now, now, task.ID, task.NextRunAt)
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `update scheduled_tasks set enabled=?,next_run_at=?,updated_at=? where id=? and enabled=1 and next_run_at=?`, boolToInt(enabled), next, now, task.ID, task.NextRunAt)
+	return err
 }
 
 var errScheduledTaskAlreadyActive = errors.New("scheduled task already has an active run")
@@ -1620,7 +1671,7 @@ func (s *Server) recoverInterruptedScheduledTasks(ctx context.Context) error {
 			return fmt.Errorf("recover queued scheduled task runs: %w", err)
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `update scheduled_task_runs set status=?,failure_reason=?,finished_at=?,conversation_id='' where status=? and run_id=''`, scheduledRunInterrupted, "Milevia was closed before this scheduled run could start.", now, scheduledRunQueued); err != nil {
+	if _, err := tx.ExecContext(ctx, `update scheduled_task_runs set status=?,failure_reason=?,finished_at=?,conversation_id='' where status=? and run_id=''`, scheduledRunInterrupted, "Milevia 在本次定时运行开始前已关闭，运行未启动。", now, scheduledRunQueued); err != nil {
 		return fmt.Errorf("recover queued scheduled task runs: %w", err)
 	}
 	if err := tx.Commit(); err != nil {

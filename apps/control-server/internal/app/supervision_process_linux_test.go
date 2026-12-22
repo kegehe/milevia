@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -44,114 +43,6 @@ func TestSupervisionLinuxNativeCLIRejectsInteropAndArbitraryScripts(t *testing.T
 		if _, err := supervisionNativeClaudeBinary(binary); err == nil {
 			t.Fatal("non-native CLI could escape Linux process containment", name)
 		}
-		if _, err := supervisionNativeCodexBinary(binary); err == nil {
-			t.Fatal("unrecognized Codex wrapper accepted", name)
-		}
-	}
-}
-
-func TestSupervisionLinuxVerificationRejectsInteropAndResolvesNativeNpm(t *testing.T) {
-	for _, body := range []string{"MZfake Windows executable", "#!/bin/sh\nexit 0\n"} {
-		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, "node"), []byte(body), 0700); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-		if _, _, err := supervisionNativeVerificationCommand("node", []string{"--version"}); err == nil {
-			t.Fatal("verification selected a non-native runtime")
-		}
-	}
-	// Use a real native runtime but synthetic package metadata; the wrapper is
-	// never executed. This covers Debian and npm-global symlink entry layouts.
-	t.Setenv("PATH", "/usr/bin:/bin")
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("native Node unavailable")
-	}
-	dir := t.TempDir()
-	entry := filepath.Join(dir, "npm", "bin", "npm-cli.js")
-	if err := os.MkdirAll(filepath.Dir(entry), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(entry, []byte("#!/usr/bin/env node\nconsole.log('fixture')"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "npm", "package.json"), []byte(`{"name":"npm","bin":{"npm":"bin/npm-cli.js"}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(entry, filepath.Join(dir, "npm-entry")); err != nil {
-		t.Fatal(err)
-	}
-	binDir := filepath.Join(dir, "bin")
-	if err := os.Mkdir(binDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(entry, filepath.Join(binDir, "npm")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(node, filepath.Join(binDir, "node")); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir)
-	binary, args, err := supervisionNativeVerificationCommand("npm", []string{"test"})
-	if err != nil || binary == "" || len(args) != 2 || args[0] != entry || args[1] != "test" {
-		t.Fatal("standard Linux npm entry was not resolved", binary, args, err)
-	}
-}
-
-func TestSupervisionLinuxCodexResolvesHoistedAndNestedNativePackages(t *testing.T) {
-	arch, triple := "x64", "x86_64-unknown-linux-musl"
-	if runtime.GOARCH == "arm64" {
-		arch, triple = "arm64", "aarch64-unknown-linux-musl"
-	}
-	for _, layout := range []string{"hoisted", "nested", "legacy"} {
-		t.Run(layout, func(t *testing.T) {
-			prefix := t.TempDir()
-			root := filepath.Join(prefix, "node_modules", "@openai", "codex")
-			entry := filepath.Join(root, "bin", "codex.js")
-			if err := os.MkdirAll(filepath.Dir(entry), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(entry, []byte("#!/usr/bin/env node\nthrow Error('never execute npm wrapper')"), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(root, "package.json"), []byte(`{"name":"@openai/codex","version":"99.0.0","bin":{"codex":"bin/codex.js"}}`), 0600); err != nil {
-				t.Fatal(err)
-			}
-			var native string
-			switch layout {
-			case "hoisted":
-				native = filepath.Join(filepath.Dir(root), "codex-linux-"+arch, "vendor", triple, "bin", "codex")
-			case "nested":
-				native = filepath.Join(root, "node_modules", "@openai", "codex-linux-"+arch, "vendor", triple, "bin", "codex")
-			case "legacy":
-				native = filepath.Join(root, "vendor", triple, "codex", "codex")
-			}
-			if err := os.MkdirAll(filepath.Dir(native), 0700); err != nil {
-				t.Fatal(err)
-			}
-			body, err := os.ReadFile("/bin/sh")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(native, body, 0700); err != nil {
-				t.Fatal(err)
-			}
-			bin := filepath.Join(prefix, "codex")
-			if err := os.Symlink(entry, bin); err != nil {
-				t.Fatal(err)
-			}
-			resolved, err := supervisionNativeCodexBinary(bin)
-			if err != nil || resolved != native {
-				t.Fatal("standard Linux npm install rejected", layout, resolved, err)
-			}
-			if err := os.WriteFile(native, []byte("MZforeign interoperability binary"), 0700); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := supervisionNativeCodexBinary(bin); err == nil {
-				t.Fatal("foreign platform package accepted")
-			}
-		})
 	}
 }
 

@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildSupervisionTargets } from "../../../scripts/build-supervision-targets.mjs";
+import { buildWorkspaceGuardTargets } from "../../../scripts/build-workspace-guard-targets.mjs";
 
 const desktopRoot = resolve(import.meta.dirname, "..");
 const controlRoot = resolve(desktopRoot, "../control-server");
@@ -217,7 +217,7 @@ prepareAgentBootstrapConfig();
 
 // Target helpers use no business DB and intentionally build without CGO. Keep
 // their platform/hash manifest separate from the Windows sidecar's CGO cache.
-buildSupervisionTargets({ out: resolve(binaries, "supervision-targets"), force });
+buildWorkspaceGuardTargets({ out: resolve(binaries, "supervision-targets"), force });
 
 const controlNeeded = force || shouldRebuild(controlOutput, fingerprint);
 const approvalNeeded = force || shouldRebuild(approvalOutput, fingerprint);

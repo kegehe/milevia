@@ -111,8 +111,164 @@ func runManagerKeyForWorkspace(projectID string, workspace ConversationWorkspace
 	return runManagerKey(projectID, workspace.Path)
 }
 
+type ConversationWorkspaceCapabilities struct {
+	CanCreateIsolated bool   `json:"canCreateIsolated"`
+	CreateReason      string `json:"createReason,omitempty"`
+}
+
+type ConversationWorkspaceList struct {
+	Items        []ConversationWorkspace           `json:"items"`
+	Capabilities ConversationWorkspaceCapabilities `json:"capabilities"`
+}
+
+// conversationWorkspaceCapabilities 是「新建隔离 Worktree」按钮的前置能力判断。
+// 规则与 createConversationWorktree 的拒绝条件保持一致，前端只读取这里的结果，
+// 不自行拼接 runner / 导入会话 / Git 仓库判断。
+func (s *Server) conversationWorkspaceCapabilities(ctx context.Context, conversationID string, project Project, importSource string) ConversationWorkspaceCapabilities {
+	fail := func(reason string) ConversationWorkspaceCapabilities {
+		return ConversationWorkspaceCapabilities{CanCreateIsolated: false, CreateReason: reason}
+	}
+	// 这里只判断结构性能力（导入、runner、Git 仓库）。运行中 / 交接中 / 附件上传中等
+	// 临时状态由前端禁用态和创建接口本身按当下状态拒绝，避免缓存的能力值在运行结束后
+	// 仍把按钮留在禁用态。
+	if strings.TrimSpace(importSource) != "" {
+		return fail("终端导入会话不支持创建隔离 Worktree")
+	}
+	if err := rejectActiveSupervisionConversation(ctx, s.db, conversationID); err != nil {
+		return fail(err.Error())
+	}
+	if !isLocalRunnerID(project.Runner) && project.Runner != "wsl-local" {
+		return fail("仅本机或 WSL 本机项目支持创建隔离 Worktree")
+	}
+	runner, repo, err := s.gitRunnerForProject(ctx, project.ID)
+	if err != nil {
+		return fail("当前项目不是可读取的 Git 仓库，或仓库还没有提交")
+	}
+	git, ok := runner.(workspaceGitRunner)
+	if !ok {
+		return fail("当前运行环境不支持创建隔离 Worktree")
+	}
+	base, err := git.runGit(ctx, repo, "rev-parse", "HEAD")
+	if err != nil || strings.TrimSpace(string(base)) == "" {
+		return fail("当前项目不是可读取的 Git 仓库，或仓库还没有提交")
+	}
+	return ConversationWorkspaceCapabilities{CanCreateIsolated: true}
+}
+
+// inspectConversationWorkspaceRemoval 是归档接口的只读预检：提前告诉管理面板
+// 「为什么暂时不能移除」，避免用户点下去才收到 409。真正删除仍由
+// archiveConversationWorkspace 在项目锁内重新校验，这里不执行任何写入。
+func (s *Server) inspectConversationWorkspaceRemoval(ctx context.Context, project Project, conversationID, conversationStatus, activeID string, workspace ConversationWorkspace) (bool, string) {
+	if workspace.Mode != "isolated_worktree" || workspace.State != "ready" {
+		return false, "仅就绪的隔离 Worktree 可以移除"
+	}
+	if workspace.ID == activeID || workspace.Active {
+		return false, "当前正在使用的工作区不能移除"
+	}
+	if conversationStatus != "idle" {
+		return false, "请先停止当前运行，再移除闲置 Worktree"
+	}
+	if err := rejectActiveSupervisionConversation(ctx, s.db, conversationID); err != nil {
+		return false, err.Error()
+	}
+	expected, err := s.workspacePathIsExpectedForProject(ctx, project, workspace)
+	if err != nil {
+		return false, "暂时无法确认工作区归属，请稍后重试"
+	}
+	if !expected {
+		return false, "工作区路径不是本会话创建的受控 Worktree"
+	}
+	handingOff, err := s.conversationHandoffInProgress(ctx, conversationID)
+	if err != nil {
+		return false, "暂时无法确认会话状态，请稍后重试"
+	}
+	if handingOff {
+		return false, "上下文交接进行中，完成后再移除"
+	}
+	var activeRuns int
+	if err := s.db.QueryRowContext(ctx, `select count(*) from runs r join conversation_workspaces w on w.id=r.workspace_id join conversations c on c.id=w.conversation_id where c.project_id=? and w.path=? and r.status in ('queued','running')`, project.ID, workspace.Path).Scan(&activeRuns); err != nil || activeRuns != 0 {
+		return false, "还有运行中的任务正在使用这个 Worktree"
+	}
+	var otherReferences int
+	if err := s.db.QueryRowContext(ctx, `select count(*) from conversation_workspaces w join conversations c on c.id=w.conversation_id where w.id<>? and c.project_id=? and w.path=? and w.state in ('ready','provisioning')`, workspace.ID, project.ID, workspace.Path).Scan(&otherReferences); err != nil {
+		return false, "暂时无法确认工作区引用，请稍后重试"
+	}
+	if otherReferences > 0 {
+		return true, ""
+	}
+	if s.workspaceHasTerminalForPath(ctx, project.ID, workspace.Path) || s.workspaceProjectRunActive(project.ID, workspace.Path) {
+		return false, "请先关闭使用这个 Worktree 的终端或停止项目运行"
+	}
+	runner, repo, err := s.gitRunnerForProject(ctx, project.ID)
+	if err != nil {
+		return false, "当前项目 Git 状态不可读取，暂时无法移除"
+	}
+	git, ok := runner.(workspaceGitRunner)
+	if !ok {
+		return false, "当前运行环境不支持清理隔离 Worktree"
+	}
+	if err := guardWSLUncHostAccess(workspace.Path); err != nil {
+		return false, err.Error()
+	}
+	pathExists := false
+	if _, statErr := os.Stat(workspace.Path); statErr == nil {
+		pathExists = true
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return false, "无法检查 Worktree 目录"
+	}
+	if pathExists {
+		dirty, err := git.runGit(ctx, workspace.Path, "status", "--porcelain")
+		if err != nil {
+			return false, "无法检查 Worktree 改动"
+		}
+		if strings.TrimSpace(string(dirty)) != "" {
+			return false, "工作区有未提交改动，请先提交或放弃改动"
+		}
+	}
+	// 目录仍存在时按实际目录清理（与归档接口一致）；只有目录已缺失才需要查 Git worktree
+	// 注册记录，避免 Windows 8.3 短路径与 git 输出的长路径在比较时误判为未注册。
+	registered := pathExists
+	if !pathExists {
+		registered, err = conversationWorktreeRegistered(ctx, git, repo, workspace.Path)
+		if err != nil {
+			return false, "无法检查 Worktree 注册信息"
+		}
+	}
+	if workspace.Branch != "" {
+		branchExists, err := conversationBranchExists(ctx, git, repo, workspace.Branch)
+		if err != nil {
+			return false, "无法检查专用分支"
+		}
+		if branchExists && (pathExists || registered) {
+			if _, err := git.runGit(ctx, repo, "merge-base", "--is-ancestor", workspace.Branch, "HEAD"); err != nil {
+				return false, "专用分支尚未合并到当前分支，请先合并或保留改动"
+			}
+		}
+	}
+	return true, ""
+}
+
 func (s *Server) listConversationWorkspaces(w http.ResponseWriter, r *http.Request) {
 	conversationID := chi.URLParam(r, "conversationID")
+	var projectID, status, importSource, activeID string
+	err := s.db.QueryRowContext(r.Context(), `select c.project_id,coalesce(c.status,''),coalesce(c.import_source_path,''),coalesce(c.active_workspace_id,'') from conversations c where c.id=?`, conversationID).Scan(&projectID, &status, &importSource, &activeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusOK, ConversationWorkspaceList{Items: []ConversationWorkspace{}, Capabilities: ConversationWorkspaceCapabilities{CanCreateIsolated: false, CreateReason: "会话不存在或已被删除"}})
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	project, err := s.getProjectByID(r.Context(), projectID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, http.StatusOK, ConversationWorkspaceList{Items: []ConversationWorkspace{}, Capabilities: ConversationWorkspaceCapabilities{CanCreateIsolated: false, CreateReason: "项目不存在或已被删除"}})
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	rows, err := s.db.QueryContext(r.Context(), `select w.id,w.conversation_id,w.generation,w.mode,w.path,w.branch,w.base_revision,w.state,w.created_at,w.archived_at,w.id=c.active_workspace_id
 		from conversation_workspaces w join conversations c on c.id=w.conversation_id where w.conversation_id=? order by w.generation desc`, conversationID)
 	if err != nil {
@@ -130,10 +286,25 @@ func (s *Server) listConversationWorkspaces(w http.ResponseWriter, r *http.Reque
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, items)
+	// SQLite 单连接：后续预检会查库，必须先释放列表结果集，不能靠 defer 拖到函数返回。
+	if err := rows.Close(); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	for index := range items {
+		item := &items[index]
+		if item.Mode == "isolated_worktree" && item.State == "ready" && !item.Active {
+			item.CanRemove, item.RemoveReason = s.inspectConversationWorkspaceRemoval(r.Context(), project, conversationID, status, activeID, *item)
+		}
+	}
+	writeJSON(w, http.StatusOK, ConversationWorkspaceList{
+		Items:        items,
+		Capabilities: s.conversationWorkspaceCapabilities(r.Context(), conversationID, project, importSource),
+	})
 }
 
 func conversationWorktreePath(projectPath, projectID, conversationID string, generation int) string {

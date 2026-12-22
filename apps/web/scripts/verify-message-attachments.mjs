@@ -224,7 +224,10 @@ async function verifyConversationPage(browser, base) {
       discoveryRequests.push(url.searchParams.get("conversationId"));
       data = p.endsWith("/plugins") ? { plugins: [], note: "fixture" } : [];
     } else if (p.includes("/workspaces/") && p.endsWith("/activate")) { activeWorkspace = p.split("/").at(-2); data = {}; }
-    else if (p.endsWith("/workspaces")) data = ["workspace-1", "workspace-2"].map((id, i) => ({ id, conversationId: conversation.id, mode: i ? "isolated_worktree" : "shared_project", state: "ready", active: activeWorkspace === id, generation: i + 1 }));
+    else if (p.endsWith("/workspaces")) data = {
+      items: ["workspace-1", "workspace-2"].map((id, i) => ({ id, conversationId: conversation.id, mode: i ? "isolated_worktree" : "project_shared", state: "ready", active: activeWorkspace === id, generation: i + 1, branch: i ? "milevia/conversation-fixture-2" : "main", canRemove: false, removeReason: i ? "工作区有未提交改动，请先提交或放弃改动" : "" })),
+      capabilities: { canCreateIsolated: true },
+    };
     else if (p.endsWith("/usage")) data = { context: { model: "" }, session: { taskCount: 0 } };
     else if (p.endsWith("/checkpoints")) data = { checkpoints: [] };
     else if (p.endsWith("/activity")) data = { conversations: [], missingConversationIds: [] };
