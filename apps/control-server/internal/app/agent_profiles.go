@@ -1394,7 +1394,8 @@ func (s *Server) selectPoolProfileRevisionTx(ctx context.Context, tx *sql.Tx, ro
 	}
 	rows, err := tx.QueryContext(ctx, `select r.id from credential_pool_revision_members m join agent_profiles p on p.id=m.profile_id join agent_profile_revisions r on r.id=m.profile_revision_id
 		where m.pool_revision_id=? and m.enabled=1 and p.enabled=1 and p.runner_id=? and p.agent_id=? and r.state in ('active','deprecated')
-		order by (select count(*) from quota_reservations q where q.profile_revision_id=r.id and q.state in ('reserved','running')),p.id`, poolRevisionID, runnerID, agentID)
+		order by case when ? in ('round_robin','fair_queue') then 0 else
+			(select count(*) from quota_reservations q where q.profile_revision_id=r.id and q.state in ('reserved','running')) end,p.id`, poolRevisionID, runnerID, agentID, strategy)
 	if err != nil {
 		return "", err
 	}

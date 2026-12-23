@@ -52,13 +52,15 @@ func (s *Server) projectMCPAllowMcpJson(ctx context.Context, projectID string) b
 	return allow != 0
 }
 
-func (s *Server) setProjectMCPAllowMcpJson(ctx context.Context, projectID string, allow bool) error {
+func setProjectMCPAllowMcpJson(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, projectID string, allow bool) error {
 	now := time.Now().UTC()
 	if !allow {
-		_, err := s.db.ExecContext(ctx, `delete from mcp_project_settings where project_id=?`, projectID)
+		_, err := db.ExecContext(ctx, `delete from mcp_project_settings where project_id=?`, projectID)
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `insert into mcp_project_settings (project_id,allow_mcpjson,updated_at) values (?,1,?)
+	_, err := db.ExecContext(ctx, `insert into mcp_project_settings (project_id,allow_mcpjson,updated_at) values (?,1,?)
 		on conflict(project_id) do update set allow_mcpjson=1, updated_at=excluded.updated_at`, projectID, now)
 	return err
 }

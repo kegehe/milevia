@@ -220,6 +220,15 @@ func fsListingContext(r *http.Request) context.Context {
 }
 
 func (s *Server) fsReadDir(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("workspaceOnly") == "true" {
+		workspace, err := s.resolveFSWorkspace(r)
+		if err != nil {
+			s.writeFSError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"entries": []FileEntry{}, "workspaceId": workspace.Workspace.ID})
+		return
+	}
 	path := r.URL.Query().Get("path")
 	// depth 缺省为 1，与加入这个参数之前完全一致：桌面端不传它，拿到的仍是扁平的
 	// 一层 entries。手机端显式传 depth（默认 3）拿带 children 的子树，把"每个目录

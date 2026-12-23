@@ -2,6 +2,24 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { consumeMobileEventStream } from "./use-mobile-remote-event-stream";
+import { deduplicateMobileEvents } from "./mobile-stream-state";
+
+test("重连回放跳过已处理帧，补收乱序帧，保留处理失败的重试机会", () => {
+  const processed: string[] = [];
+  let fail = true;
+  const deliver = deduplicateMobileEvents((event) => {
+    if (event.lastEventId === "14" && fail) {
+      fail = false;
+      throw new Error("入队失败");
+    }
+    processed.push(event.lastEventId);
+  });
+  const send = (lastEventId: string) => deliver(new MessageEvent("message", { lastEventId }));
+  ["10", "11", "13", "10", "11", "12"].forEach(send);
+  assert.throws(() => send("14"));
+  send("14");
+  assert.deepEqual(processed, ["10", "11", "13", "12", "14"]);
+});
 
 const source = await readFile(new URL("./use-mobile-remote-event-stream.ts", import.meta.url), "utf8");
 

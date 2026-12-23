@@ -60,6 +60,10 @@ func (s *Server) startConversationHandoff(w http.ResponseWriter, r *http.Request
 	}
 
 	s.projectLifecycleMu.Lock()
+	if s.rejectCheckpointRewind(w, conversationID) {
+		s.projectLifecycleMu.Unlock()
+		return
+	}
 	if err := rejectActiveSupervisionConversation(r.Context(), s.db, conversationID); err != nil {
 		s.projectLifecycleMu.Unlock()
 		writeError(w, http.StatusConflict, err)

@@ -179,14 +179,19 @@ test("历史页按会话回退节点的可见性过滤本地缓存", async () =>
   assert.deepEqual(controller.getSnapshot().pages.c.messages, ["kept"]);
 });
 
-test("续页收到新回退边界时同时清理已缓存的首屏", async () => {
-  const replies = [
-    { messages: ["discarded"], hasMoreMessages: true, nextCursor: "older" },
-    { messages: ["kept"], messagesCutoff: "cutoff", messagesVisibleAfter: "rewound" },
-  ];
+test("续页遇到回退时清理已缓存的首屏并从新首屏查询", async () => {
+  const boundary = { messagesCutoff: "2026-12-01T00:00:00Z", messagesVisibleAfter: "2026-12-01T00:00:05Z" };
+  const calls: string[] = [];
   const second = deferred<Reply>();
   const controller = createMobileConversationHistory<string, string>({
-    request: async (_p, _c, _op, params) => params.cursor ? second.promise : { ok: true, data: replies[0] },
+    request: async (_p, _c, _op, params) => {
+      calls.push(params.cursor || "");
+      if (params.cursor) return second.promise;
+      const data = calls.length === 1
+        ? { messages: ["discarded"], hasMoreMessages: true, nextCursor: "older" }
+        : { ...boundary, messages: ["kept"] };
+      return { ok: true, data };
+    },
     messages: (value) => value as string[],
     index: () => null,
     merge: (previous, next) => [...previous, ...next],
@@ -197,8 +202,9 @@ test("续页收到新回退边界时同时清理已缓存的首屏", async () =>
   const loading = controller.load("p", "c");
   await tick();
   assert.deepEqual(controller.getSnapshot().pages.c.messages, ["discarded"]);
-  second.resolve({ ok: true, data: replies[1] });
+  second.resolve({ ok: true, data: { ...boundary, messages: ["older"] } });
   await loading;
+  assert.deepEqual(calls, ["", "older", ""]);
   assert.deepEqual(controller.getSnapshot().pages.c.messages, ["kept"]);
 });
 

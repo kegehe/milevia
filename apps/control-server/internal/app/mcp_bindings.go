@@ -139,15 +139,13 @@ func (s *Server) applyProjectMCPPatch(ctx context.Context, projectID string, inp
 			return http.StatusInternalServerError, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return http.StatusInternalServerError, err
-	}
-	// 放行 `.mcp.json` 是高权限设置（会让项目根目录声明的第三方 server 被自动启动），
-	// 因此单独写入；视图由调用方在锁外刷新。
 	if input.AllowMcpJson != nil {
-		if err := s.setProjectMCPAllowMcpJson(ctx, projectID, *input.AllowMcpJson); err != nil {
+		if err := setProjectMCPAllowMcpJson(ctx, tx, projectID, *input.AllowMcpJson); err != nil {
 			return http.StatusInternalServerError, err
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return http.StatusInternalServerError, err
 	}
 	return 0, nil
 }

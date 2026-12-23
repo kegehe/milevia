@@ -67,6 +67,46 @@ async function mockAPI(route) {
   await route.fulfill({ json: data });
 }
 
+async function verifyUnsavedFileNavigation(browser, base) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(15_000);
+  try {
+    await page.route("**/api/**", mockAPI);
+    await page.route("**/api/projects/p/fs/**", (route) => {
+      const action = new URL(route.request().url()).pathname.split("/").at(-1);
+      const stat = { name: "draft.txt", path: "draft.txt", isDir: false, size: 4, isText: true, mimeType: "text/plain" };
+      return route.fulfill({ json: action === "tree" ? { workspaceId: "workspace-a", entries: [stat] }
+        : action === "stat" ? stat : { content: "text", stat, version: "v1" } });
+    });
+    await page.goto(base + "/projects/p/conversations/current", { waitUntil: "domcontentloaded", timeout: 60_000 });
+    await page.waitForFunction(() => typeof window.__mileviaNavigate === "function");
+    await page.evaluate(() => window.__mileviaNavigate("/projects/p/files"));
+    await page.getByText("draft.txt", { exact: true }).first().click();
+    await page.getByRole("button", { name: "编辑", exact: true }).click();
+    const editor = page.locator(".file-editor .cm-content");
+    await editor.fill("保留草稿");
+    await page.locator(".file-tab-dirty").waitFor();
+    const dialog = page.getByRole("dialog", { name: "放弃未保存的更改？" });
+    for (const leave of [
+      () => page.evaluate(() => window.__mileviaNavigate("/projects/p/conversations/current")),
+      () => page.evaluate(() => history.back()),
+      () => page.locator(".back-projects").click(),
+    ]) {
+      await leave();
+      await dialog.getByRole("button", { name: "取消" }).click();
+      await dialog.waitFor({ state: "hidden" });
+      assert.equal(new URL(page.url()).pathname, "/projects/p/files");
+      assert.equal(await editor.textContent(), "保留草稿");
+    }
+    await page.evaluate(() => history.back());
+    await dialog.getByRole("button", { name: "放弃更改" }).click();
+    await page.waitForURL("**/projects/p/conversations/current");
+    console.log("通过未保存文件离开保护，覆盖托盘跳转、后退、项目导航、取消与放弃");
+  } finally {
+    await page.close();
+  }
+}
+
 async function verifyHistory(browser, base, viewport) {
   const page = await browser.newPage({ viewport });
   const pageErrors = [];
@@ -408,6 +448,7 @@ try {
   await server.listen();
   const base = `http://127.0.0.1:${server.httpServer.address().port}`;
   browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined });
+  await verifyUnsavedFileNavigation(browser, base);
   await verifyHistory(browser, base, { width: 1280, height: 720 });
   await verifyHistory(browser, base, { width: 800, height: 740 });
   await verifyIndependentWorkspaceLabels(browser, base);

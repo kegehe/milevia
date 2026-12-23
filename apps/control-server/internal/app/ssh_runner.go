@@ -1324,13 +1324,7 @@ func (r *sshRunner) Run(ctx context.Context, request AgentRunRequest, sink Agent
 	// 模型选择与本地 runner 对齐：会话/档案指定的模型经 shellQuote 拼进远端命令
 	// （远端 claude 的 --model）。此前 SSH 路径完全没有模型参数，"项目 AI 配置里
 	// 填的模型"在 SSH 项目上会静默失效。
-	modelArg := ""
-	if request.Model != "" {
-		modelArg = " --model " + shellQuote(request.Model)
-	}
-	if request.ReasoningEffort != "" {
-		modelArg += " --effort " + shellQuote(request.ReasoningEffort)
-	}
+	modelArg := sshClaudeModelArgs(request.Model, request.ReasoningEffort)
 	// --allowedTools（只读执行）要求 prompt 经 stdin 提供（`claude ... -` 读 stdin）；
 	// 否则按 argv 传 prompt。
 	// MCP：优先 SFTP 写远端 0600 文件（不进 shell argv）；SFTP 不可用时才回退到
@@ -1886,10 +1880,7 @@ func (r *sshRunner) StartSession(ctx context.Context, req AgentSessionRequest) (
 	// 各错误分支在 return 前显式删除。
 	// 长驻远端会话同样按会话/档案指定的模型启动；模型变化会经
 	// conversationSessionManager 退役旧会话后带新 --model 重启。
-	modelArg := ""
-	if req.Model != "" {
-		modelArg = " --model " + shellQuote(req.Model)
-	}
+	modelArg := sshClaudeModelArgs(req.Model, req.ReasoningEffort)
 	// 与本地/WSL 同口径：把 MCP 启动等待压到用户配置的上限内。远端没有 env 通道，
 	// 用 "VAR=VAL claude ..." 的进程级前缀设置，不污染远端 shell（也不会进 ps 的
 	// 环境列表，值本身不是密钥）。
@@ -1984,6 +1975,17 @@ func (r *sshRunner) StartSession(ctx context.Context, req AgentSessionRequest) (
 	}()
 
 	return sshSess, nil
+}
+
+func sshClaudeModelArgs(model, effort string) string {
+	args := ""
+	if model != "" {
+		args = " --model " + shellQuote(model)
+	}
+	if effort != "" {
+		args += " --effort " + shellQuote(effort)
+	}
+	return args
 }
 
 func sshClaudePermissionArgs(permissionMode, approvalHookCmd string, autoApproveTools []string) string {

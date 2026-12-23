@@ -67,7 +67,7 @@ function TaskToolbarIcon({ name }: { name: "board" | "list" | "batch" | "plus" |
   return <svg className="task-toolbar-icon" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">{paths[name]}</svg>;
 }
 
-export function TaskBoard({ projectID, projectName, initialTaskID, permissionMode, request, fail, close, onDispatched }: { projectID: string; projectName?: string; initialTaskID?: string; permissionMode?: ExecutionPolicy; request: Request; fail: (message: string) => void; close: () => void; onDispatched: (message: { id: string; role: "user" | "assistant"; content: string; createdAt: string }, runID: string) => void }) {
+export function TaskBoard({ projectID, projectName, initialTaskID, request, fail, onDispatched }: { projectID: string; projectName?: string; initialTaskID?: string; request: Request; fail: (message: string) => void; onDispatched: (conversationId: string) => void }) {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [view, setView] = useState<"board" | "list">("board");
   const [query, setQuery] = useState("");
@@ -113,7 +113,7 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
 
   const loadDetail = useCallback(async (taskID: string) => {
     const requestVersion = ++detailRequestVersion.current;
-    const next = await request<TaskDetail>(`/api/tasks/${taskID}`);
+    const next = await request<TaskDetail>(`/api/tasks/${taskID}?dispatchTarget=true`);
     if (mountedRef.current && requestVersion === detailRequestVersion.current) setDetail(next);
     return next;
   }, [request]);
@@ -242,16 +242,16 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
     if (taskID) await loadDetail(taskID);
   };
 
-  const dispatch = async () => {
-    if (!detail) return;
+  const dispatch = async (reviewNote?: string) => {
+    if (!detail?.dispatchTarget) return;
     if (!mountedRef.current) return;
     setBusy("dispatch");
     try {
-      const result = await request<{ message: { id: string; role: "user" | "assistant"; content: string; createdAt: string }; runId: string }>(`/api/tasks/${detail.id}/dispatch`, { method: "POST", body: "{}" });
+      const result = await request<{ message: { conversationId: string } }>(`/api/tasks/${detail.id}/dispatch`, { method: "POST", body: JSON.stringify({
+        conversationId: detail.dispatchTarget.conversationId, confirmedTarget: detail.dispatchTarget, expectedDescription: detail.description, reviewNote,
+      }) });
       if (!mountedRef.current) return;
-      onDispatched(result.message, result.runId);
-      void loadTasks().catch((cause) => { if (mountedRef.current) fail(cause instanceof Error ? cause.message : "无法刷新任务列表"); });
-      close();
+      onDispatched(result.message.conversationId);
     } catch (cause) { if (mountedRef.current) fail(cause instanceof Error ? cause.message : "无法下发任务"); }
     finally { if (mountedRef.current) setBusy(""); }
   };
@@ -262,19 +262,24 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
     if (!detail) return;
     if (!mountedRef.current) return;
     const priorRuns = detail.runs.length;
+    const target = detail.dispatchTarget;
+    if (!target) { fail("没有可下发的普通会话，请先打开项目会话"); return; }
+    let includeNote = false;
     setPendingConfirm({
       title: priorRuns > 0 ? "重新下发任务" : "下发任务",
       message: (
         <>
           <p className="task-dispatch-title">「{taskDisplayTitle(detail)}」</p>
-          <p className="task-dispatch-note">将使用<b>「{policyLabel(permissionMode)}」</b>权限，把任务说明交给 Agent 开始执行。</p>
+          <p className="task-dispatch-note">会话「{target.title || "新会话"}」 · {target.agentId} · {policyLabel(target.policy)}</p>
+          <p className="task-dispatch-note" style={{ overflowWrap: "anywhere" }}>工作区 {target.path}</p>
+          {detail.reviewNote && <label><input type="checkbox" onChange={(event) => { includeNote = event.target.checked; }} /> 附上本轮修改意见「{detail.reviewNote}」</label>}
           {priorRuns > 0 && <p className="task-dispatch-warning">该任务此前已执行 <b>{priorRuns}</b> 次，重新下发将再次启动 Agent 执行并消耗额度。</p>}
         </>
       ),
       className: "task-dispatch-dialog",
       icon: <svg className="task-dispatch-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 13l11-1L8 20l3-7-7 3L5 4l14 7.5" /><path d="M19 17v-3M19 21h.01" /></svg>,
       confirmLabel: priorRuns > 0 ? "确认重新下发" : "确认下发",
-      onConfirm: () => { if (mountedRef.current) { setPendingConfirm(null); void dispatch(); } },
+      onConfirm: () => { if (mountedRef.current) { setPendingConfirm(null); void dispatch(includeNote ? detail.reviewNote : undefined); } },
       onCancel: () => { if (mountedRef.current) setPendingConfirm(null); },
     });
   };
@@ -364,7 +369,7 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
         fail("任务顺序数据异常，已重新同步，请再试一次");
         return;
       }
-      await request(`/api/tasks/${task.id}`, { method: "PATCH", body: JSON.stringify({ description: refreshed.description, priority: refreshed.priority, position }) });
+      await request(`/api/tasks/${task.id}`, { method: "PATCH", body: JSON.stringify({ position }) });
       if (!mountedRef.current) return;
       await refresh(task.id);
     } catch (cause) { if (mountedRef.current) fail(cause instanceof Error ? cause.message : "无法调整任务顺序"); }
@@ -403,9 +408,7 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
           fail("任务顺序数据异常，已重新同步，请再试一次");
           return;
         }
-        // 用服务端最新说明和优先级提交，避免把别的端刚修改的内容覆盖回去。
-        const refreshed = latest.find((item) => item.id === taskID) ?? task;
-        await request(`/api/tasks/${task.id}`, { method: "PATCH", body: JSON.stringify({ description: refreshed.description, priority: refreshed.priority, position: newPosition }) });
+        await request(`/api/tasks/${task.id}`, { method: "PATCH", body: JSON.stringify({ position: newPosition }) });
         if (!mountedRef.current) return;
         await refresh();
       } catch (cause) { if (mountedRef.current) fail(cause instanceof Error ? cause.message : "无法调整任务顺序"); }
@@ -422,13 +425,8 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
         // 位置按服务端最新列表算（同列分支的理由一致）；空列则保留原 position 不改全局顺序。
         const latest = await loadTasks();
         if (!mountedRef.current) return;
-        const refreshed = latest.find((item) => item.id === taskID) ?? task;
-        let newPosition: number;
-        if (visibleColumn.length === 0 || !anchor) {
-          // 空列（或目标列被搜索过滤成空）：换列不改动全局队列顺序，保留原 position。
-          // position 互不相同，保留原值不会与其它任务撞位。
-          newPosition = refreshed.position;
-        } else {
+        let newPosition: number | undefined;
+        if (visibleColumn.length > 0 && anchor) {
           const computed = positionForMove(latest, task.id, anchor, placement.beforeTaskID ? "before" : "after");
           if (computed === null) {
             fail("任务顺序数据异常，已重新同步，请再试一次");
@@ -436,7 +434,7 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
           }
           newPosition = computed;
         }
-        await request(`/api/tasks/${task.id}`, { method: "PATCH", body: JSON.stringify({ description: refreshed.description, priority: refreshed.priority, position: newPosition, status: targetStatus }) });
+        await request(`/api/tasks/${task.id}`, { method: "PATCH", body: JSON.stringify({ position: newPosition, status: targetStatus }) });
         if (!mountedRef.current) return;
         await refresh();
       } catch (cause) { if (mountedRef.current) fail(cause instanceof Error ? cause.message : "无法移动任务"); }
@@ -509,7 +507,7 @@ export function TaskBoard({ projectID, projectName, initialTaskID, permissionMod
     </header>
     {visibleTasks.length === 0 ? <div className="task-empty" data-state={emptyState?.state ?? "empty"} role="status"><h3>{emptyState?.title ?? "还没有任务"}</h3><p>{emptyState?.description}</p>{emptyState?.state === "filtered" ? <button className="primary" onClick={() => setQuery("")}>清除搜索</button> : emptyState?.state === "hidden" ? <button className="primary" onClick={() => setShowHistoricalCancelled(true)}>显示历史已取消</button> : <button className="primary" onClick={() => setEditor({})}>新建任务</button>}</div> : view === "board" ? <>{uncoveredStatusCount > 0 && <p className="task-board-note" role="status">有 <b>{uncoveredStatusCount}</b> 条任务的状态不在看板列里，切到「列表」可查看与清理。</p>}<TaskBoardColumns tasks={visibleTasks} showHistoricalCancelled={showHistoricalCancelled} open={openDetail} onDrop={handleDrop} batchMode={batchMode} selectedIDs={selectedIDs} toggleSelect={toggleSelect} toggleGroup={toggleGroup} /></> : <TaskList tasks={visibleTasks} showHistoricalCancelled={showHistoricalCancelled} open={openDetail} batchMode={batchMode} selectedIDs={selectedIDs} toggleSelect={toggleSelect} toggleGroup={toggleGroup} />}
     {editor && <TaskEditor projectID={projectID} task={editor.task} request={request} close={() => setEditor(null)} saved={async (taskID) => { setEditor(null); await refresh(taskID); }} fail={fail} />}
-    {detail && <TaskDetailDialog detail={detail} permissionMode={permissionMode} busy={busy} close={closeDetail} refresh={() => refresh(detail.id)} beginDispatch={beginDispatch} transition={transition} deleteTask={deleteTask} confirmTransition={confirmTransition} edit={() => { const task = tasks.find((item) => item.id === detail.id); if (task) { closeDetail(); setEditor({ task }); } }} move={moveTask} canMoveUp={moveIndex > 0} canMoveDown={moveIndex >= 0 && moveIndex < moveOrder.length - 1} request={request} fail={fail} />}
+    {detail && <TaskDetailDialog detail={detail} permissionMode={detail.dispatchTarget?.policy} busy={busy} close={closeDetail} refresh={() => refresh(detail.id)} beginDispatch={beginDispatch} transition={transition} deleteTask={deleteTask} confirmTransition={confirmTransition} edit={() => { closeDetail(); setEditor({ task: detail }); }} move={moveTask} canMoveUp={moveIndex > 0} canMoveDown={moveIndex >= 0 && moveIndex < moveOrder.length - 1} request={request} fail={fail} />}
     {transfer && <TaskTransferDialog mode={transfer} projectID={projectID} projectName={projectName || ""} tasks={tasks} request={request} close={() => setTransfer(null)} onImported={async () => { setQuery(""); setSelectedIDs(new Set()); await refresh(); }} />}
     {pendingConfirm && createPortal(<ConfirmDialog title={pendingConfirm.title} message={pendingConfirm.message} danger={pendingConfirm.danger} confirmLabel={pendingConfirm.confirmLabel} busy={busy === "delete" || batchDeleting} busyLabel="删除中" className={pendingConfirm.className} icon={pendingConfirm.icon} fallbackFocus={() => exitBatchRef.current ?? searchRef.current} onConfirm={pendingConfirm.onConfirm} onCancel={pendingConfirm.onCancel} />, document.body)}
   </section>;
@@ -786,7 +784,7 @@ function TaskEditor({ projectID, task, request, close, saved, fail }: { projectI
       // 编辑：**不带** position —— 后端 Position 为指针，缺省即保留原值。不要回传编辑器打开时的
       // 快照值：面板开着期间（最长可能一个轮询周期）任务可能被拖拽重排，回传旧值会把它顶回去。
       // 这与队列内联编辑的约定一致（见 TaskQueue.inlineEdit）。
-      const payload = task ? { description, priority } : { description, priority, position: 0 };
+      const payload = task ? { description, priority, expected: { description: task.description, priority: task.priority } } : { description, priority, position: 0 };
       const result = await request<Task>(task ? `/api/tasks/${task.id}` : `/api/projects/${projectID}/tasks`, { method: task ? "PATCH" : "POST", body: JSON.stringify(payload) });
       if (!mountedRef.current) return;
       await saved(result.id);
@@ -819,7 +817,9 @@ function TaskDetailDialog({ detail, permissionMode, busy, close, refresh, beginD
     finally { if (mountedRef.current) setReviewSubmitting(false); }
   };
   const reviewBusy = Boolean(busy) || reviewSubmitting;
-  return <div className="backdrop" role="dialog" aria-modal="true" aria-labelledby="task-detail-title"><section className="modal task-dialog task-detail-dialog"><header className="task-detail-header"><div className="task-detail-heading"><h2 id="task-detail-title">{taskDisplayTitle(detail)}</h2><div><StatusBadge task={detail} /><span>更新于 {formatDate(detail.updatedAt)}</span></div></div><button type="button" className="task-detail-close" title="关闭" aria-label="关闭" onClick={close}>x</button></header><div className="task-detail-body"><div className="task-detail-meta"><span className={`priority-${detail.priority}`}>{priorityLabels[detail.priority]}优先级</span><span>执行权限：{policyLabel(permissionMode)}</span></div><section className="task-detail-section"><h3>任务说明</h3><p>{detail.description}</p></section>{detail.bot && <section className="task-detail-section"><h3>Bot 托管</h3>{detail.bot.report && <p>{detail.bot.report}</p>}<Link to={detail.bot.url}>{detail.bot.resultVersion ? `查看 Bot 成果第 ${detail.bot.resultVersion} 版` : "在 Bot 对话中查看和管理"}</Link></section>}<section className="task-detail-section"><h3>执行记录</h3>{detail.runs.length === 0 ? <p className="task-detail-empty">{detail.bot ? "执行记录见 Bot 对话。" : "尚未下发。"}</p> : <div className="task-run-list"><div className="task-run-list-head"><span>次数</span><span>状态</span><span>时间</span></div>{detail.runs.map((run) => <div key={run.id}><b>第 {run.sequence} 次</b><span>{run.status}</span><time>{formatDate(run.createdAt)}</time>{run.failureReason && <small>{run.failureReason}</small>}</div>)}</div>}</section><section className="task-detail-section"><h3>验证记录</h3>{detail.verificationRuns.length === 0 ? <p className="task-detail-empty">尚无验证记录。</p> : <div className="verification-run-list">{detail.verificationRuns.map((run) => <details key={run.id} className="verification-run" open={run.status === "running"}><summary><b>{verificationPhaseLabel(run.phase)}</b><span className={`verification-status ${run.status}`}>{run.status === "running" ? "进行中" : run.status === "passed" ? "通过" : "失败"}</span><time>{formatDate(run.completedAt || run.createdAt)}</time></summary><p>{run.command}{run.reviewedSha ? ` @ ${run.reviewedSha.slice(0, 12)}` : ""}</p>{run.output && <pre>{run.output}</pre>}</details>)}</div>}</section>{reviewAction && <div className="task-review-sheet" ref={reviewSheetRef}><h3>要求修改</h3><textarea autoFocus required disabled={reviewSubmitting} value={note} onChange={(event) => setNote(event.target.value)} placeholder="说明需要补充或修改的内容" /><div><button className="secondary" disabled={reviewSubmitting} onClick={() => setReviewAction(null)}>返回</button><button className="primary" disabled={reviewSubmitting} onClick={() => void submitReview("request_changes")}>{reviewSubmitting ? "提交中" : "提交要求"}</button></div></div>}</div><footer className="task-detail-actions"><div className="task-detail-main-actions">{(detail.status === "todo" || detail.status === "action_required") && <><button className="secondary" disabled={Boolean(busy)} onClick={edit}>编辑</button><button className="secondary" disabled={Boolean(busy) || !canMoveUp} onClick={() => void move(detail.id, "up")}>上移</button><button className="secondary" disabled={Boolean(busy) || !canMoveDown} onClick={() => void move(detail.id, "down")}>下移</button></>}{!detail.bot && detail.status === "awaiting_review" && <><button className="secondary" disabled={reviewBusy} onClick={() => setReviewAction("request_changes")}>要求修改</button><button className="primary" disabled={reviewBusy} onClick={() => void submitReview("accept")}>{reviewSubmitting ? "提交中" : "确认完成"}</button></>}{!detail.bot && detail.status === "running" && <button className="task-detail-stop" disabled={Boolean(busy)} onClick={() => void transition("stop")}>{busy === "stop" ? "停止中" : "停止任务"}</button>}{(detail.status === "todo" || detail.status === "action_required") && <><button className="primary" disabled={Boolean(detail.bot && detail.bot.state !== "cancelled") || !detail.canDispatch || Boolean(busy)} onClick={beginDispatch}>{busy === "dispatch" ? "下发中" : "下发任务"}</button></>}{detail.status === "done" && <button className="secondary" disabled={Boolean(busy)} onClick={confirmTransition}>重新打开</button>}</div>{!botManagesTask(detail) && <button className="task-detail-delete" disabled={Boolean(busy)} onClick={() => void deleteTask()}>{busy === "delete" ? "删除中" : "删除任务"}</button>}</footer></section></div>;
+  return <div className="backdrop" role="dialog" aria-modal="true" aria-labelledby="task-detail-title"><section className="modal task-dialog task-detail-dialog"><header className="task-detail-header"><div className="task-detail-heading"><h2 id="task-detail-title">{taskDisplayTitle(detail)}</h2><div><StatusBadge task={detail} /><span>更新于 {formatDate(detail.updatedAt)}</span></div></div><button type="button" className="task-detail-close" title="关闭" aria-label="关闭" onClick={close}>x</button></header><div className="task-detail-body"><div className="task-detail-meta"><span className={`priority-${detail.priority}`}>{priorityLabels[detail.priority]}优先级</span>{permissionMode && <span>执行权限：{policyLabel(permissionMode)}</span>}</div><section className="task-detail-section"><h3>任务说明</h3><p>{detail.description}</p></section>
+    {detail.reviewNote && <section className="task-detail-section"><h3>本轮修改意见</h3><p>{detail.reviewNote}</p></section>}
+    {detail.bot && <section className="task-detail-section"><h3>Bot 托管</h3>{detail.bot.report && <p>{detail.bot.report}</p>}<Link to={detail.bot.url}>{detail.bot.resultVersion ? `查看 Bot 成果第 ${detail.bot.resultVersion} 版` : "在 Bot 对话中查看和管理"}</Link></section>}<section className="task-detail-section"><h3>执行记录</h3>{detail.runs.length === 0 ? <p className="task-detail-empty">{detail.bot ? "执行记录见 Bot 对话。" : "尚未下发。"}</p> : <div className="task-run-list"><div className="task-run-list-head"><span>次数</span><span>状态</span><span>时间</span></div>{detail.runs.map((run) => <div key={run.id}><b>第 {run.sequence} 次</b><span>{run.status}</span><time>{formatDate(run.createdAt)}</time>{run.failureReason && <small>{run.failureReason}</small>}</div>)}</div>}</section><section className="task-detail-section"><h3>验证记录</h3>{detail.verificationRuns.length === 0 ? <p className="task-detail-empty">尚无验证记录。</p> : <div className="verification-run-list">{detail.verificationRuns.map((run) => <details key={run.id} className="verification-run" open={run.status === "running"}><summary><b>{verificationPhaseLabel(run.phase)}</b><span className={`verification-status ${run.status}`}>{run.status === "running" ? "进行中" : run.status === "passed" ? "通过" : "失败"}</span><time>{formatDate(run.completedAt || run.createdAt)}</time></summary><p>{run.command}{run.reviewedSha ? ` @ ${run.reviewedSha.slice(0, 12)}` : ""}</p>{run.output && <pre>{run.output}</pre>}</details>)}</div>}</section>{reviewAction && <div className="task-review-sheet" ref={reviewSheetRef}><h3>要求修改</h3><textarea autoFocus required disabled={reviewSubmitting} value={note} onChange={(event) => setNote(event.target.value)} placeholder="说明需要补充或修改的内容" /><div><button className="secondary" disabled={reviewSubmitting} onClick={() => setReviewAction(null)}>返回</button><button className="primary" disabled={reviewSubmitting} onClick={() => void submitReview("request_changes")}>{reviewSubmitting ? "提交中" : "提交要求"}</button></div></div>}</div><footer className="task-detail-actions"><div className="task-detail-main-actions">{(detail.status === "todo" || detail.status === "action_required") && <><button className="secondary" disabled={Boolean(busy)} onClick={edit}>编辑</button><button className="secondary" disabled={Boolean(busy) || !canMoveUp} onClick={() => void move(detail.id, "up")}>上移</button><button className="secondary" disabled={Boolean(busy) || !canMoveDown} onClick={() => void move(detail.id, "down")}>下移</button></>}{!detail.bot && detail.status === "awaiting_review" && <><button className="secondary" disabled={reviewBusy} onClick={() => setReviewAction("request_changes")}>要求修改</button><button className="primary" disabled={reviewBusy} onClick={() => void submitReview("accept")}>{reviewSubmitting ? "提交中" : "确认完成"}</button></>}{!detail.bot && detail.status === "running" && <button className="task-detail-stop" disabled={Boolean(busy)} onClick={() => void transition("stop")}>{busy === "stop" ? "停止中" : "停止任务"}</button>}{(detail.status === "todo" || detail.status === "action_required") && <><button className="primary" disabled={Boolean(detail.bot && detail.bot.state !== "cancelled") || !detail.canDispatch || Boolean(busy)} onClick={beginDispatch}>{busy === "dispatch" ? "下发中" : "下发任务"}</button></>}{detail.status === "done" && <button className="secondary" disabled={Boolean(busy)} onClick={confirmTransition}>重新打开</button>}</div>{!botManagesTask(detail) && <button className="task-detail-delete" disabled={Boolean(busy)} onClick={() => void deleteTask()}>{busy === "delete" ? "删除中" : "删除任务"}</button>}</footer></section></div>;
 }
 
 function formatDate(value: string): string {

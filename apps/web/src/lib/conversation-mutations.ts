@@ -33,16 +33,7 @@ export type PendingConversation = {
   createdAt: string;
   /** 命令发出后回填，只用于诊断。 */
   commandId: string;
-  /**
-   * 发起创建这一刻，这个项目里**已经**有哪些会话。
-   * 命令回执丢了（30 秒没等到终态）时，靠它把"快照里多出来的那条"认回来 ——
-   * 那时我们手上没有任何 id，只能这样对暗号。
-   */
-  knownConversationIds: string[];
-  /**
-   * 命令回执里带回来的真 id。有它就按 id 精确认领，不再用上面那条启发式
-   * （启发式在"同时在电脑端手动建了一条会话"时会认错人）。
-   */
+  /** 只有本条创建命令的回执能确定消息应发往哪条会话。 */
   resolvedId?: string;
   /**
    * 登记这条会话时，本机看到的快照版本号。
@@ -155,23 +146,12 @@ export function applyPendingConversations<P extends { id: string; conversations:
 /**
  * 快照里哪条会话是这条待确认会话的真身。空串＝还没出现，继续等。
  *
- * 两条判据的优先级是有意的：
- *   ① 命令回执给了真 id → **必须**等它真的出现在快照里才认领。只凭 id 就换，
- *      那一帧快照里还没有这条会话，界面会闪成"别的会话"（或整块空掉）。
- *   ② 没拿到回执 → 项目里第一条"发起创建时不存在的"会话就是它。
+ * 电脑端切换历史或同时新建也会让陌生 ID 出现在快照里，不能据此认领。
  */
 export function matchPendingConversation(
   pending: PendingConversation,
   conversations: { id: string }[] | undefined,
-  claimedIDs: Iterable<string> = [],
 ): string {
-  // 已经被**别的**待确认会话认下的 id 要排掉：同一个项目里同时新建两条会话时，两条的
-  // 判据长得一模一样（都是"第一条以前没见过的会话"），不排掉就会双双认到同一条上，
-  // 于是两条会话排队的消息全灌进其中一条，另一条永远空着。
-  const claimed = new Set(claimedIDs);
-  const list = (conversations || []).filter((entry) => !claimed.has(entry.id));
-  if (pending.resolvedId) return list.some((entry) => entry.id === pending.resolvedId) ? pending.resolvedId : "";
-  const known = new Set(pending.knownConversationIds);
-  const candidate = list.find((entry) => !known.has(entry.id) && !isPendingConversationID(entry.id));
-  return candidate?.id || "";
+  const id = pending.resolvedId;
+  return id && conversations?.some((entry) => entry.id === id) ? id : "";
 }

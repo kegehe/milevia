@@ -245,7 +245,7 @@ test("mobile composer is one rounded box with both buttons mounted inside it", (
   // "正文 / 已引用技能 / 已引用某条消息"三者有其一，发送键就该可用（只点了一颗技能、
   // 或只引用了某条消息、一个字没写，都能发出去）。漏掉 quoteRef 这一项的症状是：
   // 输入框上方明明挂着一颗引用胶囊，发送键却是灰的 —— 用户以为引用没生效。
-  assert.match(page, /<button type="submit" className="mobile-composer-send" disabled=\{attachmentBusy \|\| busy \|\| !conversation \|\| \(!messageDraft\.trim\(\) && skillRefs\.length === 0 && !quoteRef && messageAttachments\.length === 0\)\}/);
+  assert.match(page, /<button type="submit" className="mobile-composer-send" disabled=\{attachmentBusy \|\| busy \|\| rewinding \|\| !conversation \|\| \(!messageDraft\.trim\(\) && skillRefs\.length === 0 && !quoteRef && messageAttachments\.length === 0\)\}/);
   // 整盒 + 单行内嵌（DeepSeek / ChatGPT 那种）：盒子里**一行**依次是 [＋] [文字] [发送]；
   // 这条会话跑起来时，在发送键**左边**多一颗停止键（见下面那条用例）。
   //
@@ -1010,6 +1010,8 @@ test("mobile task mutations apply locally before the command round trip", () => 
   const saveTaskEdit = page.slice(page.indexOf("async function saveTaskEdit(event: FormEvent)"), page.indexOf("async function confirmTaskDelete()"));
   assert.match(saveTaskEdit, /kind: "update"/);
   assert.match(saveTaskEdit, /setEditingTask\(null\)[\s\S]{0,200}?await sendTaskCommand\(/);
+  assert.match(saveTaskEdit, /const expected = \{ description: editingTask\.description \?\? "", priority: editingTask\.priority \}/);
+  assert.match(saveTaskEdit, /sendTaskCommand\(taskID, "task\.update", \{ \.\.\.patch, expected \}\)/);
 
   const confirmDelete = page.slice(page.indexOf("async function confirmTaskDelete()"), page.indexOf("// 把一段文本放进草稿"));
   assert.match(confirmDelete, /kind: "delete"/);
@@ -1032,25 +1034,26 @@ test("mobile task cards show a per-card syncing state and roll back on failure",
   assert.match(styles, /@media \(prefers-reduced-motion: reduce\) \{ \.mobile-task-syncing::before \{ animation: none;/);
 
   // 命令明确失败必须回滚本地改动，并且把原因说出来。
-  assert.match(page, /if \(outcome\.error\) \{\s*dropPendingTask\(taskID\);\s*setTaskBusy\(taskID, false\);\s*setError\(outcome\.error\);/);
+  assert.match(page, /if \(outcome\.error\) \{\s*dropPendingTask\(taskID\);\s*setTaskBusy\(taskID, false\);\s*reportTaskNotice\(projectID, taskID, outcome\.error\);/);
   // 只是"还没拿到回执"则**什么都不撤**：30 秒没等到终态不等于电脑端没做，撤掉卡片
   // 就是把一张可能已经建好的任务从用户眼前删掉。
-  assert.match(page, /if \(!outcome\.settled\) \{\s*setError\("电脑端还没有回执，操作可能仍在进行；同步完成后会自动更新"\);\s*return;\s*\}/);
-  // 成功之后也要等快照真的反映了结果才摘掉「同步中」：快照有上传节流，
-  // 命令成功那一刻拿到的往往还是命令之前那一版。
-  assert.match(page, /if \(mutationReflectsInSnapshot\(mutation, \(result\.snapshot \|\| snapshot\)\?\.projects, pendingTaskRef\.current\.values\(\)\)\) dropPendingTask\(taskID\);/);
+  assert.match(page, /if \(!outcome\.settled\) \{\s*reportTaskNotice\(projectID, taskID, "电脑端还没有回执，操作可能仍在进行；同步完成后会自动更新"\);\s*return;\s*\}/);
+  assert.match(page, /if \(!outcome\.settled && type === "task\.update"\) \{\s*void settlePendingTaskAction\(taskID, projectID, outcome\.commandId\);/);
+  // 快照可能落后于回执。对账前要确认期间没有已同步的改动或新的同卡片操作。
+  assert.match(page, /pendingTaskRef\.current\.get\(taskID\) !== mutation\) return;/);
+  assert.match(page, /if \(mutation && mutationReflectsInSnapshot\(mutation, current\?\.projects, pendingTaskRef\.current\.values\(\)\)\) \{\s*dropPendingTask\(taskID\);/);
   // 新建拿到真 id 后就地替换：判据从"标题+描述"变成精确的 id，用户连建两条同名任务
   // 时第二条不会被第一条误判成已落地。
   // 换 id 时键、值、以及卡片上的「同步中」必须一起换，收尾也要用换完的那个 id ——
   // 漏掉任何一个，卡片都会在同步途中丢掉「同步中」，成功对账也找不回它。
   assert.match(page, /const settleID = created \? resolvePendingCreate\(optimisticID, created\.id, outcome\.commandId\) : optimisticID;/);
-  assert.match(page, /await settleTaskMutation\(settleID, outcome, \(reason\) => \{/);
+  assert.match(page, /await settleTaskMutation\(settleID, projectID, outcome, \(reason\) => \{/);
   // 换 id 的具体行为（键/值/忙碌标记一起换）由 use-mobile-pending-tasks.test.ts 直接
   // 对 Map/Set 断言；这里只核对 hook 的接线，避免把实现用手写死。
   assert.match(pendingTasksHook, /setTaskBusy\(resolved\.replacedFrom, false\);\s*setTaskBusy\(resolved\.taskID, true\);/);
   assert.match(pendingTasksHook, /const resolved = resolvePendingCreateInMap\(pendingTaskRef\.current, pendingID, realID, commandId\);/);
   // 快照没拉回来时保留本地改动，别让用户刚建的任务凭空消失一次。
-  assert.match(page, /if \(result\.outcome === "failed"\) \{\s*setTaskBusy\(taskID, false\);\s*setError\("已同步到电脑端，但云端快照还没更新，稍后刷新即可"\);\s*return;\s*\}/);
+  assert.match(page, /if \(result\.outcome === "failed"\) \{\s*reportTaskNotice\(projectID, taskID, "已同步到电脑端，但云端快照还没更新，稍后刷新即可"\);\s*return;\s*\}/);
   // 创建失败要把用户刚打的字放回输入框：任务已经被撤掉了，至少不让他重打一遍。
   // （2026-09-17 起中间多了一句 setCreatePriority：优先级也要一起放回去，见下面的优先级用例。）
   assert.match(page, /setDescription\(trimmedDescription\);\s*setCreatePriority\(chosenPriority\);\s*setCreateError\(reason\);\s*setCreatingTask\(true\);/);
@@ -1075,7 +1078,7 @@ test("mobile dispatch hands the task over to the conversation it runs in", () =>
   //    症状就是"点了下发，屏幕上什么都没发生"（电脑端那半边的判据见
   //    control-server 的 TestRemoteTaskDispatchHonorsRequestedConversation）。
   assert.match(dispatch, /const target = conversation && !conversationPending \? conversation\.id : "";/);
-  assert.match(dispatch, /sendTaskCommand\(taskID, "task\.dispatch", target \? \{ conversationId: target \} : \{\}\)/);
+  assert.match(dispatch, /sendTaskCommand\(task\.id, "task\.dispatch", \{\s*conversationId: target \|\| undefined,\s*expectedDescription: task\.description \?\? "",/);
 
   // ② 面板只在**成功**时收：失败时任务还是那张待处理的卡，原因写在面板自己那行上，
   //    用户看完能直接再点一次 —— 收掉面板等于把这张卡和那句原因一起藏起来。
@@ -1089,20 +1092,16 @@ test("mobile dispatch hands the task over to the conversation it runs in", () =>
   assert.match(dispatch, /const known = landed !== "" && conversations\.some\(\(item\) => item\.id === landed\);/);
   assert.match(dispatch, /if \(known && !conversationPending && landed !== conversation\?\.id\) setSelectedConversation\(landed\);/);
 
-  // ④ 失败原因必须**同时**画在面板自己那行上：页面级那条 `.mobile-error` 在面板之下、
-  //    又在文档最上面（MOBILE-UI 的块序：顶栏 / 刷新状态条 / 错误条 / … / 会话块），
-  //    长会话里滚在底部的用户两处都看不到。
-  //    它不另存一份状态、直接画同一份 error —— 于是"上一轮的原因留在面板里"这种事
-  //    在结构上不可能发生（这也正是创建弹层当年那个坑的成因，见 MOBILE-UI 2026-09-17 那条）。
-  assert.match(page, /\{error && <p className="mobile-task-panel-error" role="alert">\{error\}<\/p>\}/);
+  // ④ 任务失败原因由面板显示，独立于后台实例刷新的错误状态。
+  assert.match(page, /const taskPanelError = taskNoticeText \|\| error;/);
+  assert.match(page, /\{taskPanelError && <p className="mobile-task-panel-error" role="alert">\{taskPanelError\}<\/p>\}/);
   //    行在滚动区之外、且不参与收缩（面板是一列 flex，收起来就等于把那句话说没了）。
   assert.match(styles, /\.mobile-task-panel-error \{ flex: none;/);
 
   // ⑤ 面板上那颗「下发」必须走这条链：直接调 sendTaskCommand 就等于回到"发完还站在原地"。
   //    负向断言先剥注释（本文件上面那几段解释里原样写着旧写法）。
   const panelCode = page.replace(/^\s*\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
-  assert.match(panelCode, /onClick=\{\(\) => void dispatchTask\(task\.id\)\}>下发<\/button>/);
-  assert.doesNotMatch(panelCode, /sendTaskCommand\(task\.id, "task\.dispatch"\)/);
+  assert.match(panelCode, /onClick=\{\(\) => void dispatchTask\(task\)\}>下发<\/button>/);
 
   // ⑥ 回执的读法：会话以 taskRun.conversationId 为准（它记的就是这条 run 挂在哪儿），
   //    message.conversationId 只是同一件事的第二来源；两者都认不出来时停在当前会话，不做假装。
@@ -1320,6 +1319,9 @@ test("desktop pairing QR expires visibly instead of staying scannable", () => {
   // 有效期与二维码同一次落地：分开写会让倒计时先渲染出 0:00、二维码闪一帧"已失效"。
   assert.match(page, /setPairingExpiresAt\(value\.expiresAt \|\| ""\);\s*setPairingSecondsLeft\(secondsUntil\(value\.expiresAt\)\);/);
   assert.match(page, /const pairingExpired = Boolean\(pairingID\) && pairingExpiresAt !== "" && pairingSecondsLeft <= 0 && !pairingConfirmed;/);
+  assert.match(page, /if \(mobileApp \|\| !pairingID\.trim\(\) \|\| pairingConfirmed \|\| pairingExpired\) return;/);
+  assert.match(page, /status === "expired" \|\| status === "cancelled"\) \{\s*cancelled = true;[\s\S]{0,140}setPairingSecondsLeft\(0\);/);
+  assert.match(page, /\[mobileApp, pairingID, pairingConfirmed, pairingExpired, pairingExpiresAt\]/);
   assert.match(page, /data-expired=\{pairingExpired \? "true" : "false"\}/);
   // 有效期这片界面在 2026-09-17 从手机页搬到了电脑端自己的卡片里（`desktop-remote-*`）：
   // 手机端那一支根本走不到生成二维码（`setPairingURL` 只在电脑端被调用），
@@ -2104,7 +2106,7 @@ test("mobile create failures keep their reason on screen", () => {
   // 注释里会写出被禁止的写法，先剥整行注释再断言（否则否定断言被自己的注释满足）。
   const code = page.replace(/^\s*\/\/.*$/gm, "");
   // 清"上一次的失败原因"必须发生在**用户点加号**那一刻：只有那条路径才该清。
-  assert.match(code, /onClick=\{\(\) => \{ setCreateError\(""\); setCreatingTask\(true\); \}\}/);
+  assert.match(code, /function openTaskCreator\(\) \{\s*unconfirmedCommands\.current\.delete\([^;]+;\s*setCreateError\(""\);\s*setCreatingTask\(true\);/);
   // 绝不能再退回"依赖 creatingTask 的 effect"：它分不清是谁开的弹层。
   assert.doesNotMatch(code, /if \(creatingTask\) setCreateError\(""\);/);
   // 失败回滚仍要把理由写进弹层、并且不关弹层。
@@ -2216,6 +2218,7 @@ test("mobile conversation header collapses to one line with an overflow menu", (
   assert.match(page, /const mobileBackLabel = subHeaderActive \? "返回会话" : mobileView === "conversation" \? "返回项目" : "返回";/);
   // 两套 ⋯ 菜单**互斥渲染**：文件面板上那四项（历史会话/新会话/任务队列/重新同步）点开是
   // 另一件事，硬塞进同一张表里会让"刷新"在文件视图里变成重新同步快照。
+  assert.match(page, /registerNavigationGuard=\{registerFilesGuard\}\s*onRefreshTree=\{reloadFiles\}/);
   assert.match(page, /\{filesHeaderActive && <div className="mobile-header-menu">/);
   assert.match(page, /\{conversationHeaderActive && project && !subHeaderActive && <><button className="mobile-refresh"/);
   assert.match(page, /<div className="mobile-header-menu-sheet" id="mobile-files-menu-sheet" role="menu" aria-label="文件操作">/);
@@ -2251,7 +2254,7 @@ test("mobile conversation header collapses to one line with an overflow menu", (
   assert.match(page, /<button className="mobile-new-conversation" type="button" onClick=\{\(\) => openNewConversation\(project\)\}[^>]*><svg[\s\S]*?<span>新会话<\/span><\/button><div className="mobile-header-menu">/);
   // 「新建任务」只有任务队列面板里那一个入口（右下角 FAB）：菜单里不再出现。
   // 切菜单本体的切片来断言"删干净"——全文 doesNotMatch 会误伤 FAB 的 aria-label。
-  assert.match(page, /className="mobile-task-fab" onClick=\{\(\) => \{ setCreateError\(""\); setCreatingTask\(true\); \}\} disabled=\{busy\} aria-label="新建任务"/);
+  assert.match(page, /className="mobile-task-fab" onClick=\{openTaskCreator\} disabled=\{busy\} aria-label="新建任务"/);
   const convMenuAt = page.indexOf('id="mobile-header-menu-sheet"');
   const convMenuSlice = convMenuAt > 0 ? page.slice(convMenuAt, page.indexOf("</>}</div></header>", convMenuAt)) : "";
   assert.ok(convMenuSlice.includes("项目文件") && convMenuSlice.includes("任务队列"), "没切到「更多操作」菜单本体");
@@ -3113,6 +3116,8 @@ test("desktop remote control page only shows what this machine can actually know
   // 服务状态同理：读不到 ≠ 未注册。
   assert.match(page, /useState<"loading" \| "loaded" \| "failed">\("loading"\)/);
   assert.match(page, /setAgentStatusState\("failed"\)/);
+  assert.match(page, /if \(mobileApp \|\| !documentVisible \|\| agentEnrollWaiting\) return;\s*void loadAgentStatus\(\);\s*const timer = window\.setInterval\(\(\) => \{ void loadAgentStatus\(true\); \}, 5000\);/);
+  assert.match(page, /if \(agentStatusRequest\.current\) return agentStatusRequest\.current;/);
 
   // ── ⑤ 未就绪时主栏换成注册引导（**但只在"读到了、确实未注册"时**）────────
   // 旧版把注册卡与配对面板同时摆出来，"生成二维码"照旧可点、点了必然 503（审计 A6）。
@@ -3184,6 +3189,7 @@ test("desktop remote control page only shows what this machine can actually know
   //   ③ 超时回执同理不可靠：用户可能在等待期间点了「取消」，卡片已经切回配对卡。
   const enrollPoll = page.match(/useEffect\(\(\) => \{\n    if \(!agentEnrollWaiting\) return;[\s\S]*?\n  \}, \[agentEnrollWaiting, loadAgentStatus\]\);/)?.[0] ?? "";
   assert.ok(enrollPoll, "找不到注册轮询 effect（签名变了就更新本用例的锚点）");
+  assert.match(enrollPoll, /status\.instanceId !== agentEnrollWaiting\.previousID/);
   assert.match(enrollPoll, /setReenrollOpen\(false\)/);
   assert.match(enrollPoll, /setPairingNotice\(\{ text: "远程服务已就绪，现在可以生成二维码了。", state: "success" \}\)/);
   assert.match(enrollPoll, /setPairingNotice\(\{ text: "仍未检测到注册结果[^"]*", state: "error" \}\)/);
@@ -3380,14 +3386,11 @@ test("mobile conversation creation and message send never wait for the desktop",
   assert.doesNotMatch(nonFill, /await waitForCommand/);
   assert.match(nonFill, /void waitForCommand\(/);
 
-  // ⑧ 待确认会话的认领只由快照驱动（SSE / 命令回执 / 兜底轮询三条来源最终都落到快照上）。
-  //    散成多份的话，SSE 一断就有一条链路永远接不上真身。
+  // ⑧ 快照只能接替已确认的临时卡片，排队消息必须等待本条命令的回执，包括后台补查。
   assert.equal((page.match(/matchPendingConversation\(/g) ?? []).length, 1, "认领判据只允许出现一处");
-  assert.match(page, /const realID = matchPendingConversation\(item, owning\.conversations, claimed\);/);
-  // 同项目里同时新建两条时，谁也不许把对方已认下的那条会话再认一遍 —— 两条的判据长得
-  // 一模一样（"第一条以前没见过的会话"），不排掉就会双双认到同一条上。
-  assert.match(page, /const claimed = Array\.from\(registry\.values\(\)\)\n        \.filter\(\(other\) => other\.id !== item\.id && other\.resolvedId\)/);
-  assert.match(page, /if \(!item\.resolvedId\) resolvePendingConversation\(item\.id, realID\);/);
+  assert.match(page, /const realID = matchPendingConversation\(item, owning\.conversations\);/);
+  assert.doesNotMatch(page, /resolvePendingConversation\(item\.id,/);
+  assert.match(page, /settlePendingConversationInBackground\([\s\S]*?conversationIDFromCommandResult\(state\.result\)[\s\S]*?resolvePendingConversation\(pendingID, realID\);/);
 
   // ⑨ 交棒必须是**两步**：认下真 id 只让本地卡改用真 id 继续顶着，摘掉它还要再等
   //    「快照版本号真的前进过」。理由：SSE 的 conversation.created 会先把会话塞进当前

@@ -231,7 +231,7 @@ func TestRelayFSBinaryUploadUsesConversationWorkspace(t *testing.T) {
 	data := bytes.Repeat([]byte{0, 0xff, 0x80, 0xfe}, (256<<10)/4)
 	body := map[string]any{
 		"op": "fs.write", "projectId": "file-project", "conversationId": "upload-conversation",
-		"params": map[string]any{"path": "素材.bin", "content": base64.StdEncoding.EncodeToString(data), "encoding": "base64", "createOnly": true},
+		"params": map[string]any{"workspaceId": "upload-workspace", "path": "素材.bin", "content": base64.StdEncoding.EncodeToString(data), "encoding": "base64", "createOnly": true},
 	}
 	if encoded, err := json.Marshal(body); err != nil || len(encoded) >= relayFrameBudget {
 		t.Fatalf("upload exceeds relay frame: size=%d err=%v", len(encoded), err)

@@ -32,7 +32,10 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { androidStoreFile, readJavaProperties, verifyReleaseApk } from "./lib/release-artifacts.mjs";
 import {
+  assertAndroidDownloadURL,
+  assertDownloadBase,
   fileSha256,
   hasWindowsDownload,
   publishRelease,
@@ -75,23 +78,9 @@ if (!bumpOnly && deploy && !deployTarget) {
 const gradleFile = join(androidDir, "app/build.gradle");
 const gradleSource = readFileSync(gradleFile, "utf8");
 
-function readProperties(file) {
-  const values = new Map();
-  for (const rawLine of readFileSync(file, "utf8").split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#") || line.startsWith("!")) continue;
-    const separator = line.search(/[=:]/);
-    if (separator <= 0) continue;
-    values.set(line.slice(0, separator).trim(), line.slice(separator + 1).trim());
-  }
-  return values;
-}
-
 function findAapt2() {
   const config = join(androidDir, "local.properties");
-  const configuredSdk = existsSync(config) ? readProperties(config).get("sdk.dir") : null;
-  const localSdk = configuredSdk?.replace(/\\u([0-9a-f]{4})|\\(.)/gi, (_, unicode, literal) =>
-    unicode ? String.fromCodePoint(parseInt(unicode, 16)) : literal);
+  const localSdk = existsSync(config) ? readJavaProperties(config).get("sdk.dir") : null;
   const name = process.platform === "win32" ? "aapt2.exe" : "aapt2";
   const roots = [localSdk && resolve(androidDir, localSdk), process.env.ANDROID_HOME, process.env.ANDROID_SDK_ROOT];
   for (const root of roots.filter(Boolean)) {
@@ -135,16 +124,16 @@ function resolveReleaseSigning() {
   const propertiesFile = join(androidDir, "keystore.properties");
   const requiredKeys = ["storeFile", "storePassword", "keyAlias", "keyPassword"];
   if (existsSync(propertiesFile)) {
-    const values = readProperties(propertiesFile);
+    const values = readJavaProperties(propertiesFile);
     const missing = requiredKeys.filter((key) => !values.get(key));
     if (missing.length > 0) {
       throw new Error(`Android 正式签名配置不完整，${propertiesFile} 缺少：${missing.join(", ")}`);
     }
-    const storeFile = resolve(androidDir, "app", values.get("storeFile"));
-    if (!existsSync(storeFile)) {
-      throw new Error(`Android 正式签名文件不存在：${storeFile}`);
-    }
-    return true;
+    return {
+      storeFile: androidStoreFile(androidDir, values.get("storeFile")),
+      storePassword: values.get("storePassword"),
+      keyAlias: values.get("keyAlias"),
+    };
   }
 
   const envKeys = {
@@ -159,13 +148,15 @@ function resolveReleaseSigning() {
   if (missing.length > 0) {
     throw new Error(`Android 正式签名环境变量不完整，缺少：${missing.join(", ")}`);
   }
-  if (!existsSync(process.env[envKeys.storeFile])) {
-    throw new Error(`Android 正式签名文件不存在：${process.env[envKeys.storeFile]}`);
-  }
-  return true;
+  return {
+    storeFile: androidStoreFile(androidDir, process.env[envKeys.storeFile]),
+    storePassword: process.env[envKeys.storePassword],
+    keyAlias: process.env[envKeys.keyAlias],
+  };
 }
 
-const hasKeystore = bumpOnly ? false : resolveReleaseSigning();
+const signing = bumpOnly ? null : resolveReleaseSigning();
+const hasKeystore = Boolean(signing);
 // 手机端历史上一直用 debug 签名发布（见 docs/33：切正式 keystore 是需卸载重装的独立决定），
 // 所以 --deploy 也允许走 debug 签名，但要求显式加 --allow-debug —— 避免误把 debug 包当真签名发出去。
 if (!bumpOnly && !hasKeystore && !allowDebug) {
@@ -184,6 +175,10 @@ if (!isVersionCode(currentCode) || (!bumpOnly && !applicationId)) {
   throw new Error(`${gradleFile} 缺少有效的 versionCode 或 applicationId`);
 }
 const downloadBase = (process.env.MILEVIA_DOWNLOAD_BASE || "https://keyanjia.info:8443/updates").replace(/\/+$/, "");
+if (!bumpOnly) {
+  assertDownloadBase(downloadBase);
+  assertAndroidDownloadURL(downloadBase);
+}
 const remote = deploy && !bumpOnly ? await readRemoteManifest(downloadBase) : null;
 if (remote && !hasWindowsDownload(remote.manifest)) {
   throw new Error("主源清单缺少 Windows 下载条目，请先恢复或发布桌面更新。");
@@ -204,6 +199,10 @@ const builtApkName = `app-${buildType}.apk`;
 const builtApk = join(outputDir, builtApkName);
 const reusedApk = noBuild && !bumpOnly ? inspectApk(builtApk) : null;
 if (reusedApk) {
+  if (signing) {
+    const jar = join(dirname(findAapt2()), "lib", "apksigner.jar");
+    verifyReleaseApk(builtApk, signing, existsSync(jar) ? jar : "apksigner");
+  }
   const minimum = remote ? onlineCode + 1 : localCode;
   if (reusedApk.applicationId !== applicationId || reusedApk.versionName !== nextVersion ||
       !isVersionCode(reusedApk.versionCode) ||
@@ -260,6 +259,7 @@ if (!noBuild) {
   console.log(`③ 构建 APK（${gradleTask}）…`);
   execFileSync(process.platform === "win32" ? "gradlew.bat" : "./gradlew", [gradleTask], {
     cwd: androidDir,
+    env: signing ? { ...process.env, MILEVIA_ANDROID_KEYSTORE: signing.storeFile } : process.env,
     stdio: "inherit",
     shell: process.platform === "win32",
   });

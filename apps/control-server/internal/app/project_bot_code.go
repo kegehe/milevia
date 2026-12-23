@@ -150,7 +150,10 @@ select exists(select 1 from ancestors where id=?)`, dependency, task).Scan(&cycl
 }
 
 // Used with t as the task alias so admission, review and adoption share a gate.
-const projectBotDependenciesReady = `(` + projectBotBoardBindingCurrent + ` and not exists(select 1 from project_bot_dependencies d
+const projectBotDependenciesReady = `(` + projectBotBoardBindingCurrent + `
+ and not exists(select 1 from task_dependencies d join tasks p on p.id=d.predecessor_task_id
+ where d.task_id=t.board_task_id and p.status<>'done')
+ and not exists(select 1 from project_bot_dependencies d
  join project_bot_tasks pre on pre.id=d.precedent_id where d.task_id=t.id and pre.state<>'done'))`
 
 var errProjectBotDependenciesPending = errors.New("前置任务尚未完成，请保留草稿并结束当前回合")

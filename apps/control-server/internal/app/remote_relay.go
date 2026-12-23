@@ -310,6 +310,9 @@ func relayTarget(operation remoteOperation, projectID, conversationID string, pa
 			query.Set(key, value)
 		}
 		if conversationInQuery && conversationID != "" {
+			if operation.Path == "/fs/remove" && query.Get("workspaceId") == "" {
+				return "", nil, nil, errors.New("请刷新文件树后重试，缺少工作区标识")
+			}
 			query.Set("conversationId", conversationID)
 		}
 		if encoded := query.Encode(); encoded != "" {
@@ -324,8 +327,31 @@ func relayTarget(operation remoteOperation, projectID, conversationID string, pa
 		body = stripped
 		// 请求体类操作的 conversationId 同样是**查询参数**（决定工作区，与信封同源），
 		// 不塞进请求体 —— 体里那份是给 handler 的业务字段用的。
+		query := url.Values{}
 		if conversationInQuery && conversationID != "" {
-			target += "?conversationId=" + url.QueryEscape(conversationID)
+			query.Set("conversationId", conversationID)
+		}
+		// 文件操作的工作区校验由 resolveFSWorkspace 统一从查询串读取。
+		if operation.Path == "/fs/write" || operation.Path == "/fs/mkdir" || operation.Path == "/fs/rename" {
+			var scope struct {
+				WorkspaceID string `json:"workspaceId"`
+			}
+			if len(body) > 0 && json.Unmarshal(body, &scope) != nil {
+				return "", nil, nil, errors.New("无效的文件工作区参数")
+			}
+			if conversationID != "" && scope.WorkspaceID == "" {
+				return "", nil, nil, errors.New("请刷新文件树后重试，缺少工作区标识")
+			}
+			if scope.WorkspaceID != "" {
+				query.Set("workspaceId", scope.WorkspaceID)
+				body, err = stripRelayParam(body, "workspaceId")
+				if err != nil {
+					return "", nil, nil, err
+				}
+			}
+		}
+		if encoded := query.Encode(); encoded != "" {
+			target += "?" + encoded
 		}
 	}
 

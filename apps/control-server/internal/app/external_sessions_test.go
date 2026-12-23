@@ -669,6 +669,9 @@ func TestRebuildImportedConversationPreambleIncludesHistory(t *testing.T) {
 	if !strings.Contains(preamble, "导入前的用户问题") || !strings.Contains(preamble, "导入前的助手回答") {
 		t.Fatalf("preamble missing imported history: %q", preamble)
 	}
+	if strings.Contains(preamble, "代码已恢复") || strings.Contains(preamble, "会话回退") {
+		t.Fatalf("imported history implies a rollback: %q", preamble)
+	}
 }
 
 func TestSkipSessionIDDisablesPersistence(t *testing.T) {

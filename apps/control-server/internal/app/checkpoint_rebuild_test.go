@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,205 @@ func seedRebuildableConversation(t *testing.T, server *Server) (string, time.Tim
 		t.Fatalf("insert conversation: %v", err)
 	}
 	return root, now
+}
+
+func TestRewindKeepsPriorBranchesHiddenAndForkUsesNodeWorkspace(t *testing.T) {
+	server := newTestServer(t)
+	root, _ := seedRebuildableConversation(t, server)
+	exec := func(statement string, args ...any) {
+		t.Helper()
+		if _, err := server.db.Exec(statement, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requestConversation := func(id, method, path, body string, status int) string {
+		t.Helper()
+		response := httptest.NewRecorder()
+		server.routes().ServeHTTP(response, httptest.NewRequest(method, "/api/conversations/"+id+path, strings.NewReader(body)))
+		if response.Code != status {
+			t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+		}
+		return response.Body.String()
+	}
+	request := func(method, path, body string, status int) string {
+		t.Helper()
+		return requestConversation("rebuild-conversation", method, path, body, status)
+	}
+	newRun := func(id string, at time.Time, status string) {
+		t.Helper()
+		exec(`insert into runs(id,conversation_id,status,created_at) values (?,'rebuild-conversation',?,?)`, id, status, at)
+		exec(`insert into messages(id,conversation_id,run_id,role,content,created_at) values (?,'rebuild-conversation',?,'user',?,?)`, id, id, "prompt-"+id, at)
+	}
+	node := func(id string, at time.Time) {
+		t.Helper()
+		exec(`insert into conversation_checkpoints(id,conversation_id,agent_id,run_id,created_at) values (?,'rebuild-conversation','claude-code',?,?)`, id, id, at)
+	}
+	checkHistory := func(id string, want ...string) {
+		t.Helper()
+		tx, err := server.db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		prompt, err := server.contextRebuildPreamble(t.Context(), tx, id)
+		if err != nil || strings.Contains(prompt, "代码已恢复") || strings.Contains(prompt, "prompt-B") || strings.Contains(prompt, "prompt-D") || strings.Contains(prompt, "prompt-stopped") {
+			t.Fatalf("unexpected prompt %q err=%v", prompt, err)
+		}
+		for _, content := range want {
+			if !strings.Contains(prompt, content) {
+				t.Fatalf("missing %q in prompt %q", content, prompt)
+			}
+		}
+	}
+	base := time.Now().UTC().Add(-time.Hour)
+	newRun("A", base, "completed")
+	newRun("B", base.Add(time.Second), "completed")
+	newRun("stopped", base.Add(2*time.Second), "stopped")
+	exec(`insert into events(id,conversation_id,run_id,type,payload,created_at) values ('queued-event','rebuild-conversation','B','compact.completed','{}',?)`, base.Add(time.Second))
+	exec(`insert into messages(id,conversation_id,run_id,role,content,created_at) values ('steer','rebuild-conversation','A','user','steer-A',?),('reply-a','rebuild-conversation','A','assistant','reply-A',?)`, base.Add(3*time.Second), base.Add(4*time.Second))
+	node("A", base.Add(5*time.Second))
+	node("B", base.Add(6*time.Second))
+	request("POST", "/rewind", `{"checkpointId":"A","mode":"conversation"}`, 200)
+	var pending bool
+	if err := server.db.QueryRow(`select pending_context_rebuild from conversations where id='rebuild-conversation'`).Scan(&pending); err != nil || !pending {
+		t.Fatalf("queued run did not trigger a rebuild: %v", err)
+	}
+	checkHistory("rebuild-conversation", "prompt-A", "steer-A", "reply-A")
+	// 确定性地把第一次回退置于 C 之前，避免依赖系统时钟精度。
+	exec(`update conversations set checkpoint_rewound_at=? where id='rebuild-conversation'`, base.Add(7*time.Second))
+	newRun("C", base.Add(8*time.Second), "completed")
+	node("C", base.Add(9*time.Second))
+	newRun("D", base.Add(10*time.Second), "completed")
+	request("POST", "/rewind", `{"checkpointId":"C","mode":"conversation"}`, 200)
+	detail := request("GET", "?limit=50", "", 200)
+	if !strings.Contains(detail, "prompt-C") || strings.Contains(detail, "prompt-B") || strings.Contains(detail, "queued-event") || strings.Contains(detail, "prompt-D") {
+		t.Fatalf("incorrect branch after second rewind: %s", detail)
+	}
+	checkHistory("rebuild-conversation", "prompt-A", "prompt-C")
+	dir := t.TempDir()
+	exec(`insert into conversation_workspaces(id,conversation_id,generation,mode,path,state,created_at) values ('isolated','rebuild-conversation',1,'isolated_worktree',?,'ready',?)`, dir, base)
+	exec(`update runs set workspace_id='isolated',workspace_path=? where id='C'`, dir)
+	exec(`update conversation_checkpoints set workspace_path=? where id='C'`, dir)
+	var fork struct{ Conversation Conversation }
+	if err := json.Unmarshal([]byte(request("POST", "/rewind", `{"checkpointId":"C","mode":"conversation","fork":true}`, 201)), &fork); err != nil {
+		t.Fatal(err)
+	}
+	var workspace string
+	if err := server.db.QueryRow(`select c.pending_context_rebuild,w.path from conversations c join conversation_workspaces w on w.id=c.active_workspace_id and w.conversation_id=c.id where c.id=?`, fork.Conversation.ID).Scan(&pending, &workspace); err != nil || !pending || workspace != dir {
+		t.Fatalf("fork pending=%v path=%q err=%v", pending, workspace, err)
+	}
+	checkHistory(fork.Conversation.ID, "prompt-A", "prompt-C")
+	// 原会话移除了引用，分支仍然持有同一个物理目录。
+	exec(`update conversation_workspaces set state='archived' where id='isolated'`)
+	if err := json.Unmarshal([]byte(request("POST", "/rewind", `{"checkpointId":"C","mode":"conversation","fork":true}`, 201)), &fork); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.db.QueryRow(`select w.path from conversations c join conversation_workspaces w on w.id=c.active_workspace_id where c.id=?`, fork.Conversation.ID).Scan(&workspace); err != nil || workspace != dir {
+		t.Fatalf("fork did not keep live workspace: path=%q err=%v", workspace, err)
+	}
+	// 分支切回项目目录后，从继承的节点再次创建分支，仍要使用原节点的隔离目录。
+	firstForkID := fork.Conversation.ID
+	var inheritedNode string
+	if err := server.db.QueryRow(`select id from conversation_checkpoints where conversation_id=?`, firstForkID).Scan(&inheritedNode); err != nil {
+		t.Fatal(err)
+	}
+	exec(`insert into conversation_workspaces(id,conversation_id,generation,mode,path,state,created_at) values ('fork-shared',?,2,'project_shared',?,'ready',?)`, firstForkID, root, base)
+	exec(`update conversations set active_workspace_id='fork-shared' where id=?`, firstForkID)
+	body := string(mustJSON(map[string]any{"checkpointId": inheritedNode, "mode": "conversation", "fork": true}))
+	for _, runID := range []string{"C", "missing-run"} {
+		exec(`update conversation_checkpoints set run_id=? where id=?`, runID, inheritedNode)
+		if err := json.Unmarshal([]byte(requestConversation(firstForkID, "POST", "/rewind", body, 201)), &fork); err != nil {
+			t.Fatal(err)
+		}
+		if err := server.db.QueryRow(`select w.path from conversations c join conversation_workspaces w on w.id=c.active_workspace_id where c.id=?`, fork.Conversation.ID).Scan(&workspace); err != nil || workspace != dir {
+			t.Fatalf("nested fork for run %s used another workspace: path=%q err=%v", runID, workspace, err)
+		}
+	}
+	exec(`update conversation_workspaces set state='archived' where path=?`, dir)
+	requestConversation(firstForkID, "POST", "/rewind", body, 409)
+	request("POST", "/rewind", `{"checkpointId":"C","mode":"conversation","fork":true}`, 409)
+}
+
+func TestNextCodexTurnUsesCurrentThread(t *testing.T) {
+	s := newTestServer(t)
+	_, at := seedRebuildableConversation(t, s)
+	const id = "rebuild-conversation"
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := s.db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`update conversations set agent_id='codex',agent_session_id='new-thread' where id=?`, id)
+	for i, thread := range []string{"old-thread", "new-thread"} {
+		when := at.Add(time.Duration(i+1) * time.Second)
+		exec(`insert into runs (id,conversation_id,agent_run_id,status,created_at) values (?,?,?,'completed',?)`, thread, id, thread, when)
+		exec(`insert into events (id,conversation_id,run_id,type,payload,created_at) values (?,?,?,'turn.started',?,?)`,
+			thread, id, thread, string(mustJSON(map[string]string{"turn_id": thread + "-turn"})), when)
+	}
+	got, err := s.nextCodexTurnID(t.Context(), id, "old-thread", at)
+	if err != nil || got != "" {
+		t.Fatalf("discarded thread was selected: %q err=%v", got, err)
+	}
+	got, err = s.nextCodexTurnID(t.Context(), id, "new-thread", at)
+	if err != nil || got != "new-thread-turn" {
+		t.Fatalf("current thread was not selected: %q err=%v", got, err)
+	}
+}
+
+func TestCheckpointActionsWaitForRunFinalization(t *testing.T) {
+	s := newTestServer(t)
+	_, at := seedRebuildableConversation(t, s)
+	const id = "rebuild-conversation"
+	if _, err := s.db.Exec(`insert into conversation_checkpoints (id,conversation_id,agent_id,status,created_at)
+		values ('saved-node',?,'claude-code','active',?)`, id, at); err != nil {
+		t.Fatal(err)
+	}
+	finish := s.beginRunFinalization("saving-node", id)
+	defer finish()
+	request := func(body string, want int) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		s.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/conversations/"+id+"/rewind", strings.NewReader(body)))
+		if response.Code != want || (want == http.StatusConflict && !strings.Contains(response.Body.String(), "正在保存回退快照")) {
+			t.Fatalf("status=%d want=%d body=%s", response.Code, want, response.Body.String())
+		}
+	}
+	request(`{"checkpointId":"saved-node","mode":"conversation"}`, http.StatusConflict)
+	request(`{"checkpointId":"saved-node","mode":"conversation","fork":true}`, http.StatusConflict)
+	finish()
+	request(`{"checkpointId":"saved-node","mode":"conversation"}`, http.StatusOK)
+	request(`{"checkpointId":"saved-node","mode":"conversation","fork":true}`, http.StatusCreated)
+}
+
+func TestRebuildImportedConversationRetiresIdleSession(t *testing.T) {
+	server := newTestServer(t)
+	seedRebuildableConversation(t, server)
+	const id = "rebuild-conversation"
+	if _, err := server.db.Exec(`update conversations set import_source_path='test.jsonl' where id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	session := &activeAgentSession{agent: newIdleAgentSession()}
+	server.sessions[id] = session
+	go server.watchStreamingSession(id, session)
+	rebuild := func(want int) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/conversations/"+id+"/rebuild-imported", strings.NewReader("{}")))
+		if response.Code != want {
+			t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+		}
+	}
+	finish := server.beginRunFinalization("run", id)
+	rebuild(http.StatusConflict)
+	finish()
+	rebuild(http.StatusOK)
+	server.mu.Lock()
+	old := server.sessions[id]
+	server.mu.Unlock()
+	if old != nil || server.refreshConversationForRun(t.Context(), Conversation{ID: id}).sessionID() == "session-before" {
+		t.Fatal("old session survived history rebuild")
+	}
 }
 
 // 回退到某个节点时，只要真的丢了回合，原生会话就必须换一个新的身份：不换的话下一轮

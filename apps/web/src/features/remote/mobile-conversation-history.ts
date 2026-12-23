@@ -69,11 +69,24 @@ export function createMobileConversationHistory<M, I>(options: HistoryAdapters<M
           }
           if (!reply.ok) throw new Error(reply.error || "无法读取会话历史");
           const page = asRecord(reply.data);
-          const boundary = latestCheckpointVisibility({
+          const receivedBoundary = {
             messagesCutoff: typeof page?.messagesCutoff === "string" ? page.messagesCutoff : undefined,
             messagesVisibleAfter: typeof page?.messagesVisibleAfter === "string" ? page.messagesVisibleAfter : undefined,
-          }, state.pages[conversationID]);
-          const merged = options.merge(next ? state.pages[conversationID]?.messages || [] : [], options.messages(page?.messages));
+          };
+          const previous = state.pages[conversationID];
+          const boundary = latestCheckpointVisibility(receivedBoundary, previous);
+          if (boundary !== receivedBoundary) {
+            throw new Error("历史回包早于当前会话，请刷新后重试");
+          }
+          if (next && (previous?.messagesVisibleAfter !== boundary.messagesVisibleAfter ||
+            previous?.messagesCutoff !== boundary.messagesCutoff)) {
+            // 旧游标可能已经跨过新版的首屏，必须从首屏重新查询。
+            updatePage(conversationID, { ...boundary, messages: [], nextCursor: "", hasMore: false });
+            visited.clear();
+            next = "";
+            continue;
+          }
+          const merged = options.merge(next ? previous?.messages || [] : [], options.messages(page?.messages));
           const messages = options.filterRewound ? options.filterRewound(merged, boundary?.messagesCutoff, boundary?.messagesVisibleAfter) : merged;
           const nextCursor = typeof page?.nextCursor === "string" ? page.nextCursor : "";
           const hasMore = page?.hasMoreMessages === true && Boolean(nextCursor);

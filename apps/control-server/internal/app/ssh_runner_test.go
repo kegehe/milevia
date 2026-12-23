@@ -15,6 +15,19 @@ import (
 //
 // 这里能构造的只有 ExitError 的零值（字段私有、没有 setter）与普通错误；后者原本
 // 可以是任意长度，正是"远端可控"那一类的替身。
+func TestSSHClaudeModelArgs(t *testing.T) {
+	for _, tt := range []struct{ model, effort, want string }{
+		{"", "", ""},
+		{"", "high", " --effort 'high'"},
+		{"opus", "", " --model 'opus'"},
+		{"opus", "max", " --model 'opus' --effort 'max'"},
+	} {
+		if got := sshClaudeModelArgs(tt.model, tt.effort); got != tt.want {
+			t.Errorf("model=%q effort=%q args=%q want=%q", tt.model, tt.effort, got, tt.want)
+		}
+	}
+}
+
 func TestSSHExitSummaryIsBounded(t *testing.T) {
 	remoteControlled := "远端给的超长原因" + strings.Repeat("很长", 200)
 	summary := sshExitSummary(errors.New(remoteControlled))

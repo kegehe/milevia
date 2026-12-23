@@ -14,6 +14,15 @@ import (
 	"time"
 )
 
+func (s *Server) restoreCheckpointCode(ctx context.Context, req checkpointRestoreRequest) error {
+	restore, err := s.prepareCheckpointCodeRestore(ctx, req)
+	if err != nil {
+		return err
+	}
+	defer restore.release()
+	return restore.apply()
+}
+
 // writeCheckpointFile 写一个测试文件（自动建目录）。
 func writeCheckpointFile(t *testing.T, path, content string) {
 	t.Helper()
@@ -90,6 +99,82 @@ func TestWorkspaceSnapshotRestoreIsReal(t *testing.T) {
 	// 等于把每个文件打成只读，之后 agent 再也改不动。
 	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("again\n"), 0o644); err != nil {
 		t.Fatalf("restored file is not writable: %v", err)
+	}
+}
+
+func TestWorkspaceSnapshotRestorePreservesNewlyIgnoredFiles(t *testing.T) {
+	s := newTestServer(t)
+	root := seedCheckpointConversation(t, s)
+	s.config.DataDir = t.TempDir()
+	writeCheckpointFile(t, filepath.Join(root, "source.txt"), "original")
+	dir, before, _, err := s.createWorkspaceSnapshot(t.Context(), "checkpoint-project", root, s.localRunnerID(), "checkpoint-conversation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ignored := filepath.Join(root, "generated.cache")
+	writeCheckpointFile(t, ignored, "tracked in the shadow index")
+	if _, _, _, err := s.createWorkspaceSnapshot(t.Context(), "checkpoint-project", root, s.localRunnerID(), "checkpoint-conversation"); err != nil {
+		t.Fatal(err)
+	}
+	writeCheckpointFile(t, filepath.Join(root, ".gitignore"), "*.cache\n")
+	writeCheckpointFile(t, ignored, "preserve this content")
+	writeCheckpointFile(t, filepath.Join(root, "source.txt"), "changed")
+	if err := s.restoreCheckpointCode(t.Context(), checkpointRestoreRequest{
+		ProjectID: "checkpoint-project", ProjectPath: root, Runner: s.localRunnerID(),
+		SnapshotDir: dir, SnapshotRef: before, Engine: checkpointEngineGit,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readCheckpointFile(t, ignored); got != "preserve this content" {
+		t.Fatalf("ignored file changed: %q", got)
+	}
+	if got := readCheckpointFile(t, filepath.Join(root, "source.txt")); got != "original" {
+		t.Fatalf("source file was not restored: %q", got)
+	}
+	// 下一次创建快照前，模拟一个此前已纳入影子索引、此后又被忽略的文件。
+	if _, _, _, err := s.createWorkspaceSnapshot(t.Context(), "checkpoint-project", root, s.localRunnerID(), "checkpoint-conversation"); err != nil {
+		t.Fatal(err)
+	}
+	writeCheckpointFile(t, filepath.Join(root, ".gitignore"), "*.cache\n")
+	_, newest, _, err := s.createWorkspaceSnapshot(t.Context(), "checkpoint-project", root, s.localRunnerID(), "checkpoint-conversation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracked := gitOutputForTest(t, root, "--git-dir="+dir, "ls-tree", "-r", "--name-only", newest)
+	if strings.Contains(tracked, "generated.cache") {
+		t.Fatalf("a newly ignored file entered the next snapshot: %s", tracked)
+	}
+}
+
+func TestWorkspaceSnapshotRestoreRechecksIgnoredPathsBeforeWriting(t *testing.T) {
+	s := newTestServer(t)
+	root := seedCheckpointConversation(t, s)
+	s.config.DataDir = t.TempDir()
+	cache := filepath.Join(root, "cache")
+	writeCheckpointFile(t, cache, "file in older snapshot")
+	dir, ref, _, err := s.createWorkspaceSnapshot(t.Context(), "checkpoint-project", root, s.localRunnerID(), "checkpoint-conversation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(cache); err != nil {
+		t.Fatal(err)
+	}
+	writeCheckpointFile(t, filepath.Join(root, ".gitignore"), "cache/\n")
+	restore, err := s.prepareCheckpointCodeRestore(t.Context(), checkpointRestoreRequest{
+		ProjectID: "checkpoint-project", ProjectPath: root, Runner: s.localRunnerID(),
+		SnapshotDir: dir, SnapshotRef: ref, Engine: checkpointEngineGit,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restore.release()
+	artifact := filepath.Join(cache, "created-after-preflight.txt")
+	writeCheckpointFile(t, artifact, "new ignored data")
+	if err := restore.apply(); err == nil {
+		t.Fatal("restore accepted a new ignored path conflict")
+	}
+	if got := readCheckpointFile(t, artifact); got != "new ignored data" {
+		t.Fatalf("new ignored file changed: %q", got)
 	}
 }
 
@@ -536,13 +621,16 @@ func TestPruneConversationCheckpointsKeepsActiveAndNewest(t *testing.T) {
 		// 用户回退到了**最老**的那个节点：之后的全是 rewound，只有它一个 active。
 		// 它不在"最近 N 个"里，但它是"我在哪"，必须活下来。
 		// （created_at 随 index 递增 → index 0 才是最老的。）
-		status, path, ref := "rewound", legacyDir, ""
+		status, path, ref := "rewound", "", ""
 		if index == 0 {
 			status = "active"
 		}
 		if index == 1 {
 			// 影子仓库（共用）——即使被裁掉也不能删目录。
 			path, ref = shadowDir, strings.Repeat("b", 40)
+		}
+		if index == 2 {
+			path = legacyDir // 这个拷贝目录只有即将裁掉的节点引用。
 		}
 		if _, err := server.db.Exec(`insert into conversation_checkpoints (id,conversation_id,status,snapshot_path,snapshot_ref,metadata,created_at) values (?,?,?,?,?,'{}',?)`, id, "checkpoint-conversation", status, path, ref, base.Add(time.Duration(index)*time.Minute)); err != nil {
 			t.Fatal(err)
@@ -573,6 +661,52 @@ func TestPruneConversationCheckpointsKeepsActiveAndNewest(t *testing.T) {
 	}
 }
 
+func TestPruneConversationCheckpointsKeepsLegacyCopyReferencedByFork(t *testing.T) {
+	s := newTestServer(t)
+	seedCheckpointConversation(t, s)
+	s.config.DataDir = t.TempDir()
+	snapshot := filepath.Join(s.checkpointStorageRoot(), "checkpoints", "checkpoint-conversation", "legacy-copy")
+	saved := filepath.Join(snapshot, "saved.txt")
+	writeCheckpointFile(t, saved, "snapshot file")
+	now := time.Now().UTC().Add(-time.Hour)
+	if _, err := s.db.Exec(`insert into conversation_checkpoints (id,conversation_id,snapshot_path,created_at)
+		values ('parent-node','checkpoint-conversation',?,?)`, snapshot, now); err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	s.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/conversations/checkpoint-conversation/rewind",
+		strings.NewReader(`{"checkpointId":"parent-node","mode":"conversation","fork":true}`)))
+	var fork struct {
+		Conversation Conversation
+		Checkpoint   conversationCheckpoint
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &fork); err != nil || response.Code != http.StatusCreated ||
+		fork.Conversation.ID == "" || !fork.Checkpoint.HasSnapshot || !fork.Checkpoint.CodeRestoreOverlay {
+		t.Fatalf("fork status=%d body=%s err=%v", response.Code, response.Body.String(), err)
+	}
+	for i := 1; i <= checkpointRetentionPerConversation; i++ {
+		if _, err := s.db.Exec(`insert into conversation_checkpoints (id,conversation_id,created_at)
+			values (?,'checkpoint-conversation',?)`, fmt.Sprintf("recent-%d", i), now.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.pruneConversationCheckpoints(t.Context(), "checkpoint-conversation")
+	var parentExists bool
+	if err := s.db.QueryRow(`select exists(select 1 from conversation_checkpoints where id='parent-node')`).Scan(&parentExists); err != nil || parentExists {
+		t.Fatalf("original checkpoint still exists: %v err=%v", parentExists, err)
+	}
+	w := httptest.NewRecorder()
+	s.routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/conversations/"+fork.Conversation.ID+"/checkpoints", nil))
+	var list struct{ Checkpoints []conversationCheckpoint }
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil || w.Code != http.StatusOK ||
+		len(list.Checkpoints) != 1 || !list.Checkpoints[0].HasSnapshot || !list.Checkpoints[0].CodeRestoreOverlay {
+		t.Fatalf("fork checkpoint list status=%d body=%s err=%v", w.Code, w.Body.String(), err)
+	}
+	if got := readCheckpointFile(t, saved); got != "snapshot file" {
+		t.Fatalf("legacy snapshot changed: %q", got)
+	}
+}
+
 // 启动清扫：会话已删除的目录整个删掉；没人引用的遗留目录删掉；还被引用的遗留拷贝快照
 // 转成 git 快照（省空间），转换后原来的拷贝目录必须消失。
 func TestSweepCheckpointSnapshotsCleansAndConverts(t *testing.T) {
@@ -594,7 +728,13 @@ func TestSweepCheckpointSnapshotsCleansAndConverts(t *testing.T) {
 	writeCheckpointFile(t, filepath.Join(legacyDir, "node_modules", "x.js"), "dep\n")
 	writeCheckpointFile(t, filepath.Join(legacyDir, ".gitignore"), "node_modules/\n")
 	now := time.Now().UTC()
-	if _, err := server.db.Exec(`insert into conversation_checkpoints (id,conversation_id,status,snapshot_path,prompt,metadata,created_at) values ('node-legacy','checkpoint-conversation','active',?,'first','{"fileCount":2}',?)`, legacyDir, now); err != nil {
+	isolated := t.TempDir()
+	if _, err := server.db.Exec(`insert into runs (id,conversation_id,workspace_path,status,created_at)
+		values ('legacy-run','checkpoint-conversation',?,'completed',?)`, isolated, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.db.Exec(`insert into conversation_checkpoints (id,conversation_id,status,run_id,snapshot_path,prompt,metadata,created_at)
+		values ('node-legacy','checkpoint-conversation','active','legacy-run',?,'first','{"fileCount":2}',?)`, legacyDir, now); err != nil {
 		t.Fatal(err)
 	}
 
@@ -609,8 +749,8 @@ func TestSweepCheckpointSnapshotsCleansAndConverts(t *testing.T) {
 	if _, err := os.Stat(legacyDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("converted legacy copy directory was left on disk")
 	}
-	var path, ref, metadata string
-	if err := server.db.QueryRow(`select snapshot_path,snapshot_ref,metadata from conversation_checkpoints where id='node-legacy'`).Scan(&path, &ref, &metadata); err != nil {
+	var ref, metadata string
+	if err := server.db.QueryRow(`select snapshot_ref,metadata from conversation_checkpoints where id='node-legacy'`).Scan(&ref, &metadata); err != nil {
 		t.Fatal(err)
 	}
 	if !isFullGitObjectID(ref) {
@@ -622,20 +762,56 @@ func TestSweepCheckpointSnapshotsCleansAndConverts(t *testing.T) {
 	if !strings.Contains(metadata, `"fileCount":2`) {
 		t.Fatalf("conversion dropped the original readings: %s", metadata)
 	}
+	if _, err := server.db.Exec(`insert into conversation_checkpoints (id,conversation_id,run_id,snapshot_ref,metadata,created_at)
+		values ('node-native','checkpoint-conversation','legacy-run',?,'invalid json',?)`, ref, now); err != nil {
+		t.Fatal(err)
+	}
+	assertWorkspacePath := func(id, want string) {
+		t.Helper()
+		var path string
+		if err := server.db.QueryRow(`select workspace_path from conversation_checkpoints where id=?`, id).Scan(&path); err != nil {
+			t.Fatal(err)
+		}
+		if path != want {
+			t.Fatalf("checkpoint %s workspace=%q want=%q", id, path, want)
+		}
+	}
+	if err := server.migrateCheckpoints(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertWorkspacePath("node-legacy", "")
+	assertWorkspacePath("node-native", isolated)
+	// 模拟旧版本已在重启时把项目根快照错填成隔离目录。
+	if _, err := server.db.Exec(`update conversation_checkpoints set workspace_path=? where id='node-legacy'`, isolated); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.migrateCheckpoints(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertWorkspacePath("node-legacy", "")
+	assertWorkspacePath("node-native", isolated)
+
 	// 转换后的节点仍然能恢复代码，而且是"覆盖式"：快照里被 .gitignore 命中的文件也在树里
 	// （转换用了 -f），工作区里多出来的文件不会被删。
 	if err := os.Remove(filepath.Join(root, "a.txt")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
 	writeCheckpointFile(t, filepath.Join(root, "extra.txt"), "extra\n")
-	if err := server.restoreCheckpointCode(t.Context(), checkpointRestoreRequest{ProjectID: "checkpoint-project", ProjectPath: root, Runner: server.localRunnerID(), SnapshotDir: path, SnapshotRef: ref, Engine: checkpointEngineOf(metadata, ref)}); err != nil {
-		t.Fatal(err)
+	writeCheckpointFile(t, filepath.Join(isolated, "a.txt"), "isolated\n")
+	response := httptest.NewRecorder()
+	server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/conversations/checkpoint-conversation/rewind",
+		strings.NewReader(`{"checkpointId":"node-legacy","mode":"code"}`)))
+	if response.Code != http.StatusOK {
+		t.Fatalf("rewind status=%d body=%s", response.Code, response.Body.String())
 	}
 	if got := readCheckpointFile(t, filepath.Join(root, "a.txt")); got != "before\n" {
 		t.Fatalf("converted snapshot did not restore a.txt: %q", got)
 	}
 	if _, err := os.Stat(filepath.Join(root, "extra.txt")); err != nil {
 		t.Fatalf("overlay restore must not delete unrelated files: %v", err)
+	}
+	if got := readCheckpointFile(t, filepath.Join(isolated, "a.txt")); got != "isolated\n" {
+		t.Fatalf("legacy snapshot changed the isolated workspace: %q", got)
 	}
 }
 

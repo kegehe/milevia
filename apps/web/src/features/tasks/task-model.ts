@@ -25,7 +25,8 @@ export type Task = {
   createdAt: string;
   updatedAt: string;
 };
-export type TaskDetail = Task & { canDispatch: boolean; blockReason?: string; runs: TaskRun[]; events: TaskEvent[]; verificationRuns: VerificationRun[] };
+export type TaskDispatchTarget = { conversationId: string; title: string; agentId: string; policy: "approval_required" | "full_control" | "read_only" | "workspace_write"; workspaceId: string; path: string };
+export type TaskDetail = Task & { canDispatch: boolean; dispatchTarget?: TaskDispatchTarget; reviewNote?: string; blockReason?: string; runs: TaskRun[]; events: TaskEvent[]; verificationRuns: VerificationRun[] };
 
 // ── 任务导出/导入（docs/50） ───────────────────────────────────────────────
 // 文件格式与 Task 是两套结构：文件里没有本机 uuid / position / 执行记录，

@@ -2,7 +2,7 @@
 // 通过 Outlet context 向子路由传递 project 数据，避免重复加载
 
 import { useEffect, useState, useCallback, useRef, type ReactNode } from "react";
-import { Outlet, useParams, useNavigate, useLocation } from "react-router-dom";
+import { Outlet, useParams, useNavigate, useLocation, useBlocker } from "react-router-dom";
 import NotificationCenter from "./NotificationCenter";
 import { WorkspacePanelErrorBoundary } from "./WorkspacePanelErrorBoundary";
 import { type Project, type WorkspaceTab } from "../lib/types";
@@ -19,7 +19,7 @@ export interface ProjectLayoutOutletContext {
   refreshProject: () => Promise<void>;
 }
 
-export type NavigationGuard = (proceed: () => void) => void;
+export type NavigationGuard = (proceed: () => void, cancel?: () => void) => void;
 
 function BackProjectsIcon() {
   return <svg className="back-projects-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5.5 8 12l6.5 6.5M8.5 12h8" /></svg>;
@@ -57,12 +57,15 @@ export default function ProjectLayout() {
     navigationGuardRef.current = guard;
   }, []);
 
-  const guardedNavigate = useCallback((to: string) => {
-    const proceed = () => navigate(to);
+  // 统一拦截标签、通知、托盘及浏览器前进后退，避免重复确认。
+  const blocker = useBlocker(useCallback(() => Boolean(navigationGuardRef.current), []));
+  useEffect(() => {
+    if (blocker.state !== "blocked") return;
     const guard = navigationGuardRef.current;
-    if (guard) guard(proceed);
-    else proceed();
-  }, [navigate]);
+    if (guard) guard(blocker.proceed, blocker.reset);
+    else blocker.proceed();
+  }, [blocker]);
+  const guardedNavigate = useCallback((to: string) => { void navigate(to); }, [navigate]);
 
   // 重新拉取当前项目（如 git init 后 git_branch 变化），供工作台/标签页一致刷新。
   // 只在有明确触发（init 成功等）时调用，避免顶掉列表与事件驱动刷新的项目状态。

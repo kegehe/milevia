@@ -359,14 +359,16 @@ export default function SettingsPage({ homePath = "/" }: { homePath?: string }) 
   };
 
   const installUpdate = async () => {
+    const expectedVersion = installableUpdate(updaterStatus)?.version;
+    if (!expectedVersion) return;
     setInstallingUpdate(true);
     try {
-      const result = await invoke<InstallUpdateResult>("install_update");
-      // 正常安装会立即重启；若更新源在检查后撤回版本，命令会无操作返回。
+      const result = await invoke<InstallUpdateResult>("install_update", { expectedVersion });
+      // 公告变更时只刷新显示，等待用户确认新版本。
       if (!result.installed) {
         const status = await invoke<UpdaterStatus>("get_updater_status");
         setUpdaterStatus(status);
-        toast.info("更新已不可用，当前已是最新版本。");
+        toast.info(status.update ? `更新已变为 v${status.update.version}，请确认后再安装。` : "更新已不可用，当前已是最新版本。");
       }
     } catch {
       toast.error("无法安装更新，请稍后重试。");

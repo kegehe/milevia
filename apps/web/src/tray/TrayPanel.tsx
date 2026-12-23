@@ -44,7 +44,7 @@ type TrayActions = {
   // 更新相关（Tauri 注入；浏览器/测试环境缺失）
   getUpdaterStatus?: () => Promise<UpdaterStatus>;
   checkForUpdate?: () => Promise<UpdaterStatus>;
-  installUpdate?: () => Promise<InstallResult>;
+  installUpdate?: (expectedVersion: string) => Promise<InstallResult>;
 };
 
 declare global {
@@ -328,21 +328,26 @@ export function TrayPanel() {
   const applyUpdate = useCallback(() => {
     const install = window.__MILEVIA_TRAY_ACTIONS__?.installUpdate;
     const close = window.__MILEVIA_TRAY_ACTIONS__?.close;
-    if (!install) return;
+    if (!install || !available) return;
     // 结束可能挂起中的协作轮询：安装态与检查态的终态互斥，避免竞相写 state。
-    runRef.current += 1;
+    const generation = ++runRef.current;
     if (pollTimer.current !== undefined) window.clearTimeout(pollTimer.current);
     pollTimer.current = undefined;
     setPhase("checking");
     setMessage("");
     close?.();
-    Promise.resolve(install()).catch((error: unknown) => {
+    Promise.resolve(install(available)).then(async (result) => {
+      if (result.installed || generation !== runRef.current) return;
+      const latest = await window.__MILEVIA_TRAY_ACTIONS__?.getUpdaterStatus?.();
+      if (latest && generation === runRef.current) settleFrom(latest);
+    }).catch((error: unknown) => {
+      if (generation !== runRef.current) return;
       // 失败：面板已隐藏，下次打开会自动重查；此处置 installError，重开可由自动重查复位。
       setMessage(error instanceof Error ? error.message : "更新安装失败，请稍后重试");
       setPhase("installError");
       console.error("[tray] update install failed", error);
     });
-  }, []);
+  }, [available, settleFrom]);
 
   const reCheck = useCallback(() => {
     runCheck();

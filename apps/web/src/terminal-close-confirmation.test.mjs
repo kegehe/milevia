@@ -10,6 +10,11 @@ import test from "node:test";
 
 const source = await readFile(new URL("./pages/TerminalPage.tsx", import.meta.url), "utf8");
 
+test("新建终端视图时从服务端缓冲区开头回放", () => {
+  assert.match(source, /new Terminal\([\s\S]*?type: "attach", afterSeq: "0"/);
+  assert.match(source, /setReplayTruncated\(message.truncated === true\)/);
+});
+
 test("关闭按钮与中键都先经过确认入口", () => {
   assert.match(source, /onClick=\{\(\) => requestCloseSession\(item\.id\)\}/, "× 按钮应调用 requestCloseSession");
   assert.match(source, /event\.button === 1[\s\S]{0,120}requestCloseSession\(item\.id\)/, "中键点击应调用 requestCloseSession");

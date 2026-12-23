@@ -5,7 +5,8 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 import { useLiveStateEventsFor } from "../components/LiveEventsProvider";
 import { useDocumentVisible } from "../lib/useDocumentVisible";
 import { useProjectContext } from "../stores/useProjectStore";
-import type { AgentID, PermissionMode, ScheduledTask, ScheduledTaskRun, Skill } from "../lib/types";
+import type { AgentID, PermissionMode, ScheduledTask, ScheduledTaskRun } from "../lib/types";
+import { schedulePayload, unlistedSkills, type ScheduleSkillScan } from "../features/tasks/schedule-form";
 import { agentDisplayName, agentEntry, agentPermissionModes, permissionCopy, catalogAgentID, useAgentCatalog } from "../lib/agent-registry";
 import { TasksSubnav } from "./TasksSubnav";
 
@@ -275,8 +276,9 @@ export default function ScheduledTasksPage() {
 function ScheduledTaskEditor({ projectId, task, request, onClose, onSaved, onFail }: { projectId: string; task?: ScheduledTask; request: <T>(path: string, init?: RequestInit) => Promise<T>; onClose: () => void; onSaved: () => Promise<void>; onFail: (message: string) => void }) {
   const agentOptions = useAgentCatalog();
   const [form, setForm] = useState<ScheduleForm>(() => task ? formFromTask(task) : defaultForm());
-  const [skills, setSkills] = useState<Skill[]>([]);
-  const [skillsLoading, setSkillsLoading] = useState(true);
+  const [scan, setScan] = useState<ScheduleSkillScan | null>(null);
+  const skills = scan?.skills ?? [];
+  const unlisted = scan ? unlistedSkills(form.skills, skills) : [];
   const [saving, setSaving] = useState(false);
   // 完全控制是"无人值守时直接执行命令"的开关：确认层用全站自绘的 ConfirmDialog，
   // 不再弹原生 confirm（桌面外壳里原生弹窗与其余确认样式不一致）。
@@ -285,13 +287,10 @@ function ScheduledTaskEditor({ projectId, task, request, onClose, onSaved, onFai
 
   useEffect(() => {
     let cancelled = false;
-    setSkillsLoading(true);
-    void request<Skill[]>(`/api/projects/${projectId}/skills?agentId=${encodeURIComponent(form.agentId)}`).then((available) => {
-      if (cancelled) return;
-      setSkills(available);
-      const names = new Set(available.map((skill) => skill.name));
-      setForm((current) => ({ ...current, skills: current.skills.filter((name) => names.has(name)) }));
-    }).catch(() => { if (!cancelled) setSkills([]); }).finally(() => { if (!cancelled) setSkillsLoading(false); });
+    setScan(null);
+    void request<ScheduleSkillScan>(`/api/projects/${projectId}/skills?agentId=${encodeURIComponent(form.agentId)}&includeStatus=true`)
+      .then((result) => { if (!cancelled) setScan(result); })
+      .catch(() => { if (!cancelled) setScan({ status: "failed", skills: [] }); });
     return () => { cancelled = true; };
   }, [form.agentId, projectId, request]);
 
@@ -321,11 +320,10 @@ function ScheduledTaskEditor({ projectId, task, request, onClose, onSaved, onFai
       onFail("每周任务至少选择一天");
       return;
     }
-    const runAt = form.scheduleType === "once" ? form.runAt : "";
     setSaving(true);
     void request(task ? `/api/scheduled-tasks/${task.id}` : `/api/projects/${projectId}/scheduled-tasks`, {
       method: task ? "PATCH" : "POST",
-      body: JSON.stringify({ ...form, runAt, fullControlConfirmed }),
+      body: JSON.stringify(schedulePayload(form, fullControlConfirmed)),
     }).then(onSaved).catch((cause) => onFail(cause instanceof Error ? cause.message : "无法保存定时任务")).finally(() => setSaving(false));
   };
 
@@ -338,7 +336,15 @@ function ScheduledTaskEditor({ projectId, task, request, onClose, onSaved, onFai
           <section><h3>任务内容</h3><label>名称<input value={form.title} maxLength={120} required placeholder="例如：工作日晚间代码检查" onChange={(event) => setForm((current) => ({ ...current, title: event.target.value }))} /></label><label>提示词<textarea value={form.prompt} required placeholder="描述需要 Agent 完成的检查、分析或维护工作。" onChange={(event) => setForm((current) => ({ ...current, prompt: event.target.value }))} /></label></section>
           <section><h3>执行方式</h3><div className="schedule-form-grid"><label>Agent<select value={form.agentId} onChange={(event) => changeAgent(event.target.value as AgentID)}>{agentOptions.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select></label><label>权限<select value={form.permissionMode} onChange={(event) => setForm((current) => ({ ...current, permissionMode: event.target.value as PermissionMode }))}>{permissionChoices.map((option) => <option value={option.value} key={option.value}>{option.label}</option>)}</select></label></div></section>
           <section><h3>执行时间</h3><div className="schedule-type-switch"><button type="button" className={form.scheduleType === "once" ? "active" : ""} onClick={() => setForm((current) => ({ ...current, scheduleType: "once" }))}>单次</button><button type="button" className={form.scheduleType === "daily" ? "active" : ""} onClick={() => setForm((current) => ({ ...current, scheduleType: "daily" }))}>每天</button><button type="button" className={form.scheduleType === "weekly" ? "active" : ""} onClick={() => setForm((current) => ({ ...current, scheduleType: "weekly" }))}>每周</button></div><div className="schedule-form-grid">{form.scheduleType === "once" ? <label>执行时间<input type="datetime-local" value={form.runAt} required onChange={(event) => setForm((current) => ({ ...current, runAt: event.target.value }))} /></label> : <label>执行时间<input type="time" value={form.timeOfDay} required onChange={(event) => setForm((current) => ({ ...current, timeOfDay: event.target.value }))} /></label>}<label>时区<input value={form.timezone} required placeholder="Asia/Shanghai" onChange={(event) => setForm((current) => ({ ...current, timezone: event.target.value }))} /></label></div>{form.scheduleType === "weekly" && <div className="weekday-picker" role="group" aria-label="执行星期">{weekdayOptions.map((day) => <button key={day.value} type="button" className={form.weekdays.includes(day.value) ? "active" : ""} aria-pressed={form.weekdays.includes(day.value)} onClick={() => toggleWeekday(day.value)}>{day.label}</button>)}</div>}<label className="schedule-enabled"><input type="checkbox" checked={form.enabled} onChange={(event) => setForm((current) => ({ ...current, enabled: event.target.checked }))} />保存后立即启用</label></section>
-          <section><div className="schedule-skills-heading"><h3>调用技能</h3><span>{skillsLoading ? "正在读取…" : `${skills.length} 个可用`}</span></div>{skills.length === 0 && !skillsLoading ? <p className="schedule-skills-empty">当前 Agent 未发现可调用技能。</p> : <div className="schedule-skill-list">{skills.map((skill) => <label className="schedule-skill-option" key={skill.name} data-tooltip-title={skill.name} data-tooltip-desc={skill.description}><input type="checkbox" checked={form.skills.includes(skill.name)} onChange={() => toggleSkill(skill.name)} /><span><b>{skill.name}</b><small>{skill.description}</small></span><em>{skill.source === "project" ? "项目" : skill.source === "plugin" ? "插件" : "用户"}</em></label>)}</div>}</section>
+          <section>
+            <div className="schedule-skills-heading"><h3>调用技能</h3><span>{!scan ? "正在读取…" : `${skills.length} 个可用`}</span></div>
+            {scan && scan.status !== "complete" && <p className="schedule-skills-empty" role="status">{scan.status === "failed" ? "技能扫描失败" : "只读到部分技能"}，已保留原选择。请检查执行环境后重试。</p>}
+            {scan?.status === "complete" && !skills.length && !unlisted.length && <p className="schedule-skills-empty">当前 Agent 未发现可调用技能。</p>}
+            <div className="schedule-skill-list">
+              {unlisted.map((name) => <label className="schedule-skill-option" key={name}><input type="checkbox" checked onChange={() => toggleSkill(name)} /><span><b>{name}</b><small>{scan?.status === "complete" ? "当前 Agent 未找到，取消勾选可移除" : "暂未验证"}</small></span></label>)}
+              {skills.map((skill) => <label className="schedule-skill-option" key={skill.name} data-tooltip-title={skill.name} data-tooltip-desc={skill.description}><input type="checkbox" checked={form.skills.includes(skill.name)} onChange={() => toggleSkill(skill.name)} /><span><b>{skill.name}</b><small>{skill.description}</small></span><em>{skill.source === "project" ? "项目" : skill.source === "plugin" ? "插件" : "用户"}</em></label>)}
+            </div>
+          </section>
           {task?.runs && task.runs.length > 0 && <section className="schedule-history"><h3>运行记录</h3>{task.runs.map((run) => <div key={run.id}><span className={`scheduled-run-status ${run.status}`}>{runStatusLabel(run)}</span><time>{formatDateTime(run.createdAt, task.timezone)}</time>{run.failureReason && <small>{run.failureReason}</small>}</div>)}</section>}
         </div>
         <footer><button type="button" className="secondary" disabled={saving} onClick={onClose}>取消</button><button type="submit" className="primary" disabled={saving}>{saving ? "保存中" : "保存任务"}</button></footer>

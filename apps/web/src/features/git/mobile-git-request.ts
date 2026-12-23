@@ -9,16 +9,13 @@
  *
  * 与文件适配器（`features/files/mobile-fs-request.ts`）同构，三处**有意的不同**：
  *
- *  1. **一般写操作前换一次 `stateToken`**（见 §3.4 of docs/41）。服务端的乐观锁
- *     令牌只有 2 分钟有效期，而手机上"看一眼 diff → 想一想 → 点提交"很容易越过去。
- *     令牌换取一次 `git.summary` 的代价，换掉"提交时报一句英文"。
- *     Stash 收起和恢复保留界面令牌：必须绑定用户确认过的文件和分支，变化后刷新重试。
+ *  1. 提交、修改提交、丢弃和 Stash 必须保留用户确认时的 stateToken。过期或状态变化就刷新重试。
+ *     其他需要令牌的操作在写入前获取新令牌。
  *  2. **超时按 op 分档**：读 20s / 本地写 45s / 网络写 60s。服务端单条 git 命令上限
  *     是 30s（`git.go` 的 gitCommandTimeout），20s 的默认值会让 push/fetch **必然超时**。
  *     云端不认识 op，所以这个数由这里提议、由云端夹取。
  *  3. **不缓存任何内容**。Git 状态变得比文件内容快得多（AI 每改一个文件都会动它），
- *     缓存 diff 只会把过期内容当新的给用户看。适配器不保存令牌；Stash 使用调用方传入的令牌，其他写操作现取一次，
- *     多出来的那次往返换掉"一个魔法数 + 一类漏判"，比留一份可能过期的令牌划算。
+ *     适配器不保存令牌，确认时的令牌由工作台传入。
  *     所以这里没有 `invalidateAll` 那种"清缓存"的出口 —— 没有东西可清。
  */
 import { rpcFailureMessage } from "../remote/mobile-rpc";
@@ -71,13 +68,13 @@ const ROUTES: Route[] = [
   { pattern: "/commits/{oid}/diff", op: "git.commitDiff", method: "GET", kind: "query", timeoutMs: READ_TIMEOUT_MS },
 
   // ── 本地写（字面路径必须先于上面的占位符被考虑，见 ROUTES 的说明）──────────
-  { pattern: "/commits/amend", op: "git.commitAmend", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true },
-  { pattern: "/commits", op: "git.commitCreate", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true },
+  { pattern: "/commits/amend", op: "git.commitAmend", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true, preserveStateToken: true },
+  { pattern: "/commits", op: "git.commitCreate", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true, preserveStateToken: true },
   { pattern: "/stage", op: "git.stage", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true },
   { pattern: "/unstage", op: "git.unstage", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true },
   { pattern: "/stage-all", op: "git.stageAll", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true },
   { pattern: "/unstage-all", op: "git.unstageAll", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true },
-  { pattern: "/discard", op: "git.discard", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true },
+  { pattern: "/discard", op: "git.discard", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true, preserveStateToken: true },
   { pattern: "/switch", op: "git.switch", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true },
   { pattern: "/stashes", op: "git.stashCreate", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true, preserveStateToken: true },
   { pattern: "/stashes/apply", op: "git.stashApply", method: "POST", kind: "body", timeoutMs: LOCAL_WRITE_TIMEOUT_MS, needsStateToken: true, preserveStateToken: true },
@@ -252,13 +249,6 @@ export function createMobileGitRequest(options: MobileGitRequestOptions): Mobile
     throw new MobileGitError(classifyGitFailure(message, reply?.code), message, reply?.status ?? 0);
   }
 
-  /**
-   * 为一次写操作换一个新令牌。
-   *
-   * **无条件换**，不看时钟：写操作本就是用户主动、低频的动作，多付一次往返
-   * （几百毫秒）换掉"一个魔法数 + 一类漏判"是划算的。
-   * 万一实测证明大仓库上这次额外读太慢，**再**引入时间阈值 —— 那时它是有测量支撑的。
-   */
   async function fetchStateToken(): Promise<string> {
     const summary = (await callRaw(routeForPattern("/summary"), {})) as { stateToken?: string } | null;
     return typeof summary?.stateToken === "string" ? summary.stateToken : "";

@@ -11,6 +11,7 @@ import {
   notificationIDFromEventID,
   pickNotificationProject,
   shouldNotifyWhileAway,
+  shouldPresentMobileNotification,
   toNotificationPermission,
 } from "./mobile-notify";
 
@@ -35,7 +36,24 @@ test("插件的 prompt 两态映射成 default，才能让既有的开启通知�
   assert.equal(toNotificationPermission("something-else"), "unsupported");
 });
 
-test("只有任务/运行/审批/项目批次完成事件打断用户，会话消息不打扰", () => {
+test("等待回答与审批能提醒并定位项目，不重复提示已处理事件", () => {
+  const project = { id: "p", tasks: [], conversations: [{ id: "c" }] };
+  const preferences = {
+    systemNotificationsEnabled: true, quietHoursEnabled: true, quietHoursStart: "00:00", quietHoursEnd: "23:59",
+    taskNotificationsEnabled: false, lowPriorityNotificationsEnabled: false,
+  };
+  for (const type of ["ask.pending", "approval.pending"]) {
+    const content = mobileNotificationContent({ type, payload: { conversationId: "c", status: "pending" } });
+    assert.ok(content);
+    assert.match(content.title, type === "ask.pending" ? /回答/ : /审批/);
+    assert.equal(pickNotificationProject([project], content), project);
+    assert.equal(shouldPresentMobileNotification(type, preferences), true);
+    assert.equal(shouldPresentMobileNotification(type, { ...preferences, systemNotificationsEnabled: false }), false);
+  }
+  for (const type of ["ask.answered", "approval.allow", "approval.deny"]) assert.equal(mobileNotificationContent({ type }), null);
+});
+
+test("只有任务/运行/提问/审批/项目批次完成事件打断用户，会话消息不打扰", () => {
   assert.equal(isInterruptingMobileEvent("task.done"), true);
   assert.equal(isInterruptingMobileEvent("task.awaiting_review"), true);
   assert.equal(isInterruptingMobileEvent("run.completed"), true);

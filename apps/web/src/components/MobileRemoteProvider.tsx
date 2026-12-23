@@ -235,7 +235,7 @@ export function MobileRemoteProvider({ children }: { children: ReactNode }) {
       }).then(keep).catch(reportError);
       void LocalNotifications.addListener("localNotificationActionPerformed", ({ notification }) => {
         const extra = notification.extra as Partial<NotificationTarget> | undefined;
-        if (!extra || (!extra.projectId && !extra.taskId)) return;
+        if (!extra || (!extra.projectId && !extra.taskId && !extra.conversationId)) return;
         const target = {
           instanceId: typeof extra.instanceId === "string" ? extra.instanceId : connectionRef.current.instanceID,
           projectId: typeof extra.projectId === "string" ? extra.projectId : "",

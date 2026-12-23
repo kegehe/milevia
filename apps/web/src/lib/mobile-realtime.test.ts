@@ -43,6 +43,47 @@ test("terminal event application is idempotent", () => {
   assert.strictEqual(second.snapshot, first.snapshot);
 });
 
+test("迟到的上轮终态不能清除下一轮的流式输出或任务状态", () => {
+  const current = snapshot();
+  const message = current.projects[0].conversations[0].messages[1];
+  Object.assign(message, { runId: "new", createdAt: "2026-10-10T00:00:03Z" });
+  const result = applyMobileTerminalEvent(current, {
+    type: "run.failed", taskRunId: "old", taskId: "t1", createdAt: "2026-10-10T00:00:02Z",
+    payload: { conversationId: "c1" },
+  });
+  assert.strictEqual(result.snapshot, current);
+  assert.strictEqual(applyMobileTerminalEvent(current, {
+    type: "run.completed", taskRunId: "old", payload: { conversationId: "c1" },
+  }).snapshot, current);
+});
+
+test("上一轮残留的流式占位不会拦住当前轮终态", () => {
+  const current = snapshot();
+  const conversation = current.projects[0].conversations[0];
+  Object.assign(conversation.messages[1], { runId: "old", createdAt: "2026-10-10T00:00:02.123100Z" });
+  const result = applyMobileTerminalEvent(current, {
+    type: "run.completed", taskRunId: "current", createdAt: "2026-10-10T00:00:02.123200Z",
+    payload: { conversationId: "c1" },
+  });
+  assert.equal(result.snapshot.projects[0].conversations[0].status, "completed");
+  assert.deepEqual(result.snapshot.projects[0].conversations[0].messages.map((message) => message.id), ["user-1"]);
+  Object.assign(conversation.messages[1], { runId: "later", createdAt: "2026-10-10T00:00:02.123300Z" });
+  assert.strictEqual(applyMobileTerminalEvent(current, {
+    type: "run.completed", taskRunId: "current", createdAt: "2026-10-10T00:00:02.123200Z",
+    payload: { conversationId: "c1" },
+  }).snapshot, current);
+});
+
+test("迟到的任务事件不会覆盖快照中的更新状态", () => {
+  const current = snapshot();
+  current.projects[0].tasks[0].updatedAt = "2026-10-10T00:00:02.123300Z";
+  const result = applyMobileTerminalEvent(current, {
+    type: "task.updated", taskId: "t1", createdAt: "2026-10-10T00:00:02.123200Z",
+    payload: { status: "done" },
+  });
+  assert.strictEqual(result.snapshot, current);
+});
+
 test("task status events update the matching task only", () => {
   const result = applyMobileTerminalEvent(snapshot(), {
     type: "task.updated",

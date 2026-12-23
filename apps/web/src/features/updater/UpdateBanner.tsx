@@ -137,21 +137,22 @@ export function UpdateBanner() {
     };
   }, []);
 
-  const install = useCallback(async (ready: boolean) => {
+  const install = useCallback(async (ready: boolean, expectedVersion: string) => {
     setInstalling(true);
     setDismissedVersion(null); // 保持卡片显示，切换为进度形态
     setMinimizedVersion(null);
     // 就绪时安装只剩本地解包 + 拉起安装器，照实显示"正在安装"，别让用户以为又在联网。
     setProgress({ phase: ready ? "installing" : "checking", percent: null, receivedMb: 0 });
     try {
-      const result = await invoke<{ installed: boolean }>("install_update");
+      const result = await invoke<{ installed: boolean }>("install_update", { expectedVersion });
       if (!result.installed) {
+        const latest = await invoke<UpdaterStatus>("get_updater_status");
         setInstalling(false);
         setProgress({ phase: "starting", percent: null, receivedMb: 0 });
         errorDismissedRef.current = false;
         installErrorRef.current = false;
         setError(null);
-        setStatus((current) => current ? { ...current, status: "complete", update: null, error: null } : current);
+        setStatus(latest);
       }
       // 成功后应用重启，一般不会走到这里。
     } catch (error) {
@@ -258,7 +259,7 @@ export function UpdateBanner() {
         </div>
       ) : null}
       <div className="update-card-actions">
-        <button className="update-card-primary" onClick={() => void install(ready)}>
+        <button className="update-card-primary" onClick={() => void install(ready, update.version)}>
           {ready ? "立即安装 · 自动重启" : "立即升级"}
         </button>
         <button className="update-card-ghost" onClick={() => setMinimizedVersion(update.version)}>

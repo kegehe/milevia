@@ -71,6 +71,8 @@ type TaskRun struct {
 	FinishedAt         *time.Time          `json:"finishedAt,omitempty"`
 	ExecutionSource    taskExecutionSource `json:"executionSource"`
 	ExecutionOwnerID   string              `json:"executionOwnerId,omitempty"`
+	confirmedTarget    *taskDispatchTarget
+	reviewNote         string
 }
 
 type TaskEvent struct {
@@ -96,11 +98,13 @@ type VerificationRun struct {
 
 type TaskDetail struct {
 	Task
-	CanDispatch      bool              `json:"canDispatch"`
-	BlockReason      string            `json:"blockReason,omitempty"`
-	Runs             []TaskRun         `json:"runs"`
-	Events           []TaskEvent       `json:"events"`
-	VerificationRuns []VerificationRun `json:"verificationRuns"`
+	DispatchTarget   *taskDispatchTarget `json:"dispatchTarget,omitempty"`
+	ReviewNote       string              `json:"reviewNote,omitempty"`
+	CanDispatch      bool                `json:"canDispatch"`
+	BlockReason      string              `json:"blockReason,omitempty"`
+	Runs             []TaskRun           `json:"runs"`
+	Events           []TaskEvent         `json:"events"`
+	VerificationRuns []VerificationRun   `json:"verificationRuns"`
 }
 
 type taskInput struct {
@@ -554,6 +558,15 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	detail.Runs, err = s.taskRuns(r.Context(), task.ID)
+	if err == nil && detail.CanDispatch && r.URL.Query().Get("dispatchTarget") == "true" {
+		detail.DispatchTarget, err = s.defaultTaskDispatchTarget(r.Context(), task.ProjectID)
+		if errors.Is(err, sql.ErrNoRows) {
+			detail.DispatchTarget, err = nil, nil
+		}
+	}
+	if err == nil && task.Status == taskActionRequired {
+		detail.ReviewNote, err = taskReviewNote(r.Context(), s.db, task.ID)
+	}
 	if err == nil {
 		detail.Events, err = s.taskEvents(r.Context(), task.ID)
 	}
@@ -580,14 +593,27 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request) {
 	if rejectCancelledTaskMutation(w, task) {
 		return
 	}
-	var input taskInput
+	var input struct {
+		taskInput
+		Expected *struct {
+			Description string `json:"description"`
+			Priority    string `json:"priority"`
+		} `json:"expected"`
+	}
+	input.Description, input.Priority = task.Description, task.Priority
 	if !decode(w, r, &input) {
 		return
 	}
-	if err := validateTaskInput(&input); err != nil {
+	// 编辑只核对原说明和优先级，期间置顶、排序或后台精炼标题不影响保存。
+	if e := input.Expected; e != nil && (e.Description != task.Description || e.Priority != task.Priority) {
+		writeError(w, http.StatusConflict, errors.New("任务已被修改，请重新打开后再编辑"))
+		return
+	}
+	if err := validateTaskInput(&input.taskInput); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	original := task
 	originalDescription := task.Description
 	descriptionChanged := originalDescription != input.Description
 	originalStatus := task.Status
@@ -606,7 +632,10 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, errors.New("cannot change execution content while a task is running or awaiting review"))
 		return
 	}
-	task.Title, task.Description, task.Priority = input.Title, input.Description, input.Priority
+	if descriptionChanged {
+		task.Title, task.Description = input.Title, input.Description
+	}
+	task.Priority = input.Priority
 	if input.Pinned != nil {
 		task.Pinned = *input.Pinned
 	}
@@ -643,7 +672,9 @@ func (s *Server) updateTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	result, err := tx.ExecContext(r.Context(), `update tasks set title=?,description=?,priority=?,pinned=?,position=?,status=?,updated_at=?
- where id=? and status=? and description=?`, task.Title, task.Description, task.Priority, task.Pinned, task.Position, task.Status, task.UpdatedAt, task.ID, originalStatus, originalDescription)
+ where id=? and status=? and description=? and priority=? and title=? and pinned=? and position=?`,
+		task.Title, task.Description, task.Priority, task.Pinned, task.Position, task.Status, task.UpdatedAt,
+		task.ID, originalStatus, originalDescription, original.Priority, original.Title, original.Pinned, original.Position)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -1362,8 +1393,30 @@ func nullTaskRunID(value string) any {
 	return value
 }
 
-func taskPrompt(task Task) string {
-	return task.Description
+// 只使用本轮退回意见。重新下发、验收、重开后，旧意见留在历史中。
+func taskReviewNote(ctx context.Context, q sqlQueryer, id string) (string, error) {
+	var kind, payload string
+	err := q.QueryRowContext(ctx, `select type,payload from task_events where task_id=?
+ and type in ('task.changes_requested','task.dispatched','task.accepted','task.reopened')
+ order by created_at desc,rowid desc limit 1`, id).Scan(&kind, &payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil || kind != "task.changes_requested" {
+		return "", err
+	}
+	var review struct{ Note string }
+	if err := json.Unmarshal([]byte(payload), &review); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(review.Note), nil
+}
+
+func taskPrompt(task Task, reviewNote string) string {
+	if reviewNote == "" || strings.Contains(task.Description, reviewNote) {
+		return task.Description
+	}
+	return task.Description + "\n\n修改意见：" + reviewNote
 }
 
 func (s *Server) taskDispatchEligibility(ctx context.Context, task Task) (bool, string, error) {
@@ -1400,14 +1453,42 @@ func (s *Server) taskDispatchEligibility(ctx context.Context, task Task) (bool, 
 	return true, "", nil
 }
 
+type taskDispatchTarget struct {
+	ConversationID string `json:"conversationId"`
+	Title          string `json:"title"`
+	AgentID        string `json:"agentId"`
+	Policy         string `json:"policy"`
+	WorkspaceID    string `json:"workspaceId"`
+	Path           string `json:"path"`
+}
+
+func (s *Server) defaultTaskDispatchTarget(ctx context.Context, projectID string) (*taskDispatchTarget, error) {
+	var target taskDispatchTarget
+	var conversation Conversation
+	err := s.db.QueryRowContext(ctx, `select c.id,c.title,c.agent_id,c.execution_policy,c.permission_mode,c.agent_session_id,coalesce(w.id,''),coalesce(w.path,p.path)
+ from conversations c join projects p on p.id=c.project_id left join conversation_workspaces w on w.id=c.active_workspace_id
+ where c.project_id=? and c.status in ('idle','running') and c.origin<>'scheduled'
+ and not exists(select 1 from git_task_records r where r.conversation_id=c.id)
+ and not exists(select 1 from supervision_conversation_links l where l.conversation_id=c.id)
+ order by case when c.status='idle' then 0 else 1 end,c.last_activity_at desc,c.id desc limit 1`, projectID).
+		Scan(&target.ConversationID, &target.Title, &target.AgentID, &conversation.ExecutionPolicy, &conversation.PermissionMode, &conversation.AgentSessionID, &target.WorkspaceID, &target.Path)
+	target.Policy = conversation.executionPolicy()
+	return &target, err
+}
+
+type taskDispatchInput struct {
+	ConversationID      string              `json:"conversationId"`
+	ConfirmedTarget     *taskDispatchTarget `json:"confirmedTarget"`
+	ExpectedDescription *string             `json:"expectedDescription"`
+	ReviewNote          string              `json:"reviewNote"`
+}
+
 func (s *Server) dispatchTask(w http.ResponseWriter, r *http.Request) {
-	var input struct {
-		ConversationID string `json:"conversationId"`
-	}
+	var input taskDispatchInput
 	if r.Body != http.NoBody && r.ContentLength != 0 && !decode(w, r, &input) {
 		return
 	}
-	result, status, err := s.dispatchTaskByIDForConversation(r.Context(), chi.URLParam(r, "taskID"), input.ConversationID)
+	result, status, err := s.dispatchTaskWithInput(r.Context(), chi.URLParam(r, "taskID"), input)
 	if err != nil {
 		writeError(w, status, err)
 		return
@@ -1421,15 +1502,7 @@ type taskDispatchResult struct {
 	TaskRun TaskRun `json:"taskRun"`
 }
 
-// dispatchTaskByIDForConversation 让任务下发落在**指定的**那条会话上。conversationID 为空时
-// 仍由电脑端挑一条（见 dispatchTaskByIDInWorkspaceWithExecutionIntentForConversation 里那段
-// 回落）—— 但下发方只有拿不到真 id（会话还在本地态）时才该交白卷：手机端快照每个项目只带一条
-// 会话，电脑端自己挑中的那条可能是编排用的后台会话（is_current=0），手机上根本渲染不出来，
-// 症状就是"点了下发，屏幕上什么都没发生"。
-//
-// 它取代了原来那个"不给目标"的包装（dispatchTaskByID）：后者唯一的调用者是手机端的
-// task.dispatch 命令，留着只会把下一个人引回上面那个坑。
-func (s *Server) dispatchTaskByIDForConversation(ctx context.Context, taskID, conversationID string) (taskDispatchResult, int, error) {
+func (s *Server) dispatchTaskWithInput(ctx context.Context, taskID string, input taskDispatchInput) (taskDispatchResult, int, error) {
 	task, err := s.taskByID(ctx, taskID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return taskDispatchResult{}, http.StatusNotFound, errors.New("task not found")
@@ -1445,10 +1518,16 @@ func (s *Server) dispatchTaskByIDForConversation(ctx context.Context, taskID, co
 	if !allowed {
 		return taskDispatchResult{}, http.StatusConflict, errors.New(reason)
 	}
+	if input.ExpectedDescription != nil && *input.ExpectedDescription != task.Description {
+		return taskDispatchResult{}, http.StatusConflict, errors.New("任务说明已变化，请重新确认下发")
+	}
+	conversationID := input.ConversationID
 	if conversationID == "" {
-		// A task request without a target is legacy input. Choose a deterministic
-		// most-recent idle conversation instead of a browser-global selection.
-		err = s.db.QueryRowContext(ctx, `select id from conversations where project_id=? and status in ('idle','running') order by case when status='idle' then 0 else 1 end,last_activity_at desc,id desc limit 1`, task.ProjectID).Scan(&conversationID)
+		var target *taskDispatchTarget
+		target, err = s.defaultTaskDispatchTarget(ctx, task.ProjectID)
+		if err == nil {
+			conversationID = target.ConversationID
+		}
 	} else {
 		err = s.db.QueryRowContext(ctx, `select id from conversations where id=? and project_id=? and status in ('idle','running')`, conversationID, task.ProjectID).Scan(&conversationID)
 	}
@@ -1459,10 +1538,11 @@ func (s *Server) dispatchTaskByIDForConversation(ctx context.Context, taskID, co
 		return taskDispatchResult{}, http.StatusInternalServerError, err
 	}
 	now := time.Now().UTC()
-	prompt := taskPrompt(task)
+	prompt := taskPrompt(task, input.ReviewNote)
 	// 验收条件已从产品移除，task_runs.acceptance_snapshot 仅保留旧 run 的历史快照；
 	// 新 run 一律快照空值（prompt 也不再包含验收条件段）。
 	taskRun := &TaskRun{ID: uuid.NewString(), TaskID: task.ID, ConversationID: conversationID, PromptSnapshot: prompt, AcceptanceSnapshot: "", CreatedAt: now}
+	taskRun.confirmedTarget, taskRun.reviewNote = input.ConfirmedTarget, input.ReviewNote
 	message, runID, record, status, err := s.startMessage(ctx, conversationID, taskRun.PromptSnapshot, "", &runStartRecord{Task: taskRun})
 	if err != nil {
 		return taskDispatchResult{}, status, err
@@ -1771,8 +1851,8 @@ func (s *Server) validateTaskDispatchTx(ctx context.Context, tx *sql.Tx, taskRun
 		}
 		return errTaskExecutionClaimed
 	}
-	var projectID, status string
-	if err := tx.QueryRowContext(ctx, `select project_id,status from tasks where id=?`, taskRun.TaskID).Scan(&projectID, &status); err != nil {
+	var projectID, status, description string
+	if err := tx.QueryRowContext(ctx, `select project_id,status,description from tasks where id=?`, taskRun.TaskID).Scan(&projectID, &status, &description); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return errors.New("task not found")
 		}
@@ -1783,6 +1863,18 @@ func (s *Server) validateTaskDispatchTx(ctx context.Context, tx *sql.Tx, taskRun
 	}
 	if status != taskTodo && status != taskActionRequired && status != taskAwaitingReview {
 		return errors.New("task current status cannot be dispatched")
+	}
+	if taskRun.reviewNote != "" {
+		note, err := taskReviewNote(ctx, tx, taskRun.TaskID)
+		if err != nil {
+			return err
+		}
+		if status != taskActionRequired || taskRun.reviewNote != note {
+			return errors.New("修改意见已变化，请重新确认下发")
+		}
+	}
+	if taskRun.PromptSnapshot != taskPrompt(Task{Description: description}, taskRun.reviewNote) {
+		return errors.New("任务说明已变化，请重新确认下发")
 	}
 	var blockers int
 	dependencyQuery := `select count(*) from task_dependencies dependency join tasks predecessor on predecessor.id=dependency.predecessor_task_id where dependency.task_id=? and predecessor.status<>?`

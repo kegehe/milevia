@@ -131,7 +131,7 @@ const UNSUPPORTED: Record<string, string> = {
 
 /** 带机器可读 `code` 的错误，让调用方能按种类分支，而不是去匹配中文文案。 */
 export class MobileFsError extends Error {
-  readonly code: "content_omitted" | "unsupported" | "operation_failed" | "sqlite_not_database" | "wiring";
+  readonly code: "content_omitted" | "unsupported" | "operation_failed" | "sqlite_not_database" | "workspace_changed" | "wiring";
   readonly status: number;
   readonly payload?: MobileOpenPayload;
 
@@ -169,6 +169,7 @@ export function createMobileFsRequest(options: MobileFsRequestOptions): MobileFs
   const openTimes = new Map<string, number>();
   const pendingOpen = new Map<string, Promise<MobileOpenPayload>>();
   let generation = 0;
+  let treeWorkspaceId: string | undefined;
   let prefetchTimer: ReturnType<typeof setTimeout> | undefined;
   let prefetchQueue: string[] = [];
   let prefetchRunning = false;
@@ -250,30 +251,32 @@ export function createMobileFsRequest(options: MobileFsRequestOptions): MobileFs
     // 同时带上 status —— `FilesPanel` 靠 `status === 409` 走版本冲突分支。
     // 例外是"请求进行中电脑掉线"：那是**云端**自己造的失败，文案得由通道层翻译
     // （见 rpcFailureMessage），否则用户看到的是 instance_offline 那串英文。
-    const code = reply?.code === "sqlite_not_database" ? reply.code : "operation_failed";
+    const code = reply?.code === "sqlite_not_database" || reply?.code === "workspace_changed" ? reply.code : "operation_failed";
     throw new MobileFsError(code, rpcFailureMessage(reply), reply?.status ?? 0);
   }
 
-  async function openFile(path: string): Promise<MobileOpenPayload> {
-    const cached = openCache.get(path);
+  async function openFile(path: string, workspaceId = treeWorkspaceId): Promise<MobileOpenPayload> {
+    // 在文件树绑定前也允许按已知工作区读取，但不能复用按路径保存的无工作区缓存。
+    const useCache = workspaceId === treeWorkspaceId;
+    const cached = useCache ? openCache.get(path) : undefined;
     if (cached && Date.now() - (openTimes.get(path) ?? 0) < openCacheMaxAge) {
       // 命中也更新 LRU 顺序，但不延长内容有效期。
       openCache.delete(path);
       openCache.set(path, cached);
       return cached;
     }
-    const pending = pendingOpen.get(path);
+    const pending = useCache ? pendingOpen.get(path) : undefined;
     if (pending) return pending;
     const startedGeneration = generation;
     const loading = (async () => {
-      const payload = (await call("/read", { path })) as MobileOpenPayload | null;
+      const payload = (await call("/read", workspaceId ? { path, workspaceId } : { path })) as MobileOpenPayload | null;
       if (!payload || typeof payload !== "object" || !payload.stat) {
         throw new MobileFsError("operation_failed", "电脑端返回的文件信息无法解析", 200);
       }
-      if (startedGeneration === generation) rememberOpen(path, payload);
+      if (useCache && startedGeneration === generation && workspaceId === treeWorkspaceId) rememberOpen(path, payload);
       return payload;
     })();
-    pendingOpen.set(path, loading);
+    if (useCache) pendingOpen.set(path, loading);
     try {
       return await loading;
     } finally {
@@ -305,13 +308,14 @@ export function createMobileFsRequest(options: MobileFsRequestOptions): MobileFs
   /** 把一次带 depth 的响应摊平成「目录 → 直接子项」。 */
   function primeTree(dirPath: string, response: TreeResponse): void {
     treeCache.set(dirPath, {
+      ...(response.workspaceId ? { workspaceId: response.workspaceId } : {}),
       entries: (response.entries ?? []).map(withoutChildren),
       truncated: response.truncated ?? false,
       skippedDirs: response.skippedDirs ?? 0,
     });
     for (const entry of response.entries ?? []) {
       if (!entry.isDir || !entry.children) continue;
-      primeTree(entry.path, { entries: entry.children });
+      primeTree(entry.path, { entries: entry.children, workspaceId: response.workspaceId });
     }
   }
 
@@ -322,10 +326,20 @@ export function createMobileFsRequest(options: MobileFsRequestOptions): MobileFs
       return cached;
     }
     const startedGeneration = generation;
-    const params: Record<string, string> = { depth: String(treeDepth) };
+    const params: Record<string, string> = { depth: String(treeDepth), includeWorkspaceId: "true" };
+    if (treeWorkspaceId) params.workspaceId = treeWorkspaceId;
     if (path) params.path = path;
     const response = (await call("/tree", params)) as TreeResponse;
     if (startedGeneration !== generation) return response ?? { entries: [] };
+    if (treeWorkspaceId && response?.workspaceId !== treeWorkspaceId) {
+      throw new MobileFsError("operation_failed", "工作区已切换，请刷新文件树。", 409);
+    }
+    if (treeWorkspaceId !== response?.workspaceId) {
+      pendingOpen.clear();
+      openCache.clear();
+      openTimes.clear();
+      treeWorkspaceId = response?.workspaceId;
+    }
     primeTree(path, response ?? { entries: [] });
     const result = treeCache.get(path) ?? { entries: [] };
     schedulePrefetch(result.entries);
@@ -363,6 +377,7 @@ export function createMobileFsRequest(options: MobileFsRequestOptions): MobileFs
   return {
     invalidateAll(): void {
       generation += 1;
+      treeWorkspaceId = undefined;
       pendingOpen.clear();
       prefetchQueue = [];
       if (prefetchTimer !== undefined) clearTimeout(prefetchTimer);
@@ -402,18 +417,25 @@ export function createMobileFsRequest(options: MobileFsRequestOptions): MobileFs
 
     async request<T>(path: string, init?: RequestInit): Promise<T> {
       const parsed = parseFsCall(path, init);
+      const expected = parsed.query.get("workspaceId") || stringValue(parsed.body.workspaceId) || undefined;
+      if (expected && treeWorkspaceId && expected !== treeWorkspaceId) {
+        throw new MobileFsError("workspace_changed", "工作区已切换，请刷新文件树。", 409);
+      }
       switch (parsed.route) {
         case "/tree":
+          if (parsed.query.get("workspaceOnly") === "true") {
+            return (await call("/tree", { workspaceOnly: "true", includeWorkspaceId: "true", depth: "2" }, init?.signal ?? undefined)) as T;
+          }
           return (await fetchTree(parsed.query.get("path") ?? "")) as T;
 
         // stat 与 read 都命中同一份 fs.open：一次往返就够。
         // 桌面端拆成两跳是为了先看 isText/mimeType 决定怎么渲染，
         // 而 /fs/open 已经把这两件事合在一次答复里了。
         case "/stat":
-          return (await openFile(stringValue(parsed.query.get("path")))).stat as T;
+          return (await openFile(stringValue(parsed.query.get("path")), expected)).stat as T;
 
         case "/read": {
-          const payload = await openFile(stringValue(parsed.query.get("path")));
+          const payload = await openFile(stringValue(parsed.query.get("path")), expected);
           if (payload.content === null) {
             // **绝不返回空内容冒充空文件**：内容被省略时若把 "" 交出去，
             // 查看器会渲染出一个空文件，用户以为文件是空的。
@@ -438,6 +460,9 @@ export function createMobileFsRequest(options: MobileFsRequestOptions): MobileFs
         }
 
         case "/search":
+          parsed.query.set("includeWorkspaceId", "true");
+          if (treeWorkspaceId) parsed.query.set("workspaceId", treeWorkspaceId);
+          return (await call(parsed.route, queryObject(parsed.query), init?.signal ?? undefined)) as T;
         case "/sqlite/tables":
         case "/sqlite/schema":
         case "/sqlite/rows":
@@ -446,7 +471,7 @@ export function createMobileFsRequest(options: MobileFsRequestOptions): MobileFs
         case "/write":
         case "/mkdir":
         case "/rename": {
-          const result = await call(parsed.route, parsed.body);
+          const result = await call(parsed.route, expected ? { ...parsed.body, workspaceId: expected } : parsed.body, init?.signal ?? undefined);
           invalidateAfterMutation(parsed);
           return result as T;
         }
@@ -527,15 +552,12 @@ function parseFsCall(path: string, init?: RequestInit): ParsedCall {
       0,
     );
   }
-  if (descriptor.kind === "body") {
-    return { route, query: new URLSearchParams(), body: parseBody(init) };
-  }
   const query = new URLSearchParams(match[2] ?? "");
   // conversationId 由页面在构造这个适配器时定死（文件视图是绑工作区的）。
   // 从查询里剔掉而不是原样透传：服务端会把它当**工作区**参数，而不是文件路径参数 ——
   // 留在 params 里会让它出现在不该出现的地方（比如作为 fs.write 的请求体字段）。
   query.delete("conversationId");
-  return { route, query, body: {} };
+  return { route, query, body: descriptor.kind === "body" ? parseBody(init) : {} };
 }
 
 function parseBody(init?: RequestInit): Record<string, unknown> {

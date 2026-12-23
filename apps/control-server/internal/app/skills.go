@@ -532,7 +532,7 @@ func (s *Server) listSkills(w http.ResponseWriter, r *http.Request) {
 	if skills == nil {
 		skills = []Skill{}
 	}
-	if view == "" {
+	if view == "" && r.URL.Query().Get("includeStatus") != "true" {
 		writeJSON(w, http.StatusOK, skills)
 		return
 	}

@@ -14,6 +14,11 @@ const android = "android";
 const exe = (version) => `Milevia_${version}_x64-setup.exe`;
 const apk = (version) => `Milevia_${version}_android.apk`;
 const date = "2026-11-11T06:00:00Z";
+// 生产清单使用 HTTPS。仅在夹具请求本机服务器时将传输改回 HTTP。
+function fixtureURL(url) {
+  return String(url).replace("https://127.0.0.1:", "http://127.0.0.1:");
+}
+const fetch = (url, options) => globalThis.fetch(fixtureURL(url), options);
 
 // 文件通过本机复制模拟 SCP，SSH 直接执行发布脚本生成的远端命令。
 const transport = `
@@ -57,6 +62,10 @@ childProcess.execFileSync = (command, args, options) => {
     return;
   }
   if (command === "git") return "https://github.com/fixture/milevia.git";
+  if (command === "powershell.exe") {
+    assert.ok(options.env.MILEVIA_VERIFY_INSTALLER.endsWith("-setup.exe"));
+    return JSON.stringify({ ProductName: "Milevia", ProductVersion: process.argv[2] });
+  }
   if (command === "aapt2") {
     assert.deepEqual(args.slice(0, 2), ["dump", "badging"]);
     const apk = JSON.parse(readFileSync(process.env.FIXTURE_APK_INFO, "utf8"));
@@ -93,7 +102,9 @@ childProcess.execFileSync = (command, args, options) => {
 };
 syncBuiltinESMExports();
 
-const fetchOriginal = globalThis.fetch;
+const fixtureURL = ${fixtureURL.toString()};
+const nativeFetch = globalThis.fetch;
+const fetchOriginal = (url, options) => nativeFetch(fixtureURL(url), options);
 globalThis.fetch = (url, options) => {
   const parsed = new URL(url);
   if (parsed.hostname === "github.com") {
@@ -152,7 +163,7 @@ async function fixture(t) {
     assert.equal(dirname(root), tmpdir());
     rmSync(root, { recursive: true, force: true });
   });
-  const base = `http://127.0.0.1:${server.address().port}/updates`;
+  const base = `https://127.0.0.1:${server.address().port}/updates`;
   const windowsAsset = (version) => ({
     signature: `exe-signature-${version}`,
     url: `${base}/%4D${exe(version).slice(1)}?published=1`,
@@ -177,7 +188,7 @@ async function fixture(t) {
   put(published, apk("1.3.0"), "published apk");
   const fallbackPath = put(project, "latest.json", fallback);
   const preview = join(project, "release/updates/latest.json");
-  for (const file of ["release.mjs", "release-mobile.mjs", "lib/update-manifest.mjs"]) {
+  for (const file of ["release.mjs", "release-mobile.mjs", "lib/update-manifest.mjs", "lib/release-artifacts.mjs"]) {
     const dest = join(project, "scripts", file);
     mkdirSync(dirname(dest), { recursive: true });
     copyFileSync(new URL(file, import.meta.url), dest);
@@ -244,6 +255,16 @@ async function assertDownloads(manifest, files) {
 }
 
 const linuxOnly = { skip: process.platform !== "linux" && "需要 Linux 的 flock 和 coreutils" };
+
+test("桌面用 HTTP 地址试打包时保留 Android 的 HTTPS 下载地址", linuxOnly, async (t) => {
+  const { base, online, preview, project, put, release } = await fixture(t);
+  put(project, "latest.json", online);
+  const desktopBase = fixtureURL(base);
+  await release(desktop, "2.0.0", [], { MILEVIA_DOWNLOAD_BASE: desktopBase });
+  const manifest = JSON.parse(readFileSync(preview));
+  assert.equal(manifest.platforms[desktop].url, `${desktopBase}/${exe("2.0.0")}`);
+  assert.deepEqual(manifest.platforms[android], online.platforms[android]);
+});
 
 test("两次单平台发布以线上清单为基线，即使本地预览有另一平台未发布或较旧的版本", linuxOnly, async (t) => {
   const { online, fallback, fallbackPath, preview, base, release, getManifest, builtApk } = await fixture(t);

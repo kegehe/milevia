@@ -263,10 +263,15 @@ func (s *Server) importTasks(w http.ResponseWriter, r *http.Request) {
 
 	invalidKeys := map[string]bool{}
 	doneKeys := map[string]bool{}
+	predecessorKeys := map[string]bool{}
 	for _, item := range file.Tasks {
 		description := strings.TrimSpace(item.Description)
 		if description == "" || len([]rune(description)) > 12000 {
 			invalidKeys[item.Key] = true
+		} else {
+			for _, key := range item.DependsOn {
+				predecessorKeys[key] = true
+			}
 		}
 		if item.Status == taskDone {
 			doneKeys[item.Key] = true
@@ -293,20 +298,25 @@ func (s *Server) importTasks(w http.ResponseWriter, r *http.Request) {
 	// 去重索引：说明（trim 后）→ 已存在任务 id。title 不能进键——它是 AI 精炼产物，
 	// 同一任务在两台电脑上可能标题不同；而任务编辑器没有 title 输入，说明才是一致的那一列。
 	existingIDs := map[string]string{}
+	cancelledIDs := map[string]string{}
 	if dedupe {
-		rows, err := tx.QueryContext(ctx, `select id,description from tasks where project_id=? order by position,created_at`, projectID)
+		rows, err := tx.QueryContext(ctx, `select id,description,status from tasks where project_id=? order by position,created_at`, projectID)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
 		for rows.Next() {
-			var id, description string
-			if err := rows.Scan(&id, &description); err != nil {
+			var id, description, status string
+			if err := rows.Scan(&id, &description, &status); err != nil {
 				rows.Close()
 				writeError(w, http.StatusInternalServerError, err)
 				return
 			}
 			key := strings.TrimSpace(description)
+			if status == taskCancelled {
+				cancelledIDs[key] = id
+				continue
+			}
 			if _, exists := existingIDs[key]; exists {
 				continue
 			}
@@ -343,7 +353,12 @@ func (s *Server) importTasks(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if dedupe {
-			if existingID, ok := existingIDs[description]; ok {
+			existingID := existingIDs[description]
+			// 已取消的卡片无法重开，不能用来满足尚待执行的前置依赖。
+			if existingID == "" && (!predecessorKeys[item.Key] || doneKeys[item.Key]) {
+				existingID = cancelledIDs[description]
+			}
+			if existingID != "" {
 				// 命中重复时也要记住映射：后面指向它的依赖必须指向这条已存在的任务，
 				// 否则「重复导入」会静默丢掉依赖关系。
 				idByKey[item.Key] = existingID

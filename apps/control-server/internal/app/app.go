@@ -407,7 +407,8 @@ type Server struct {
 	pluginCaps         map[string]pluginCapabilitiesCache
 	projectLifecycleMu sync.Mutex
 	// checkpointLocks 串行化同一会话上的快照类 git 操作（见 checkpoint.go 的 checkpointLockSet）。
-	checkpointLocks checkpointLockSet
+	checkpointLocks   checkpointLockSet
+	checkpointRewinds sync.Map // 正在执行回退的会话，拒绝叠加同步或异步回退。
 	// runFinalizations records checkpoint work after the execution has finished.
 	// A separate mutex avoids taking mu while a finalization transaction is open.
 	runFinalizationMu      sync.Mutex
@@ -1659,6 +1660,8 @@ func (s *Server) routes() http.Handler {
 	r.Get("/api/conversations/{conversationID}/usage", s.getConversationUsage)
 	r.Get("/api/conversations/{conversationID}/checkpoints", s.listConversationCheckpoints)
 	r.Post("/api/conversations/{conversationID}/rewind", s.rewindConversation)
+	r.Post("/api/conversations/{conversationID}/rewind-requests", s.startCheckpointRewind)
+	r.Get("/api/conversations/{conversationID}/rewind-requests", s.getCheckpointRewind)
 	r.Post("/api/conversations/{conversationID}/clear", s.clearConversation)
 	r.Post("/api/conversations/{conversationID}/handoff", s.startConversationHandoff)
 	r.Get("/api/conversation-handoffs/{handoffID}", s.getConversationHandoff)
@@ -2086,6 +2089,9 @@ create index if not exists conversation_handoffs_source_status on conversation_h
 	}
 	if err := s.migrateCheckpoints(ctx); err != nil {
 		return err
+	}
+	if err := s.migrateCheckpointRewindRequests(ctx); err != nil {
+		return fmt.Errorf("migrate checkpoint rewind requests: %w", err)
 	}
 	if err := s.migrateProjectsRunnerPathUnique(ctx); err != nil {
 		return fmt.Errorf("migrate project path uniqueness: %w", err)
@@ -3071,6 +3077,11 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 func (s *Server) deleteProjectLocked(ctx context.Context, projectID string) (runners []projectRunnerInterface, conversationIDs map[string]struct{}, status int, resultErr error) {
 	s.projectLifecycleMu.Lock()
 	defer s.projectLifecycleMu.Unlock()
+	if rewinding, err := s.projectHasCheckpointRewind(ctx, projectID); err != nil {
+		return nil, nil, http.StatusInternalServerError, err
+	} else if rewinding {
+		return nil, nil, http.StatusConflict, errCheckpointRewindRunning
+	}
 	if active, err := s.projectBotHasActiveTurns(ctx, projectID); err != nil {
 		return nil, nil, http.StatusInternalServerError, err
 	} else if active {
@@ -3129,18 +3140,24 @@ func (s *Server) deleteProjectLocked(ctx context.Context, projectID string) (run
 	// Stop project processes before removing their worktrees. A process with a
 	// deleted cwd can outlive the project row and keep resources or locks alive.
 	s.runManagersMu.RLock()
-	managedRunners := make([]projectRunnerInterface, 0)
+	managedRunners := make(map[string]projectRunnerInterface)
 	for key, runner := range s.runManagers {
 		if key == projectID || strings.HasPrefix(key, projectID+"|") {
-			managedRunners = append(managedRunners, runner)
+			managedRunners[key] = runner
 		}
 	}
 	s.runManagersMu.RUnlock()
-	for _, runner := range managedRunners {
+	for key, runner := range managedRunners {
 		if runner != nil {
 			if err := runner.Retire(); err != nil {
 				return nil, nil, http.StatusConflict, fmt.Errorf("stop project process: %w", err)
 			}
+			// Retire 不可逆。后续清理或事务失败时，保留的项目必须能重新启动。
+			s.runManagersMu.Lock()
+			if s.runManagers[key] == runner {
+				delete(s.runManagers, key)
+			}
+			s.runManagersMu.Unlock()
 		}
 	}
 	if s.terminals != nil {
@@ -3561,7 +3578,7 @@ const maxConversationHistoryPerProject = 100
 // Active conversations and the current conversation are retained even when a
 // project temporarily has more than the configured limit. 返回是否真的删了会话
 // （调用方据此决定要不要广播通知失效信号，避免每次新建会话都触发一次重拉）。
-func pruneConversationHistoryTx(ctx context.Context, tx *sql.Tx, projectID string) (bool, error) {
+func pruneConversationHistoryTx(ctx context.Context, tx *sql.Tx, projectID string, rewinding ...func(string) bool) (bool, error) {
 	var count int
 	// 导入的终端会话不参与 100 条裁剪：它们另有一套独立上限
 	// （maxImportedConversationsPerProject）。托管内部角色会话同样不参与裁剪
@@ -3596,7 +3613,11 @@ func pruneConversationHistoryTx(ctx context.Context, tx *sql.Tx, projectID strin
 	if err := rows.Close(); err != nil {
 		return false, err
 	}
+	deleted := false
 	for _, id := range ids {
+		if len(rewinding) > 0 && rewinding[0](id) {
+			continue
+		}
 		if _, err := tx.ExecContext(ctx, `update git_task_records set conversation_id='' where conversation_id=?`, id); err != nil {
 			return false, err
 		}
@@ -3606,8 +3627,9 @@ func pruneConversationHistoryTx(ctx context.Context, tx *sql.Tx, projectID strin
 		if _, err := tx.ExecContext(ctx, `delete from conversations where id=?`, id); err != nil {
 			return false, err
 		}
+		deleted = true
 	}
-	return len(ids) > 0, nil
+	return deleted, nil
 }
 
 func (s *Server) pruneConversationHistories(ctx context.Context) error {
@@ -3637,7 +3659,7 @@ func (s *Server) pruneConversationHistories(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		prunedHistory, pruneErr := pruneConversationHistoryTx(ctx, tx, projectID)
+		prunedHistory, pruneErr := pruneConversationHistoryTx(ctx, tx, projectID, s.checkpointRewindInProgress)
 		if pruneErr != nil {
 			_ = tx.Rollback()
 			return pruneErr
@@ -3960,7 +3982,7 @@ func (s *Server) createConversation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	prunedHistory, pruneErr := pruneConversationHistoryTx(r.Context(), tx, c.ProjectID)
+	prunedHistory, pruneErr := pruneConversationHistoryTx(r.Context(), tx, c.ProjectID, s.checkpointRewindInProgress)
 	if pruneErr != nil {
 		writeError(w, http.StatusInternalServerError, pruneErr)
 		return
@@ -4019,7 +4041,7 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) {
 	// 托管（supervision）内部角色会话不属于用户的普通对话目录：它们的 user 消息是
 	// 100–370KB 的决策 JSON，混进来会让会话列表/搜索/预览全部失效（且前端渲染会卡死主线程）。
 	// 托管页自己按 session 读取这些会话，不走这里。
-	statement := `select c.id,c.project_id,c.claude_session_id,c.agent_id,c.agent_session_id,c.agent_runtime_id,c.agent_profile_revision_id,c.execution_policy,c.status,c.permission_mode,c.model_override,c.title,c.last_activity_at,c.claude_initialized,c.agent_initialized,c.is_current,c.created_at,coalesce((select content from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) order by m.created_at desc limit 1),''),exists(select 1 from git_task_records r where r.conversation_id=c.id) from conversations c where c.project_id=? and not exists(select 1 from supervision_conversation_links l where l.conversation_id=c.id) and (?='' or lower(c.title) like '%' || lower(?) || '%' or exists(select 1 from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) and lower(m.content) like '%' || lower(?) || '%'))`
+	statement := `select c.id,c.project_id,c.claude_session_id,c.agent_id,c.agent_session_id,c.agent_runtime_id,c.agent_profile_revision_id,c.execution_policy,c.status,c.permission_mode,c.model_override,c.title,c.last_activity_at,c.claude_initialized,c.agent_initialized,c.is_current,c.created_at,coalesce((select content from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and m.checkpoint_hidden=0 and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) order by m.created_at desc limit 1),''),exists(select 1 from git_task_records r where r.conversation_id=c.id) from conversations c where c.project_id=? and not exists(select 1 from supervision_conversation_links l where l.conversation_id=c.id) and (?='' or lower(c.title) like '%' || lower(?) || '%' or exists(select 1 from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and m.checkpoint_hidden=0 and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) and lower(m.content) like '%' || lower(?) || '%'))`
 	args := []any{chi.URLParam(r, "projectID"), query, query, query}
 	if cursor.ID != "" {
 		statement += ` and (c.last_activity_at < ? or (c.last_activity_at = ? and c.id < ?))`
@@ -4070,7 +4092,7 @@ func (s *Server) recentConversations(w http.ResponseWriter, r *http.Request) {
 	}
 	// 列顺序与 listConversations 一致，末尾追加项目名；按最后活跃时间倒序取全项目最新会话。
 	// 同样排除托管内部角色会话（与 listConversations 同口径）。
-	statement := `select c.id,c.project_id,c.claude_session_id,c.agent_id,c.agent_session_id,c.agent_runtime_id,c.agent_profile_revision_id,c.execution_policy,c.status,c.permission_mode,c.model_override,c.title,c.last_activity_at,c.claude_initialized,c.agent_initialized,c.is_current,c.created_at,coalesce((select content from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) order by m.created_at desc limit 1),''),exists(select 1 from git_task_records r where r.conversation_id=c.id),coalesce(p.name,'') from conversations c left join projects p on p.id=c.project_id where exists(select 1 from messages mf where mf.conversation_id=c.id and mf.parent_tool_use_id='') and not exists(select 1 from supervision_conversation_links l where l.conversation_id=c.id) order by c.last_activity_at desc,c.id desc limit ?`
+	statement := `select c.id,c.project_id,c.claude_session_id,c.agent_id,c.agent_session_id,c.agent_runtime_id,c.agent_profile_revision_id,c.execution_policy,c.status,c.permission_mode,c.model_override,c.title,c.last_activity_at,c.claude_initialized,c.agent_initialized,c.is_current,c.created_at,coalesce((select content from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and m.checkpoint_hidden=0 and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) order by m.created_at desc limit 1),''),exists(select 1 from git_task_records r where r.conversation_id=c.id),coalesce(p.name,'') from conversations c left join projects p on p.id=c.project_id where exists(select 1 from messages mf where mf.conversation_id=c.id and mf.parent_tool_use_id='') and not exists(select 1 from supervision_conversation_links l where l.conversation_id=c.id) order by c.last_activity_at desc,c.id desc limit ?`
 	rows, err := s.db.QueryContext(r.Context(), statement, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -4107,6 +4129,9 @@ func (s *Server) clearConversation(w http.ResponseWriter, r *http.Request) {
 			s.projectLifecycleMu.Unlock()
 		}
 	}()
+	if s.rejectCheckpointRewind(w, conversationID) {
+		return
+	}
 	if err := rejectActiveSupervisionConversation(r.Context(), s.db, conversationID); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
@@ -4170,7 +4195,7 @@ func (s *Server) clearConversation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	prunedHistory, pruneErr := pruneConversationHistoryTx(r.Context(), tx, fresh.ProjectID)
+	prunedHistory, pruneErr := pruneConversationHistoryTx(r.Context(), tx, fresh.ProjectID, s.checkpointRewindInProgress)
 	if pruneErr != nil {
 		writeError(w, http.StatusInternalServerError, pruneErr)
 		return
@@ -4269,6 +4294,9 @@ func (s *Server) deleteConversation(w http.ResponseWriter, r *http.Request) {
 			s.projectLifecycleMu.Unlock()
 		}
 	}()
+	if s.rejectCheckpointRewind(w, conversationID) {
+		return
+	}
 	if err := rejectActiveSupervisionConversation(r.Context(), s.db, conversationID); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
@@ -4301,20 +4329,10 @@ func (s *Server) deleteConversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer releaseWorkspace()
-	// Remove the conversation's isolated Git worktrees before the row is
-	// dropped; after deletion the cascade makes them unreachable for project
-	// cleanup. Git cleanup can take seconds, so release the global lifecycle
-	// lock while it runs and reacquire it before the database delete. The final
-	// delete remains serialized with project/conversation lifecycle changes.
-	s.projectLifecycleMu.Unlock()
-	locked = false
-	cleanupCtx, cleanupCancel := context.WithTimeout(s.runtimeCtx, conversationWorktreeCleanupTimeout)
-	if err := s.removeConversationWorktrees(cleanupCtx, projectID, conversationID); err != nil {
-		log.Printf("delete conversation %s: remove isolated worktrees: %v", conversationID, err)
+	if err := s.checkHistoryWorkspace(s.runtimeCtx, conversationID); err != nil {
+		writeError(w, http.StatusConflict, err)
+		return
 	}
-	cleanupCancel()
-	s.projectLifecycleMu.Lock()
-	locked = true
 
 	tx, err := s.db.BeginTx(s.runtimeCtx, nil)
 	if err != nil {
@@ -4431,6 +4449,9 @@ func (s *Server) deleteProjectConversations(w http.ResponseWriter, r *http.Reque
 	ids := make([]string, 0, len(all))
 	skipped := 0
 	for _, item := range all {
+		if s.rejectCheckpointRewind(w, item.id) {
+			return
+		}
 		if err := rejectActiveSupervisionConversation(s.runtimeCtx, s.db, item.id); err != nil {
 			writeError(w, http.StatusConflict, err)
 			return
@@ -4466,15 +4487,12 @@ func (s *Server) deleteProjectConversations(w http.ResponseWriter, r *http.Reque
 	}
 	defer releaseWorkspace()
 
-	// Remove isolated worktrees owned by the conversations being deleted before
-	// their workspace rows cascade away.
-	cleanupCtx, cleanupCancel := context.WithTimeout(s.runtimeCtx, conversationWorktreeCleanupTimeout)
 	for _, id := range ids {
-		if err := s.removeConversationWorktrees(cleanupCtx, projectID, id); err != nil {
-			log.Printf("delete project %s conversation %s worktrees: %v", projectID, id, err)
+		if err := s.checkHistoryWorkspace(s.runtimeCtx, id); err != nil {
+			writeError(w, http.StatusConflict, err)
+			return
 		}
 	}
-	cleanupCancel()
 
 	tx, err := s.db.BeginTx(s.runtimeCtx, nil)
 	if err != nil {
@@ -4928,7 +4946,7 @@ func (s *Server) listProjectInputHistory(w http.ResponseWriter, r *http.Request)
 	// 被回退掉的那些提示词不该出现在候选里（它们描述的工作已经作废了）。
 	// 托管内部角色会话的 user 消息是 100–370KB 的调度决策 JSON，不是用户输入：
 	// 混进来会让一条 input-history 响应冲到 15MB，前端解析常驻内存还会按 Markdown 渲染。
-	rows, err := s.db.QueryContext(r.Context(), `select messages.content from messages join conversations on conversations.id = messages.conversation_id where conversations.project_id = ? and messages.role = 'user' and not exists(select 1 from supervision_conversation_links l where l.conversation_id = conversations.id) and (conversations.checkpoint_hidden_after is null or messages.created_at <= conversations.checkpoint_hidden_after or messages.created_at > conversations.checkpoint_rewound_at) order by messages.created_at desc limit ?`, projectID, limit)
+	rows, err := s.db.QueryContext(r.Context(), `select messages.content from messages join conversations on conversations.id = messages.conversation_id where conversations.project_id = ? and messages.role = 'user' and not exists(select 1 from supervision_conversation_links l where l.conversation_id = conversations.id) and messages.checkpoint_hidden=0 and (conversations.checkpoint_hidden_after is null or messages.created_at <= conversations.checkpoint_hidden_after or messages.created_at > conversations.checkpoint_rewound_at) order by messages.created_at desc limit ?`, projectID, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -5052,6 +5070,9 @@ func (s *Server) setConversationPermissionMode(w http.ResponseWriter, r *http.Re
 	// Keep permission changes ordered with conversation clearing and activation.
 	s.projectLifecycleMu.Lock()
 	defer s.projectLifecycleMu.Unlock()
+	if s.rejectCheckpointRewind(w, chi.URLParam(r, "conversationID")) {
+		return
+	}
 	if err := rejectActiveSupervisionConversation(r.Context(), s.db, chi.URLParam(r, "conversationID")); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
@@ -5255,7 +5276,9 @@ func (s *Server) reorderShortcuts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("orderedIds must not be empty"))
 		return
 	}
-	rows, err := s.db.QueryContext(r.Context(), `select distinct s.id from shortcuts s left join shortcut_projects sp on sp.shortcut_id=s.id where s.kind=? and (s.scope='local' or sp.project_id=?)`, input.Kind, projectID)
+	// 会话侧栏的提示词列表也包含旧版文本片段。排序不改变片段的填入行为。
+	rows, err := s.db.QueryContext(r.Context(), `select distinct s.id from shortcuts s left join shortcut_projects sp on sp.shortcut_id=s.id
+ where (s.kind=? or (?='prompt' and s.kind='snippet')) and (s.scope='local' or sp.project_id=?)`, input.Kind, input.Kind, projectID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -5744,6 +5767,12 @@ func (s *Server) trySteerMessage(ctx context.Context, conversationID, content, c
 		return Message{}, "", false, 0, nil
 	}
 	if clientRequestID != "" {
+		// 与普通发送共用准入锁，直到插话落库。回落时先释放，startMessage 会重新拿锁并查重。
+		release, err := s.lockConversationMessageAdmission(ctx, conversationID)
+		if err != nil {
+			return Message{}, "", true, http.StatusRequestTimeout, err
+		}
+		defer release()
 		existing, found, err := messageForClientRequest(ctx, s.db, conversationID, clientRequestID)
 		if err != nil {
 			return Message{}, "", true, http.StatusInternalServerError, err
@@ -5795,6 +5824,9 @@ func (s *Server) trySteerMessage(ctx context.Context, conversationID, content, c
 	}
 	// 先注入、再落库：反过来会留下一条"用户说了、模型没收到"的幽灵消息，比多一次
 	// 重试更难解释。代价是落库失败时模型已经看到了这条指令，所以这里必须留日志。
+	// CLI 已收到指令，客户端此时断开也要留下可供重放的记录。
+	ctx, cancel := context.WithTimeout(s.runtimeCtx, 10*time.Second)
+	defer cancel()
 	m := Message{ID: uuid.NewString(), ConversationID: conversationID, RunID: runID, Role: "user", Content: content, ClientRequestID: clientRequestID, CreatedAt: time.Now().UTC()}
 	result, err := s.db.ExecContext(ctx, "insert into messages (id,conversation_id,run_id,role,content,client_request_id,parent_tool_use_id,created_at) values ($1,$2,$3,$4,$5,$6,$7,$8) on conflict do nothing", m.ID, m.ConversationID, m.RunID, m.Role, m.Content, clientRequestID, m.ParentToolUseID, m.CreatedAt)
 	if err != nil {
@@ -6064,8 +6096,11 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 			return existing, existing.RunID, record, http.StatusAccepted, nil
 		}
 	}
+	// 回退仅拒绝新消息，已经受理的请求仍可读取原回执。
+	if s.checkpointRewindInProgress(conversationID) {
+		return Message{}, "", nil, http.StatusConflict, errCheckpointRewindRunning
+	}
 	// 本机会话适配器不应为远端旧会话先申请工作区保护或发起 RPC。
-	// 放在幂等重放之后，保留已经接受过的请求回执。
 	if !isLocalRunnerID(admission.runnerID) {
 		var reason string
 		switch admission.agentID {
@@ -6203,6 +6238,13 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	workspace, err := workspaceSnapshotForConversationTx(ctx, tx, conversation.ID, projectPath)
 	if err != nil {
 		return Message{}, "", nil, http.StatusConflict, err
+	}
+	if record != nil && record.Task != nil && record.Task.confirmedTarget != nil {
+		target := record.Task.confirmedTarget
+		if target.ConversationID != conversation.ID || target.AgentID != conversation.AgentID || target.Policy != conversation.executionPolicy() ||
+			target.WorkspaceID != workspace.ID || target.Path != workspace.Path {
+			return Message{}, "", nil, http.StatusConflict, errors.New("目标会话的工作区、Agent 或权限已变化，请重新确认下发")
+		}
 	}
 	var github *githubRunAdmission
 	if record != nil {
@@ -6397,6 +6439,12 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 		s.projectLifecycleMu.Lock()
 	}
 	lifecycleLocked = true
+	if s.checkpointRewindInProgress(conversationID) {
+		if streaming {
+			s.streamMu.Unlock()
+		}
+		return Message{}, "", nil, http.StatusConflict, errCheckpointRewindRunning
+	}
 	if streaming {
 		defer s.streamMu.Unlock()
 		sessionConfig := newConversationSessionConfig(projectRunner, conversation, profile, projectPath)
@@ -8919,6 +8967,9 @@ func writeError(w http.ResponseWriter, status int, err error) {
 // httpErrorCode provides stable client behavior without coupling it to a
 // localized error message.
 func httpErrorCode(err error) string {
+	if errors.Is(err, errCheckpointWorkspaceUnavailable) {
+		return "checkpoint_workspace_unavailable"
+	}
 	if errors.Is(err, errNotSQLiteDatabase) {
 		return "sqlite_not_database"
 	}
@@ -9003,6 +9054,10 @@ func errorText(err error) string {
 // localizedHTTPErrorText keeps internal implementation errors out of the UI
 // while preserving actionable messages that have already been localized.
 func localizedHTTPErrorText(status int, err error) string {
+	var checkpointConflict checkpointCodeConflict
+	if errors.As(err, &checkpointConflict) {
+		return checkpointConflict.Error()
+	}
 	fallback := "操作失败，请稍后重试。"
 	switch status {
 	case http.StatusBadRequest:
@@ -9792,6 +9847,11 @@ func (s *Server) projectRunManagerForWorkspace(ctx context.Context, project Proj
 		repo, err := sshR.canonicalProjectPath(ctx, project.Path)
 		if err != nil {
 			return nil, err
+		}
+		s.sshMu.Lock()
+		defer s.sshMu.Unlock()
+		if current, _ := s.runnerRegistry.get(project.Runner); current != sshR {
+			return nil, errors.New("SSH 连接已变更，请重试")
 		}
 		prepared = &preparedRunner{runner: newSSHProjectRunner(projectID, sshR.client, repo, broadcast)}
 	}

@@ -128,11 +128,7 @@ test("path params reach the op params", () => {
   assert.equal(parsed.query.get("path"), "src/main.go");
 });
 
-// ─── 写操作：无条件换一个新鲜的 stateToken ──────────────────────────────────
-
-// 这是本适配器与文件适配器最重要的一处不同。服务端的乐观锁令牌只有 2 分钟有效期，
-// 而"看一眼 diff → 想一想 → 点提交"很容易越过去；过期后的症状是一句英文报错。
-test("every write fetches a fresh state token first", async () => {
+test("stage refreshes its token while commit keeps the confirmed state", async () => {
   let issued = 0;
   const { transport, calls } = makeTransport((op, params) => {
     if (op === "git.summary") {
@@ -147,10 +143,10 @@ test("every write fetches a fresh state token first", async () => {
   assert.deepEqual(calls.map((call) => call.op), ["git.summary", "git.stage"]);
   assert.deepEqual((calls[1].params as { stateToken: string }).stateToken, "tok-1");
 
-  // 第二次写操作要**再换一个**，不能沿用界面上那份（它可能已经过期）。
+  // 提交只允许使用确认时的令牌。
   await adapter.request(git("/commits"), { method: "POST", body: JSON.stringify({ message: "hello", stateToken: "tok-1" }) });
-  assert.deepEqual(calls.map((call) => call.op), ["git.summary", "git.stage", "git.summary", "git.commitCreate"]);
-  assert.deepEqual((calls[3].params as { stateToken: string }).stateToken, "tok-2");
+  assert.deepEqual(calls.map((call) => call.op), ["git.summary", "git.stage", "git.commitCreate"]);
+  assert.deepEqual((calls[2].params as { stateToken: string }).stateToken, "tok-1");
 });
 
 // 令牌换取只服务于写操作：读操作不该多付一次往返。
@@ -198,19 +194,20 @@ test("writes without optimistic locking skip the token refresh", async () => {
   assert.deepEqual(calls.map((call) => call.op), ["git.createBranch"]);
 });
 
-// 拖下来的是新令牌，别的业务字段一个都不能丢 —— 丢了就是"每次提交都失败在参数上"。
-test("the refreshed token is merged without dropping business fields", async () => {
+// 丢弃操作不能用后台刷新后的状态覆盖用户确认时的范围。
+test("discard preserves the confirmed token and business fields", async () => {
   const { transport, calls } = makeTransport((op) => (op === "git.summary" ? ok({ stateToken: "tok-new" }) : ok({})));
   const adapter = createMobileGitRequest({ transport });
   await adapter.request(git("/discard"), {
     method: "POST",
     body: JSON.stringify({ paths: ["a.go"], mode: "worktree", includeUntracked: true, stateToken: "tok-old" }),
   });
-  assert.deepEqual(calls[1].params, {
+  assert.deepEqual(calls.map((call) => call.op), ["git.discard"]);
+  assert.deepEqual(calls[0].params, {
     paths: ["a.go"],
     mode: "worktree",
     includeUntracked: true,
-    stateToken: "tok-new",
+    stateToken: "tok-old",
   });
 });
 

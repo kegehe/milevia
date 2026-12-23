@@ -1,3 +1,5 @@
+import { timestampNanoseconds } from "./timestamps";
+
 // 手机端任务增删改的乐观更新规则。
 //
 // 抽成独立模块是为了能直接跑逻辑用例（src/lib/task-mutations.test.ts）：这段规则的
@@ -25,13 +27,14 @@ export type PendingTaskTask = {
 
 export type PendingTaskMutation = {
   commandId: string;
-  kind: "create" | "update" | "delete";
+  kind: "create" | "update" | "delete" | "task.dispatch" | "task.review" | "task.stop";
   projectId: string;
   taskId: string;
   // create 用：本地先摆出来的那张卡片（id 是临时 id，桌面端会分配真正的 id）。
   task?: PendingTaskTask;
   // update 用：要叠加到快照上的字段。
   patch?: Record<string, unknown>;
+  savedUpdatedAt?: string;
 };
 
 // 本地临时 id 的前缀。命令回执会把桌面端分配的真 id 带回来，届时就地替换（见
@@ -127,10 +130,22 @@ export function mutationReflectsInSnapshot(
 ): boolean {
   const project = (projects || []).find((entry) => entry.id === mutation.projectId);
   if (!project) return false;
+  if (mutation.kind === "task.dispatch" || mutation.kind === "task.review" || mutation.kind === "task.stop") {
+    const status = project.tasks.find((item) => item.id === mutation.taskId)?.status;
+    if (mutation.kind === "task.dispatch") return status === "running" || status === "awaiting_review" || status === "done";
+    if (mutation.kind === "task.review") return status === "done";
+    return status === "action_required" || status === "stopped" || status === "done";
+  }
   if (mutation.kind === "delete") return !project.tasks.some((task) => task.id === mutation.taskId);
   if (mutation.kind === "update") {
     const task = project.tasks.find((entry) => entry.id === mutation.taskId);
     if (!task || !mutation.patch) return false;
+    // 已确认保存后，同一版本或更新的电脑端记录可以接管本地显示。
+    if (mutation.savedUpdatedAt) {
+      const saved = timestampNanoseconds(mutation.savedUpdatedAt);
+      const observed = timestampNanoseconds(task.updatedAt);
+      if (saved !== null && observed !== null && observed >= saved) return true;
+    }
     const record = task as unknown as Record<string, unknown>;
     return Object.entries(mutation.patch).every(([key, value]) => record[key] === value);
   }

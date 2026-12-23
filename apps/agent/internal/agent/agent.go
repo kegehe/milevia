@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,6 +25,7 @@ type Config struct {
 	CloudURL        string
 	CloudToken      string
 	EnrollmentToken string
+	ForceEnroll     bool
 	CredentialFile  string
 	LocalURL        string
 	LocalURLFile    string
@@ -31,7 +33,7 @@ type Config struct {
 }
 
 func ConfigFromEnv() Config {
-	return Config{InstanceID: strings.TrimSpace(getenv("MILEVIA_INSTANCE_ID")), CloudURL: strings.TrimRight(strings.TrimSpace(getenv("MILEVIA_CLOUD_URL")), "/"), CloudToken: getenv("MILEVIA_CLOUD_AGENT_TOKEN"), EnrollmentToken: getenv("MILEVIA_AGENT_ENROLLMENT_TOKEN"), CredentialFile: getenv("MILEVIA_AGENT_CREDENTIAL_FILE"), LocalURL: strings.TrimRight(strings.TrimSpace(getenvOr("MILEVIA_LOCAL_URL", "http://127.0.0.1:8080")), "/"), LocalURLFile: getenv("MILEVIA_LOCAL_URL_FILE"), LocalToken: getenv("AUTO_REMOTE_AGENT_TOKEN")}
+	return Config{InstanceID: strings.TrimSpace(getenv("MILEVIA_INSTANCE_ID")), CloudURL: strings.TrimRight(strings.TrimSpace(getenv("MILEVIA_CLOUD_URL")), "/"), CloudToken: getenv("MILEVIA_CLOUD_AGENT_TOKEN"), EnrollmentToken: getenv("MILEVIA_AGENT_ENROLLMENT_TOKEN"), ForceEnroll: getenv("MILEVIA_AGENT_FORCE_ENROLL") == "1", CredentialFile: getenv("MILEVIA_AGENT_CREDENTIAL_FILE"), LocalURL: strings.TrimRight(strings.TrimSpace(getenvOr("MILEVIA_LOCAL_URL", "http://127.0.0.1:8080")), "/"), LocalURLFile: getenv("MILEVIA_LOCAL_URL_FILE"), LocalToken: getenv("AUTO_REMOTE_AGENT_TOKEN")}
 }
 
 func getenv(name string) string { return strings.TrimSpace(os.Getenv(name)) }
@@ -60,7 +62,7 @@ type Agent struct {
 	lastSnapshotSequence    int64
 	lastSnapshotRevision    int64
 	lastSnapshotUploadAt    time.Time
-	snapshotReady           bool
+	lastSnapshotInstanceID  string
 	// credMu guards InstanceID/CloudToken: re-enrollment rewrites them while
 	// the snapshot and outbox goroutines read them concurrently.
 	credMu sync.RWMutex
@@ -183,16 +185,8 @@ func (a *Agent) reEnroll(ctx context.Context) error {
 	if a.config.CredentialFile != "" {
 		_ = os.Remove(a.config.CredentialFile)
 	}
-	if err := a.register(ctx); err != nil {
-		return err
-	}
-	// The credential is already durable at this point. Publishing only informs
-	// the desktop UI, and the connect path retries it, so a failure here must
-	// not masquerade as a failed re-enrollment.
-	if err := a.publishCredentials(ctx); err != nil {
-		log.Printf("publish re-enrolled credentials to local control server: %v", err)
-	}
-	return nil
+	// 新身份等 WebSocket 握手成功后再通知桌面。
+	return a.register(ctx)
 }
 
 type outboxItem struct {
@@ -225,12 +219,20 @@ func (a *Agent) Run(ctx context.Context) error {
 		return errors.New("cloud URL is required")
 	}
 	a.loadStoredCredential()
-	if instanceID, cloudToken := a.credentials(); instanceID == "" || cloudToken == "" {
-		if err := a.register(ctx); err != nil {
-			return fmt.Errorf("agent registration failed: %w", err)
+	instanceID, cloudToken := a.credentials()
+	hasCredential := instanceID != "" && cloudToken != ""
+	if a.config.ForceEnroll || !hasCredential {
+		if !hasCredential {
+			if err := a.registerOnStartup(ctx); err != nil {
+				return fmt.Errorf("agent registration failed: %w", err)
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
+		} else if err := a.register(ctx); err != nil {
+			log.Printf("agent registration failed, reconnecting with previous credentials: %v", err)
 		}
-	}
-	if err := a.publishCredentials(ctx); err != nil {
+	} else if err := a.publishCredentials(ctx); err != nil {
 		log.Printf("publish agent credentials to local control server: %v", err)
 	}
 	return a.runReconnectLoop(ctx, a.runConnection, defaultReconnectPolicy)
@@ -329,6 +331,31 @@ func (a *Agent) loadStoredCredential() {
 	a.setCredentials(instanceID, token)
 }
 
+var errTemporaryRegistration = errors.New("temporary agent registration failure")
+
+func (a *Agent) registerOnStartup(ctx context.Context) error {
+	backoff := defaultReconnectPolicy.min
+	for ctx.Err() == nil {
+		err := a.register(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if !errors.Is(err, errTemporaryRegistration) {
+			return err
+		}
+		log.Printf("agent registration will retry in %s: %v", backoff, err)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+		backoff = minDuration(backoff*2, defaultReconnectPolicy.max)
+	}
+	return nil
+}
+
 func (a *Agent) register(ctx context.Context) error {
 	if strings.TrimSpace(a.config.EnrollmentToken) == "" {
 		return errors.New("instance ID and cloud token are required, or provide an enrollment token")
@@ -345,12 +372,23 @@ func (a *Agent) register(ctx context.Context) error {
 	request.Header.Set("X-Milevia-Enrollment-Token", a.config.EnrollmentToken)
 	response, err := a.client.Do(request)
 	if err != nil {
+		// 只有拨号错误能确认请求尚未送达。响应丢失时盲目重试可能多建一台实例。
+		var dialErr *net.OpError
+		if errors.As(err, &dialErr) && dialErr.Op == "dial" {
+			return fmt.Errorf("%w: %w", errTemporaryRegistration, err)
+		}
 		return err
 	}
 	defer response.Body.Close()
 	if response.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-		return fmt.Errorf("cloud returned %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
+		err := fmt.Errorf("cloud returned %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
+		switch response.StatusCode {
+		case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable:
+			return fmt.Errorf("%w: %w", errTemporaryRegistration, err)
+		default:
+			return err
+		}
 	}
 	var value struct {
 		InstanceID string `json:"instanceId"`
@@ -362,7 +400,6 @@ func (a *Agent) register(ctx context.Context) error {
 	if value.InstanceID == "" || value.AgentToken == "" {
 		return errors.New("cloud returned incomplete agent credentials")
 	}
-	a.setCredentials(value.InstanceID, value.AgentToken)
 	if a.config.CredentialFile != "" {
 		if err := saveCredentialFile(a.config.CredentialFile, storedCredential{
 			InstanceID: value.InstanceID,
@@ -371,12 +408,20 @@ func (a *Agent) register(ctx context.Context) error {
 			return fmt.Errorf("store agent credentials: %w", err)
 		}
 	}
+	a.setCredentials(value.InstanceID, value.AgentToken)
 	return nil
 }
 
 // runConnection 跑一次连接直到断开，返回值见 connectFunc。
 func (a *Agent) runConnection(ctx context.Context) (established time.Duration, err error) {
 	instanceID, cloudToken := a.credentials()
+	// 上次 401 已清空身份，但注册可能因断网失败。沿用退避和注册冷却，避免空 ID 拨号。
+	if instanceID == "" || cloudToken == "" {
+		if err := a.reEnroll(ctx); err != nil {
+			return 0, err
+		}
+		instanceID, cloudToken = a.credentials()
+	}
 	endpoint, err := cloudWebSocketEndpoint(a.config.CloudURL, instanceID)
 	if err != nil {
 		return 0, err
@@ -467,6 +512,11 @@ func (a *Agent) runConnection(ctx context.Context) (established time.Duration, e
 			case <-snapshotWake:
 				if err := a.syncSnapshot(connectionCtx); err != nil && connectionCtx.Err() == nil {
 					log.Printf("snapshot sync failed: %v", err)
+					if currentID, _ := a.credentials(); currentID != instanceID {
+						// 快照接口的 401 也会换身份。旧连接无法接收新实例的指令。
+						_ = conn.Close()
+						return
+					}
 				}
 			}
 		}
@@ -570,6 +620,8 @@ func cloudWebSocketEndpoint(rawURL, instanceID string) (string, error) {
 }
 
 func (a *Agent) syncSnapshot(ctx context.Context) error {
+	instanceID, cloudToken := a.credentials()
+	sameInstance := instanceID != "" && a.lastSnapshotInstanceID == instanceID
 	// The overview endpoint exposes both event and snapshot versions. CLI probes
 	// advance only the latter, so the Agent can publish their result without
 	// rebuilding the complete snapshot on every heartbeat.
@@ -587,12 +639,12 @@ func (a *Agent) syncSnapshot(ctx context.Context) error {
 		if overview.SnapshotRevision != nil {
 			overviewRevision = *overview.SnapshotRevision
 		}
-		if a.snapshotReady && overviewRevision == a.lastSnapshotRevision {
+		if sameInstance && overviewRevision == a.lastSnapshotRevision {
 			return nil
 		}
 		// Throttle the steady drip of full snapshots during a long reply; a
 		// larger backlog uploads right away.
-		if a.snapshotReady && overview.LastAgentSequence > a.lastSnapshotSequence &&
+		if sameInstance && overview.LastAgentSequence > a.lastSnapshotSequence &&
 			overview.LastAgentSequence-a.lastSnapshotSequence < snapshotMinOutstandingEvents &&
 			time.Since(a.lastSnapshotUploadAt) < snapshotMinUploadInterval {
 			return nil
@@ -620,10 +672,9 @@ func (a *Agent) syncSnapshot(ctx context.Context) error {
 		revision = payloadRevision
 	}
 	fingerprint := snapshotFingerprint(snapshot)
-	if fingerprint != "" && fingerprint == a.lastSnapshotFingerprint {
+	if sameInstance && fingerprint != "" && fingerprint == a.lastSnapshotFingerprint {
 		a.lastSnapshotSequence = sequence
 		a.lastSnapshotRevision = revision
-		a.snapshotReady = true
 		return nil
 	}
 	cloudHTTP, err := cloudHTTPURL(a.config.CloudURL)
@@ -634,7 +685,6 @@ func (a *Agent) syncSnapshot(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	instanceID, cloudToken := a.credentials()
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("X-Milevia-Agent-Token", cloudToken)
 	request.Header.Set("X-Milevia-Instance-ID", instanceID)
@@ -661,7 +711,7 @@ func (a *Agent) syncSnapshot(ctx context.Context) error {
 	a.lastSnapshotSequence = sequence
 	a.lastSnapshotRevision = revision
 	a.lastSnapshotUploadAt = time.Now()
-	a.snapshotReady = true
+	a.lastSnapshotInstanceID = instanceID
 	return nil
 }
 

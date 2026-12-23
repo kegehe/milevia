@@ -84,6 +84,7 @@ interface ProjectFileTreeProps {
   onCreateFile: (dirPath: string, workspaceId?: string) => void;
   onCreateDir: (dirPath: string, workspaceId?: string) => void;
   onWorkspaceLoaded?: (workspaceId?: string) => void;
+  onRefresh?: () => void;
   onUpload?: (target: FileUploadTarget) => void;
   uploadToSelection?: boolean;
   uploading?: boolean;
@@ -465,6 +466,7 @@ export function ProjectFileTree({
   onCreateFile,
   onCreateDir,
   onWorkspaceLoaded,
+  onRefresh,
   onUpload,
   uploadToSelection,
   uploading,
@@ -595,7 +597,7 @@ export function ProjectFileTree({
       if (path) params.set("path", path);
 		if (conversationId) params.set("conversationId", conversationId);
       if (copyAbsolutePath) params.set("includeAbsolutePath", "true");
-      else if (uploadToSelection) params.set("includeWorkspaceId", "true");
+      else params.set("includeWorkspaceId", "true");
       if (uploadToSelection) params.set("pathSeparator", "slash");
       return request<TreeResponse>(
         `/api/projects/${projectId}/fs/tree?${params.toString()}`
@@ -823,7 +825,7 @@ export function ProjectFileTree({
       const params = new URLSearchParams({ query });
       if (conversationId) params.set("conversationId", conversationId);
       if (copyAbsolutePath) params.set("includeAbsolutePath", "true");
-      else if (uploadToSelection) params.set("includeWorkspaceId", "true");
+      else params.set("includeWorkspaceId", "true");
       if (uploadToSelection) params.set("pathSeparator", "slash");
       const workspaceId = provider.getItem("root")?.data.workspaceId;
       if (workspaceId) params.set("workspaceId", workspaceId);
@@ -931,8 +933,9 @@ export function ProjectFileTree({
 
   // 刷新
   const handleRefresh = useCallback(() => {
-    refreshTree();
-  }, [refreshTree]);
+    if (onRefresh) onRefresh();
+    else refreshTree();
+  }, [onRefresh, refreshTree]);
 
   const toolbarUploadTarget = (): FileUploadTarget | { error: string } => {
     const [first, ...others] = uploadToSelection ? selectedItems : [];
@@ -947,7 +950,7 @@ export function ProjectFileTree({
     return { dirPath, workspaceId: source.workspaceId };
   };
   const uploadTarget = toolbarUploadTarget();
-  const awaitingUploadWorkspace = uploadToSelection && !("error" in uploadTarget) && !uploadTarget.workspaceId;
+  const awaitingUploadWorkspace = !("error" in uploadTarget) && !uploadTarget.workspaceId;
 
   const rootWorkspace = provider.getItem("root")?.data.workspaceId;
   const canMove = !!onMove && !!rootWorkspace && !readOnly && !moveBlocked;

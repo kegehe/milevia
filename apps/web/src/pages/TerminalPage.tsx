@@ -14,11 +14,6 @@ import type { TerminalSessionInfo, TerminalSessionList } from "../lib/types";
 import { useActiveConversationId } from "../lib/use-active-conversation";
 import "../terminal.css";
 
-function terminalSequence(data: ArrayBuffer): bigint {
-  const view = new DataView(data);
-  return view.getBigUint64(0, true);
-}
-
 // 服务端在会话列表响应里下发真实的并发上限；列表尚未拉回前先使用与服务端默认
 // 一致的值，避免拉取前误用旧的硬编码“最多 3 个”。
 const FALLBACK_TERMINAL_LIMIT = 8;
@@ -32,7 +27,6 @@ export default function TerminalPage() {
   const skipAutoFocusForSessionRef = useRef<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const statusRef = useRef("idle");
-  const sequencesRef = useRef(new Map<string, bigint>());
   const projectIDRef = useRef(projectId);
   const creatingRef = useRef<{ projectId: string; promise: Promise<TerminalSessionInfo | null> } | null>(null);
   const [sessions, setSessions] = useState<TerminalSessionInfo[]>([]);
@@ -234,7 +228,8 @@ export default function TerminalPage() {
     ws.binaryType = "arraybuffer";
     wsRef.current = ws;
     ws.onopen = () => {
-      ws.send(JSON.stringify({ type: "attach", afterSeq: (sequencesRef.current.get(activeID) || 0n).toString(), cols: term.cols || 120, rows: term.rows || 36 }));
+      // 每次连接都创建空白 xterm，需要回放服务端仍保留的画面。
+      ws.send(JSON.stringify({ type: "attach", afterSeq: "0", cols: term.cols || 120, rows: term.rows || 36 }));
     };
     ws.onmessage = (event) => {
       if (disposed) return;
@@ -266,7 +261,6 @@ export default function TerminalPage() {
       }
       const data = event.data as ArrayBuffer;
       if (data.byteLength <= 8) return;
-      sequencesRef.current.set(activeID, terminalSequence(data));
       term.write(new Uint8Array(data, 8));
     };
     ws.onclose = () => {
@@ -349,7 +343,6 @@ export default function TerminalPage() {
         return;
       }
     }
-    sequencesRef.current.delete(targetID);
     setSessions((current) => current.filter((item) => item.id !== targetID));
     const nextID = sessions.find((item) => item.id !== targetID)?.id ?? null;
     setActiveID((current) => current === targetID ? nextID : current);

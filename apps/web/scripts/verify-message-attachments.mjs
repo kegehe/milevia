@@ -14,7 +14,7 @@ import{MobileModelSheet}from'/src/features/remote/MobileSessionDock.tsx';
 import '/src/features/files/message-attachments.css';
 function ModelHarness(){const[effort,setEffort]=useState('Deep'),[busy,setBusy]=useState(false);return <MobileModelSheet models={{models:[],reasoningEffort:effort,reasoningOptions:['low','high'],reasoningCustomAllowed:true}} busy={busy} onClose={()=>{}} onSelect={()=>{}} onReasoning={value=>{setBusy(true);setTimeout(()=>{setEffort(value);setBusy(false)},200)}}/>}
 function Harness(){const[files,setFiles]=useState([]),[busy,setBusy]=useState(false),[error,setError]=useState(''),[id,setID]=useState('first');
-const request=async(url,init)=>{if(init?.method==='PUT'){const body=JSON.parse(init.body);if(body.path.endsWith('/bad.txt'))throw Error('fixture failed');await new Promise(r=>setTimeout(r,300));}return {isDir:false,size:3,mimeType:'text/plain'}};
+const request=async(url,init)=>{if(url.endsWith('workspaceOnly=true'))return {workspaceId:'fixture-workspace'};if(init?.method==='PUT'){const body=JSON.parse(init.body);if(body.path.endsWith('/bad.txt'))throw Error('fixture failed');await new Promise(r=>setTimeout(r,300));}return {isDir:false,size:3,mimeType:'text/plain'}};
 return <main style={{padding:20,position:'fixed',bottom:20,left:0,right:0}}><button onClick={()=>{setID('second');setFiles([])}}>Switch</button><output>{error}</output><div data-testid="files">{files.map(f=><p key={f.path}>{f.path}</p>)}</div><MessageAttachmentPicker key={id} projectID="p" mobile={location.search.includes('mobile')} disabled={busy} attachments={files} request={request} onBusy={setBusy} onFail={setError} onRemove={path=>setFiles(old=>old.filter(f=>f.path!==path))} onAdd={added=>setFiles(old=>[...old,...added])}/><button disabled={busy}>Send</button></main>}
 createRoot(document.getElementById('root')).render(location.search.includes('model')?<ModelHarness/>:<Harness/>);`;
 const server = await createServer({
@@ -34,21 +34,29 @@ const server = await createServer({
   }],
 });
 let browser;
+const incompleteRewind = { code: "checkpoint_code_restore_incomplete", error: "对话已回退，代码恢复未完成。" };
+const removedWorkspace = { code: "checkpoint_workspace_unavailable", error: "该节点的工作区已不可用，请重新打开回退确认以恢复对话。" };
+const restoreConflict = "工作区路径 “cache” 与快照冲突。可重新打开回退确认，选择「只恢复对话」。";
 async function verifyMobileConversation(browser, base) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, permissions: ["clipboard-read", "clipboard-write"] });
   const page = await context.newPage();
   const errors = [], sent = [];
   let snapshotRequests = 0, releaseFailure, releaseSnapshot;
   let holdSnapshotRefresh = false;
+  let rewindRequestId = "", rewindMode = "", rewindStarts = 0, rewindPolls = 0;
+  let finishRewind = false, rejectRewind = false, workspaceRemoved = false;
+  let codePathConflict = false, expectConversationOnly = false;
   const failureGate = new Promise(resolve => { releaseFailure = resolve; });
   const snapshotGate = new Promise(resolve => { releaseSnapshot = resolve; });
   const files = [{ path: "docs/existing.txt", mediaType: "text/plain", size: 7 }];
   const createdAt = new Date().toISOString();
   const messages = [
-    { id: "old-file", clientRequestId: "old-file-request", role: "user", content: "", attachments: files, createdAt },
+    { id: "old-file", runId: "kept-run", clientRequestId: "old-file-request", role: "user", content: "", attachments: files, createdAt },
     { id: "old-text", clientRequestId: "old-text-request", role: "user", content: "再试试", attachments: files, createdAt },
   ];
   const conversation = { id: "c1", title: "当前会话", status: "idle", agentId: "codex", isCurrent: true, lastActivityAt: createdAt, messages };
+  const checkpoint = { id: "kept-node", conversationId: conversation.id, runId: "kept-run", hasSnapshot: true, status: "active", prompt: "保留附件", createdAt };
+  const attachmentRPCs = [];
   const otherConversation = { ...conversation, id: "c2", isCurrent: false, status: "running", messages: [] };
   const project = { id: "p1", name: "远程附件回归", runner: "local", environment: "windows", gitBranch: "main", tasks: [], conversations: [conversation, otherConversation], skills: [] };
   page.on("pageerror", error => errors.push(error.message));
@@ -89,10 +97,46 @@ async function verifyMobileConversation(browser, base) {
     } else if (p.endsWith("/rpc")) {
       const body = request.postDataJSON();
       let value = [];
+      if (body.op.startsWith("fs.")) {
+        attachmentRPCs.push([body.op, body.conversationId, body.params.workspaceId]);
+        if (body.op === "fs.tree" && body.params.workspaceOnly === "true") value = { workspaceId: "w1" };
+        else if (body.params.workspaceId !== "w1") {
+          return route.fulfill({ json: { ok: false, status: 400, error: "缺少工作区标识" } });
+        }
+      }
       if (body.op === "conversation.history") value = { conversation, messages, events: [], activeRunId: null, hasMore: false, hasMoreMessages: false, nextCursor: "" };
       else if (body.op === "conversation.list") value = { items: [conversation], nextCursor: "" };
       else if (body.op === "conversation.usage") value = { context: { model: "" }, session: { taskCount: 0 } };
-      else if (body.op === "conversation.checkpoints") value = { checkpoints: [] };
+      else if (body.op === "conversation.checkpoints") value = { checkpoints: [checkpoint] };
+      else if (body.op === "conversation.rewind.start") {
+        assert.equal(body.params.checkpointId, checkpoint.id);
+        assert.equal(body.params.mode, checkpoint.hasSnapshot && !expectConversationOnly ? "conversation_and_code" : "conversation");
+        rewindStarts++;
+        if (rejectRewind) return route.fulfill({ json: { ok: false, status: 409, error: "电脑端已拒绝回退" } });
+        rewindRequestId = body.params.requestId;
+        rewindMode = body.params.mode;
+        assert.match(rewindRequestId, /^[A-Za-z0-9-]+$/);
+        if (workspaceRemoved || codePathConflict) return route.fulfill({ json: { ok: true, status: 202, data: { requestId: rewindRequestId, status: 0 } } });
+        return route.fulfill({ status: 504, json: { error: "已受理但手机未收到回执" } });
+      } else if (body.op === "conversation.rewind.status") {
+        rewindPolls++;
+        assert.equal(body.conversationId, conversation.id);
+        assert.equal(body.params.requestId, rewindRequestId);
+        if (rewindPolls === 1) return route.fulfill({ json: { ok: false, status: 404, code: "checkpoint_rewind_not_found" } });
+        if (workspaceRemoved) {
+          checkpoint.hasSnapshot = false;
+          value = rewindMode === "conversation"
+            ? { requestId: rewindRequestId, status: 200 }
+            : { requestId: rewindRequestId, status: 409, ...removedWorkspace };
+        } else if (codePathConflict) {
+          value = rewindMode === "conversation"
+            ? { requestId: rewindRequestId, status: 200 }
+            : { requestId: rewindRequestId, status: 409, error: restoreConflict };
+        } else {
+          if (finishRewind) messages.splice(1);
+          value = finishRewind ? { requestId: rewindRequestId, status: 409, ...incompleteRewind } : { requestId: rewindRequestId, status: 0 };
+        }
+      }
       data = { ok: true, status: 200, data: value };
     }
     await route.fulfill({ contentType: "application/json", body: JSON.stringify(data) });
@@ -133,15 +177,110 @@ async function verifyMobileConversation(browser, base) {
     await page.getByRole("button", { name: "移除附件 docs/existing.txt", exact: true }).waitFor();
     await page.getByText(/消息执行失败/).waitFor();
     assert.equal(await page.locator(".mobile-message.user[data-transient=true]").count(), 0);
+    await page.getByRole("button", { name: "添加附件", exact: true }).click();
+    await page.locator(".message-attachment-picker input[type=file]").last().setInputFiles({
+      name: "new-upload.txt", mimeType: "text/plain", buffer: Buffer.from("fixture"),
+    });
+    await page.getByRole("button", { name: /移除附件 .*new-upload.txt/ }).waitFor();
+    assert.deepEqual(attachmentRPCs, [
+      ["fs.tree", "c1", undefined], ["fs.mkdir", "c1", "w1"], ["fs.mkdir", "c1", "w1"], ["fs.write", "c1", "w1"],
+    ]);
     holdSnapshotRefresh = true;
     await page.waitForFunction(() => typeof window.sendFixtureEvents === "function");
     await page.evaluate((createdAt) => window.sendFixtureEvents([
-      { eventId: "2", type: "assistant.delta", createdAt, payload: { conversationId: "c1", messageId: "streamed", delta: "同批流式回复" } },
+      { eventId: "2", type: "assistant.delta", taskRunId: "old-run", createdAt, payload: { conversationId: "c1", messageId: "streamed", delta: "同批流式回复" } },
       { eventId: "3", type: "run.completed", createdAt, payload: { conversationId: "c2", status: "completed" } },
     ]), createdAt);
     await page.getByText("同批流式回复", { exact: true }).waitFor();
+    const finishedAt = new Date(Date.parse(createdAt) + 1_000).toISOString();
+    await page.evaluate((createdAt) => window.sendFixtureEvents([
+      { eventId: "4", type: "run.completed", taskRunId: "current-run", createdAt, payload: { conversationId: "c1", status: "completed" } },
+      { eventId: "5", type: "assistant.delta", taskRunId: "current-run", createdAt, payload: { conversationId: "c1", messageId: "late", delta: "迟到片段" } },
+      { eventId: "6", type: "assistant.message", taskRunId: "current-run", createdAt, payload: { conversationId: "c1", id: "completed", runId: "current-run", content: "正式回复" } },
+    ]), finishedAt);
+    await page.getByText("正式回复", { exact: true }).waitFor();
+    assert.equal(await page.getByText("迟到片段", { exact: true }).count(), 0);
+    assert.equal(await page.getByText("同批流式回复", { exact: true }).count(), 0);
+    holdSnapshotRefresh = false;
+    releaseSnapshot();
+    const rewind = first.getByRole("button", { name: "回退到这一轮结束时", exact: true });
+    const openRewindMenu = () => first.locator(".mobile-message-more").click();
+    const confirmRewind = async () => {
+      await rewind.click();
+      await page.getByRole("button", { name: "确认回退", exact: true }).click();
+    };
+    const isReceipt = response => response.url().endsWith("/rpc") && response.request().postDataJSON()?.op === "conversation.rewind.status";
+    const lostReceipt = page.waitForResponse(isReceipt);
+    await openRewindMenu();
+    await confirmRewind();
+    const waitingForRewind = page.getByText("正在等待电脑端回退结果…", { exact: true });
+    await waitingForRewind.waitFor();
+    await lostReceipt;
+    await openRewindMenu();
+    assert.equal(await rewind.isDisabled(), true, "未确认时禁止再次点击回退");
+    const composer = page.getByRole("textbox", { name: "输入消息", exact: true });
+    await composer.fill("等回退完成再发");
+    assert.equal(await page.getByRole("button", { name: "发送消息", exact: true }).isDisabled(), true);
+    assert.equal(await composer.inputValue(), "等回退完成再发");
+    await page.reload();
+    await page.locator(".mobile-project-choice").filter({ hasText: project.name }).click();
+    await waitingForRewind.waitFor();
+    await page.waitForResponse(isReceipt);
+    assert.equal(rewindStarts, 1, "重新进入会话只能查询原回执");
+    finishRewind = true;
+    await page.getByText(incompleteRewind.error, { exact: true }).waitFor();
+    await page.locator(".mobile-message.user").filter({ hasText: "再试试" }).waitFor({ state: "hidden" });
+    await waitingForRewind.waitFor({ state: "hidden" });
+    rejectRewind = true;
+    await openRewindMenu();
+    await confirmRewind();
+    await page.getByText("电脑端已拒绝回退", { exact: true }).waitFor();
+    await waitingForRewind.waitFor({ state: "hidden" });
+    assert.equal(rewindStarts, 2);
+    rejectRewind = false;
+    codePathConflict = true;
+    await openRewindMenu();
+    await confirmRewind();
+    const conflictAlert = page.getByRole("alert").filter({ hasText: restoreConflict });
+    await conflictAlert.waitFor();
+    const instancesRefreshed = await page.waitForResponse(response => new URL(response.url()).pathname === "/v1/instances");
+    await instancesRefreshed.finished();
+    assert.equal(await conflictAlert.isVisible(), true, "后台刷新电脑列表后仍需保留回退失败原因");
+    await openRewindMenu();
+    await rewind.click();
+    await page.getByRole("button", { name: "只恢复对话", exact: true }).click();
+    const dialogueConfirmation = page.getByRole("dialog", { name: "只恢复对话" });
+    await dialogueConfirmation.waitFor();
+    assert.match(await dialogueConfirmation.innerText(), /代码不动/);
+    assert.equal(rewindStarts, 3);
+    expectConversationOnly = true;
+    await dialogueConfirmation.getByRole("button", { name: "确认回退", exact: true }).click();
+    await waitingForRewind.waitFor();
+    await waitingForRewind.waitFor({ state: "hidden" });
+    assert.equal(rewindStarts, 4);
+    assert.equal(rewindMode, "conversation");
+    expectConversationOnly = false;
+    codePathConflict = false;
+
+    workspaceRemoved = true;
+    const refreshedCheckpoints = page.waitForResponse(async response => {
+      if (!response.url().endsWith("/rpc") || response.request().postDataJSON()?.op !== "conversation.checkpoints") return false;
+      return (await response.json()).data?.checkpoints[0]?.hasSnapshot === false;
+    });
+    await openRewindMenu();
+    await confirmRewind();
+    await page.getByText(removedWorkspace.error, { exact: true }).waitFor();
+    await refreshedCheckpoints;
+    await openRewindMenu();
+    await rewind.click();
+    await page.getByRole("heading", { name: "只恢复对话", exact: true }).waitFor();
+    await page.getByRole("button", { name: "确认回退", exact: true }).click();
+    await waitingForRewind.waitFor();
+    await waitingForRewind.waitFor({ state: "hidden" });
+    assert.equal(rewindStarts, 6);
+    assert.equal(rewindMode, "conversation");
     assert.deepEqual(errors, []);
-    console.log("PASS MobileRemotePage: attachment round trip, failure restores draft, terminal event preserves another conversation's same-batch delta");
+    console.log("PASS MobileRemotePage: attachments, stream ordering, rewind receipts, and conversation-only rewind after code conflicts and workspace removal");
   } finally { releaseFailure(); releaseSnapshot(); await context.close(); }
 }
 // ── 桌面附件入口（「内联胶囊」方案）：粘贴文件 / 拖拽文件 / 粘贴工作区路径 ──
@@ -191,7 +330,14 @@ async function verifyConversationPage(browser, base) {
   let reasoningEffort = "Deep";
   const reasoningRequests = [];
   const conversation = { id: "attachment-conversation", projectId: "p", title: "附件回归", status: "idle", agentId: "claude-code", permissionMode: "approval_required", isCurrent: true, createdAt: "2026-11-06T00:00:00Z" };
-  const messages = [{ id: "initial", role: "user", content: "附件测试已就绪", createdAt: conversation.createdAt }];
+  const checkpoint = { id: "kept-node", conversationId: conversation.id, runId: "kept-run", hasSnapshot: true, status: "active", prompt: "附件测试已就绪", createdAt: conversation.createdAt };
+  const laterCheckpoint = { ...checkpoint, id: "later-node", runId: "later-run", codeRestoreOverlay: true, createdAt: "2026-11-06T00:00:01Z" };
+  const rewindRequests = [];
+  let overlayConflict = true;
+  const messages = [
+    { id: "initial", runId: checkpoint.runId, role: "user", content: "附件测试已就绪", createdAt: conversation.createdAt },
+    { id: "after-node", runId: laterCheckpoint.runId, role: "user", content: "将被回退的消息", createdAt: laterCheckpoint.createdAt },
+  ];
   page.on("pageerror", error => errors.push(error.message));
   await page.routeWebSocket(/\/ws\//, socket => socket.close());
   await page.route("**/api/**", async route => {
@@ -201,6 +347,24 @@ async function verifyConversationPage(browser, base) {
     else if (p === "/api/projects/p/conversations") data = request.method() === "GET" ? { items: [conversation], nextCursor: "" } : conversation;
     else if (p === "/api/conversations/attachment-conversation/activate") data = conversation;
     else if (p === "/api/conversations/attachment-conversation") data = { conversation, messages, events: [], activeRunId, hasMore: false, hasMoreMessages: false, nextCursor: "" };
+    else if (p === "/api/conversations/attachment-conversation/rewind") {
+      const body = request.postDataJSON();
+      rewindRequests.push(body);
+      if (body.checkpointId === laterCheckpoint.id && body.mode === "conversation") {
+        data = { checkpoint: laterCheckpoint, forked: false };
+      } else if (body.checkpointId === laterCheckpoint.id) {
+        status = 409;
+        if (overlayConflict) data = { error: restoreConflict };
+        else {
+          laterCheckpoint.hasSnapshot = false;
+          data = removedWorkspace;
+        }
+      } else if (body.mode === "code") data = { checkpoint, forked: false };
+      else {
+        messages.splice(1);
+        status = 409; data = incompleteRewind;
+      }
+    }
     else if (p === "/api/conversations/attachment-conversation/messages") {
       const body = request.postDataJSON(); sent.push(body);
       activeRunId = `fixture-run-${sent.length}`;
@@ -229,7 +393,7 @@ async function verifyConversationPage(browser, base) {
       capabilities: { canCreateIsolated: true },
     };
     else if (p.endsWith("/usage")) data = { context: { model: "" }, session: { taskCount: 0 } };
-    else if (p.endsWith("/checkpoints")) data = { checkpoints: [] };
+    else if (p.endsWith("/checkpoints")) data = { checkpoints: messages.some(message => message.runId === laterCheckpoint.runId) ? [checkpoint, laterCheckpoint] : [checkpoint] };
     else if (p.endsWith("/activity")) data = { conversations: [], missingConversationIds: [] };
     else if (p.endsWith("/commands")) data = { commands: [], authoritative: false, customAllowed: true };
     else if (p.endsWith("/models")) data = { models: [], reasoningOptions: ["low", "high"], reasoningCustomAllowed: true, reasoningEffort };
@@ -245,6 +409,70 @@ async function verifyConversationPage(browser, base) {
   try {
     await page.goto(`${base}/projects/p/conversations/${conversation.id}`);
     await page.locator(".message.user").filter({ hasText: "附件测试已就绪" }).waitFor();
+    await page.getByText("将被回退的消息", { exact: true }).waitFor();
+    const keptRewind = page.locator('.timeline-item[data-user-message-id="initial"]').getByRole("button", { name: "回退到此处", exact: true });
+    const laterMessage = page.locator('.timeline-item[data-user-message-id="after-node"]');
+    const laterRewind = laterMessage.getByRole("button", { name: "回退到此处", exact: true });
+    const dialog = page.getByRole("dialog");
+    const codeAction = dialog.getByRole("button", { name: "只恢复代码", exact: true });
+    const conversationAction = dialog.getByRole("button", { name: "只恢复对话", exact: true });
+    const cancel = dialog.getByRole("button", { name: "取消", exact: true });
+    const codeRequest = { checkpointId: checkpoint.id, mode: "code", fork: false };
+    const staleRequest = { ...codeRequest, checkpointId: laterCheckpoint.id, mode: "conversation_and_code" };
+    const conversationRequest = { ...staleRequest, mode: "conversation" };
+    const laterRequests = [staleRequest, conversationRequest, staleRequest, conversationRequest];
+    await laterRewind.click();
+    assert.match(await dialog.innerText(), /只覆盖快照中的文件，保留快照之外的文件/);
+    assert.doesNotMatch(await dialog.innerText(), /文件可能被删除/);
+    await dialog.getByRole("button", { name: "恢复全部", exact: true }).click();
+    await page.getByText(restoreConflict, { exact: true }).waitFor();
+    await laterRewind.click();
+    await conversationAction.click();
+    await dialog.getByRole("heading", { name: "只恢复对话", exact: true }).waitFor();
+    assert.match(await dialog.innerText(), /代码不动/);
+    assert.deepEqual(rewindRequests, [staleRequest]);
+    await conversationAction.click();
+    await dialog.waitFor({ state: "hidden" });
+
+    overlayConflict = false;
+    await laterRewind.click();
+    await dialog.getByRole("button", { name: "恢复全部", exact: true }).click();
+    await page.getByText(removedWorkspace.error, { exact: true }).waitFor();
+    await laterMessage.locator('button[data-tip*="无法恢复代码"]').waitFor();
+    await laterRewind.click();
+    await dialog.getByRole("button", { name: "只恢复对话", exact: true }).waitFor();
+    assert.equal(await codeAction.count(), 0);
+    await dialog.getByRole("button", { name: "只恢复对话", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.getByText(removedWorkspace.error, { exact: true }).waitFor({ state: "hidden" });
+    await keptRewind.click();
+    await codeAction.click();
+    await dialog.getByRole("heading", { name: "只恢复代码", exact: true }).waitFor();
+    const confirmation = await dialog.innerText();
+    assert.match(confirmation, /快照之后新建的文件可能被删除/);
+    assert.match(confirmation, /对话历史不变/);
+    assert.doesNotMatch(confirmation, /轮对话将不再显示/);
+    await cancel.click();
+    assert.deepEqual(rewindRequests, laterRequests);
+
+    await keptRewind.click();
+    await codeAction.click();
+    await codeAction.click();
+    await dialog.waitFor({ state: "hidden" });
+    assert.deepEqual(rewindRequests, [...laterRequests, codeRequest]);
+    await page.getByText("将被回退的消息", { exact: true }).waitFor();
+
+    await keptRewind.click();
+    await dialog.getByRole("button", { name: "恢复全部", exact: true }).click();
+    await page.getByText(incompleteRewind.error, { exact: true }).waitFor();
+    await page.getByText("将被回退的消息", { exact: true }).waitFor({ state: "hidden" });
+    await keptRewind.click();
+    await codeAction.click();
+    await codeAction.click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.getByText(incompleteRewind.error, { exact: true }).waitFor({ state: "hidden" });
+    assert.deepEqual(rewindRequests, [...laterRequests, codeRequest, { ...codeRequest, mode: "conversation_and_code" }, codeRequest]);
+    console.log("PASS desktop rewind: code conflicts, workspace removal, cancellation, history preservation, and code-only retry");
     // ① 粘贴不存在的路径：stat 不到 → 回落为普通文本粘贴（不吞内容、不冒胶囊）。
     //    放在空编辑器上测——后面 fill("") 清正文时，Ctrl+A+Delete 语义本就连引用一起清。
     await pasteText(page, "docs/missing-report.docx");
@@ -269,17 +497,22 @@ async function verifyConversationPage(browser, base) {
     await pasteText(page, "docs/existing.txt");
     await page.getByRole("button", { name: "移除附件 docs/existing.txt", exact: true }).waitFor();
     // ⑤a 悬浮预览：文本胶囊给元信息；图片胶囊真的取到缩略图（web 端 apiURL 直连 fixture）。
+    async function hoverPill(pill) {
+      // 浮层会在滚动时关闭，先让 Playwright 为元素发起的滚动处理完，再移入鼠标。
+      await pill.scrollIntoViewIfNeeded();
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      await pill.hover();
+    }
     const textPill = page.locator(".att-pill").filter({ hasText: "uploaded.txt" });
-    await textPill.hover();
+    await hoverPill(textPill);
     await page.locator(".att-pop").waitFor();
     assert.match(await page.locator(".att-pop").innerText(), /类型：text\/plain/);
     assert.equal(await page.locator(".att-pop img").count(), 0);
     await page.mouse.move(8, 8);
     await page.locator(".att-pop").waitFor({ state: "hidden" });
     const imagePill = page.locator(".att-pill").filter({ hasText: "good.png" });
-    await imagePill.hover();
-    await page.locator(".att-pop img").waitFor();
-    assert.equal(await page.locator(".att-pop img").getAttribute("alt"), "good.png");
+    await hoverPill(imagePill);
+    await page.locator('.att-pop img[alt="good.png"]').waitFor();
     await page.mouse.move(8, 8);
     await page.locator(".att-pop").waitFor({ state: "hidden" });
     // ④ 拖拽文件 → 绿框浮层亮起 → 松手上传 → 胶囊；再点 × 撤引用（× 是唯一移除入口）。
@@ -348,7 +581,7 @@ async function verifyConversationPage(browser, base) {
     assert.ok(discoveryRequests.includes(conversation.id));
     assert.deepEqual(errors, []);
     await page.screenshot({ path: path.join(os.tmpdir(), "milevia-conversation-attachments.png") });
-    console.log("PASS ConversationPage: paste-file upload, workspace scoping, paste-path reference (stat-gated, fallback keeps text), drag-drop overlay, pill removal, attachment-only POST/history, scheduled send preserves newer draft, cancellation merges draft, stop restores attachment-only draft, custom reasoning display and busy state");
+    console.log("PASS ConversationPage: history refresh after partial rewind, attachment uploads, workspace scoping, scheduled drafts, and custom reasoning");
   } finally { await page.close(); }
 }
 try {

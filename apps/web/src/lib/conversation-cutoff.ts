@@ -20,6 +20,12 @@ function nanosecondsWithinMillisecond(value: string): number {
   return fraction ? Number(fraction.padEnd(6, "0")) : 0;
 }
 
+export function timestampIsAfter(value: string, boundary: string): boolean {
+  const at = Date.parse(value);
+  const limit = Date.parse(boundary);
+  return at > limit || (at === limit && nanosecondsWithinMillisecond(value) > nanosecondsWithinMillisecond(boundary));
+}
+
 export function latestCheckpointVisibility<T extends CheckpointVisibility, U extends CheckpointVisibility>(primary?: T, secondary?: U): T | U | undefined {
   if (!primary?.messagesCutoff) return secondary?.messagesCutoff ? secondary : primary;
   if (!secondary?.messagesCutoff) return primary;
@@ -29,8 +35,7 @@ export function latestCheckpointVisibility<T extends CheckpointVisibility, U ext
   const firstTime = Date.parse(first);
   const secondTime = Date.parse(second);
   if (Number.isNaN(secondTime)) return primary;
-  if (Number.isNaN(firstTime) || secondTime > firstTime ||
-    (secondTime === firstTime && nanosecondsWithinMillisecond(second) > nanosecondsWithinMillisecond(first))) return secondary;
+  if (Number.isNaN(firstTime) || timestampIsAfter(second, first)) return secondary;
   return primary;
 }
 

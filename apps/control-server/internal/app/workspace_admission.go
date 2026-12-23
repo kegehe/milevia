@@ -23,6 +23,8 @@ var errWorkspaceSupervised = errors.New("该目录仍有旧托管记录占用，
 var errWorkspaceAdmissionStale = errors.New("workspace admission version or owner changed")
 var errWorkspaceNotQuiescent = errors.New("workspace still has active or unconfirmed execution")
 
+const checkpointRewindWorkspaceOwner = "checkpoint-rewind"
+
 type workspaceScope struct {
 	Key          string
 	Path         string
@@ -184,6 +186,11 @@ func (s *Server) beginWorkspaceOperationMode(key, owner string, shared bool) (fu
 		s.workspaceOperations = make(map[string]workspaceOperation)
 	}
 	for _, operation := range s.workspaceOperations {
+		if (owner == checkpointRewindWorkspaceOwner || operation.Owner == checkpointRewindWorkspaceOwner) &&
+			(scope.Key == operation.Scope.Key || scope.Path != "" && operation.Scope.Path != "" && workspaceScopesOverlap(scope, operation.Scope)) {
+			s.workspaceAdmissionMu.Unlock()
+			return nil, &projectWorkspaceOccupiedError{owner: operation.Owner}
+		}
 		if (owner == projectBotApplyOwner || operation.Owner == projectBotApplyOwner) && workspaceScopesOverlap(scope, operation.Scope) {
 			s.workspaceAdmissionMu.Unlock()
 			return nil, errors.New("项目目录正在被其他操作使用")

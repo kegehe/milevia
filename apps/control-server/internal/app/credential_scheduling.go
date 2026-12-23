@@ -287,7 +287,8 @@ func (s *Server) reserveProfileQuotaTx(ctx context.Context, tx *sql.Tx, runID, p
 		}
 		return errors.New("run already has an incompatible quota reservation")
 	}
-	for _, g := range groups {
+	for i := range groups {
+		g := &groups[i]
 		if !g.enabled {
 			return &quotaAdmissionError{retryAfter: time.Minute}
 		}

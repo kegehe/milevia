@@ -19,7 +19,7 @@ import { ProjectAiConfigDialog } from "../features/run/ProjectAiConfigDialog";
 import { ExternalSessionsDialog } from "../features/external-sessions/ExternalSessionsDialog";
 import { WorkspaceManagerDialog } from "../features/workspaces/WorkspaceManagerDialog";
 import { activeWorkspaceTitle, conversationWorkspaceLabel, workspaceDisplayLabel } from "../features/workspaces/workspace-view";
-import { ConfirmDialog, type ConfirmImpactItem } from "../components/ConfirmDialog";
+import { ConfirmDialog, type ConfirmDialogProps, type ConfirmImpactItem } from "../components/ConfirmDialog";
 import { AgentLogo } from "../components/AgentLogo";
 import { ConversationMessage } from "../components/ConversationMessage";
 import { agentLogoKey, formatToolVersion } from "../lib/cli-tools-view";
@@ -64,7 +64,7 @@ import { useConversationLayout } from "../lib/use-conversation-layout";
 import { modelList } from "../lib/model-options";
 import { dialogParamURL } from "../lib/dialog-params";
 import { isDesktop } from "../lib/runtime";
-import { checkpointHasCode, rewindConfirmAction, rewindConfirmBody, rewindConfirmTitle, rewindPrimaryMode } from "../lib/conversation-rewind";
+import { checkpointHasCode, countDiscardedTurns, rewindConfirmAction, rewindConfirmBody, rewindConfirmTitle, rewindPrimaryMode } from "../lib/conversation-rewind";
 import { checkpointVisibilityFilter, dropAfterCutoff } from "../lib/conversation-cutoff";
 import { isFinishedRunEvent, reconcileActiveRun, runStatusIsFinished } from "../lib/conversation-run-state";
 import { useDocumentVisible } from "../lib/useDocumentVisible";
@@ -81,9 +81,13 @@ function requiresForceStop(cause: unknown): boolean {
 
 // 合并现有草稿与预约内容：已约内容优先追加到末尾，避免续期时互相覆盖。
 function mergeDraftAndPending(draft: string, pending: string) {
-  const cleaned = draft.trim();
-  return cleaned ? `${cleaned}\n${pending}` : pending;
+  if (!pending) return draft;
+  return draft.trim() ? `${draft}\n${pending}` : pending;
 }
+
+// 只暂存因离页而退回的引用，按原会话取回，不把技能描述拼进正文。
+const returnedSkillRefs = new Map<string, Skill[]>();
+const activeDraftComposers = new Map<string, (draft: string, files: MessageAttachment[], refs: Skill[]) => boolean>();
 
 // ---- 子组件 ---------------------------------------------------------------
 
@@ -1602,7 +1606,10 @@ const MessageCard = memo(function MessageCard({ message, agentID, fail, checkpoi
   /** 回退回调（MessageList 里已按 rewindPrimaryMode 钉死默认动作，身份稳定不破 memo）。 */
   rewind?: (checkpoint: ConversationCheckpoint) => void;
 }) {
-  const rewindTitle = checkpoint ? `回退到本轮结束时：${checkpointHasCode(checkpoint) ? "代码与对话都回到这一刻" : "只回退对话（该节点没有代码快照）"}${(discarded ?? 0) > 0 ? `，之后 ${discarded} 轮不再显示` : ""}` : "";
+  const rewindScope = checkpoint && checkpointHasCode(checkpoint)
+    ? checkpoint.codeRestoreOverlay ? "覆盖快照中的文件并回退对话" : "代码与对话都回到这一刻"
+    : "只回退对话（该节点无法恢复代码）";
+  const rewindTitle = checkpoint ? `回退到本轮结束时：${rewindScope}${(discarded ?? 0) > 0 ? `，之后 ${discarded} 轮不再显示` : ""}` : "";
   const action = checkpoint && rewind && <button type="button" className="message-rewind" disabled={rewindDisabled || checkpointBusy} data-tip={rewindTitle} aria-label="回退到此处" onClick={() => rewind(checkpoint)}><RewindInlineIcon /></button>;
   return <ConversationMessage
     role={message.role}
@@ -2137,9 +2144,7 @@ export default function ConversationPage() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [events, setEvents] = useState<Event[]>([]);
 
-  // 回退到这个节点会丢几轮：数"节点之后还有几条顶层用户消息"。列表本身已经被服务端的
-  // cutoff 过滤过，所以这里数出来的就是用户眼前还看得到、马上要消失的那几轮。
-  const discardedTurnsAfter = useCallback((checkpoint: ConversationCheckpoint) => messages.filter((message) => message.role === "user" && !message.parentToolUseId && message.createdAt > checkpoint.createdAt).length, [messages]);
+  const discardedTurnsAfter = useCallback((checkpoint: ConversationCheckpoint) => countDiscardedTurns(messages, checkpoint), [messages]);
 
   // 页面可见性：窗口最小化或切到后台时返回 false，用来给本页的两处轮询加闸。
   // 后台标签页会把 setInterval 限流到 ≥1 分钟，隐藏期间的轮询既不准也白费请求与电量。
@@ -2297,6 +2302,7 @@ export default function ConversationPage() {
     try {
       await projectApi(`/api/conversations/${conversationID}/workspaces/${workspace.id}`, { method: "DELETE" });
       if (conversationRef.current?.id !== conversationID) return;
+      void refreshConversationCheckpoints(conversationID);
       try {
         await refreshConversationWorkspaces(conversationID);
       } catch {
@@ -2314,12 +2320,20 @@ export default function ConversationPage() {
     const request = { mode, fork, discarded: discardedTurnsAfter(checkpoint) };
     // 目标会话在打开确认层时就钉死（确认层不阻塞路由），与手机端 confirmRewind 同一条理由。
     const targetConversationID = conversation.id;
+    const selectAlternateMode = (nextMode: "code" | "conversation") => {
+      if (pendingConfirmTokenRef.current !== token || pendingConfirmBusyRef.current || conversationRef.current?.id !== targetConversationID) return;
+      rewindToCheckpoint(checkpoint, nextMode);
+    };
     const token = openPendingConfirm({
       title: rewindConfirmTitle(request),
       message: rewindConfirmBody(checkpoint, request),
       confirmLabel: rewindConfirmAction(request, false),
       busyLabel: rewindConfirmAction(request, true),
       danger: true,
+      alternateActions: !fork && mode === "conversation_and_code" && checkpointHasCode(checkpoint) ? [
+        { label: "只恢复代码", onClick: () => selectAlternateMode("code") },
+        { label: "只恢复对话", onClick: () => selectAlternateMode("conversation") },
+      ] : undefined,
       onConfirm: () => {
         if (pendingConfirmBusyRef.current) return;
         pendingConfirmBusyRef.current = true;
@@ -2333,18 +2347,25 @@ export default function ConversationPage() {
   const rewindToCheckpointConfirmed = async (conversationID: string, checkpoint: ConversationCheckpoint, request: { mode: "conversation" | "code" | "conversation_and_code"; fork?: boolean; discarded: number }) => {
     // 确认之后才真正执行：这期间用户可能已经切走，回退绝不能落到另一条会话上。
     if (conversationRef.current?.id !== conversationID) return;
+    fail("");
     setCheckpointBusy(true);
+    let codeRestoreError = "";
     try {
       // 回退可能要把整棵工作区写回去（服务端预算 checkpointRewindTimeout = 10 分钟）。
       // 这是**破坏性写操作**：第三个实参是重试次数，必须显式传 0 —— 它会改写/删除工作区
       // 文件，5xx 时重发等于把同一次回退再执行一遍。超时预算单独走第四个实参，比服务端
       // 宽 1 分钟，让服务端的超时文案先回来。
-      const result = await apiWithTimeout<{ conversation?: Conversation; checkpoint: ConversationCheckpoint; forked: boolean }>(`/api/conversations/${conversationID}/rewind`, { method: "POST", body: JSON.stringify({ checkpointId: checkpoint.id, mode: request.mode, fork: request.fork }) }, 0, checkpointRewindTimeoutMs);
+      const result = await apiWithTimeout<{ conversation?: Conversation; checkpoint: ConversationCheckpoint; forked: boolean }>(`/api/conversations/${conversationID}/rewind`, { method: "POST", body: JSON.stringify({ checkpointId: checkpoint.id, mode: request.mode, fork: request.fork }) }, 0, checkpointRewindTimeoutMs).catch((cause: unknown) => {
+        if (request.mode === "code" || !(cause instanceof Error) || asRecord(cause).code !== "checkpoint_code_restore_incomplete") throw cause;
+        codeRestoreError = cause.message;
+        return null;
+      });
       if (conversationRef.current?.id !== conversationID) return; // 往返期间用户可能已经切走
-      if (result.forked && result.conversation) {
+      if (result?.forked && result.conversation) {
         navigate(conversationURL(result.conversation.id));
         return;
       }
+      if (request.mode === "code") return;
       setConversationCheckpoints((items) => items.map((item) => (item.createdAt > checkpoint.createdAt || (item.createdAt === checkpoint.createdAt && item.id > checkpoint.id)) ? { ...item, status: "rewound" } : item.id === checkpoint.id ? { ...item, status: "active" } : item));
       const detail = await apiWithTimeout<ConversationReplayPage & { conversation: Conversation }>(`/api/conversations/${conversationID}?limit=400`, { cache: "no-store" }, undefined, 30_000);
       if (conversationRef.current?.id !== conversationID) return;
@@ -2360,8 +2381,12 @@ export default function ConversationPage() {
       // 上下文用量（否则环上还挂着被回退掉那一轮的 token）。
       setHistoryRefresh((version) => version + 1);
       void refreshUsage().catch(() => undefined);
+      if (codeRestoreError) fail(codeRestoreError);
     } catch (cause) {
-      fail(cause instanceof Error ? cause.message : "回退失败");
+      if (conversationRef.current?.id === conversationID) {
+        fail(codeRestoreError || (cause instanceof Error ? cause.message : "回退失败"));
+        if (asRecord(cause).code === "checkpoint_workspace_unavailable") void refreshConversationCheckpoints(conversationID);
+      }
     } finally {
       setCheckpointBusy(false);
     }
@@ -2419,6 +2444,8 @@ export default function ConversationPage() {
   // 预约自动发送：仅在“空闲状态刚成立”时挂起一次延迟触发，避免 run.* 事件后的
   // reload 回包与后端收尾尚未完成时立即 POST 撞上瞬时 4xx，导致内容被回退到输入框。
   const scheduledSendTimerRef = useRef<number | null>(null);
+  const cancelScheduledRetryRef = useRef<(() => void) | null>(null);
+  const scheduledRequestRef = useRef<Promise<boolean> | null>(null);
   const wasScheduledIdleRef = useRef(false);
   // 点击外部关闭权限菜单
   useEffect(() => {
@@ -2567,7 +2594,7 @@ export default function ConversationPage() {
   // 游标倒回最新一页的边界：已经翻过的页要重翻一遍，按钮也会在明明已经到底之后重新亮起。
   // messages / events 该合并照旧合并（按 id 去重），只有分页状态受这个标记保护。
   const pagedBackRef = useRef(false);
-  const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message?: React.ReactNode; confirmLabel?: string; busyLabel?: string; danger?: boolean; className?: string; icon?: React.ReactNode; holdMs?: number; holdLabel?: string; meta?: string; impact?: ConfirmImpactItem[]; onConfirm: () => void; onCancel: () => void } | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message?: React.ReactNode; confirmLabel?: string; busyLabel?: string; danger?: boolean; className?: string; icon?: React.ReactNode; holdMs?: number; holdLabel?: string; meta?: string; impact?: ConfirmImpactItem[]; alternateActions?: ConfirmDialogProps["alternateActions"]; onConfirm: () => void; onCancel: () => void } | null>(null);
   const [pendingConfirmBusy, setPendingConfirmBusy] = useState(false);
   // pendingConfirm 是全页共用的一格。每个打开者领一个递增令牌，清理时只清"还是自己的"那一格 ——
   // 否则 A 会话上那个慢操作（移除工作区/回退）的 finally 会把期间在 B 会话上打开的新确认框一起清掉。
@@ -2575,7 +2602,7 @@ export default function ConversationPage() {
   const pendingConfirmRef = useRef(pendingConfirm);
   pendingConfirmRef.current = pendingConfirm;
 
-  const openPendingConfirm = (config: { title: string; message?: React.ReactNode; confirmLabel?: string; busyLabel?: string; danger?: boolean; className?: string; icon?: React.ReactNode; holdMs?: number; holdLabel?: string; meta?: string; impact?: ConfirmImpactItem[]; onConfirm: () => void; onCancel: () => void }) => {
+  const openPendingConfirm = (config: NonNullable<typeof pendingConfirm>) => {
     const token = ++pendingConfirmTokenRef.current;
     pendingConfirmBusyRef.current = false;
     setPendingConfirmBusy(false);
@@ -2792,7 +2819,11 @@ export default function ConversationPage() {
 
   // 技能引用属于当前会话。resetConversationView 负责主路径，这里也覆盖关闭最后一个
   // Tab 等直接清空会话的入口，避免引用在会话之间残留。
-  useEffect(() => { setSkillRefs([]); }, [conversation?.id]);
+  useEffect(() => {
+    const key = `${projectId}:${conversation?.id}`;
+    setSkillRefs(returnedSkillRefs.get(key) || []);
+    returnedSkillRefs.delete(key);
+  }, [projectId, conversation?.id]);
   // 附件提示属于当前会话，切换时一并收掉（与技能引用同一条纪律）。
   useEffect(() => { setAttNotice(""); }, [conversation?.id]);
 
@@ -2993,17 +3024,85 @@ export default function ConversationPage() {
     setComposerText(`${prefix}@${filePath} `, conversation.id);
   }, [projectId, conversation?.id, searchParams, closeDialogParam, setComposerText]);
 
+  // 回包可能来自已经卸载的会话页。按项目和会话把退回结果交给当前输入框。
+  useLayoutEffect(() => {
+    if (!projectId || !conversation?.id) return;
+    const id = conversation.id;
+    const key = `${projectId}:${id}`;
+    const receive = (draft: string, files: MessageAttachment[], refs: Skill[]) => {
+      if (!conversationPageActiveRef.current || projectIDRef.current !== projectId || conversationRef.current?.id !== id) return false;
+      if (historyIndex.current === null) setComposerText(draft, id, false);
+      else draftBeforeHistory.current = draft;
+      if (refs.length) setSkillRefs((current) => [...current, ...refs.filter((ref) => !current.some((item) => item.source === ref.source && item.name === ref.name))]);
+      if (files.length && attachmentConversationRef.current === id) {
+        const merged = mergeMessageAttachments(attachmentsRef.current, files);
+        attachmentsRef.current = merged;
+        setAttachments(merged);
+      }
+      return true;
+    };
+    activeDraftComposers.set(key, receive);
+    return () => { if (activeDraftComposers.get(key) === receive) activeDraftComposers.delete(key); };
+  }, [conversation?.id, projectId, setComposerText]);
+
+  const restoreStoredDraft = useCallback((id: string, draft: string, files: MessageAttachment[], refs: Skill[]) => {
+    if (!projectId || unavailableConversationIdsRef.current.has(id)) return;
+    const mergedDraft = mergeDraftAndPending(getConversationDraft(projectId, id), draft);
+    saveConversationDraft(projectId, id, mergedDraft);
+    flushConversationDraft(projectId, id);
+    const scope = `${projectId}:${id}`;
+    if (!activeDraftComposers.get(scope)?.(mergedDraft, files, refs) && refs.length) {
+      const previous = returnedSkillRefs.get(scope) || [];
+      returnedSkillRefs.set(scope, [...previous, ...refs.filter((ref) => !previous.some((item) => item.source === ref.source && item.name === ref.name))]);
+    }
+    if (files.length) {
+      try {
+        const key = `milevia-attachments:${projectId}:${id}`;
+        const merged = mergeMessageAttachments(readAttachmentDraft(localStorage.getItem(key)), files);
+        localStorage.setItem(key, JSON.stringify(merged));
+      } catch { /* Draft persistence is optional. */ }
+    }
+  }, [flushConversationDraft, getConversationDraft, projectId, saveConversationDraft]);
+
+  const stopScheduledTimers = useCallback(() => {
+    if (scheduledSendTimerRef.current != null) window.clearTimeout(scheduledSendTimerRef.current);
+    scheduledSendTimerRef.current = null;
+    cancelScheduledRetryRef.current?.();
+    cancelScheduledRetryRef.current = null;
+  }, []);
+
+  // 换会话和离开页面共用一条退回路径。已发出的请求等到明确失败才退回，避免受理后重复发送。
+  const returnScheduledDraft = useCallback(() => {
+    const id = pendingSendConversationRef.current;
+    const draft = pendingSendRef.current;
+    if (!id || draft === null) return;
+    const files = pendingSendAttachmentsRef.current;
+    const refs = pendingSendSkillRefsRef.current;
+    const request = scheduledRequestRef.current;
+    stopScheduledTimers();
+    scheduledRequestRef.current = null;
+    pendingSendRef.current = null;
+    pendingSendConversationRef.current = null;
+    pendingSendRequestIDRef.current = null;
+    pendingSendSkillRefsRef.current = [];
+    pendingSendAttachmentsRef.current = [];
+    setPendingSendContent(null);
+    if (request) {
+      void request.then((ok) => { if (!ok) restoreStoredDraft(id, draft, files, refs); });
+    } else {
+      restoreStoredDraft(id, draft, files, refs);
+    }
+  }, [restoreStoredDraft, stopScheduledTimers]);
+
   useEffect(() => () => {
     const conversationID = conversationRef.current?.id;
-    if (!projectId || !conversationID) return;
-    // 预约尚未触发的内容在页面卸载时写回草稿，避免丢失；下次进入同会话时自然恢复为可编辑文本。
-    let textToPersist = historyIndex.current === null ? textRef.current : draftBeforeHistory.current;
-    if (pendingSendConversationRef.current === conversationID && pendingSendRef.current != null) {
-      textToPersist = mergeDraftAndPending(textToPersist, pendingSendRef.current);
+    if (projectId && conversationID) {
+      const textToPersist = historyIndex.current === null ? textRef.current : draftBeforeHistory.current;
+      saveConversationDraft(projectId, conversationID, textToPersist);
+      flushConversationDraft(projectId, conversationID);
     }
-    saveConversationDraft(projectId, conversationID, textToPersist);
-    flushConversationDraft(projectId, conversationID);
-  }, [flushConversationDraft, projectId, saveConversationDraft]);
+    returnScheduledDraft();
+  }, [flushConversationDraft, projectId, returnScheduledDraft, saveConversationDraft]);
 
   const rememberFinishedRun = (runID: string) => {
     const finished = finishedRunIds.current;
@@ -3436,6 +3535,12 @@ export default function ConversationPage() {
         if (visibilityChanged) {
           historyVisibilityRef.current = conversationHistoryWindow(data);
           olderHistoryRequestRef.current?.abort();
+          // 新的回退边界无法描述更早的分支和提前入队的消息。重新以服务端首屏为准。
+          if (data.messagesCutoff) {
+            setMessages([]);
+            setEvents([]);
+            pagedBackRef.current = false;
+          }
         }
         data.messages.forEach((message) => { if (message.role === "assistant") recordAssistantOutput(message.runId || "", message.content); });
         const filteredMessages = data.messages.filter((message) => !(message.role === "user" && message.runId && retractedMessageRuns.current.has(message.runId)));
@@ -3766,6 +3871,7 @@ export default function ConversationPage() {
 
   // 对话切换时重置输入历史浏览状态（历史本身按项目保留，不清空）
   useEffect(() => {
+    if (pendingSendConversationRef.current !== conversation?.id) returnScheduledDraft();
     if (!conversation) return;
     pendingUserDrafts.current.clear();
     pendingUserAttachments.current.clear();
@@ -3773,29 +3879,8 @@ export default function ConversationPage() {
     retractedMessageRuns.current.clear();
     historyIndex.current = null;
     draftBeforeHistory.current = "";
-    // 切换到了别的会话：把仍挂在此前会话上的预约内容写回其草稿，避免被带入新会话或误发。
-    const scheduledConversationID = pendingSendConversationRef.current;
-    const scheduledContent = pendingSendRef.current;
-    if (scheduledConversationID && scheduledContent != null && scheduledConversationID !== conversation.id) {
-      if (projectId) {
-        const currentDraft = getConversationDraft(projectId, scheduledConversationID) || "";
-        saveConversationDraft(projectId, scheduledConversationID, mergeDraftAndPending(currentDraft, scheduledContent));
-        flushConversationDraft(projectId, scheduledConversationID);
-        try {
-          const key = `milevia-attachments:${projectId}:${scheduledConversationID}`;
-          localStorage.setItem(key, JSON.stringify(mergeMessageAttachments(readAttachmentDraft(localStorage.getItem(key)), pendingSendAttachmentsRef.current)));
-        } catch { /* Draft persistence is optional. */ }
-      }
-      pendingSendRef.current = null;
-      pendingSendConversationRef.current = null;
-      pendingSendRequestIDRef.current = null;
-      // 技能引用属于原来那个会话，跟着预约一起作废（草稿里只回用户正文）。
-      pendingSendSkillRefsRef.current = [];
-      pendingSendAttachmentsRef.current = [];
-      setPendingSendContent(null);
-    }
     setShowSendMenu(false);
-  }, [conversation?.id]);
+  }, [conversation?.id, returnScheduledDraft]);
 
   // 加载项目级输入历史（在新建/清空对话后仍保留）
   useEffect(() => {
@@ -4235,7 +4320,7 @@ export default function ConversationPage() {
     setShowPermissionMenu(false); historyIndex.current = null; draftBeforeHistory.current = "";
     try {
       const data = await projectApi<{ message: Message; runId: string }>(`/api/conversations/${conversationID}/messages`, { method: "POST", body: JSON.stringify({ content, clientRequestId, attachments: files }) });
-      if (conversationRef.current?.id !== conversationID) return false;
+      if (!conversationPageActiveRef.current || conversationRef.current?.id !== conversationID || projectIDRef.current !== projectId) return true;
       // 撤回 / 上箭头重发要恢复的是"用户自己写的东西"，所以这里存 draft 而不是 data.message.content：
       // 后者带着整段技能引用，写回输入框就等于把胶囊重新变成一大段文本（正是本次要修的问题）。
       // 一个 run 只记一条草稿：能"停止后恢复"的永远是**开启这一轮**的那条消息。
@@ -4254,21 +4339,15 @@ export default function ConversationPage() {
       void refreshConversationHistory().catch((cause) => fail(cause instanceof Error ? cause.message : "无法刷新会话历史"));
       return true;
     } catch (cause) {
-      if (conversationRef.current?.id !== conversationID || conversationRouteVersion.current !== routeVersion) {
-        if (clearDraft && restoreOnFailure && projectId && files.length) {
-          try {
-            const key = `milevia-attachments:${projectId}:${conversationID}`;
-            const merged = mergeMessageAttachments(readAttachmentDraft(localStorage.getItem(key)), files);
-            localStorage.setItem(key, JSON.stringify(merged));
-          } catch { /* Draft persistence is optional. */ }
-        }
+      if (!conversationPageActiveRef.current || conversationRef.current?.id !== conversationID || projectIDRef.current !== projectId) {
+        if (clearDraft && restoreOnFailure) restoreStoredDraft(conversationID, rawContent, files, refs);
         return false;
       }
-      if (notifyFailure) fail(cause instanceof Error ? cause.message : "无法发送消息");
+      if (notifyFailure && conversationRouteVersion.current === routeVersion) fail(cause instanceof Error ? cause.message : "无法发送消息");
       if (clearDraft && restoreOnFailure) {
         // 正文与引用各自回到原来的位置：文本回输入框，技能回胶囊。
-        setComposerText(draft, conversationID);
-        setSkillRefs(refs);
+        setComposerText(mergeDraftAndPending(textRef.current, rawContent), conversationID);
+        setSkillRefs((current) => [...current, ...refs.filter((ref) => !current.some((item) => item.source === ref.source && item.name === ref.name))]);
         addAttachments(files);
         if (projectId) flushConversationDraft(projectId, conversationID);
       }
@@ -4290,6 +4369,7 @@ export default function ConversationPage() {
   // 预约发送：将输入内容暂存，等当前对话（含所有子代理）彻底空闲后再真正发送。
   // 技能引用一并暂存到 ref，等真正发出时才由 sendContent 展开成完整引用指令。
   const scheduleSend = () => {
+    if (pendingSendRef.current !== null) return;
     const content = text.trim();
     // 只有技能引用、没有正文时同样可以预约（与"点技能后直接发送"一致）。
     if ((!content && skillRefs.length === 0 && attachments.length === 0) || !conversation) return;
@@ -4313,6 +4393,8 @@ export default function ConversationPage() {
   // 这两条流程自己有草稿恢复（restorePendingUserDraft / resetConversationView），
   // 若这里预填输入框会污染 textRef，破坏它们对"输入框为空才恢复"的判断或被 reset 覆盖。
   const clearScheduledSend = () => {
+    stopScheduledTimers();
+    scheduledRequestRef.current = null;
     const pending = pendingSendRef.current;
     if (pendingSendConversationRef.current === conversation?.id && pendingSendAttachmentsRef.current.length) addAttachments(pendingSendAttachmentsRef.current);
     pendingSendRef.current = null;
@@ -4329,7 +4411,7 @@ export default function ConversationPage() {
     const conversationID = conversation?.id;
     const pending = pendingSendRef.current;
     const refs = pendingSendSkillRefsRef.current;
-    if (!conversationID || pending == null) return;
+    if (!conversationID || pending == null || scheduledRequestRef.current) return;
     clearScheduledSend();
     const existing = textRef.current.trim();
     setComposerText(existing ? `${existing}\n${pending}` : pending, conversationID);
@@ -4351,6 +4433,7 @@ export default function ConversationPage() {
   // 真正发出预约内容。仅在“空闲刚成立”的延迟触发中被调用，随后清理预约状态。
   const fireScheduledSend = useCallback(async (): Promise<boolean> => {
     if (changingModel) return false;
+    if (!conversationPageActiveRef.current || scheduledRequestRef.current || cancelScheduledRetryRef.current) return false;
     const conversationID = pendingSendConversationRef.current;
     // `?? ""`：预约里可能只有技能引用、正文是空串，甚至 pendingSendRef 已被取消清成 null。
     // 归一成字符串之后，下面"预约是否还是同一条"的比较仍然成立（null !== "" 就是"已被取消"）。
@@ -4370,12 +4453,16 @@ export default function ConversationPage() {
     const backoff = [1500, 3000, 6000, 10000];
     for (let attempt = 0; attempt <= backoff.length; attempt++) {
       if (pendingSendRef.current !== draft || pendingSendConversationRef.current !== conversationID || pendingSendRequestIDRef.current !== clientRequestId) return false; // 预约已被取消/切换会话
-      if (conversationRef.current?.id !== conversationID) return false;
+      if (!conversationPageActiveRef.current || conversationRef.current?.id !== conversationID) return false;
       if (!isConversationIdleRef.current()) return false; // 重试期间又有了新的运行，交回空闲检测重新挂起
       const last = attempt === backoff.length;
       // The user may already be composing another message. Sending the stored
       // job must not clear that new text or its attachment draft.
-      const ok = await sendContentRef.current(draft, false, { restoreOnFailure: false, notifyFailure: last, clientRequestId, skillRefs: refs, attachments: files });
+      const request = sendContentRef.current(draft, false, { restoreOnFailure: false, notifyFailure: last, clientRequestId, skillRefs: refs, attachments: files });
+      scheduledRequestRef.current = request;
+      const ok = await request;
+      if (scheduledRequestRef.current !== request) return false;
+      scheduledRequestRef.current = null;
       if (conversationRef.current?.id !== conversationID || pendingSendRequestIDRef.current !== clientRequestId) return false;
       if (ok) {
         pendingSendRef.current = null;
@@ -4399,7 +4486,12 @@ export default function ConversationPage() {
         setPendingSendContent((current) => current === draft ? null : current);
         return true;
       }
-      await new Promise((resolve) => setTimeout(resolve, backoff[attempt]));
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(resolve, backoff[attempt]);
+        cancelScheduledRetryRef.current = () => { window.clearTimeout(timer); resolve(); };
+      });
+      if (pendingSendRequestIDRef.current !== clientRequestId) return false;
+      cancelScheduledRetryRef.current = null;
     }
     return true;
   }, [attachmentBusy, workspaceBusy, savingCheckpoint, changingModel, clearing, handingOff, isConversationIdle, readOnlyConversation, sending, shortcutBusy, stopping]);
@@ -4458,10 +4550,6 @@ export default function ConversationPage() {
     // 且本 effect 只通过 fireScheduledSendRef 间接调用它，加了会让此 effect 每
     // 次渲染都跑一遍，白白重复 idle 判定。
   }, [attachmentBusy, workspaceBusy, changingModel, isConversationIdle, pendingSendContent, clearing, readOnlyConversation, sending, shortcutBusy, stopping]);
-
-  useEffect(() => () => {
-    if (scheduledSendTimerRef.current != null) window.clearTimeout(scheduledSendTimerRef.current);
-  }, []);
 
   const runShortcut = async (shortcut: Shortcut, variables: Record<string, string> = {}, variablesReady = false) => {
     if (!conversation || readOnlyConversation || sending || clearing || stopping || handingOff || shortcutBusy || changingModel) return;
@@ -5625,11 +5713,11 @@ export default function ConversationPage() {
             <button className="composer-icon-btn composer-continue" type="button" title="继续任务" aria-label="继续任务" disabled={readOnlyConversation || savingCheckpoint || sending || clearing || stopping || handingOff} onClick={() => void sendContent("继续", false)}><ComposerActionIcon action="continue" /></button>
             {run && <button className="secondary composer-action composer-stop" type="button" disabled={readOnlyConversation || savingCheckpoint} onClick={() => void stopRun()}>{savingCheckpoint ? "保存快照中" : stopping ? "再次停止" : "停止"}</button>}
             <button className="composer-icon-btn composer-usage-open" type="button" title={!run && !usage ? "用量将在工具就绪后显示" : "使用状态"} aria-label="使用状态" disabled={!run && !usage} onClick={openUsage}><svg className="composer-action-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V10M10 19V5M15 19v-7M20 19V8" /><path d="M3.5 19.5h17" /></svg></button>
-            <span className="composer-send-wrap"><button className="primary composer-action composer-send" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || savingCheckpoint || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff}><ComposerActionIcon action="send" /><span>{sending ? "发送中" : "发送"}</span></button><button className={`composer-send-more${showSendMenu ? " open" : ""}`} type="button" title="发送方式" aria-label="发送方式" aria-haspopup="menu" aria-expanded={showSendMenu} disabled={readOnlyConversation || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={() => setShowSendMenu((value) => !value)}><svg className="composer-send-more-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9.5 12 15.5 18 9.5" /></svg></button>{showSendMenu && <span className="send-menu" role="menu"><button className="send-menu-item" type="button" role="menuitem" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || savingCheckpoint || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={(evt) => { setShowSendMenu(false); evt.currentTarget.form?.requestSubmit(); }}><ComposerActionIcon action="send" /><span><b>立即发送</b><small>{canSteer ? "交给 " + activeAgentName + "；运行中会插入当前任务，模型在下一个工具结果后看到" : "交给 " + activeAgentName + "；当前会话不支持中途插入，会排在本轮之后"}</small></span></button><button className="send-menu-item" type="button" role="menuitem" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={() => void scheduleSend()}><ComposerActionIcon action="schedule" /><span><b>预约发送</b><small>等当前任务（含子代理）全部结束后，作为新的一轮发送</small></span></button></span>}</span>
+            <span className="composer-send-wrap"><button className="primary composer-action composer-send" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || savingCheckpoint || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff}><ComposerActionIcon action="send" /><span>{sending ? "发送中" : "发送"}</span></button><button className={`composer-send-more${showSendMenu ? " open" : ""}`} type="button" title="发送方式" aria-label="发送方式" aria-haspopup="menu" aria-expanded={showSendMenu} disabled={readOnlyConversation || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={() => setShowSendMenu((value) => !value)}><svg className="composer-send-more-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9.5 12 15.5 18 9.5" /></svg></button>{showSendMenu && <span className="send-menu" role="menu"><button className="send-menu-item" type="button" role="menuitem" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || savingCheckpoint || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={(evt) => { setShowSendMenu(false); evt.currentTarget.form?.requestSubmit(); }}><ComposerActionIcon action="send" /><span><b>立即发送</b><small>{canSteer ? "交给 " + activeAgentName + "；运行中会插入当前任务，模型在下一个工具结果后看到" : "交给 " + activeAgentName + "；当前会话不支持中途插入，会排在本轮之后"}</small></span></button><button className="send-menu-item" type="button" role="menuitem" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || pendingSendContent !== null || attachmentBusy || workspaceBusy || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={() => void scheduleSend()}><ComposerActionIcon action="schedule" /><span><b>预约发送</b><small>等当前任务（含子代理）全部结束后，作为新的一轮发送</small></span></button></span>}</span>
           </div>
         </div>
         <ComposerRunnerInfo key={`${project.runner}:${conversation?.agentId ?? ""}`} runnerID={project.runner} agentID={conversation?.agentId || "claude-code"} projectID={project.id} conversationID={conversation?.id || ""} gitWorkspaceID={conversation && workspaceLookupConversationID !== conversation.id ? undefined : sidebarWorkspaceID ?? ""} isGitRepo={project.gitBranch !== NON_GIT_BRANCH} run={run} runLabel={savingCheckpoint ? "执行已完成，正在保存回退快照" : runLabel} usage={usage} readOnly={readOnlyConversation} stopping={stopping} finalizing={savingCheckpoint} onStop={() => void stopRun()} />
-        {pendingSendContent !== null && <div className="composer-pending"><span className="composer-pending-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13.2" r="6.2" /><path d="M12 10.5V13l1.8 1.2" /></svg></span><span className="composer-pending-text"><b>已预约发送</b><small>{run ? "等待当前任务完成..." : "等待子代理完成..."}<span className="composer-pending-preview">{pendingSendContent ? (pendingSendContent.length > 40 ? `${pendingSendContent.slice(0, 40)}…` : pendingSendContent) : "已引用的技能"}</span></small></span><button className="composer-pending-cancel" type="button" title="撤回预约并带回输入框" onClick={cancelScheduledSend}>取消</button></div>}
+        {pendingSendContent !== null && <div className="composer-pending"><span className="composer-pending-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="13.2" r="6.2" /><path d="M12 10.5V13l1.8 1.2" /></svg></span><span className="composer-pending-text"><b>已预约发送</b><small>{run ? "等待当前任务完成..." : "等待子代理完成..."}<span className="composer-pending-preview">{pendingSendContent ? (pendingSendContent.length > 40 ? `${pendingSendContent.slice(0, 40)}…` : pendingSendContent) : pendingSendAttachmentsRef.current.length ? "已添加的附件" : "已引用的技能"}</span></small></span><button className="composer-pending-cancel" disabled={sending} type="button" title="撤回预约并带回输入框" onClick={cancelScheduledSend}>取消</button></div>}
         </fieldset>
       </form>
       </section>
@@ -5648,6 +5736,6 @@ export default function ConversationPage() {
     {showAiConfig && <ProjectAiConfigDialog projectId={project.id} runnerID={project.runner} close={closeAiConfig} />}
     {shortcutEditor && <ShortcutEditor projectID={project.id} state={shortcutEditor} close={() => setShortcutEditor(null)} refresh={refreshShortcuts} fail={fail} agentID={conversation?.agentId || "claude-code"} catalog={commandCatalog} catalogLoading={commandCatalogLoading} refreshCatalog={refreshCommandCatalog} />}
     {shortcutVariables && <ShortcutVariablesDialog state={shortcutVariables} close={() => setShortcutVariables(null)} run={(variables) => { setShortcutVariables(null); void runShortcut(shortcutVariables.shortcut, variables, true); }} />}
-    {pendingConfirm && createPortal(<ConfirmDialog title={pendingConfirm.title} message={pendingConfirm.message} confirmLabel={pendingConfirm.confirmLabel} busyLabel={pendingConfirm.busyLabel} danger={pendingConfirm.danger} busy={pendingConfirmBusy} className={pendingConfirm.className} icon={pendingConfirm.icon} holdMs={pendingConfirm.holdMs} holdLabel={pendingConfirm.holdLabel} meta={pendingConfirm.meta} impact={pendingConfirm.impact} onConfirm={pendingConfirm.onConfirm} onCancel={pendingConfirm.onCancel} />, document.body)}
+    {pendingConfirm && createPortal(<ConfirmDialog {...pendingConfirm} busy={pendingConfirmBusy} />, document.body)}
   </>;
 }

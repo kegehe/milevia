@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useRef } from "react";
-import { advanceMobileStreamCursor } from "./mobile-stream-state";
+import { advanceMobileStreamCursor, deduplicateMobileEvents } from "./mobile-stream-state";
 
 export type SharedMobileEvent = { instanceID: string; activeToken: string; event: MessageEvent };
 export const MobileRemoteEventStreamContext = createContext<{
@@ -143,6 +143,19 @@ export function useMobileRemoteEventStream(options: {
     const runStream = async () => {
       let retryDelay = 1000;
       let initialized = false;
+      const deliver = deduplicateMobileEvents((event) => {
+        if (stopped || !isCurrentTokenRef.current(options.activeToken)) return;
+        if (!eventRef.current(event)) {
+          scheduleSnapshotRefresh();
+          scheduleGitRefresh();
+        }
+        // 处理与持久入队失败时不推进断点，重连后才能重新处理这条事件。
+        const nextCursor = advanceMobileStreamCursor(lastEventID, event.lastEventId);
+        if (nextCursor !== lastEventID) {
+          cursorRef.current?.(nextCursor);
+          lastEventID = nextCursor;
+        }
+      });
       while (!stopped && !controller.signal.aborted) {
         try {
           if (!initialized) {
@@ -150,21 +163,7 @@ export function useMobileRemoteEventStream(options: {
             if (stopped || controller.signal.aborted) break;
             initialized = true;
           }
-          await consumeMobileEventStream(options.streamURL, options.activeToken, lastEventID, (event) => {
-            if (stopped || !isCurrentTokenRef.current(options.activeToken)) return;
-            if (!eventRef.current(event)) {
-              scheduleSnapshotRefresh();
-              scheduleGitRefresh();
-            }
-            // 处理与持久入队失败时不推进断点，重连后才能重新处理这条事件。
-            if (event.lastEventId) {
-              const nextCursor = advanceMobileStreamCursor(lastEventID, event.lastEventId);
-              if (nextCursor !== lastEventID) {
-                cursorRef.current?.(nextCursor);
-                lastEventID = nextCursor;
-              }
-            }
-          }, controller.signal);
+          await consumeMobileEventStream(options.streamURL, options.activeToken, lastEventID, deliver, controller.signal);
           if (stopped || controller.signal.aborted) break;
           await wait(retryDelay);
           retryDelay = 1000;

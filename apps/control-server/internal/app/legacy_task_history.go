@@ -68,6 +68,7 @@ func (s *Server) retireLegacyOrchestrationClaims(ctx context.Context) error {
 	}
 	if _, err := tx.ExecContext(ctx, `update tasks set status='action_required',updated_at=?
  where status='running'
+ and not (`+projectBotBoardOwned+`)
  and (exists(select 1 from task_execution_claims c where c.task_id=tasks.id and c.owner_kind='orchestration')
   or exists(select 1 from task_orchestration_jobs j where j.task_id=tasks.id))
  and not exists(select 1 from task_runs r where r.task_id=tasks.id and r.status in ('queued','running'))`, time.Now().UTC()); err != nil {

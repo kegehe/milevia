@@ -16,15 +16,14 @@ export default function TaskBoardPage() {
     <div className="workspace-tab-panel">
       <TasksSubnav projectId={projectId} active="board" />
       <TaskBoard
+        key={projectId}
         projectID={projectId}
         projectName={projects.find((project) => project.id === projectId)?.name || ""}
         initialTaskID={taskId}
-        permissionMode="full_control"
         request={api}
         fail={setError}
-        close={() => navigate(`/projects/${projectId}/conversations`)}
-        onDispatched={() => {
-          navigate(`/projects/${projectId}/conversations`);
+        onDispatched={(conversationId) => {
+          navigate(`/projects/${projectId}/conversations/${conversationId}`);
         }}
       />
     </div>

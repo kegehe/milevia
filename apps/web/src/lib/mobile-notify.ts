@@ -43,11 +43,10 @@ export function toNotificationPermission(display: unknown): NotificationPermissi
  * 是否值得打扰用户。
  *
  * 会话消息（`assistant.delta` / `assistant.message` 等）不在其中：用户回到 App 就能看到，
- * 不需要额外提醒。需要打断的是任务与运行的**状态变化**、以及等待审批。
- * 这个判据与改版前 notifyHiddenMobileEvent 里那条正则完全一致，没有放宽也没有收紧。
+ * 不需要额外提醒。等待回答和审批只在 pending 时提醒一次。
  */
 export function isInterruptingMobileEvent(type: unknown): boolean {
-  return typeof type === "string" && (/^(task\.|run\.|approval\.)/.test(type) || type === "project.batch_completed");
+  return typeof type === "string" && (/^(task\.|run\.)/.test(type) || type === "approval.pending" || type === "ask.pending" || type === "project.batch_completed");
 }
 
 /** 与设置页的分类开关和免打扰约定一致；审批类仍须服从系统通知总开关。 */
@@ -60,7 +59,7 @@ export function shouldPresentMobileNotification(type: string, preferences: {
   quietHoursEnd: string;
 }, now = new Date()): boolean {
   if (!preferences.systemNotificationsEnabled) return false;
-  const priority = priorityForType(type);
+  const priority = type === "ask.pending" ? "high" : priorityForType(type);
   if (priority === "high") return true;
   if (preferences.quietHoursEnabled && isWithinQuietHours(now, preferences.quietHoursStart, preferences.quietHoursEnd)) return false;
   return priority === "normal" ? preferences.taskNotificationsEnabled : preferences.lowPriorityNotificationsEnabled;
@@ -113,9 +112,10 @@ export function mobileNotificationContent(event: { type?: unknown; taskId?: unkn
     stopped: "任务已停止",
     interrupted: "任务已中断",
   };
+  const interaction = type === "ask.pending" ? "有问题等待回答" : type === "approval.pending" ? "有操作等待审批" : "";
   return {
-    title: type === "project.batch_completed" ? "项目任务完成" : "任务状态提醒",
-    body: summary || (type === "run.completed" && projectName
+    title: interaction || (type === "project.batch_completed" ? "项目任务完成" : "任务状态提醒"),
+    body: interaction ? "请打开项目查看并处理" : summary || (type === "run.completed" && projectName
       ? `项目「${projectName}」的任务已完成`
       : status ? (statusLabel[status] || `任务状态：${status}`) : "任务状态已更新"),
     projectId: typeof payload.projectId === "string" ? payload.projectId : "",
@@ -223,15 +223,16 @@ export function isBackloggedMobileEvent(createdAt: number, now = Date.now()): bo
  * 找出通知该跳到哪个项目。
  *
  * 优先信 `projectId`；它缺失时（`task.*` 事件都是这种情况）按 `taskId` 回快照里反查 ——
- * 两个都没有就没法定位，返回 undefined 让调用方挂起或放弃，而不是随便跳一个项目。
+ * 旧版电脑端等待事件只带会话 ID，最后再按会话反查。
  */
-export function pickNotificationProject<T extends { id: string; tasks: { id: string }[] }>(
+export function pickNotificationProject<T extends { id: string; tasks: { id: string }[]; conversations?: { id: string }[] }>(
   projects: T[],
-  target: { projectId: string; taskId: string },
+  target: { projectId: string; taskId: string; conversationId?: string },
 ): T | undefined {
   if (target.projectId) return projects.find((item) => item.id === target.projectId);
-  if (!target.taskId) return undefined;
-  return projects.find((item) => item.tasks.some((task) => task.id === target.taskId));
+  if (target.taskId) return projects.find((item) => item.tasks.some((task) => task.id === target.taskId));
+  if (target.conversationId) return projects.find((item) => item.conversations?.some((entry) => entry.id === target.conversationId));
+  return undefined;
 }
 
 /**

@@ -23,6 +23,7 @@ use tauri::{
     Emitter, LogicalSize, Manager, Monitor, PhysicalPosition, PhysicalSize, RunEvent, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
 use url::Url;
 use uuid::Uuid;
@@ -196,6 +197,8 @@ struct PendingUpdate {
 enum PendingSlot {
     /// 包已备好，可以直接安装
     Ready(PendingUpdate),
+    /// 界面展示的版本已被替换或撤回，需要重新确认
+    Changed,
     /// 预下载还在跑，等到超时也没落定
     StillDownloading,
     /// 没有可用的包（还没开始或已失败），交给"现场检查 + 下载"的老路径
@@ -668,9 +671,16 @@ fn store_downloaded(app: &tauri::AppHandle, version: &str, update: Update, bytes
     state.sync_download();
 }
 
+// 安装只接受点击时展示的版本。等待预下载的过程中，托盘或设置页都可能更新公告。
+fn matches_install_target(expected: &str, advertised: Option<&str>, package: Option<&str>) -> bool {
+    !expected.is_empty()
+        && advertised == Some(expected)
+        && package.map_or(true, |version| version == expected)
+}
+
 /// 取"等待安装的整包"。若预下载还在跑就先等它落定（有界）—— 一次"点击安装"
 /// 不该触发第二次下载。
-async fn take_pending_update(app: &tauri::AppHandle) -> PendingSlot {
+async fn take_pending_update(app: &tauri::AppHandle, expected_version: &str) -> PendingSlot {
     let deadline = tokio::time::Instant::now() + PENDING_DOWNLOAD_WAIT_TIMEOUT;
     loop {
         let waiting = {
@@ -678,6 +688,12 @@ async fn take_pending_update(app: &tauri::AppHandle) -> PendingSlot {
             let Ok(mut state) = update_check.state.lock() else {
                 return PendingSlot::Unavailable;
             };
+            let advertised = state.info.update.as_ref().map(|info| info.version.as_str());
+            let package = state.pending.as_ref().map(|p| p.update.version.as_str())
+                .or_else(|| state.downloading.as_ref().map(|p| p.version.as_str()));
+            if !matches_install_target(expected_version, advertised, package) {
+                return PendingSlot::Changed;
+            }
             if let Some(pending) = state.pending.take() {
                 state.sync_download();
                 return PendingSlot::Ready(pending);
@@ -724,7 +740,10 @@ struct InstallUpdateResult {
 }
 
 #[tauri::command]
-async fn install_update(app: tauri::AppHandle) -> Result<InstallUpdateResult, String> {
+async fn install_update(
+    app: tauri::AppHandle,
+    expected_version: String,
+) -> Result<InstallUpdateResult, String> {
     {
         let update_check = app.state::<UpdateCheck>();
         let mut state = update_check
@@ -737,14 +756,15 @@ async fn install_update(app: tauri::AppHandle) -> Result<InstallUpdateResult, St
         state.installing = true;
     }
 
-    let result = match take_pending_update(&app).await {
+    let result = match take_pending_update(&app, &expected_version).await {
         PendingSlot::Ready(pending) => {
             install_pending(&app, pending).map(|()| InstallUpdateResult { installed: true })
         }
         PendingSlot::StillDownloading => {
             Err("更新正在后台下载，下载完成后再点安装即可".to_string())
         }
-        PendingSlot::Unavailable => install_update_inner(&app).await,
+        PendingSlot::Changed => Ok(InstallUpdateResult { installed: false }),
+        PendingSlot::Unavailable => install_update_inner(&app, &expected_version).await,
     };
     if let Ok(mut state) = app.state::<UpdateCheck>().state.lock() {
         state.installing = false;
@@ -767,7 +787,10 @@ async fn install_update(app: tauri::AppHandle) -> Result<InstallUpdateResult, St
 }
 
 /// 老路径：现场检查一次，有新版就下载并安装。
-async fn install_update_inner(app: &tauri::AppHandle) -> Result<InstallUpdateResult, String> {
+async fn install_update_inner(
+    app: &tauri::AppHandle,
+    expected_version: &str,
+) -> Result<InstallUpdateResult, String> {
     let updater = build_updater(app, UpdateStage::Install)?;
     let _ = app.emit(
         "updater://progress",
@@ -777,17 +800,26 @@ async fn install_update_inner(app: &tauri::AppHandle) -> Result<InstallUpdateRes
         .await
         .map_err(|_| "检查更新超过 45 秒仍未完成，请检查网络后重试".to_string())?
         .map_err(|error| localize_update_error(UpdateStage::Check, error))?;
-    let Some(update) = update else {
-        let update_check = app.state::<UpdateCheck>();
-        if let Ok(mut state) = update_check.state.lock() {
-            state.generation = state.generation.wrapping_add(1);
-            state.info.status = "complete".to_string();
-            state.info.update = None;
-            state.info.error = None;
-            // 更新源撤回了版本：之前下好的包（若有）也要一起作废。
-            state.sync_download();
+    let update = match update {
+        Some(update) if update.version == expected_version => update,
+        changed => {
+            // 更新源换版或撤回时，只更新公告。其他入口已刷新过就沿用其结果。
+            let update_check = app.state::<UpdateCheck>();
+            if let Ok(mut state) = update_check.state.lock() {
+                if state.info.update.as_ref().is_some_and(|info| info.version == expected_version) {
+                    state.generation = state.generation.wrapping_add(1);
+                    state.info.status = "complete".to_string();
+                    state.info.update = changed.map(|update| UpdateInfo {
+                        current_version: update.current_version,
+                        version: update.version,
+                        notes: update.body,
+                    });
+                    state.info.error = None;
+                    state.sync_download();
+                }
+            }
+            return Ok(InstallUpdateResult { installed: false });
         }
-        return Ok(InstallUpdateResult { installed: false });
     };
     let _ = app.emit(
         "updater://progress",
@@ -985,6 +1017,7 @@ fn load_agent_env(
     if let Some(token) = enrollment_token.filter(|token| !token.trim().is_empty()) {
         // 仅注入这个新建 Agent 子进程；不得写入磁盘或继承到 sidecar。
         command.env("MILEVIA_AGENT_ENROLLMENT_TOKEN", token.trim());
+        command.env("MILEVIA_AGENT_FORCE_ENROLL", "1");
     }
     Ok(())
 }
@@ -1037,16 +1070,15 @@ fn enroll_remote_agent(app: tauri::AppHandle, enrollment_token: String) -> Resul
     if token.is_empty() || token.len() > 4096 {
         return Err("请输入有效的管理员注册令牌".into());
     }
-    stop_agent(&app);
-    let local_agent_token = app
-        .state::<ManagedSidecar>()
+    // 持锁到新 Agent 登记完，避免控制服务退出时监视器漏停刚创建的中继。
+    let state = app.state::<ManagedSidecar>();
+    let guard = state
         .0
         .lock()
-        .map_err(|_| "无法读取桌面服务状态")?
-        .as_ref()
-        .map(|sidecar| sidecar.local_agent_token.clone())
-        .ok_or("本地控制服务尚未启动")?;
-    let agent = start_agent(&app, &local_agent_token, Some(token))
+        .map_err(|_| "无法读取桌面服务状态")?;
+    let sidecar = guard.as_ref().ok_or("本地控制服务尚未启动")?;
+    stop_agent(&app);
+    let agent = start_agent(&app, &sidecar.local_agent_token, Some(token))
         .map_err(|error| localize_startup_error("启动 Agent", error))?;
     *app.state::<ManagedAgent>()
         .0
@@ -1715,6 +1747,39 @@ fn request_graceful_shutdown(sidecar: &RunningSidecar) -> bool {
     true
 }
 
+// 主动退出与升级先从槽中取走子进程。只有仍由宿主管理且已确认退出的进程才算意外退出。
+fn take_exited_sidecar(slot: &mut Option<RunningSidecar>) -> Option<std::process::ExitStatus> {
+    let status = slot.as_mut()?.child.try_wait().ok().flatten()?;
+    *slot = None;
+    Some(status)
+}
+
+fn watch_sidecar(app: tauri::AppHandle) {
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(2));
+        let status = {
+            let state = app.state::<ManagedSidecar>();
+            let Ok(mut slot) = state.0.lock() else {
+                return;
+            };
+            if slot.is_none() {
+                return;
+            }
+            take_exited_sidecar(&mut slot)
+        };
+        let Some(status) = status else {
+            continue;
+        };
+        stop_agent(&app);
+        eprintln!("[control-server] 本地控制服务意外退出：{status}");
+        app.dialog()
+            .message("本地控制服务意外退出，远程连接已停止。请重启 Milevia 恢复服务。")
+            .title("Milevia")
+            .show(|_| {});
+        return;
+    });
+}
+
 fn stop_sidecar(app: &tauri::AppHandle) {
     let state = app.state::<ManagedSidecar>();
     let Ok(mut sidecar) = state.0.lock() else {
@@ -1788,7 +1853,7 @@ fn runtime_init_script(api_base: &str, session_token: &str, mode: &str) -> Strin
   navigateMain: (path) => window.__TAURI_INTERNALS__.invoke('navigate_main', { path }),
   getUpdaterStatus: () => window.__TAURI_INTERNALS__.invoke('get_updater_status'),
   checkForUpdate: () => window.__TAURI_INTERNALS__.invoke('check_for_update_now'),
-  installUpdate: () => window.__TAURI_INTERNALS__.invoke('install_update'),
+  installUpdate: (expectedVersion) => window.__TAURI_INTERNALS__.invoke('install_update', { expectedVersion }),
 }, writable: false, configurable: false });"#,
         );
     }
@@ -1970,10 +2035,17 @@ fn position_panel_at_cursor(panel: &WebviewWindow, click: PhysicalPosition<f64>)
 
 /// 右键点击托盘图标时弹出品牌面板。
 fn open_tray_panel(app: &tauri::AppHandle, click_position: &PhysicalPosition<f64>) {
-    let Some((api_base, session_token)) = sidecar_snapshot(app) else {
-        return;
+    // 控制服务异常退出之后，预建的面板仍要提供重启和退出入口。
+    let panel = match app.get_webview_window(TRAY_PANEL_LABEL) {
+        Some(panel) => Ok(panel),
+        None => {
+            let Some((api_base, session_token)) = sidecar_snapshot(app) else {
+                return;
+            };
+            restore_or_create_panel(app, &api_base, &session_token)
+        }
     };
-    let panel = match restore_or_create_panel(app, &api_base, &session_token) {
+    let panel = match panel {
         Ok(panel) => panel,
         Err(error) => {
             eprintln!("[tray-panel] 创建品牌面板失败: {error}");
@@ -2568,6 +2640,7 @@ fn main() {
             {
                 eprintln!("[tray-panel] 预建面板失败（首次点击时将重建）: {error}");
             }
+            watch_sidecar(app.handle().clone());
             // 后台静默检查更新，结果供主窗 `get_updater_status` 查询。
             prime_update_check(&app.handle());
             Ok(())
@@ -3024,6 +3097,16 @@ mod tests {
     }
 
     #[test]
+    fn install_requires_the_version_shown_at_click_time() {
+        assert!(matches_install_target("1.1", Some("1.1"), Some("1.1")));
+        assert!(matches_install_target("1.1", Some("1.1"), None));
+        assert!(!matches_install_target("1.1", Some("1.2"), Some("1.2")));
+        assert!(!matches_install_target("1.1", Some("1.1"), Some("1.2")));
+        assert!(!matches_install_target("1.1", Some("1.2"), None));
+        assert!(!matches_install_target("1.1", None, None));
+    }
+
+    #[test]
     fn check_success_switches_download_when_the_version_changed() {
         let mut state = update_state(Some("0.1.8"));
         state.downloading = Some(DownloadProgress {
@@ -3163,6 +3246,20 @@ mod tests {
             session_token: "test-session-token".to_string(),
             local_agent_token: String::new(),
         }
+    }
+
+    #[test]
+    fn sidecar_monitor_only_claims_an_unexpected_exit_once() {
+        let mut slot = Some(test_sidecar("127.0.0.1:1".parse().unwrap()));
+        assert!(take_exited_sidecar(&mut slot).is_none());
+        let mut stopped = slot.take().unwrap();
+        stopped.child.kill().unwrap();
+        stopped.child.wait().unwrap();
+        // 主动退出已取走句柄，不能弹窗。
+        assert!(take_exited_sidecar(&mut slot).is_none());
+        slot = Some(stopped);
+        assert!(take_exited_sidecar(&mut slot).is_some());
+        assert!(take_exited_sidecar(&mut slot).is_none());
     }
 
     #[test]

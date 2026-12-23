@@ -55,6 +55,34 @@ function openPayload(overrides: Partial<MobileOpenPayload> = {}): MobileOpenPayl
 
 const PROJECT = "/api/projects/p1";
 
+test("手机文件读取绑定工作区后不会复用未绑定的缓存和未完成请求", async () => {
+  const delayedOpen = Promise.withResolvers<MobileRpcReply>();
+  const scopedReads: string[] = [];
+  const adapter = createMobileFsRequest({ prefetch: false, transport: async (op, params) => {
+    if (op === "fs.tree") return ok({ entries: [], workspaceId: "current" });
+    assert.equal(op, "fs.open");
+    const { path, workspaceId } = params as { path: string; workspaceId?: string };
+    if (workspaceId) {
+      scopedReads.push(path);
+      assert.equal(workspaceId, "current");
+      return ok(openPayload({ content: "current" }));
+    }
+    return path === "pending.txt" ? delayedOpen.promise : ok(openPayload({ content: "previous" }));
+  } });
+  const read = (path: string, scope = "") => adapter.request<{ content: string }>(`${PROJECT}/fs/read?path=${path}${scope}`);
+  assert.equal((await read("cached.txt")).content, "previous");
+  assert.equal((await read("explicit.txt", "&workspaceId=current")).content, "current");
+  const unscoped = read("pending.txt");
+  await adapter.request(`${PROJECT}/fs/tree`);
+  const scopedPending = read("pending.txt", "&workspaceId=current");
+  delayedOpen.resolve(ok(openPayload({ content: "previous" })));
+  await unscoped;
+  assert.equal((await scopedPending).content, "current");
+  assert.equal((await read("cached.txt", "&workspaceId=current")).content, "current");
+  assert.equal((await read("pending.txt")).content, "current");
+  assert.deepEqual(scopedReads, ["explicit.txt", "pending.txt", "cached.txt"]);
+});
+
 test("二进制上传通过手机适配器保留编码与同名保护，刷新目标目录且符合帧预算", async () => {
   const { transport, calls } = makeTransport((op) => ok(op === "fs.tree" ? { entries: [] } : { status: "ok" }));
   const adapter = createMobileFsRequest({ transport, prefetch: false });
@@ -142,7 +170,7 @@ test("查询里的 conversationId 被剔掉，不混进 params", async () => {
   const { transport, calls } = makeTransport(() => ok({ entries: [] }));
   const adapter = createMobileFsRequest({ transport });
   await adapter.request(`${PROJECT}/fs/tree?conversationId=c9&depth=3`);
-  assert.deepEqual(calls[0]?.params, { depth: "3" });
+  assert.deepEqual(calls[0]?.params, { depth: "3", includeWorkspaceId: "true" });
 
   const write = makeTransport(() => ok({ status: "ok", version: "v2" }));
   const writeAdapter = createMobileFsRequest({ transport: write.transport });
@@ -438,7 +466,7 @@ test("一次带深度的取树之后，展开子目录不再发请求", async ()
 
   const root = await adapter.request<typeof tree>(`${PROJECT}/fs/tree`);
   assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0]?.params, { depth: "3" }, "根目录取树要带默认深度");
+  assert.deepEqual(calls[0]?.params, { depth: "3", includeWorkspaceId: "true" }, "根目录取树要带默认深度");
   assert.equal(root.skippedDirs, 2, "跳过依赖目录的数要带出来，界面才说得清");
 
   // 展开 src：命中缓存，不再往返。
@@ -458,7 +486,7 @@ test("缓存未命中时才真的发请求，且带 depth", async () => {
   const { transport, calls } = makeTransport(() => ok({ entries: [] }));
   const adapter = createMobileFsRequest({ transport });
   await adapter.request(`${PROJECT}/fs/tree?path=other`);
-  assert.deepEqual(calls[0]?.params, { depth: "3", path: "other" });
+  assert.deepEqual(calls[0]?.params, { depth: "3", includeWorkspaceId: "true", path: "other" });
 });
 
 // ─── 失效范围 ───────────────────────────────────────────────────────────────
@@ -533,7 +561,7 @@ test("搜索与 sqlite 查询不进缓存", async () => {
   await adapter.request(`${PROJECT}/fs/search?query=main`);
   await adapter.request(`${PROJECT}/fs/search?query=main`);
   assert.equal(calls.length, 2);
-  assert.deepEqual(calls[0]?.params, { query: "main" });
+  assert.deepEqual(calls[0]?.params, { query: "main", includeWorkspaceId: "true" });
 });
 
 // ─── 图片字节 ───────────────────────────────────────────────────────────────
@@ -642,4 +670,31 @@ test("内容缓存有条目上限，最早打开的那条会被挤掉", async ()
   // 最早那条应该已经被挤出去了，再读要重新问一次。
   await adapter.request(`${PROJECT}/fs/read?path=file-1.ts`);
   assert.equal(calls.length, 14, "超出上限后最早打开的那条必须被逐出");
+});
+
+test("文件树、子目录和修改请求保留打开时的工作区", async () => {
+  let workspaceId = "w1";
+  const { transport, calls } = makeTransport((op) => op === "fs.tree" ? ok({
+    workspaceId, entries: [{ name: "dir", path: "dir", isDir: true, children: [] }],
+  }) : ok({}));
+  const adapter = createMobileFsRequest({ transport });
+  const root = await adapter.request<{ workspaceId?: string }>(`${PROJECT}/fs/tree`);
+  const sub = await adapter.request<{ workspaceId?: string }>(`${PROJECT}/fs/tree?path=dir`);
+  assert.equal(root.workspaceId, "w1");
+  assert.equal(sub.workspaceId, "w1");
+  assert.equal(calls.length, 1);
+  for (const [route, method] of [["write", "PUT"], ["rename", "POST"], ["mkdir", "POST"], ["remove", "DELETE"]]) {
+    await adapter.request(`${PROJECT}/fs/${route}?path=draft.txt&workspaceId=w1`, {
+      method, body: method === "DELETE" ? undefined : JSON.stringify({ path: "draft.txt" }),
+    });
+    assert.equal((calls.at(-1)?.params as { workspaceId: string }).workspaceId, "w1");
+  }
+  await assert.rejects(() => adapter.request(`${PROJECT}/fs/remove?path=draft.txt&workspaceId=w2`, { method: "DELETE" }),
+    (error: unknown) => error instanceof MobileFsError && error.status === 409);
+  workspaceId = "w2";
+  adapter.invalidateAll();
+  const refreshed = await adapter.request<{ workspaceId?: string }>(`${PROJECT}/fs/tree`);
+  assert.equal(refreshed.workspaceId, "w2");
+  await assert.rejects(() => adapter.request(`${PROJECT}/fs/remove?path=draft.txt&workspaceId=w1`, { method: "DELETE" }),
+    (error: unknown) => error instanceof MobileFsError && error.status === 409);
 });

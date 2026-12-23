@@ -284,11 +284,17 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
   const inlineDispatch = async () => {
     if (dispatchDisabled || !conversationID || !inlineDetail || !inlineDetail.canDispatch) return;
     if (!mountedRef.current) return;
+    if (inlineDetail.reviewNote) {
+      setConfirmingTaskID(inlineDetail.id);
+      setDetail(inlineDetail);
+      closeInlineDetail();
+      return;
+    }
     const requestID = inlineRequest.current;
     const dispatchConversationID = conversationID;
     setInlineBusy("dispatch");
     try {
-      const result = await request<DispatchResult>(`/api/tasks/${inlineDetail.id}/dispatch`, { method: "POST", body: JSON.stringify({ conversationId: dispatchConversationID }) });
+      const result = await request<DispatchResult>(`/api/tasks/${inlineDetail.id}/dispatch`, { method: "POST", body: JSON.stringify({ conversationId: dispatchConversationID, expectedDescription: inlineDetail.description }) });
       if (inlineRequest.current !== requestID || conversationIDRef.current !== dispatchConversationID || !mountedRef.current) return;
       onDispatched(result.message, result.runId);
       closeInlineDetail();
@@ -392,7 +398,8 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
     const requestID = ++inlineRequest.current;
     setInlineBusy("edit");
     try {
-      await request(`/api/tasks/${taskID}`, { method: "PATCH", body: JSON.stringify(patch) });
+      const expected = { description: inlineDetail.description, priority: inlineDetail.priority };
+      await request(`/api/tasks/${taskID}`, { method: "PATCH", body: JSON.stringify({ ...patch, expected }) });
       if (!mountedRef.current || inlineRequest.current !== requestID) return { ok: false };
       const next = await request<TaskDetail>(`/api/tasks/${taskID}`);
       if (!mountedRef.current || inlineRequest.current !== requestID) return { ok: false };
@@ -424,14 +431,14 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
     } catch (cause) { if (mountedRef.current && inlineRequest.current === requestID) fail(cause instanceof Error ? cause.message : "无法提交验收"); }
   };
 
-  const dispatch = async () => {
+  const dispatch = async (reviewNote?: string) => {
     if (dispatchDisabled || !conversationID || !detail || detail.id !== confirmingTaskID || !detail.canDispatch) return;
     if (!mountedRef.current) return;
     const dispatchConversationID = conversationID;
     const requestID = ++confirmationRequest.current;
     setDispatching(true);
     try {
-      const result = await request<DispatchResult>(`/api/tasks/${detail.id}/dispatch`, { method: "POST", body: JSON.stringify({ conversationId: dispatchConversationID }) });
+      const result = await request<DispatchResult>(`/api/tasks/${detail.id}/dispatch`, { method: "POST", body: JSON.stringify({ conversationId: dispatchConversationID, expectedDescription: detail.description, reviewNote }) });
       if (confirmationRequest.current !== requestID || conversationIDRef.current !== dispatchConversationID || !mountedRef.current) return;
       onDispatched(result.message, result.runId);
       setConfirmingTaskID(null);
@@ -478,11 +485,14 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
     event.stopPropagation();
     if (dispatchDisabled || !conversationID) return;
     if (!mountedRef.current) return;
+    const task = tasks.find((item) => item.id === taskID);
+    if (!task) return;
+    if (task.status === "action_required") return openConfirmation(event, taskID);
     const dispatchConversationID = conversationID;
     const requestID = ++redispatchRequest.current;
     setRedispatchingTaskID(taskID);
     try {
-      const result = await request<DispatchResult>(`/api/tasks/${taskID}/dispatch`, { method: "POST", body: JSON.stringify({ conversationId: dispatchConversationID }) });
+      const result = await request<DispatchResult>(`/api/tasks/${taskID}/dispatch`, { method: "POST", body: JSON.stringify({ conversationId: dispatchConversationID, expectedDescription: task.description }) });
       if (redispatchRequest.current !== requestID || conversationIDRef.current !== dispatchConversationID || !mountedRef.current) return;
       onDispatched(result.message, result.runId);
       // 重新下发后任务进入执行态：关闭可能指向待验收快照的内联详情/验收面板，
@@ -530,10 +540,7 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
       // 拖动置顶任务时同时解除置顶（拖拽本身就是"把它放到这里"的新意图；置顶也可由
       // 「取消置顶」按钮单独解除，那里不改 position）。后端 Position/Pinned 都是指针，
       // 不带该字段即保留原值，所以只在需要时才放进去。
-      // title/description/priority 用刚拉到的最新值回填：PATCH 会无条件重写这三项，
-      // 用本地旧快照会把别的端（手机远程页等）刚改的文案覆盖回去。
-      const refreshed = latest.find((item) => item.id === taskID) ?? task;
-      const body: Record<string, unknown> = { description: refreshed.description, priority: refreshed.priority };
+      const body: Record<string, unknown> = {};
       if (position !== null) body.position = position;
       if (unpin) body.pinned = false;
       await request(`/api/tasks/${task.id}`, { method: "PATCH", body: JSON.stringify(body) });
@@ -583,17 +590,17 @@ export function TaskQueue({ projectID, conversationID, permissionMode, request, 
     // 【勿改】这里**不能**回传 t.position：tasks 快照最多可能过期 10s（轮询周期），
     // 期间别的端（手机远程页）拖拽改过的位置会被这个旧值覆盖回去。后端 Position 是指针，
     // 不带该字段就会保留原值，所以"不改 position"必须靠不带，而不是靠回传旧值。
-    const patch = (t: Task, p: boolean) => JSON.stringify({ description: t.description, priority: t.priority, pinned: p });
+    const patch = (pinned: boolean) => JSON.stringify({ pinned });
     try {
       if (pinned) {
         // 单置顶：点谁谁到第一个，同时取消其它任务原来的置顶。
-        await request(`/api/tasks/${task.id}`, { method: "PATCH", body: patch(task, true) });
+        await request(`/api/tasks/${task.id}`, { method: "PATCH", body: patch(true) });
         const others = tasks.filter((t) => t.pinned && t.id !== taskID);
         for (const other of others) {
-          await request(`/api/tasks/${other.id}`, { method: "PATCH", body: patch(other, false) });
+          await request(`/api/tasks/${other.id}`, { method: "PATCH", body: patch(false) });
         }
       } else {
-        await request(`/api/tasks/${task.id}`, { method: "PATCH", body: patch(task, false) });
+        await request(`/api/tasks/${task.id}`, { method: "PATCH", body: patch(false) });
       }
       if (!mountedRef.current) return;
       await loadTasks();
@@ -859,7 +866,8 @@ function TaskHoverCard({ task, anchor, onEnter, onLeave }: { task: Task; anchor:
   </div>;
 }
 
-function DispatchConfirmation({ task, detail, loading, dispatching, dispatchDisabled, permissionMode, close, openBoard, dispatch }: { task: Task; detail: TaskDetail | null; loading: boolean; dispatching: boolean; dispatchDisabled: boolean; permissionMode?: ExecutionPolicy; close: () => void; openBoard: () => void; dispatch: () => Promise<void> }) {
+function DispatchConfirmation({ task, detail, loading, dispatching, dispatchDisabled, permissionMode, close, openBoard, dispatch }: { task: Task; detail: TaskDetail | null; loading: boolean; dispatching: boolean; dispatchDisabled: boolean; permissionMode?: ExecutionPolicy; close: () => void; openBoard: () => void; dispatch: (reviewNote?: string) => Promise<void> }) {
+  const [includeNote, setIncludeNote] = useState(false);
   const canDispatch = Boolean(detail?.canDispatch) && !loading && !dispatchDisabled;
   const eligibility = loading ? "正在检查任务状态..." : detail?.canDispatch ? "任务满足下发条件。" : detail?.blockReason || "当前任务不能下发。";
   const description = detail?.description || task.description;
@@ -883,6 +891,7 @@ function DispatchConfirmation({ task, detail, loading, dispatching, dispatchDisa
           </div>
           <h3>{taskDisplayTitle(task)}</h3>
           {description && <p className="task-dispatch-description">{description}</p>}
+          {detail?.reviewNote && <label><input type="checkbox" checked={includeNote} onChange={(event) => setIncludeNote(event.target.checked)} /> 附上本轮修改意见「{detail.reviewNote}」</label>}
         </div>
         <dl>
           <div><dt>当前权限</dt><dd>{policyLabel(permissionMode)}</dd></div>
@@ -893,7 +902,7 @@ function DispatchConfirmation({ task, detail, loading, dispatching, dispatchDisa
         <button type="button" className="secondary" disabled={dispatching} onClick={openBoard}>查看完整详情</button>
         <span>
           <button type="button" className="secondary" disabled={dispatching} onClick={close}>取消</button>
-          <button type="button" className="primary" disabled={!canDispatch || dispatching} onClick={() => void dispatch()}>{dispatching ? "下发中" : "确认下发"}</button>
+          <button type="button" className="primary" disabled={!canDispatch || dispatching} onClick={() => void dispatch(includeNote ? detail?.reviewNote : undefined)}>{dispatching ? "下发中" : "确认下发"}</button>
         </span>
       </footer>
     </section>
@@ -1024,6 +1033,7 @@ function InlineTaskDetail({ detail, loading, busy, initialEditing = false, onEdi
       </div>
       <button type="button" className="task-inline-close" title="关闭详情" aria-label="关闭详情" disabled={reviewBusy || editBusy} onClick={close}><CloseIcon /></button>
     </div>
+    {detail.reviewNote && <p className="task-inline-description">本轮修改意见「{detail.reviewNote}」</p>}
     {editing ? <form className="task-inline-edit-form" onSubmit={(event) => { event.preventDefault(); void saveEdit(); }}>
       <label className="task-inline-edit-field"><span>任务说明</span><textarea required maxLength={12000} value={editDescription} disabled={editBusy} onChange={(event) => setEditDescription(event.target.value)} placeholder="说明背景、范围、限制和需要完成的实现。" /></label>
       <label className="task-inline-edit-field task-inline-edit-priority"><span>优先级</span><select value={editPriority} disabled={editBusy} onChange={(event) => setEditPriority(event.target.value as Priority)}>{Object.entries(priorityLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>

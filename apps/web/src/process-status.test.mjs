@@ -70,7 +70,7 @@ test("ProcessStatusProvider: 实时状态过期后回退采纳 REST 兜底值", 
 // REST 轮询无实质变化时不触发重渲染（sameStatus 去重）。
 test("ProcessStatusProvider: mergeEvent/REST 对无变化状态去重（不重渲染）", () => {
   assert.match(provider, /function mergeEvent\(/);
-  assert.match(provider, /sameStatus\(next, existing\)\) return prev;/);
+  assert.match(provider, /existing\.runSequence === next\.runSequence && sameStatus\(next, existing\)\) return prev;/);
   assert.match(provider, /sameStatus\(live, next\[id\]\)/);
 });
 

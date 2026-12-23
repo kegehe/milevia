@@ -84,7 +84,7 @@ async function verify(mobile) {
       writes.push({ ...body, conversationId: url.searchParams.get("conversationId") });
       assert.equal(body.encoding, "base64");
       assert.equal(body.createOnly, true);
-      if (!mobile && body.workspaceId !== workspaceFor(url)) {
+      if (body.workspaceId !== workspaceFor(url)) {
         status = 409;
         data = { error: "工作区已切换，请刷新文件树后重试。", code: "workspace_changed" };
       } else if (files.has(body.path)) { status = 409; data = { error: "文件已存在" }; }
@@ -345,7 +345,7 @@ async function verify(mobile) {
     await page.evaluate(() => window.setProject("p"));
     await page.evaluate(() => window.setConversation("first"));
 
-    if (!mobile) await page.locator('[data-file-upload-path="assets"][data-file-upload-workspace="p/first/1"]').waitFor();
+    await page.locator('[data-file-upload-path="assets"][data-file-upload-workspace="p/first/1"]').waitFor();
     await page.evaluate(() => window.setOccupied(true));
     await page.getByRole("button", { name: "上传文件", exact: true }).waitFor({ state: "hidden" });
     const beforeLocked = writes.length;

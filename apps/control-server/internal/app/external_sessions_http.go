@@ -204,8 +204,20 @@ func (s *Server) adoptExternalSessionHandler(w http.ResponseWriter, r *http.Requ
 // 它只重置原生会话身份并置位 pending_context_rebuild；下一轮把已物化的历史拼进 prompt。
 func (s *Server) rebuildImportedConversation(w http.ResponseWriter, r *http.Request) {
 	conversationID := chi.URLParam(r, "conversationID")
+	// 与发送路径保持同一加锁顺序，覆盖发送暂时释放生命周期锁做就绪检查的窗口。
+	release, err := s.lockConversationMessageAdmission(r.Context(), conversationID)
+	if err != nil {
+		writeError(w, http.StatusRequestTimeout, err)
+		return
+	}
+	defer release()
+	s.projectLifecycleMu.Lock()
+	defer s.projectLifecycleMu.Unlock()
+	if s.rejectCheckpointRewind(w, conversationID) {
+		return
+	}
 	var importSource, status string
-	err := s.db.QueryRowContext(r.Context(), `select import_source_path,status from conversations where id=?`, conversationID).Scan(&importSource, &status)
+	err = s.db.QueryRowContext(r.Context(), `select import_source_path,status from conversations where id=?`, conversationID).Scan(&importSource, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, errors.New("会话不存在"))
 		return
@@ -218,11 +230,18 @@ func (s *Server) rebuildImportedConversation(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusConflict, errors.New("只有从终端导入的会话可以使用历史重建。"))
 		return
 	}
-	if status != "idle" && status != "archived" {
+	if _, active, err := s.activeRunIDForConversation(r.Context(), conversationID); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	} else if (status != "idle" && status != "archived") || active || s.finalizingRunIDForConversation(conversationID) != "" {
 		writeError(w, http.StatusConflict, errors.New("请先停止当前运行，再重建会话。"))
 		return
 	}
-	if err := s.rebuildConversationSession(r.Context(), conversationID); err != nil {
+	if !s.sessionManager.retireForConfiguration(conversationID) && !s.awaitSessionRetired(conversationID, modelSwitchRetireTimeout) {
+		writeError(w, http.StatusConflict, errors.New("原生会话尚未退出，请稍后重试。"))
+		return
+	}
+	if _, err := rebuildConversationSession(r.Context(), s.db, conversationID); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}

@@ -231,7 +231,7 @@ func TestDeleteProjectCleansMCPData(t *testing.T) {
 		projectID, globalID, now, now); err != nil {
 		t.Fatalf("insert binding: %v", err)
 	}
-	if err := s.setProjectMCPAllowMcpJson(ctx, projectID, true); err != nil {
+	if err := setProjectMCPAllowMcpJson(ctx, s.db, projectID, true); err != nil {
 		t.Fatalf("set project settings: %v", err)
 	}
 	if _, err := s.db.ExecContext(ctx, `insert into mcp_oauth_tokens (server_id,access_token_ref,created_at,updated_at) values (?,?,?,?)`,

@@ -480,7 +480,7 @@ function DeleteProjectDialog({ project, status, busy, close, confirm }: { projec
               <li>任务队列、运行记录与优化建议分析数据</li>
               <li>项目本身及其工作列表条目</li>
             </ul>
-            <p className="delete-project-effects-keep"><b>项目源文件不受影响</b>：仅移除 Milevia 内的数据，目录中的代码文件不会被删除。</p>
+            <p className="delete-project-effects-keep"><b>项目源文件不受影响</b>：会一并移除干净且已合并的隔离工作区和专用分支。有未提交或未合并的改动时会停止删除。</p>
           </div>
         </div>
         <footer className="delete-project-footer">

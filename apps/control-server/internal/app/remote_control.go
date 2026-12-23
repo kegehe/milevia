@@ -863,6 +863,13 @@ func (s *Server) enqueueRemoteEventTx(ctx context.Context, tx *sql.Tx, eventID, 
 // status event (API retry, context compaction) or execution failure arrives on
 // the phone with nothing to attribute it to.
 func (s *Server) enqueueRemoteEventTxWithConversation(ctx context.Context, tx *sql.Tx, eventID, taskID, taskRunID, conversationID, typ string, payload []byte, now time.Time) error {
+	// 手机快照只包含当前会话，切换会话后仍须能从待处理通知定位项目。
+	if conversationID != "" && (typ == "ask.pending" || typ == "approval.pending") {
+		var projectID string
+		if err := tx.QueryRowContext(ctx, `select project_id from conversations where id=?`, conversationID).Scan(&projectID); err == nil {
+			payload = remoteEventPayloadWithID(payload, "projectId", projectID)
+		}
+	}
 	payload = compactRemoteEventPayload(typ, remoteEventPayloadWithConversation(payload, conversationID))
 	if _, err := tx.ExecContext(ctx, `update remote_instance set last_agent_sequence=last_agent_sequence+1,snapshot_revision=snapshot_revision+1,updated_at=?`, now); err != nil {
 		return err
@@ -894,21 +901,25 @@ func (s *Server) enqueueRemoteEventTxWithConversation(ctx context.Context, tx *s
 // conversation column either — without this stamp the phone can only guess which
 // conversation a "正在压缩上下文" or "执行失败" notice belongs to.
 func remoteEventPayloadWithConversation(payload []byte, conversationID string) []byte {
-	if conversationID == "" || len(payload) == 0 {
+	return remoteEventPayloadWithID(payload, "conversationId", conversationID)
+}
+
+func remoteEventPayloadWithID(payload []byte, field, id string) []byte {
+	if id == "" || len(payload) == 0 {
 		return payload
 	}
 	var object map[string]json.RawMessage
 	if json.Unmarshal(payload, &object) != nil || object == nil {
 		return payload
 	}
-	if _, exists := object["conversationId"]; exists {
+	if _, exists := object[field]; exists {
 		return payload
 	}
-	encoded, err := json.Marshal(conversationID)
+	encoded, err := json.Marshal(id)
 	if err != nil {
 		return payload
 	}
-	object["conversationId"] = encoded
+	object[field] = encoded
 	merged, err := json.Marshal(object)
 	if err != nil {
 		return payload
@@ -2259,15 +2270,14 @@ func (s *Server) executeRemoteCommand(ctx context.Context, command remoteCommand
 		// （旧记录可能 is_current=0），而手机端的快照每个项目只带一条会话
 		// （remoteSnapshotConversationsPerProject），它渲染不出别的会话：症状就是
 		// "点了下发、屏幕上什么都没发生，人还停在任务队列面板上"。
-		var input struct {
-			ConversationID string `json:"conversationId"`
-		}
+		var input taskDispatchInput
 		if len(command.Payload) > 0 {
 			if err := json.Unmarshal(command.Payload, &input); err != nil {
 				return nil, errors.New("task dispatch payload is invalid")
 			}
 		}
-		result, _, err := s.dispatchTaskByIDForConversation(ctx, command.TaskID, strings.TrimSpace(input.ConversationID))
+		input.ConversationID = strings.TrimSpace(input.ConversationID)
+		result, _, err := s.dispatchTaskWithInput(ctx, command.TaskID, input)
 		if err != nil {
 			return nil, err
 		}

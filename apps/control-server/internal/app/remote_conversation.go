@@ -93,6 +93,19 @@ func (s *Server) remoteConversationOperations() map[string]remoteOperation {
 			Path:   "/rewind",
 			Handle: s.rewindConversation,
 		},
+		"conversation.rewind.start": {
+			Method: http.MethodPost,
+			Scope:  relayScopeConversation,
+			Path:   "/rewind-requests",
+			Handle: s.startCheckpointRewind,
+		},
+		"conversation.rewind.status": {
+			Method: http.MethodGet,
+			Scope:  relayScopeConversation,
+			Path:   "/rewind-requests",
+			Query:  true,
+			Handle: s.getCheckpointRewind,
+		},
 		// 上下文用量：只读，手机输入栏显示「上下文 x / y」。
 		"conversation.usage": {
 			Method:   http.MethodGet,

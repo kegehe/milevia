@@ -1,5 +1,6 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { PageLoadError } from "./components/PageLoadError";
 import { Capacitor } from "@capacitor/core";
 import "./style.css";
 import "./markdown.css";
@@ -64,12 +65,7 @@ if (!import.meta.env.DEV && isDesktop()) {
 
 function showPageLoadError(error: unknown): void {
   console.error("[Milevia] 页面加载失败", error);
-  root.render(
-    <main role="alert" style={{ padding: 24 }}>
-      <p>页面加载失败。</p>
-      <button className="secondary" type="button" onClick={() => window.location.reload()}>重新加载</button>
-    </main>,
-  );
+  root.render(<PageLoadError />);
 }
 
 const root = createRoot(document.getElementById("root")!, { onUncaughtError: showPageLoadError });

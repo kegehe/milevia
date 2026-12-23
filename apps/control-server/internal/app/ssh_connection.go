@@ -621,7 +621,7 @@ func (s *Server) createSSHConnection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := input.connection()
-	s.saveSSHConnection(w, r, &c, input.Connect)
+	s.saveSSHConnection(w, r, &c, input.Connect, false)
 }
 
 // updateSSHConnection edits an existing SSH connection. Identity and creation
@@ -630,12 +630,6 @@ func (s *Server) createSSHConnection(w http.ResponseWriter, r *http.Request) {
 // the saved credentials.
 func (s *Server) updateSSHConnection(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "connectionID")
-	// Replacing the underlying SSH client tears down remote sessions, so editing
-	// a connected runner must be serialized against run admission and deletion.
-	// The lock is held across load+save so a concurrent delete cannot revive the
-	// row via the upsert below (TOCTOU).
-	s.projectLifecycleMu.Lock()
-	defer s.projectLifecycleMu.Unlock()
 	existing, err := s.loadSSHConnection(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -661,6 +655,8 @@ func (s *Server) updateSSHConnection(w http.ResponseWriter, r *http.Request) {
 	c := input.connection()
 	c.ID = existing.ID
 	c.CreatedAt = existing.CreatedAt
+	c.UpdatedAt = existing.UpdatedAt
+	c.Status, c.LastSeen, c.ErrorMsg = existing.Status, existing.LastSeen, existing.ErrorMsg
 	// 沿用原有凭据：预检/编辑表单不回显已保存的密码或私钥，留空即表示保持原值。
 	// 切换认证方式时，清除不再使用的那一侧凭据，避免残留旧的密码或私钥。
 	if input.AuthMethod == "password" {
@@ -685,42 +681,48 @@ func (s *Server) updateSSHConnection(w http.ResponseWriter, r *http.Request) {
 	}
 	c.KnownHosts = knownHosts
 
-	if err := s.ensureSSHRunnerInactive(r.Context(), "ssh-"+c.ID); err != nil {
-		writeError(w, http.StatusConflict, err)
-		return
-	}
-	s.saveSSHConnection(w, r, &c, input.Connect)
+	s.saveSSHConnection(w, r, &c, input.Connect, true)
 }
 
 // saveSSHConnection persists (inserts or updates) a connection and optionally
 // connects it, writing the shared success/error handling. The connection struct
 // must already carry its final ID and secrets.
-func (s *Server) saveSSHConnection(w http.ResponseWriter, r *http.Request, c *SSHConnection, connect bool) {
+func (s *Server) saveSSHConnection(w http.ResponseWriter, r *http.Request, c *SSHConnection, connect, editing bool) {
 	storedPassword, err := s.encryptSSHPassword(c.Password)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, fmt.Errorf("encrypt SSH password: %w", err))
 		return
 	}
-	_, err = s.db.ExecContext(r.Context(), `
-		insert into ssh_connections (id,name,host,port,user,private_key_path,private_key_paths,known_hosts,root_path,status,error_msg,created_at,updated_at,password)
-		values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		on conflict(id) do update set
-			name=excluded.name, host=excluded.host, port=excluded.port, user=excluded.user,
-			private_key_path=excluded.private_key_path, private_key_paths=excluded.private_key_paths,
-			known_hosts=excluded.known_hosts,
-			root_path=excluded.root_path, updated_at=excluded.updated_at, password=excluded.password`,
-		c.ID, c.Name, c.Host, c.Port, c.User, c.PrivateKeyPath, joinKeyPaths(c.PrivateKeyPaths), c.KnownHosts, c.RootPath, c.Status, c.ErrorMsg, c.CreatedAt, c.UpdatedAt, storedPassword)
+	online, err := s.saveOfflineSSHConfig(r.Context(), c, storedPassword, editing)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, fmt.Errorf("save ssh connection: %w", err))
+		writeError(w, sshConnectionStatus(err, http.StatusInternalServerError), err)
 		return
 	}
-
+	// 在线编辑先验证候选连接，再将配置和在线状态一次写入。失败时旧连接保持原样。
+	if online {
+		if !connect {
+			writeError(w, http.StatusConflict, errors.New("请先断开 SSH 连接，或选择保存并重新连接"))
+			return
+		}
+		if err := s.connectSSH(r.Context(), c, &storedPassword, false); err != nil {
+			status := sshConnectionStatus(err, http.StatusBadRequest)
+			if status == http.StatusBadRequest {
+				err = fmt.Errorf("连接失败，已保留原配置：%w", err)
+			}
+			writeError(w, status, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, sanitizedSSHConnection(*c))
+		return
+	}
 	if connect {
 		if err := s.tryConnectAndRegister(r.Context(), c); err != nil {
-			// tryConnectAndRegister already wrote the correct status: "error" when no
-			// prior runner survived, or left "connected" untouched when the old runner
-			// is still alive. Reload that authoritative status instead of overwriting
-			// it here — clobbering would mislabel a still-connected runner as errored.
+			// 从数据库取回连接失败后的权威状态。并发操作取消了这次连接时，
+			// 返回冲突，避免用过期配置冒充当前状态。
+			if status := sshConnectionStatus(err, http.StatusBadRequest); status != http.StatusBadRequest {
+				writeError(w, status, err)
+				return
+			}
 			var status, errorMsg string
 			if rowErr := s.db.QueryRowContext(r.Context(), `select status,error_msg from ssh_connections where id=?`, c.ID).Scan(&status, &errorMsg); rowErr == nil {
 				c.Status = status
@@ -729,6 +731,39 @@ func (s *Server) saveSSHConnection(w http.ResponseWriter, r *http.Request, c *SS
 		}
 	}
 	writeJSON(w, http.StatusOK, sanitizedSSHConnection(*c))
+}
+
+// saveOfflineSSHConfig 只在本地写入期间持锁。在线配置随新 Runner 一次提交。
+func (s *Server) saveOfflineSSHConfig(ctx context.Context, c *SSHConnection, password string, editing bool) (bool, error) {
+	s.projectLifecycleMu.Lock()
+	defer s.projectLifecycleMu.Unlock()
+	if editing {
+		if err := s.checkSSHConnectionRevision(ctx, c); err != nil {
+			return false, err
+		}
+		runnerID := "ssh-" + c.ID
+		if err := s.ensureSSHRunnerInactive(ctx, runnerID); err != nil {
+			return false, err
+		}
+		if _, online := s.runnerRegistry.get(runnerID); online {
+			return true, nil
+		}
+	}
+	now := time.Now().UTC()
+	_, err := s.db.ExecContext(ctx, `
+		insert into ssh_connections (id,name,host,port,user,private_key_path,private_key_paths,known_hosts,root_path,status,error_msg,created_at,updated_at,password)
+		values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		on conflict(id) do update set
+			name=excluded.name, host=excluded.host, port=excluded.port, user=excluded.user,
+			private_key_path=excluded.private_key_path, private_key_paths=excluded.private_key_paths,
+			known_hosts=excluded.known_hosts,
+			root_path=excluded.root_path, updated_at=excluded.updated_at, password=excluded.password`,
+		c.ID, c.Name, c.Host, c.Port, c.User, c.PrivateKeyPath, joinKeyPaths(c.PrivateKeyPaths), c.KnownHosts, c.RootPath, c.Status, c.ErrorMsg, c.CreatedAt, now, password)
+	if err != nil {
+		return false, fmt.Errorf("save ssh connection: %w", err)
+	}
+	c.UpdatedAt = now
+	return false, nil
 }
 
 func (s *Server) deleteSSHConnection(w http.ResponseWriter, r *http.Request) {
@@ -805,17 +840,8 @@ func (s *Server) connectSSHConnection(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	// Keep runner replacement mutually exclusive with run admission. Replacing
-	// an SSH client tears down its remote sessions, so it must never happen
-	// while this runner owns a queued or running task.
-	s.projectLifecycleMu.Lock()
-	defer s.projectLifecycleMu.Unlock()
-	if err := s.ensureSSHRunnerInactive(r.Context(), "ssh-"+c.ID); err != nil {
-		writeError(w, http.StatusConflict, err)
-		return
-	}
 	if err := s.tryConnectAndRegister(r.Context(), c); err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("连接失败：%w", err))
+		writeError(w, sshConnectionStatus(err, http.StatusBadRequest), fmt.Errorf("连接失败：%w", err))
 		return
 	}
 	writeJSON(w, http.StatusOK, sanitizedSSHConnection(*c))
@@ -843,8 +869,15 @@ func (s *Server) disconnectSSHConnection(w http.ResponseWriter, r *http.Request)
 	defer s.sshMu.Unlock()
 	c.Status = "disconnected"
 	c.UpdatedAt = time.Now().UTC()
-	if _, err := s.db.ExecContext(r.Context(), `update ssh_connections set status=?,error_msg='',updated_at=? where id=?`, c.Status, c.UpdatedAt, c.ID); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+	if err := s.replaceSSHRunManagers(runnerID, func() error {
+		_, err := s.db.ExecContext(r.Context(), `update ssh_connections set status=?,error_msg='',updated_at=? where id=?`, c.Status, c.UpdatedAt, c.ID)
+		return err
+	}); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, errSSHProjectProcessActive) {
+			status = http.StatusConflict
+		}
+		writeError(w, status, err)
 		return
 	}
 	// Only tear down live sessions once the disconnect is actually persisted; a
@@ -863,13 +896,71 @@ func (s *Server) disconnectSSHConnection(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, sanitizedSSHConnection(*c))
 }
 
+var (
+	errSSHProjectProcessActive = errors.New("请先停止该 SSH 连接上的项目进程")
+	errSSHRunnerActive         = errors.New("该 SSH Runner 存在活动任务；请先停止或等待任务完成")
+	errSSHConnectionChanged    = errors.New("SSH 连接已修改，请刷新后重试")
+)
+
+func sshConnectionStatus(err error, fallback int) int {
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return http.StatusNotFound
+	case errors.Is(err, errSSHConnectionChanged), errors.Is(err, errSSHRunnerActive), errors.Is(err, errSSHProjectProcessActive):
+		return http.StatusConflict
+	default:
+		return fallback
+	}
+}
+
+// 冻结相同连接的进程状态，确认全部空闲且连接状态落库后，才淘汰旧管理器。
+// 调用方持有 sshMu，防止这一过程中创建新的 SSH 管理器。
+func (s *Server) replaceSSHRunManagers(runnerID string, persist func() error) error {
+	old, _ := s.runnerRegistry.get(runnerID)
+	ssh, ok := old.(*sshRunner)
+	if !ok {
+		return persist()
+	}
+	s.runManagersMu.Lock()
+	defer s.runManagersMu.Unlock()
+	locked := make(map[*sshProjectRunner]bool)
+	defer func() {
+		for pr := range locked {
+			pr.mu.Unlock()
+		}
+	}()
+	for _, manager := range s.runManagers {
+		pr, ok := manager.(*sshProjectRunner)
+		if !ok || pr.client != ssh.client || locked[pr] {
+			continue
+		}
+		pr.mu.Lock()
+		locked[pr] = true
+		if pr.status == RunStatusStarting || pr.status == RunStatusRunning || pr.status == RunStatusStopping {
+			return errSSHProjectProcessActive
+		}
+	}
+	if err := persist(); err != nil {
+		return err
+	}
+	for key, manager := range s.runManagers {
+		pr, ok := manager.(*sshProjectRunner)
+		if !ok || !locked[pr] {
+			continue
+		}
+		pr.retired = true
+		delete(s.runManagers, key)
+	}
+	return nil
+}
+
 func (s *Server) ensureSSHRunnerInactive(ctx context.Context, runnerID string) error {
 	var active bool
 	if err := s.db.QueryRowContext(ctx, `select exists(select 1 from runs where agent_runtime_id=? and status in ('queued','running'))`, runnerID).Scan(&active); err != nil {
 		return err
 	}
 	if active {
-		return errors.New("该 SSH Runner 存在活动任务；请先停止或等待任务完成")
+		return errSSHRunnerActive
 	}
 	return nil
 }
@@ -948,7 +1039,22 @@ func (s *Server) prepareSSHRunner(ctx context.Context, c SSHConnection) (_ *sshR
 
 // tryConnectAndRegister validates a candidate before replacing an existing
 // runner. A failed reconnect leaves an already-running connection untouched.
-func (s *Server) tryConnectAndRegister(ctx context.Context, c *SSHConnection) (err error) {
+func (s *Server) tryConnectAndRegister(ctx context.Context, c *SSHConnection) error {
+	return s.connectSSH(ctx, c, nil, false)
+}
+
+func (s *Server) checkSSHConnectionRevision(ctx context.Context, c *SSHConnection) error {
+	var updatedAt time.Time
+	if err := s.db.QueryRowContext(ctx, `select updated_at from ssh_connections where id=?`, c.ID).Scan(&updatedAt); err != nil {
+		return fmt.Errorf("读取 SSH 连接配置失败：%w", err)
+	}
+	if !updatedAt.Equal(c.UpdatedAt) {
+		return errSSHConnectionChanged
+	}
+	return nil
+}
+
+func (s *Server) connectSSH(ctx context.Context, c *SSHConnection, editPassword *string, recovering bool) (err error) {
 	started := time.Now()
 	log.Printf("[ssh] connect begin connection=%s host=%s", c.ID, c.Host)
 	defer func() {
@@ -958,31 +1064,71 @@ func (s *Server) tryConnectAndRegister(ctx context.Context, c *SSHConnection) (e
 			log.Printf("[ssh] connect succeeded connection=%s host=%s elapsed_ms=%d", c.ID, c.Host, time.Since(started).Milliseconds())
 		}
 	}()
+	runnerID := "ssh-" + c.ID
+	if err := s.checkSSHConnectionRevision(ctx, c); err != nil {
+		return err
+	}
+	if !recovering {
+		if err := s.ensureSSHRunnerInactive(ctx, runnerID); err != nil {
+			return err
+		}
+	}
+	runner, meta, prepareErr := s.prepareSSHRunner(ctx, *c)
+	if prepareErr == nil {
+		defer func() {
+			if err != nil {
+				_ = runner.client.close()
+			}
+		}()
+	}
+
+	// SSH 握手和远端检查完成后才阻止本地任务准入。等待期间可能有新任务、
+	// 编辑或断开操作，因此提交前重新核对数据库状态。
+	var replaced *sshRunner
+	defer func() {
+		if replaced != nil {
+			_ = replaced.client.close()
+		}
+	}()
+	s.projectLifecycleMu.Lock()
+	defer s.projectLifecycleMu.Unlock()
 	s.sshMu.Lock()
 	defer s.sshMu.Unlock()
-	runnerID := "ssh-" + c.ID
-	var exists bool
-	if err := s.db.QueryRowContext(ctx, `select exists(select 1 from ssh_connections where id=?)`, c.ID).Scan(&exists); err != nil {
-		return fmt.Errorf("读取 SSH 连接配置失败：%w", err)
-	}
-	if !exists {
-		return errors.New("SSH 连接配置已被删除")
+	if err := s.checkSSHConnectionRevision(ctx, c); err != nil {
+		return err
 	}
 	oldRunner, hadOldRunner := s.runnerRegistry.get(runnerID)
-	runner, meta, err := s.prepareSSHRunner(ctx, *c)
-	if err != nil {
-		if !hadOldRunner {
-			s.markSSHStatus(ctx, c, "error", errorText(err))
+	// 启动恢复时还没有旧 Runner 可替换，且监管任务可能仍有待恢复的运行记录。
+	if !recovering || hadOldRunner {
+		if err := s.ensureSSHRunnerInactive(ctx, runnerID); err != nil {
+			return err
 		}
-		return err
+	}
+	if prepareErr != nil {
+		if !hadOldRunner {
+			s.markSSHStatus(ctx, c, "error", errorText(prepareErr))
+		}
+		return prepareErr
 	}
 	now := time.Now().UTC()
 	knownHosts := c.KnownHosts
 	if knownHosts == "" {
 		knownHosts = runner.client.lastHostKey
 	}
-	if _, err := s.db.ExecContext(ctx, `update ssh_connections set known_hosts=?,root_path=?,status='connected',last_seen=?,error_msg='',updated_at=? where id=?`, knownHosts, runner.rootPath, now, now, c.ID); err != nil {
-		_ = runner.client.close()
+	err = s.replaceSSHRunManagers(runnerID, func() error {
+		if editPassword != nil {
+			_, err := s.db.ExecContext(ctx, `update ssh_connections set name=?,host=?,port=?,user=?,private_key_path=?,private_key_paths=?,password=?,
+			known_hosts=?,root_path=?,status='connected',last_seen=?,error_msg='',updated_at=? where id=?`,
+				c.Name, c.Host, c.Port, c.User, c.PrivateKeyPath, joinKeyPaths(c.PrivateKeyPaths), *editPassword, knownHosts, runner.rootPath, now, now, c.ID)
+			return err
+		}
+		_, err := s.db.ExecContext(ctx, `update ssh_connections set known_hosts=?,root_path=?,status='connected',last_seen=?,error_msg='',updated_at=? where id=?`, knownHosts, runner.rootPath, now, now, c.ID)
+		return err
+	})
+	if err != nil {
+		if errors.Is(err, errSSHProjectProcessActive) {
+			return err
+		}
 		return fmt.Errorf("保存 SSH 连接状态失败：%w", err)
 	}
 	c.KnownHosts = knownHosts
@@ -997,9 +1143,7 @@ func (s *Server) tryConnectAndRegister(ctx context.Context, c *SSHConnection) (e
 	// （agent_readings.go 的 agentReadingsTTL）。手动「重新检查」能绕过，但不该
 	// 让用户先看到一份旧读数再自己发现。
 	s.invalidateAgentReadings(runnerID)
-	if oldSSH, ok := oldRunner.(*sshRunner); ok {
-		_ = oldSSH.client.close()
-	}
+	replaced, _ = oldRunner.(*sshRunner)
 	return nil
 }
 
@@ -1054,7 +1198,7 @@ func (s *Server) recoverSSHConnections(ctx context.Context) error {
 		}
 		c.Password = password
 		log.Printf("[ssh] recovering connection %q (%s@%s:%d)", c.Name, c.User, c.Host, c.Port)
-		if err := s.tryConnectAndRegister(ctx, c); err != nil {
+		if err := s.connectSSH(ctx, c, nil, true); err != nil {
 			log.Printf("[ssh] recovery failed for %q: %v", c.Name, err)
 			continue
 		}

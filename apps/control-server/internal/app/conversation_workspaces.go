@@ -16,8 +16,6 @@ import (
 	"github.com/google/uuid"
 )
 
-const conversationWorktreeCleanupTimeout = 5 * time.Second
-
 type workspaceGitRunner interface {
 	runGit(context.Context, string, ...string) ([]byte, error)
 }
@@ -207,43 +205,8 @@ func (s *Server) inspectConversationWorkspaceRemoval(ctx context.Context, projec
 	if !ok {
 		return false, "当前运行环境不支持清理隔离 Worktree"
 	}
-	if err := guardWSLUncHostAccess(workspace.Path); err != nil {
+	if _, err := planWorktreeRemoval(ctx, git, repo, workspace.Path, workspace.Branch); err != nil {
 		return false, err.Error()
-	}
-	pathExists := false
-	if _, statErr := os.Stat(workspace.Path); statErr == nil {
-		pathExists = true
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return false, "无法检查 Worktree 目录"
-	}
-	if pathExists {
-		dirty, err := git.runGit(ctx, workspace.Path, "status", "--porcelain")
-		if err != nil {
-			return false, "无法检查 Worktree 改动"
-		}
-		if strings.TrimSpace(string(dirty)) != "" {
-			return false, "工作区有未提交改动，请先提交或放弃改动"
-		}
-	}
-	// 目录仍存在时按实际目录清理（与归档接口一致）；只有目录已缺失才需要查 Git worktree
-	// 注册记录，避免 Windows 8.3 短路径与 git 输出的长路径在比较时误判为未注册。
-	registered := pathExists
-	if !pathExists {
-		registered, err = conversationWorktreeRegistered(ctx, git, repo, workspace.Path)
-		if err != nil {
-			return false, "无法检查 Worktree 注册信息"
-		}
-	}
-	if workspace.Branch != "" {
-		branchExists, err := conversationBranchExists(ctx, git, repo, workspace.Branch)
-		if err != nil {
-			return false, "无法检查专用分支"
-		}
-		if branchExists && (pathExists || registered) {
-			if _, err := git.runGit(ctx, repo, "merge-base", "--is-ancestor", workspace.Branch, "HEAD"); err != nil {
-				return false, "专用分支尚未合并到当前分支，请先合并或保留改动"
-			}
-		}
 	}
 	return true, ""
 }
@@ -323,17 +286,33 @@ func isExpectedConversationWorktree(projectPath, projectID, conversationID strin
 	return sameCleanPath(path, conversationWorktreePath(projectPath, projectID, conversationID, generation))
 }
 
-func conversationWorktreeRegistered(ctx context.Context, git workspaceGitRunner, repo, path string) (bool, error) {
-	output, err := git.runGit(ctx, repo, "worktree", "list", "--porcelain")
+func registeredConversationWorktreePath(ctx context.Context, git workspaceGitRunner, repo, path string) (string, error) {
+	output, err := git.runGit(ctx, repo, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	for _, line := range strings.Split(string(output), "\n") {
-		if strings.HasPrefix(line, "worktree ") && sameCleanPath(filepath.FromSlash(strings.TrimPrefix(line, "worktree ")), path) {
-			return true, nil
+	// 工作区可能已不存在，只能通过最近仍存在的父目录消解 Windows 短路径等别名。
+	resolved, resolveErr := resolvedWorkspacePath(path)
+	for _, field := range strings.Split(string(output), "\x00") {
+		rawPath, ok := strings.CutPrefix(field, "worktree ")
+		if !ok {
+			continue
+		}
+		registered := filepath.FromSlash(rawPath)
+		if sameCleanPath(registered, path) {
+			return registered, nil
+		}
+		if resolveErr == nil {
+			if sameCleanPath(registered, resolved) {
+				return registered, nil
+			}
+			actual, err := resolvedWorkspacePath(registered)
+			if err == nil && sameCleanPath(actual, resolved) {
+				return registered, nil
+			}
 		}
 	}
-	return false, nil
+	return "", resolveErr
 }
 
 func conversationBranchExists(ctx context.Context, git workspaceGitRunner, repo, branch string) (bool, error) {
@@ -361,39 +340,113 @@ func removeEmptyConversationWorktreeParents(projectPath, projectID, conversation
 	}
 }
 
-// removeProjectConversationWorktrees force-removes conversation worktrees as
-// part of destructive project deletion. The project itself is being deleted,
-// so preserving unmerged conversation branches would only leave unreachable
-// Git resources behind.
-func (s *Server) removeProjectConversationWorktrees(ctx context.Context, projectID string) error {
-	return s.removeConversationWorktrees(ctx, projectID, "")
+type worktreeRemoval struct {
+	path, branch string
 }
 
-// removeConversationWorktrees force-removes the isolated Git worktrees owned by
-// one conversation (or every project conversation when conversationID is empty).
-func (s *Server) removeConversationWorktrees(ctx context.Context, projectID, conversationID string) error {
-	filter := `where p.id=?`
-	args := []any{projectID}
-	if conversationID != "" {
-		filter += ` and c.id=?`
-		args = append(args, conversationID)
+func planWorktreeRemoval(ctx context.Context, git workspaceGitRunner, repo, path, branch string) (worktreeRemoval, error) {
+	var plan worktreeRemoval
+	if err := guardWSLUncHostAccess(path); err != nil {
+		return plan, err
 	}
-	rows, err := s.db.QueryContext(ctx, `select p.path,w.conversation_id,w.generation,w.mode,w.path,w.branch,w.state
-		from conversation_workspaces w join conversations c on c.id=w.conversation_id join projects p on p.id=c.project_id
-		`+filter+` and w.mode='isolated_worktree'`, args...)
+	if _, err := os.Stat(path); err == nil {
+		current, err := git.runGit(ctx, path, "symbolic-ref", "--quiet", "HEAD")
+		if err != nil || branch == "" || strings.TrimSpace(string(current)) != "refs/heads/"+branch {
+			return plan, errors.New("工作区当前分支与创建时不一致，请先切回专用分支")
+		}
+		dirty, err := git.runGit(ctx, path, "status", "--porcelain")
+		if err != nil {
+			return plan, fmt.Errorf("无法检查 Worktree 改动: %w", err)
+		}
+		if len(dirty) != 0 {
+			return plan, errors.New("工作区有未提交改动，请先提交或暂存到 stash")
+		}
+		plan.path = path
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return plan, fmt.Errorf("无法检查 Worktree 目录: %w", err)
+	} else {
+		registered, err := registeredConversationWorktreePath(ctx, git, repo, path)
+		if err != nil {
+			return plan, err
+		}
+		plan.path = registered
+	}
+	if branch != "" {
+		exists, err := conversationBranchExists(ctx, git, repo, branch)
+		if err != nil {
+			return plan, err
+		}
+		if exists {
+			if _, err := git.runGit(ctx, repo, "merge-base", "--is-ancestor", "refs/heads/"+branch, "HEAD"); err != nil {
+				return plan, errors.New("专用分支尚未合并到当前分支，请先合并或保留改动")
+			}
+			plan.branch = branch
+		}
+	}
+	return plan, nil
+}
+
+func (plan worktreeRemoval) remove(ctx context.Context, git workspaceGitRunner, repo string) error {
+	if plan.path != "" {
+		if _, err := git.runGit(ctx, repo, "worktree", "remove", plan.path); err != nil {
+			return fmt.Errorf("remove isolated workspace: %w", err)
+		}
+	}
+	if plan.branch != "" {
+		if _, err := git.runGit(ctx, repo, "branch", "-d", plan.branch); err != nil {
+			return fmt.Errorf("remove isolated workspace branch: %w", err)
+		}
+	}
+	return nil
+}
+
+// 历史删除没有获得删除本地文件的确认。保留工作区记录，供用户先在管理面板移除。
+func (s *Server) checkHistoryWorkspace(ctx context.Context, conversationID string) error {
+	rows, err := s.db.QueryContext(ctx, `select c.project_id,p.path,w.path,w.generation,w.state from conversation_workspaces w
+		join conversations c on c.id=w.conversation_id join projects p on p.id=c.project_id
+		where w.conversation_id=? and w.mode='isolated_worktree' and
+		(w.state in ('ready','provisioning') or exists (
+			select 1 from conversation_workspaces other join conversations oc on oc.id=other.conversation_id
+			where oc.project_id=c.project_id and other.path=w.path and other.mode='isolated_worktree' and other.state in ('ready','provisioning')
+		))`, conversationID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var projectID, projectPath, path, state string
+		var generation int
+		if err := rows.Scan(&projectID, &projectPath, &path, &generation, &state); err != nil {
+			return err
+		}
+		if state == "ready" || state == "provisioning" {
+			return fmt.Errorf("请先在工作区管理中保存改动、切回项目目录并移除隔离工作区，再删除历史：%s", path)
+		}
+		// 归档的引用可随会话删除。原始工作区记录仍需保留，供其他会话校验目录归属。
+		if isExpectedConversationWorktree(projectPath, projectID, conversationID, generation, path) {
+			return fmt.Errorf("其他会话仍引用此隔离工作区，请先在这些会话中移除工作区，再删除原会话历史：%s", path)
+		}
+	}
+	return rows.Err()
+}
+
+func (s *Server) removeProjectConversationWorktrees(ctx context.Context, projectID string) error {
+	// 分支会话可以共用目录。同一个 Worktree 只申请一次占用、清理一次。
+	rows, err := s.db.QueryContext(ctx, `select distinct w.path,w.branch
+		from conversation_workspaces w join conversations c on c.id=w.conversation_id
+		where c.project_id=? and w.mode='isolated_worktree' and w.state in ('ready','provisioning')`, projectID)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	type item struct {
-		projectPath, conversationID, path, branch, state string
-		generation                                       int
+		path, branch string
+		plan         worktreeRemoval
 	}
 	items := []item{}
 	for rows.Next() {
 		var value item
-		var mode string
-		if err := rows.Scan(&value.projectPath, &value.conversationID, &value.generation, &mode, &value.path, &value.branch, &value.state); err != nil {
+		if err := rows.Scan(&value.path, &value.branch); err != nil {
 			return err
 		}
 		items = append(items, value)
@@ -425,46 +478,32 @@ func (s *Server) removeConversationWorktrees(ctx context.Context, projectID, con
 	if !ok {
 		return errors.New("runner does not support isolated Git worktree cleanup")
 	}
-	for _, value := range items {
-		if !isExpectedConversationWorktree(value.projectPath, projectID, value.conversationID, value.generation, value.path) {
-			continue
+	// 在移除第一个目录前检查所有目标。
+	for i := range items {
+		value := &items[i]
+		expected, err := s.workspacePathIsExpectedForProject(ctx, project, ConversationWorkspace{Path: value.path})
+		if err != nil || !expected {
+			return fmt.Errorf("无法确认隔离工作区归属：%s", value.path)
 		}
-		// 本机未安装 WSL 时，WSL UNC 工作区不能 stat，也不能交给本机 git
-		// （两者都会触发 Windows 拉起 wsl.exe 安装提示）。按"目录已不存在"处理，
-		// 只清理台账与分支，不碰路径。
-		if err := guardWSLUncHostAccess(value.path); err != nil {
-			if value.branch != "" {
-				if _, err := git.runGit(ctx, repo, "branch", "-D", value.branch); err != nil {
-					if exists, checkErr := conversationBranchExists(ctx, git, repo, value.branch); checkErr != nil || exists {
-						return fmt.Errorf("remove project worktree branch: %w", err)
-					}
-				}
-			}
-			continue
+		value.plan, err = planWorktreeRemoval(ctx, git, repo, value.path, value.branch)
+		if err != nil {
+			return fmt.Errorf("%s: %w", value.path, err)
 		}
-		if _, statErr := os.Stat(value.path); statErr == nil {
-			if _, err := git.runGit(ctx, repo, "worktree", "remove", "--force", value.path); err != nil {
-				return fmt.Errorf("remove project worktree: %w", err)
-			}
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return fmt.Errorf("inspect project worktree: %w", statErr)
-		}
-		if value.branch != "" {
-			if _, err := git.runGit(ctx, repo, "branch", "-D", value.branch); err != nil {
-				// A missing branch is already clean; other failures must be visible.
-				if exists, checkErr := conversationBranchExists(ctx, git, repo, value.branch); checkErr != nil || exists {
-					return fmt.Errorf("remove project worktree branch: %w", err)
-				}
-			}
-		}
-		removeEmptyConversationWorktreeParents(value.projectPath, projectID, value.conversationID)
 	}
-	_, _ = git.runGit(ctx, repo, "worktree", "prune")
+	for _, value := range items {
+		if err := value.plan.remove(ctx, git, repo); err != nil {
+			return err
+		}
+		removeEmptyConversationWorktreeParents(project.Path, projectID, filepath.Base(filepath.Dir(value.path)))
+	}
 	return nil
 }
 
 func (s *Server) createConversationWorktree(w http.ResponseWriter, r *http.Request) {
 	conversationID := chi.URLParam(r, "conversationID")
+	if s.rejectCheckpointRewind(w, conversationID) {
+		return
+	}
 	if err := s.rejectImportedConversationCapability(r.Context(), conversationID); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
@@ -619,6 +658,9 @@ func (s *Server) activateConversationWorkspace(w http.ResponseWriter, r *http.Re
 	workspaceID := chi.URLParam(r, "workspaceID")
 	s.projectLifecycleMu.Lock()
 	defer s.projectLifecycleMu.Unlock()
+	if s.rejectCheckpointRewind(w, conversationID) {
+		return
+	}
 	if err := rejectActiveSupervisionConversation(r.Context(), s.db, conversationID); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
@@ -669,6 +711,9 @@ func (s *Server) archiveConversationWorkspace(w http.ResponseWriter, r *http.Req
 			s.projectLifecycleMu.Unlock()
 		}
 	}()
+	if s.rejectCheckpointRewind(w, conversationID) {
+		return
+	}
 	if err := rejectActiveSupervisionConversation(r.Context(), s.db, conversationID); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
@@ -765,87 +810,13 @@ func (s *Server) archiveConversationWorkspace(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusConflict, errors.New("runner does not support isolated Git worktree cleanup"))
 		return
 	}
-	// WSL UNC 工作区在本机未安装 WSL 时，后面的 os.Stat、git worktree/status 都会 stat
-	// 该路径，触发 Windows 的 P9Rdr 服务拉起 wsl.exe 安装提示（见 errWSLUncHostAccess）。
-	// 明确拒绝并说明原因，而不是把历史数据伪装成"目录不存在"继续走 git 清理。
-	if err := guardWSLUncHostAccess(workspace.Path); err != nil {
+	plan, err := planWorktreeRemoval(r.Context(), git, repo, workspace.Path, workspace.Branch)
+	if err == nil {
+		err = plan.remove(r.Context(), git, repo)
+	}
+	if err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
-	}
-	pathExists := false
-	if _, statErr := os.Stat(workspace.Path); statErr == nil {
-		pathExists = true
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		writeError(w, http.StatusConflict, fmt.Errorf("inspect isolated workspace: %w", statErr))
-		return
-	}
-	if pathExists {
-		if dirty, err := git.runGit(r.Context(), workspace.Path, "status", "--porcelain"); err != nil {
-			writeError(w, http.StatusConflict, fmt.Errorf("inspect isolated workspace: %w", err))
-			return
-		} else if strings.TrimSpace(string(dirty)) != "" {
-			writeError(w, http.StatusConflict, errors.New("commit, stash, or discard all workspace changes before archiving"))
-			return
-		}
-	}
-	registered := pathExists
-	if !pathExists {
-		registered, err = conversationWorktreeRegistered(r.Context(), git, repo, workspace.Path)
-		if err != nil {
-			writeError(w, http.StatusConflict, fmt.Errorf("inspect isolated workspace metadata: %w", err))
-			return
-		}
-	}
-	branchExists := false
-	if workspace.Branch != "" {
-		branchExists, err = conversationBranchExists(r.Context(), git, repo, workspace.Branch)
-		if err != nil {
-			writeError(w, http.StatusConflict, fmt.Errorf("inspect isolated workspace branch: %w", err))
-			return
-		}
-		if branchExists && (pathExists || registered) {
-			if _, err := git.runGit(r.Context(), repo, "merge-base", "--is-ancestor", workspace.Branch, "HEAD"); err != nil {
-				writeError(w, http.StatusConflict, errors.New("merge or preserve the isolated workspace branch before archiving"))
-				return
-			}
-		}
-	}
-	if registered {
-		args := []string{"worktree", "remove"}
-		if !pathExists {
-			// The directory may have been removed by a previous attempt. The
-			// expected path is empty, so force only clears stale Git metadata.
-			args = append(args, "--force")
-		}
-		args = append(args, workspace.Path)
-		if _, err := git.runGit(r.Context(), repo, args...); err != nil {
-			writeError(w, http.StatusConflict, fmt.Errorf("remove isolated workspace: %w", err))
-			return
-		}
-	} else if pathExists {
-		writeError(w, http.StatusConflict, errors.New("isolated workspace Git metadata is missing"))
-		return
-	}
-	if !pathExists {
-		// A prior interrupted cleanup may have removed the directory but left
-		// the linked-worktree record. Prune only missing worktrees before branch
-		// deletion so the retry is idempotent.
-		if _, err := git.runGit(r.Context(), repo, "worktree", "prune"); err != nil {
-			writeError(w, http.StatusConflict, fmt.Errorf("prune removed workspace metadata: %w", err))
-			return
-		}
-	}
-	if workspace.Branch != "" && branchExists {
-		deleteMode := "-d"
-		if !pathExists && !registered {
-			// Recovery for a prior partial cleanup: the worktree is already gone,
-			// so its branch can no longer be used to recover files.
-			deleteMode = "-D"
-		}
-		if _, err := git.runGit(r.Context(), repo, "branch", deleteMode, workspace.Branch); err != nil {
-			writeError(w, http.StatusConflict, fmt.Errorf("remove isolated workspace branch: %w", err))
-			return
-		}
 	}
 	s.projectLifecycleMu.Lock()
 	locked = true

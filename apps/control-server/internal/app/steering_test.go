@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -151,6 +152,65 @@ func seedSteerConversation(t *testing.T, server *Server, status string) {
 	}
 	if _, err := server.db.Exec("insert into conversations (id,project_id,claude_session_id,agent_id,agent_session_id,agent_runtime_id,status,claude_initialized,is_current,created_at) values ('conversation','project','session','claude-code','session',?,?,0,1,?)", server.localRunnerID(), status, now); err != nil {
 		t.Fatalf("insert conversation: %v", err)
+	}
+}
+
+type blockingSteerSession struct {
+	plainTestSession
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingSteerSession) InjectPrompt(string) (string, error) {
+	s.entered <- struct{}{}
+	<-s.release
+	return "active", nil
+}
+
+func TestConcurrentSteeringDeliversClientRequestOnce(t *testing.T) {
+	for _, second := range []string{"same", "other"} {
+		t.Run(second, func(t *testing.T) {
+			server := newTestServer(t)
+			seedSteerConversation(t, server, "running")
+			session := &blockingSteerSession{entered: make(chan struct{}, 2), release: make(chan struct{})}
+			server.sessions["conversation"] = &activeAgentSession{agent: session}
+			router := server.routes()
+			send := func(content string) <-chan int {
+				response := make(chan int, 1)
+				go func() {
+					recorder := httptest.NewRecorder()
+					router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/api/conversations/conversation/messages", strings.NewReader(`{"content":"`+content+`","clientRequestId":"same-id"}`)))
+					response <- recorder.Code
+				}()
+				return response
+			}
+			first := send("same")
+			select {
+			case <-session.entered:
+			case <-time.After(2 * time.Second):
+				close(session.release)
+				t.Fatal("first prompt never reached the session")
+			}
+			next := send(second)
+			// 第一条还没有落库。等第二条已进入准入队列，再允许第一条完成。
+			deadline := time.Now().Add(2 * time.Second)
+			waiting := false
+			for !waiting && len(session.entered) == 0 && time.Now().Before(deadline) {
+				server.runnerMaintenanceMu.Lock()
+				gate := server.conversationMessageAdmissions["conversation"]
+				waiting = gate != nil && gate.users == 2
+				server.runnerMaintenanceMu.Unlock()
+				time.Sleep(time.Millisecond)
+			}
+			close(session.release)
+			want := http.StatusAccepted
+			if second != "same" {
+				want = http.StatusConflict
+			}
+			if a, b := <-first, <-next; !waiting || len(session.entered) > 0 || a != http.StatusAccepted || b != want {
+				t.Fatalf("waiting=%v extra prompts=%d status=%d/%d", waiting, len(session.entered), a, b)
+			}
+		})
 	}
 }
 

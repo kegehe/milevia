@@ -143,9 +143,22 @@ function assertTauriCompatible(manifest, file) {
   }
 }
 
+export function assertAndroidDownloadURL(url) {
+  if (!/^https:\/\/\S+$/i.test(url) || !URL.canParse(url)) {
+    throw new Error("Android 下载地址必须是绝对 HTTPS 地址，请检查 MILEVIA_DOWNLOAD_BASE。");
+  }
+}
+
+export function assertDownloadBase(base) {
+  if (!/^https?:\/\/\S+$/.test(base) || !URL.canParse(base) || /[?#]/.test(base)) {
+    throw new Error("MILEVIA_DOWNLOAD_BASE 必须是 HTTP(S) 目录地址，不能包含查询串或片段。");
+  }
+}
+
 /** 写清单：统一两空格缩进 + 末尾换行，避免每次发布都产生无意义的 diff。 */
 export function writeManifest(file, manifest, temporary = `${file}.${randomUUID()}.tmp`) {
   assertTauriCompatible(manifest, file);
+  if (manifest.platforms.android) assertAndroidDownloadURL(manifest.platforms.android.url);
   try {
     writeFileSync(temporary, formatManifest(manifest), "utf8");
     renameSync(temporary, file);
@@ -217,13 +230,14 @@ function githubSource(repoRoot) {
 }
 
 /**
- * 生成本地自建源预览：按文件名将地址重写到自建基地址。
+ * 生成本地自建源预览，保留 Android 下载地址的 HTTPS 要求。
  */
 export function toSelfHostedManifest(manifest, base) {
   const platforms = {};
   for (const [key, entry] of Object.entries(manifest.platforms ?? {})) {
     const fileName = fileNameOf(entry?.url);
-    platforms[key] = fileName ? { ...entry, url: `${base}/${fileName}` } : { ...entry };
+    const canRebase = fileName && (key !== "android" || base.startsWith("https://"));
+    platforms[key] = canRebase ? { ...entry, url: `${base}/${fileName}` } : { ...entry };
   }
   return { ...manifest, platforms };
 }

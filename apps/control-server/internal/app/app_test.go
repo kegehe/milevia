@@ -6651,6 +6651,9 @@ func TestScheduledRunRetryReasonJudgesByTypeNotText(t *testing.T) {
 	if reason := scheduledRunRetryReason(http.StatusTooManyRequests, errors.New("quota")); reason == "" {
 		t.Fatal("凭据额度不足的 429 必须走等待分支")
 	}
+	if reason := scheduledRunRetryReason(http.StatusConflict, errCheckpointRewindRunning); reason == "" {
+		t.Fatal("会话回退期间应延后派发定时任务")
+	}
 	// 判据不是文案：一句逐字相同的英文，只要不是那个类型，就仍是真失败。
 	if reason := scheduledRunRetryReason(http.StatusConflict, errors.New("project workspace is occupied by another run or Git operation")); reason != "" {
 		t.Fatalf("纯文案不构成等待理由，得到 %q", reason)

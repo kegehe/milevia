@@ -92,6 +92,32 @@ func TestConversationCreatedRemoteEventKeepsConversationID(t *testing.T) {
 	}
 }
 
+func TestRemotePendingInteractionIncludesProject(t *testing.T) {
+	db := newRemoteTestDB(t)
+	defer db.Close()
+	s := &Server{db: db, config: Config{RemoteCloudURL: "https://cloud.example.com", RemoteCloudToken: "token"}}
+	ctx := context.Background()
+	if err := s.migrateRemoteControl(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`create table conversations (id text, project_id text); insert into conversations values ('c','p')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, typ := range []string{"ask.pending", "approval.pending"} {
+		if err := s.enqueueRemoteEventWithConversation(ctx, typ, "", "run", "c", typ, []byte(`{"status":"pending"}`), time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+		var raw []byte
+		if err := db.QueryRow(`select payload from remote_outbox where type=?`, typ).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var value map[string]string
+		if err := json.Unmarshal(raw, &value); err != nil || value["projectId"] != "p" || value["conversationId"] != "c" || value["status"] != "pending" {
+			t.Fatalf("unexpected payload for %s: %s", typ, raw)
+		}
+	}
+}
+
 func TestPersistedConversationEventAndRemoteOutboxCommitTogether(t *testing.T) {
 	db := newRemoteTestDB(t)
 	defer db.Close()
@@ -1014,6 +1040,48 @@ func TestRemoteTaskDispatchHonorsRequestedConversation(t *testing.T) {
 		if landed != conversationID {
 			t.Fatalf("%s.conversationId=%q want %q（回执的键名就是手机端的接口）", container, landed, conversationID)
 		}
+	}
+}
+
+func TestRemoteTaskCommandsRejectStaleEditAndDispatch(t *testing.T) {
+	server, projectID, conversationID := seedTaskConversation(t)
+	server.runner = runnerFunc(func(context.Context, AgentRunRequest, AgentRunSink) error { return nil })
+	server.wslRunner = server.runner
+	insertTransferTask(t, server, projectID, "remote-stale", "任务", "原说明", taskTodo, 1)
+	taskFlowRequest(t, server, http.MethodPatch, "/api/tasks/remote-stale",
+		"{\"description\":\"桌面新说明\",\"priority\":\"urgent\",\"expected\":{\"description\":\"原说明\",\"priority\":\"normal\"}}", http.StatusOK)
+	confirmed := "桌面新说明"
+	stale := "原说明"
+	for _, tt := range []struct {
+		name, kind, message string
+		payload             json.RawMessage
+	}{
+		{"edit", "task.update", "任务已被修改", json.RawMessage("{\"description\":\"手机旧窗口提交\",\"priority\":\"normal\",\"expected\":{\"description\":\"原说明\",\"priority\":\"normal\"}}")},
+		{"description", "task.dispatch", "任务说明已变化", mustJSON(taskDispatchInput{ConversationID: conversationID, ExpectedDescription: &stale})},
+		{"target", "task.dispatch", "目标会话的工作区", mustJSON(taskDispatchInput{ConversationID: conversationID, ExpectedDescription: &confirmed, ConfirmedTarget: &taskDispatchTarget{ConversationID: conversationID, WorkspaceID: "previous-workspace"}})},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := server.executeRemoteCommand(t.Context(), remoteCommand{Type: tt.kind, TaskID: "remote-stale", Payload: tt.payload})
+			if err == nil || !strings.Contains(err.Error(), tt.message) {
+				t.Fatalf("remote %s error=%v, want %q", tt.kind, err, tt.message)
+			}
+		})
+	}
+	task, err := server.taskByID(t.Context(), "remote-stale")
+	if err != nil || task.Description != confirmed || task.Priority != "urgent" || task.Status != taskTodo {
+		t.Fatalf("task was changed by a stale command: %+v, error=%v", task, err)
+	}
+	var runs int
+	if err := server.db.QueryRow("select count(*) from task_runs where task_id='remote-stale'").Scan(&runs); err != nil || runs != 0 {
+		t.Fatalf("runs=%d error=%v", runs, err)
+	}
+	value, err := server.executeRemoteCommand(t.Context(), remoteCommand{
+		Type: "task.dispatch", TaskID: task.ID,
+		Payload: mustJSON(taskDispatchInput{ConversationID: conversationID, ExpectedDescription: &confirmed}),
+	})
+	result, ok := value.(taskDispatchResult)
+	if err != nil || !ok || !strings.Contains(result.TaskRun.PromptSnapshot, confirmed) {
+		t.Fatalf("dispatch with the refreshed description: result=%+v error=%v", value, err)
 	}
 }
 

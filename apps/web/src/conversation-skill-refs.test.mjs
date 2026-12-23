@@ -72,7 +72,7 @@ test("the reference is expanded only at send time, and both ends agree on the te
 test("every write-back path keeps the draft and the reference separate", () => {
   // 失败回填只许回 draft。
   assert.match(conversationPage, /const draft = rawContent\.trim\(\);/);
-  assert.match(conversationPage, /setComposerText\(draft, conversationID\);\s*setSkillRefs\(refs\);/s);
+  assert.match(conversationPage, /setComposerText\(mergeDraftAndPending\(textRef\.current, rawContent\), conversationID\);\s*setSkillRefs\(\(current\) => \[\.\.\.current, \.\.\.refs\.filter/s);
   // 手机端失败回填：正文与引用一起还回去，且都带"用户已经打了新的字就不覆盖"的守卫。
   assert.match(mobilePage, /setMessageDraft\(\(current\) => current\.trim\(\) \? current : draft\);\s*setSkillRefs\(\(current\) => current\.length > 0 \? current : refs\);/s);
   // 撤回 / 上箭头重发恢复的是"用户自己写的东西"，不是拼好的上线文本。
@@ -107,7 +107,7 @@ test("skill references never leak across conversations", () => {
   // 本组件还有"URL 没带 id → 直接 setConversation(next)"那条不走 reset 的路，
   // 以及将来新增的切换入口，逐个补一次迟早在某一处漏掉。
   assert.match(conversationPage, /setComposerText\(nextDraft, next\.id\);[\s\S]{0,300}setSkillRefs\(\[\]\);/);
-  assert.match(conversationPage, /useEffect\(\(\) => \{ setSkillRefs\(\[\]\); \}, \[conversation\?\.id\]\);/);
+  assert.match(conversationPage, /setSkillRefs\(returnedSkillRefs\.get\(key\) \|\| \[\]\);\s*returnedSkillRefs\.delete\(key\);\s*\}, \[projectId, conversation\?\.id\]\);/);
   // 手机端：清引用与清草稿同处一个 effect（换项目 / 换会话），别让它孤零零挂在别处 ——
   // 分成两个 effect 的话，以后删掉任何一个都能让"引用跨会话漂移"重新出现。
   // 锚点取那个 effect 里的守卫（换 id 不等于换会话的那段），不取 effect 的第一行：

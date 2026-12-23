@@ -21,6 +21,20 @@ function project(id: string, tasks: PendingTaskTask[]) {
   return { id, name: `项目 ${id}`, tasks };
 }
 
+test("下发、验收和停止超时后只按对应任务的目标状态解除同步中", () => {
+  for (const [kind, from, to] of [
+    ["task.dispatch", "todo", "running"],
+    ["task.review", "awaiting_review", "done"],
+    ["task.stop", "running", "action_required"],
+  ] as const) {
+    const mutation = { kind, projectId: "p", taskId: "t", commandId: "cmd" };
+    const before = [project("p", [task("t", { status: from }), task("other", { status: to })])];
+    assert.equal(mutationReflectsInSnapshot(mutation, before), false);
+    assert.deepEqual(applyPendingTaskMutations(before, [mutation]), before);
+    assert.equal(mutationReflectsInSnapshot(mutation, [project("p", [task("t", { status: to })])]), true);
+  }
+});
+
 // 临时 id 一律用库里的生成函数：前缀是判断"是不是临时 id"的依据，测试自己手写一个
 // 别的形状（比如 "pending-1"）就绕过了那条判断，测的就不是真实路径了。
 // taskId 与卡片 id 必须**是同一个**（页面上就是这么造的）。分开写会让"删掉这条新建"
@@ -222,6 +236,21 @@ test("编辑：补丁里每个字段都对上才算已反映", () => {
   assert.equal(mutationReflectsInSnapshot(mutation, [project("p1", [task("t1", { title: "旧标题", priority: "high" })])]), false);
   assert.equal(mutationReflectsInSnapshot(mutation, [project("p1", [task("t1", { title: "新标题", priority: "normal" })])]), false);
   assert.equal(mutationReflectsInSnapshot(mutation, [project("p1", [task("t1", { title: "新标题", priority: "high" })])]), true);
+});
+
+test("编辑：快照能接替已保存的改动，且不会覆盖同一毫秒内更新的任务", () => {
+  const mutation: PendingTaskMutation = {
+    kind: "update", projectId: "p1", taskId: "t1", commandId: "cmd",
+    patch: { description: "手机修改", priority: "urgent" },
+  };
+  const snapshot = (description: string, priority: string, updatedAt: string) =>
+    [project("p1", [task("t1", { description, priority, updatedAt })])];
+  const timestamp = "2026-09-17T00:00:00.000000120Z";
+  const saved = { ...mutation, savedUpdatedAt: timestamp };
+  assert.equal(mutationReflectsInSnapshot(mutation, snapshot("手机修改", "urgent", timestamp)), true);
+  assert.equal(mutationReflectsInSnapshot(saved, snapshot("旧说明", "normal", "2026-09-17T00:00:00.000000119Z")), false);
+  assert.equal(mutationReflectsInSnapshot(saved, snapshot("手机修改", "urgent", timestamp)), true);
+  assert.equal(mutationReflectsInSnapshot(saved, snapshot("桌面更新", "normal", "2026-09-17T00:00:00.000000121Z")), true);
 });
 
 test("编辑：任务在快照里已经不存在，不算已反映", () => {

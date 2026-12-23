@@ -25,6 +25,20 @@ export function advanceMobileStreamCursor(previous: string, incoming: string): s
   return !previous || Number(incoming) > Number(previous) ? incoming : previous;
 }
 
+// 断点之后云端还会回查最近 100 个序号。按本次订阅实际处理过的序号去重，
+// 不能按 <= 游标过滤，否则会漏掉乱序补送的事件。处理抛错时仍允许重试。
+export function deduplicateMobileEvents(deliver: (event: MessageEvent) => void) {
+  const seen = new Set<string>();
+  return (event: MessageEvent) => {
+    const id = event.lastEventId;
+    if (id && seen.has(id)) return;
+    deliver(event);
+    if (!id) return;
+    seen.add(id);
+    if (seen.size > 256) seen.delete(seen.values().next().value!);
+  };
+}
+
 function initializeNotificationBaseline(store: DeviceStore, scope: string, cursor: string): void {
   // 基线固定为首次接收的位置，不能随断点推进，否则重启会漏掉离线期间的结果。
   if (readMobileNotificationBaseline(store, scope) === null) {

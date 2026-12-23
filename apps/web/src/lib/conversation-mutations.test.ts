@@ -23,7 +23,7 @@ function project(id: string, conversations: PendingConversationCard[]) {
 
 // 临时 id 一律用库里的生成函数：前缀是"还没落地"的唯一判据，测试自己手写别的形状
 // 就绕过了那条判断，测的就不是真实路径了。
-function pending(options: { projectId?: string; known?: string[]; resolvedId?: string; seenRevision?: number } = {}): PendingConversation {
+function pending(options: { projectId?: string; resolvedId?: string; seenRevision?: number } = {}): PendingConversation {
   const id = newPendingConversationID();
   return {
     id,
@@ -31,7 +31,6 @@ function pending(options: { projectId?: string; known?: string[]; resolvedId?: s
     agentId: "claude-code",
     createdAt: "2026-09-18T10:00:00.000Z",
     commandId: "",
-    knownConversationIds: options.known ?? ["c1"],
     resolvedId: options.resolvedId,
     seenRevision: options.seenRevision ?? 3,
   };
@@ -131,34 +130,34 @@ test("临时 id 前缀只认自己那一套", () => {
 });
 
 test("认领：回执给了真 id 时按 id 认，快照里还没有就继续等", () => {
-  const item = pending({ resolvedId: "conv-real-9", known: [] });
+  const item = pending({ resolvedId: "conv-real-9" });
   // 快照里有一条"以前不存在"的会话，但不是回执给的那条 —— 不许认领
   assert.equal(matchPendingConversation(item, [conversation("conv-other")]), "");
   assert.equal(matchPendingConversation(item, [conversation("conv-other"), conversation("conv-real-9")]), "conv-real-9");
 });
 
-test("认领：没拿到回执时，项目里第一条新出现的会话就是它", () => {
-  const item = pending({ known: ["c1"] });
+test("认领：没拿到回执时，切换历史或电脑端新建的会话都不能接收排队消息", () => {
+  const item = pending();
   assert.equal(matchPendingConversation(item, [conversation("c1")]), "");
-  assert.equal(matchPendingConversation(item, [conversation("c1"), conversation("c2")]), "c2");
+  assert.equal(matchPendingConversation(item, [conversation("c1"), conversation("c2")]), "");
 });
 
 // 本地那条也在同一个列表里（认领那一帧）时，不能把另一条待确认会话当成真身 ——
 // 那会把两条新建会话接成同一条，其中一条永远发不出消息。
 test("认领：不会把另一条待确认会话当成真身", () => {
-  const item = pending({ known: ["c1"] });
+  const item = pending();
   const other = newPendingConversationID();
   assert.equal(matchPendingConversation(item, [conversation("c1"), conversation(other)]), "");
 });
 
-// 同一个项目里同时新建两条会话：两条的判据长得一模一样（"第一条以前没见过的会话"），
-// 不把已被认下的 id 排掉，就会双双认到同一条上，其中一条的排队消息永远发不出去。
-test("认领：已被别的待确认会话认下的 id 不再被认第二遍", () => {
-  const item = pending({ known: ["c1"] });
+test("认领：同项目两条会话乱序返回时，各自只认本条命令的回执", () => {
+  const first = pending();
+  const second = pending({ resolvedId: "c3" });
   const list = [conversation("c1"), conversation("c2"), conversation("c3")];
-  assert.equal(matchPendingConversation(item, list), "c2");
-  assert.equal(matchPendingConversation(item, list, ["c2"]), "c3");
-  assert.equal(matchPendingConversation(item, list, ["c2", "c3"]), "");
+  assert.equal(matchPendingConversation(first, list), "");
+  assert.equal(matchPendingConversation(second, list), "c3");
+  first.resolvedId = "c2";
+  assert.equal(matchPendingConversation(first, list), "c2");
 });
 
 test("卡片标题与状态固定为「新会话 / 创建中」，不带云端字段", () => {

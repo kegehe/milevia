@@ -1044,7 +1044,7 @@ func (s *Server) runDueScheduledTasks(ctx context.Context, now time.Time) {
 	}
 	rows, err := s.db.QueryContext(ctx, `select id from scheduled_task_runs
 		where status=? and run_id='' and (retry_after is null or retry_after<=?)
-		order by created_at limit 32`, scheduledRunQueued, now)
+		order by coalesce(retry_after,created_at),created_at,rowid limit 32`, scheduledRunQueued, now)
 	if err != nil {
 		log.Printf("list queued scheduled task runs: %v", err)
 		return
@@ -1321,7 +1321,11 @@ func (s *Server) launchScheduledTaskRun(ctx context.Context, scheduledRunID stri
 	// 一旦它被中文化（或换了措辞），限流分支会**静默**失效、退化成 failScheduledTaskRun
 	// ——用户看到的是"执行失败"，而不是"正在等待工作区空闲"。
 	if reason := scheduledRunRetryReason(status, err); reason != "" {
-		_, _ = s.db.ExecContext(context.Background(), `update scheduled_task_runs set failure_reason=? where id=? and status=? and run_id=''`, reason, run.ID, scheduledRunQueued)
+		// 让等待项到下个调度周期再试，先给排在它后面的运行一次派发机会。
+		if _, updateErr := s.db.ExecContext(context.Background(), `update scheduled_task_runs set retry_after=?,failure_reason=? where id=? and status=? and run_id=''`,
+			time.Now().UTC().Add(10*time.Second), reason, run.ID, scheduledRunQueued); updateErr != nil {
+			log.Printf("defer scheduled run %s: %v", run.ID, updateErr)
+		}
 		return
 	}
 	s.failScheduledTaskRun(scheduledRunID, errorText(err))
@@ -1336,6 +1340,9 @@ func (s *Server) launchScheduledTaskRun(ctx context.Context, scheduledRunID stri
 func scheduledRunRetryReason(status int, err error) string {
 	if status == http.StatusTooManyRequests {
 		return "凭据额度暂时不可用，正在等待"
+	}
+	if status == http.StatusConflict && errors.Is(err, errCheckpointRewindRunning) {
+		return "会话正在回退，等待回退完成"
 	}
 	var occupied *projectWorkspaceOccupiedError
 	if status == http.StatusConflict && errors.As(err, &occupied) {
@@ -1574,7 +1581,7 @@ func (s *Server) pruneScheduledProjectHistory(ctx context.Context, projectID str
 		return
 	}
 	defer tx.Rollback()
-	prunedHistory, err := pruneConversationHistoryTx(ctx, tx, projectID)
+	prunedHistory, err := pruneConversationHistoryTx(ctx, tx, projectID, s.checkpointRewindInProgress)
 	if err != nil {
 		log.Printf("prune scheduled project history %s: %v", projectID, err)
 		return

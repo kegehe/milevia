@@ -33,7 +33,9 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifyDesktopInstaller } from "./lib/release-artifacts.mjs";
 import {
+  assertDownloadBase,
   compareDesktopVersionNumbers,
   fileSha256,
   publishRelease,
@@ -112,6 +114,7 @@ function assertDesktopBuildPrerequisites() {
   return env;
 }
 
+let reusedInstallerDigest;
 function assertDesktopReleasePrerequisites() {
   if (deploy && !deployTarget) {
     throw new Error("--deploy 需要设置 MILEVIA_DEPLOY_TARGET（scp 目标目录，例如 root@host:/var/www/milevia/dist/updates/）");
@@ -129,12 +132,15 @@ function assertDesktopReleasePrerequisites() {
   if (!existsSync(installer)) {
     throw new Error(`未找到安装包：${installer}\n请确认已执行 build（或去掉 --no-build）。`);
   }
+  reusedInstallerDigest = fileSha256(installer);
+  verifyDesktopInstaller(installer, productName, nextVersion);
   return null;
 }
 
-const releaseBuildEnv = bumpOnly ? null : assertDesktopReleasePrerequisites();
 // 正式发布先核对主源，避免旧工作区改回过时的线上版本。
 const downloadBase = (process.env.MILEVIA_DOWNLOAD_BASE || "https://keyanjia.info:8443/updates").replace(/\/+$/, "");
+if (!bumpOnly) assertDownloadBase(downloadBase);
+const releaseBuildEnv = bumpOnly ? null : assertDesktopReleasePrerequisites();
 const remote = deploy && !bumpOnly ? await readRemoteManifest(downloadBase, { allowMissing: true }) : null;
 if (remote && compareDesktopVersionNumbers(nextVersion, remote.manifest.version) < 0) {
   throw new Error(`桌面版本 ${nextVersion} 低于线上桌面版本 ${remote.manifest.version}，请使用更高版本号。`);
@@ -214,7 +220,10 @@ const tauriCli = join(repoRoot, "apps/desktop/node_modules/@tauri-apps/cli/tauri
 if (!existsSync(tauriCli)) {
   throw new Error(`找不到 tauri CLI 入口：${tauriCli}\n请确认已安装 @tauri-apps/cli。`);
 }
-const installerDigest = deploy ? fileSha256(installer) : null;
+const installerDigest = deploy || noBuild ? fileSha256(installer) : null;
+if (noBuild && installerDigest !== reusedInstallerDigest) {
+  throw new Error("安装包在版本校验后发生变化，请重新核对。");
+}
 execFileSync(
   "node", [tauriCli, "signer", "sign", installer],
   {

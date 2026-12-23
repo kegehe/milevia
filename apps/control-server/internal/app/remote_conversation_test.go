@@ -28,8 +28,8 @@ import (
 func TestConversationRemoteOperationWhitelistIsExplicit(t *testing.T) {
 	server := &Server{}
 	operations := server.remoteConversationOperations()
-	if len(operations) != 12 {
-		t.Fatalf("conversation operation count = %d, want 12", len(operations))
+	if len(operations) != 14 {
+		t.Fatalf("conversation operation count = %d, want 14", len(operations))
 	}
 	list, ok := operations["conversation.list"]
 	if !ok || list.Method != http.MethodGet || list.Scope != relayScopeProject || list.Path != "/conversations" || !list.Query || list.Handle == nil {
@@ -88,6 +88,14 @@ func TestConversationRemoteOperationWhitelistIsExplicit(t *testing.T) {
 	}
 	if len(rewind.PathParams) != 0 {
 		t.Errorf("conversation.rewind pathParams = %v, want none（节点 id 走请求体）", rewind.PathParams)
+	}
+	start, ok := operations["conversation.rewind.start"]
+	if !ok || start.Method != http.MethodPost || start.Scope != relayScopeConversation || start.Path != "/rewind-requests" || start.Query || start.Handle == nil {
+		t.Fatalf("conversation.rewind.start = %#v, want asynchronous rewind admission", start)
+	}
+	status, ok := operations["conversation.rewind.status"]
+	if !ok || status.Method != http.MethodGet || status.Scope != relayScopeConversation || status.Path != "/rewind-requests" || !status.Query || status.Handle == nil {
+		t.Fatalf("conversation.rewind.status = %#v, want read-only rewind receipt", status)
 	}
 	usage, ok := operations["conversation.usage"]
 	if !ok || usage.Method != http.MethodGet || usage.Scope != relayScopeConversation || usage.Path != "/usage" || usage.Handle == nil {

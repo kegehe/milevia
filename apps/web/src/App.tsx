@@ -1,8 +1,9 @@
 import { lazy, Suspense, useEffect, type ReactNode } from "react";
-import { BrowserRouter, Route, Routes, useLocation } from "react-router-dom";
+import { createBrowserRouter, RouterProvider, Route, Routes, useLocation } from "react-router-dom";
 import { Capacitor } from "@capacitor/core";
 import { UIPreferencesProvider } from "./stores/useUIPreferences";
 import { TooltipProvider } from "./components/TooltipProvider";
+import { PageLoadError } from "./components/PageLoadError";
 import { loadAgentCatalog } from "./lib/agent-registry";
 import { isDesktop } from "./lib/runtime";
 
@@ -45,20 +46,20 @@ function AppRoutes() {
   );
 }
 
+const router = createBrowserRouter([{ path: "*", element: <AppRoutes />, errorElement: <PageLoadError /> }]);
+
 export function App() {
   useEffect(() => {
     void loadAgentCatalog().catch(() => undefined);
   }, []);
 
   return (
-    <BrowserRouter>
-      <TooltipProvider>
-        <UIPreferencesProvider>
-          <Suspense fallback={<PageLoading />}>
-            <AppRoutes />
-          </Suspense>
-        </UIPreferencesProvider>
-      </TooltipProvider>
-    </BrowserRouter>
+    <TooltipProvider>
+      <UIPreferencesProvider>
+        <Suspense fallback={<PageLoading />}>
+          <RouterProvider router={router} />
+        </Suspense>
+      </UIPreferencesProvider>
+    </TooltipProvider>
   );
 }

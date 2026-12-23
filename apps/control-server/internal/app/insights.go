@@ -4313,11 +4313,26 @@ func (s *Server) convertInsightToTask(ctx context.Context, projectID string, f I
 // （已失效/已忽略单独折叠展示，复核中保留 —— 由 convertInsightToTask 的 pending 删除防护在
 // 事务内判定为"跳过"并计数）。显式 ids 逐条校验归属并跳过已失效/已忽略/不存在的；不存在的
 // id 忽略。批量是尽力而为，一条不该阻塞其余。
-func (s *Server) resolveToTaskTargets(ctx context.Context, projectID string, ids []string) ([]InsightFinding, error) {
+func (s *Server) resolveToTaskTargets(ctx context.Context, projectID string, ids []string, expectedRevision string) ([]InsightFinding, error) {
 	if len(ids) == 0 {
-		rows, err := s.db.QueryContext(ctx, `select `+insightFindingColumns+` from project_insights
-			where project_id=? and coalesce(verification_result,'')<>'invalid' and coalesce(status,?)<>?
-			order by created_at asc`, projectID, insightStatusOpen, insightStatusDismissed)
+		// 版本和目标集合必须来自同一个快照。读取结束后再逐条转换，避免长事务。
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, errors.New("读取建议失败，请重试")
+		}
+		defer tx.Rollback()
+		if expectedRevision != "" {
+			_, current, err := insightOpenRevision(ctx, tx, projectID)
+			if err != nil {
+				return nil, errors.New("读取建议失败，请重试")
+			}
+			if current != expectedRevision {
+				return nil, errInsightTaskSelectionChanged
+			}
+		}
+		where, args, _ := insightDeleteScopeWhere(insightDeleteScopeOpen)
+		rows, err := tx.QueryContext(ctx, `select `+insightFindingColumns+` from project_insights
+			where project_id=?`+where+` order by created_at asc`, append([]any{projectID}, args...)...)
 		if err != nil {
 			return nil, errors.New("读取建议失败，请重试")
 		}
@@ -4352,6 +4367,8 @@ func (s *Server) resolveToTaskTargets(ctx context.Context, projectID string, ids
 	return out, nil
 }
 
+var errInsightTaskSelectionChanged = errors.New("有效建议已变化，请关闭弹窗并重新确认")
+
 // addInsightToTasks POST /api/projects/{projectID}/insights/to-task
 // 一键把当前全部有效建议添加为任务（等价于逐条点击"添加到任务"）。可选 body
 // {"findingIds":[...]}，缺省 = 全部有效建议；复核中（pending）与已失效（invalid）自动跳过。
@@ -4373,12 +4390,21 @@ func (s *Server) addInsightToTasksWithResponse(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var req struct {
-		FindingIDs []string `json:"findingIds"`
+		FindingIDs           []string `json:"findingIds"`
+		ExpectedOpenRevision string   `json:"expectedOpenRevision"`
 	}
 	if !decodeOptional(w, r, &req) {
 		return
 	}
-	targets, err := s.resolveToTaskTargets(r.Context(), projectID, req.FindingIDs)
+	if len(req.FindingIDs) > 0 && req.ExpectedOpenRevision != "" {
+		writeError(w, http.StatusBadRequest, errors.New("指定建议时不能同时选择全部有效建议"))
+		return
+	}
+	targets, err := s.resolveToTaskTargets(r.Context(), projectID, req.FindingIDs, req.ExpectedOpenRevision)
+	if errors.Is(err, errInsightTaskSelectionChanged) {
+		writeError(w, http.StatusConflict, err)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return

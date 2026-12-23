@@ -265,7 +265,8 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
   const [refreshing, setRefreshing] = useState(false);
   const [mutating, setMutating] = useState("");
   const [commitMessage, setCommitMessage] = useState("");
-  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const [confirmation, setConfirmation] = useState<(Confirmation & { stateToken?: string }) | null>(null);
+  const confirmChanges = (item: Confirmation) => setConfirmation({ ...item, stateToken: snapshot?.stateToken });
   // 最近一次远端操作的结果读数（获取 / 拉取 / 推送）。见 RemoteFeedback 的说明。
   const [remoteFeedback, setRemoteFeedback] = useState<RemoteFeedback | null>(null);
   const diffRequest = useRef(0);
@@ -545,7 +546,7 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
     // 这次写到底成没成 —— 决定 busy 要不要等对账（见 finally）。
     let wrote = false;
     try {
-      const confirmedToken = typeof payload.stateToken === "string" ? payload.stateToken : snapshot.stateToken;
+      const confirmedToken = typeof payload.stateToken === "string" ? payload.stateToken : confirmation?.stateToken ?? snapshot.stateToken;
       const result = await request<GitOperationResult>(withWorkspace(`/api/projects/${projectID}/git/${endpoint}`), { method: "POST", body: JSON.stringify({ ...payload, stateToken: confirmedToken }) });
       if (!mountedRef.current) return;
       if (result.status === "needs_attention") {
@@ -564,6 +565,7 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
       if (remote) setRemoteFeedback({ kind: "success", op: remote.kind, title: remoteOpSuccessText(remote.kind, remote.remote, remote.branch, beforeRemote, null) });
     } catch (cause) {
       if (isGitStateChangedError(cause)) {
+        if (confirmation?.stateToken && !isStashConfirmation(confirmation)) setConfirmation(null);
         // 写入前的令牌已经过期时，先把清单和新令牌一起换回来，避免用户继续对着旧行重试。
         await reload("reconcile").catch(() => undefined);
         if (mountedRef.current) {
@@ -652,9 +654,8 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
    */
   const commitAndPush = async (remote: string, branch: string, setUpstream: boolean, message: string) => {
     if (!mountedRef.current) return;
-    // 令牌用 ref 里那枚：它是**最后一次对账签发**的，比 state 闭包里的新
-    // （闭包那份可能停在一次被后台对账顶掉的旧快照上）。
-    const token = snapshotRef.current?.stateToken ?? snapshot?.stateToken;
+    // 提交阶段绑定用户打开确认框时的范围。提交成功后推送阶段才取新令牌。
+    const token = confirmation?.stateToken ?? snapshotRef.current?.stateToken ?? snapshot?.stateToken;
     if (!token) { fail("Git 状态尚未准备完成，请刷新后重试"); return; }
     setMutating("commit-push");
     // 阶段：失败时要按段说清"本地现在是什么状态"——
@@ -727,7 +728,8 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
         if (!mountedRef.current) return;
         // 令牌被拒 = 服务端**还没执行**这次写入，所以这一段是确定的失败，不是"不确定"。
         setRemoteFeedback({ kind: "error", op: "commit-push", title: commitPushFailureTitle(phase, outcome), detail: commitPushFailureDetail(phase, outcome, "仓库状态已经变化，已刷新变更列表，请确认后再操作") });
-        if (phase === "push") { setCommitMessage(""); setConfirmation(null); }
+        if (phase === "push") setCommitMessage("");
+        setConfirmation(null);
         return;
       }
       const reason = cause instanceof Error ? cause.message : "无法执行 Git 操作";
@@ -765,7 +767,7 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
   // 用点击那一刻的仓库状态，而不是渲染那一刻的。
   const requestCommitPush = () => {
     const target = gitPushTarget(snapshotRef.current ?? snapshot);
-    setConfirmation({ type: "commit-push", remote: target.remote, branch: target.branch, setUpstream: target.setUpstream });
+    confirmChanges({ type: "commit-push", remote: target.remote, branch: target.branch, setUpstream: target.setUpstream });
   };
 
   // 非 git 项目在空态里发起 git init：成功后置 isGitRepo、通知宿主刷新项目、再加载仓库状态。
@@ -894,7 +896,7 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
           "屏幕上这份数据不属于当前工作区"，不需要再加一个 snapshot 非空的限定。 */}
       {tab === "github" && <GitHubCIPanel projectID={projectID} conversationId={conversationId} localBranch={snapshot?.head.branch} request={request} />}
       {tab !== "github" && <>{loading ? <GitSkeleton /> : !snapshot ? <div className="git-empty">无法读取仓库状态</div> : <>
-        {tab === "changes" && <div id="git-view-changes" role="tabpanel" aria-labelledby="git-tab-changes"><Changes stashPanel={mobile ? <GitStashPanel stashes={stashes} busy={Boolean(mutating)} dirty={changeCount > 0} blocked={stashBlocked} hasHead={/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(snapshot.head.oid)} request={openStashConfirmation} /> : null} grouped={grouped} selectedDiff={selectedDiff} openDiff={openDiff} closeDiff={closeDiff} conflictOverview={conflictOverview} conflictsState={conflictsState} conflictPath={conflictPath} openConflict={openConflict} closeConflict={closeConflict} resolveConflict={resolveConflict} requestAbortConflict={requestAbortConflict} requestFinishConflict={requestFinishConflict} projectID={projectID} conversationId={conversationId} request={request} fail={fail} mobile={mobile} mutatePath={mutatePath} stageAll={stageAll} unstageAll={unstageAll} requestDiscardWorktree={(path, untracked) => setConfirmation({ type: "discard-worktree", path, untracked })} requestDiscardAll={() => setConfirmation({ type: "discard-all" })} requestCommit={() => setConfirmation({ type: "commit" })} requestAmend={() => setConfirmation({ type: "amend" })} requestCommitPush={requestCommitPush} pushOption={pushOption} commitMessage={commitMessage} setCommitMessage={setCommitMessage} mutating={mutating} changeCount={changeCount} /></div>}
+        {tab === "changes" && <div id="git-view-changes" role="tabpanel" aria-labelledby="git-tab-changes"><Changes stashPanel={mobile ? <GitStashPanel stashes={stashes} busy={Boolean(mutating)} dirty={changeCount > 0} blocked={stashBlocked} hasHead={/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(snapshot.head.oid)} request={openStashConfirmation} /> : null} grouped={grouped} selectedDiff={selectedDiff} openDiff={openDiff} closeDiff={closeDiff} conflictOverview={conflictOverview} conflictsState={conflictsState} conflictPath={conflictPath} openConflict={openConflict} closeConflict={closeConflict} resolveConflict={resolveConflict} requestAbortConflict={requestAbortConflict} requestFinishConflict={requestFinishConflict} projectID={projectID} conversationId={conversationId} request={request} fail={fail} mobile={mobile} mutatePath={mutatePath} stageAll={stageAll} unstageAll={unstageAll} requestDiscardWorktree={(path, untracked) => confirmChanges({ type: "discard-worktree", path, untracked })} requestDiscardAll={() => confirmChanges({ type: "discard-all" })} requestCommit={() => confirmChanges({ type: "commit" })} requestAmend={() => confirmChanges({ type: "amend" })} requestCommitPush={requestCommitPush} pushOption={pushOption} commitMessage={commitMessage} setCommitMessage={setCommitMessage} mutating={mutating} changeCount={changeCount} /></div>}
         {tab === "stashes" && <div id="git-view-stashes" role="tabpanel" aria-labelledby="git-tab-stashes"><GitStashesView stashes={stashes} busy={Boolean(mutating)} dirty={changeCount > 0} blocked={stashBlocked} hasHead={/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(snapshot.head.oid)} request={openStashConfirmation} loadDetail={loadStashDetail} /></div>}
         {tab === "branches" && <div id="git-view-branches" role="tabpanel" aria-labelledby="git-tab-branches"><Branches branches={branches} historyRevision={historyRevision} mutating={mutating} projectID={projectID} conversationId={conversationId} request={request} fail={fail} requestSwitchBranch={(branch, remote) => setConfirmation({ type: "switch-branch", branch, remote })} requestCreateBranch={(name, startPoint) => void createBranch(name, startPoint)} /></div>}
       </>}</>}

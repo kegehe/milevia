@@ -42,7 +42,7 @@ test("「放弃未保存的更改」也纳入 activeDialog，默认焦点给「�
   assert.match(source, /pendingDiscard \? "discard" : null/);
   assert.match(source, /<section ref=\{dialogRef\} className="files-dialog" role="dialog" aria-modal="true" aria-labelledby="discard-unsaved-title"/);
   // ESC / 点遮罩 = 取消放弃（未保存的编辑留着）
-  assert.match(source, /const closeActiveDialog = useCallback\(\(\) => \{[\s\S]*?setPendingDiscard\(null\);[\s\S]*?\}, \[\]\);/);
+  assert.match(source, /const closeActiveDialog = useCallback\(\(\) => \{[\s\S]*?pendingDiscard\?\.cancel\?\.\(\);[\s\S]*?setPendingDiscard\(null\);[\s\S]*?\}, \[pendingDiscard\]\);/);
   assert.match(source, /<div className="files-dialog-backdrop" onClick=\{closeActiveDialog\}/);
   // 默认焦点必须是安全的「取消」，不能被破坏性的「放弃更改」抢走
   assert.match(source, /<button type="button" data-autofocus onClick=\{closeActiveDialog\}>取消<\/button>/);

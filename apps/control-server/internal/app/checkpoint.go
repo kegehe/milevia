@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -84,6 +85,14 @@ const (
 	checkpointEngineLegacy    = "legacy"
 )
 
+var errCheckpointWorkspaceUnavailable = errors.New("该节点的工作区已不可用，请重新打开回退确认以恢复对话。")
+
+type checkpointCodeConflict string
+
+func (err checkpointCodeConflict) Error() string {
+	return string(err) + "可重新打开回退确认，选择「只恢复对话」。"
+}
+
 // checkpointLockSet 串行化同一个会话上的快照类 git 操作（快照 / 恢复 / 转换）。
 //
 // 为什么必须串：三者用的是同一批仓库与同一个 index，而"快照"发生在 run 收尾 —— 那一刻 run
@@ -125,13 +134,13 @@ type conversationCheckpoint struct {
 	// 快照与恢复都必须认它：拿项目根去恢复会把用户自己在项目根上的改动当成"快照之后新建的
 	// 文件"删掉，而被切换到的那个工作区里的代码一动不动。
 	WorkspacePath string `json:"-"`
-	// HasSnapshot 是"这个节点现在能不能恢复代码"的如实读数：快照目录还在才算。项目被删、
-	// 数据目录被清理、快照创建失败的节点都会是 false，界面据此只给"恢复对话"。
-	HasSnapshot bool       `json:"hasSnapshot"`
-	Status      string     `json:"status"`
-	CreatedAt   time.Time  `json:"createdAt"`
-	RewoundAt   *time.Time `json:"rewoundAt,omitempty"`
-	Metadata    string     `json:"metadata,omitempty"`
+	// HasSnapshot 同时要求快照目录和目标工作区存在。界面据此选择代码恢复或只恢复对话。
+	HasSnapshot        bool       `json:"hasSnapshot"`
+	CodeRestoreOverlay bool       `json:"codeRestoreOverlay,omitempty"`
+	Status             string     `json:"status"`
+	CreatedAt          time.Time  `json:"createdAt"`
+	RewoundAt          *time.Time `json:"rewoundAt,omitempty"`
+	Metadata           string     `json:"metadata,omitempty"`
 }
 
 type rewindRequest struct {
@@ -148,7 +157,8 @@ type checkpointQueryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-// checkpointVisibility 是"回退之后哪些历史还看得见"的唯一判据。两个边界都**存在会话行上**：
+// 每次被撤回的消息与事件都持久标记 checkpoint_hidden，避免下一次回退时旧分支重现。
+// 会话行仍保留最近一次的两个时间边界，兼容升级前的回退与客户端缓存：
 //
 //	hiddenAfter —— 最近一次回退的落点（目标节点的时间）。比它晚的内容属于被丢掉的那段。
 //	rewoundAt   —— 最近一次回退的时刻。回退**之后**发生的内容不属于被丢掉的那段——
@@ -185,10 +195,17 @@ func checkpointVisibilityClause(column string, hiddenAfter, rewoundAt *time.Time
 		return "", nil
 	}
 	if rewoundAt != nil && rewoundAt.After(*hiddenAfter) {
-		return "(" + column + " <= ? or " + column + " > ?)", []any{*hiddenAfter, *rewoundAt}
+		return "checkpoint_hidden=0 and (" + column + " <= ? or " + column + " > ?)", []any{*hiddenAfter, *rewoundAt}
 	}
-	return column + " <= ?", []any{*hiddenAfter}
+	return "checkpoint_hidden=0 and " + column + " <= ?", []any{*hiddenAfter}
 }
+
+// 排队消息在前一轮结束前就已入库，按同会话准入顺序识别后续 run（也包括没有节点的停止轮）。
+// 插话沿用原 run，不会被当成下一轮。没有 run 关联的旧数据仍按节点时间判断。
+const afterCheckpoint = `(created_at > ? or run_id in (
+	select r.id from runs r join runs target on r.conversation_id=target.conversation_id
+	where target.id=? and target.conversation_id=? and r.rowid>target.rowid
+))`
 
 // truncateCheckpointPrompt 把节点列表里的提示词截到可读长度。
 //
@@ -240,6 +257,11 @@ create index if not exists conversation_checkpoints_conversation on conversation
 	if err != nil {
 		return fmt.Errorf("migrate checkpoints: %w", err)
 	}
+	for _, table := range []string{"messages", "events"} {
+		if err := ensureColumn(ctx, s.db, table, "checkpoint_hidden", "integer not null default 0"); err != nil {
+			return fmt.Errorf("add %s checkpoint visibility: %w", table, err)
+		}
+	}
 	for _, column := range []struct{ name, definition string }{
 		// run_id 让"消息 ↔ 节点"有一个不依赖 agent 的稳定键（Codex 的 native_turn_id 是原生
 		// turn id，不能拿来对消息）。界面按 message.runId 在时间线上就地给出回退入口。
@@ -254,13 +276,17 @@ create index if not exists conversation_checkpoints_conversation on conversation
 			return fmt.Errorf("add checkpoint %s: %w", column.name, err)
 		}
 	}
-	// 回填工作区路径：runs 表记着那一轮真的跑在哪个目录。先按 run_id 找，再按 native_turn_id
-	// （Claude 系节点两者同值；升级前只写了 native_turn_id）。对不上就留空串 —— 那时按项目根处理，
-	// 正是旧机制的行为。
-	// 只回填**git 快照**（snapshot_ref<>''）的行：遗留拷贝型快照是旧机制从**项目根**拍的，
-	// 给它写上 r.workspace_path 会让恢复把项目根的内容拷进隔离工作区（等于把另一份代码写进去）。
-	// 遗留行保持空串 = 仍按项目根恢复，与旧机制一致。
-	if _, err := s.db.ExecContext(ctx, `update conversation_checkpoints set workspace_path=coalesce(nullif((select r.workspace_path from runs r where r.id=conversation_checkpoints.run_id),''), nullif((select r.workspace_path from runs r where r.id=conversation_checkpoints.native_turn_id and r.conversation_id=conversation_checkpoints.conversation_id),''), '') where workspace_path='' and snapshot_ref<>'' and (run_id<>'' or native_turn_id<>'')`); err != nil {
+	// 遗留拷贝快照来自项目根，转换成 Git 后仍用空路径指向项目根。修复旧版本在转换后错填的目录。
+	const snapshotEngine = `coalesce(case when json_valid(metadata) then json_extract(metadata,'$.engine') end,'')`
+	if _, err := s.db.ExecContext(ctx, `update conversation_checkpoints set workspace_path=''
+		where workspace_path<>'' and snapshot_ref<>'' and `+snapshotEngine+`=?`, checkpointEngineGitLegacy); err != nil {
+		return fmt.Errorf("repair legacy checkpoint workspace paths: %w", err)
+	}
+	// 仅原生 Git 快照可以按运行目录补齐路径。早期 Claude 节点只记录了 native_turn_id。
+	if _, err := s.db.ExecContext(ctx, `update conversation_checkpoints set workspace_path=coalesce(
+		nullif((select r.workspace_path from runs r where r.id=conversation_checkpoints.run_id),''),
+		nullif((select r.workspace_path from runs r where r.id=conversation_checkpoints.native_turn_id and r.conversation_id=conversation_checkpoints.conversation_id),''),
+		'') where workspace_path='' and snapshot_ref<>'' and (run_id<>'' or native_turn_id<>'') and `+snapshotEngine+`<>?`, checkpointEngineGitLegacy); err != nil {
 		return fmt.Errorf("backfill checkpoint workspace paths: %w", err)
 	}
 	// 回填：Claude 系节点的 native_turn_id 就是 runID（见 createConversationCheckpoint），
@@ -273,13 +299,14 @@ create index if not exists conversation_checkpoints_conversation on conversation
 
 func (s *Server) listConversationCheckpoints(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "conversationID")
-	var exists bool
-	if err := s.db.QueryRowContext(r.Context(), `select exists(select 1 from conversations where id=?)`, id).Scan(&exists); err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+	var projectPath string
+	err := s.db.QueryRowContext(r.Context(), `select p.path from conversations c join projects p on p.id=c.project_id where c.id=?`, id).Scan(&projectPath)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, errors.New("conversation not found"))
 		return
 	}
-	if !exists {
-		writeError(w, http.StatusNotFound, errors.New("conversation not found"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
 	rows, err := s.db.QueryContext(r.Context(), `select id,conversation_id,parent_id,agent_id,native_session_id,native_turn_id,run_id,prompt,snapshot_path,snapshot_ref,status,created_at,rewound_at,metadata,workspace_path from conversation_checkpoints where conversation_id=? order by created_at asc,id asc`, id)
@@ -288,8 +315,8 @@ func (s *Server) listConversationCheckpoints(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	defer rows.Close()
-	// 同一会话的快照目录只有那么几个，按路径缓存一次 stat 就够，不随节点数放大。
-	snapshotPresence := map[string]bool{}
+	// 同一会话的节点常常共用快照目录和工作区，按路径缓存一次 stat。
+	directoryPresence := map[string]bool{}
 	items := make([]conversationCheckpoint, 0)
 	for rows.Next() {
 		var item conversationCheckpoint
@@ -297,7 +324,8 @@ func (s *Server) listConversationCheckpoints(w http.ResponseWriter, r *http.Requ
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
-		item.HasSnapshot = checkpointSnapshotPresent(item.SnapshotPath, snapshotPresence)
+		item.HasSnapshot = checkpointCodeAvailable(item, projectPath, directoryPresence)
+		item.CodeRestoreOverlay = item.HasSnapshot && checkpointEngineOf(item.Metadata, item.SnapshotRef) != checkpointEngineGit
 		// 服务器路径不外泄：快照在不在由 hasSnapshot 表达。
 		item.SnapshotPath = ""
 		item.SnapshotRef = ""
@@ -316,18 +344,46 @@ func (s *Server) listConversationCheckpoints(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]any{"checkpoints": items})
 }
 
-// checkpointSnapshotPresent 判断快照是否还在磁盘上（git 快照仓库与遗留拷贝目录都是"目录"）。
-func checkpointSnapshotPresent(path string, cache map[string]bool) bool {
+func checkpointCodeAvailable(checkpoint conversationCheckpoint, projectPath string, cache map[string]bool) bool {
+	return checkpointDirectoryPresent(checkpoint.SnapshotPath, cache) &&
+		checkpointDirectoryPresent(checkpointWorkspacePath(projectPath, checkpoint.WorkspacePath), cache)
+}
+
+func checkpointWorkspacePath(projectPath, workspacePath string) string {
+	if path := strings.TrimSpace(workspacePath); path != "" {
+		return path
+	}
+	return projectPath // 老节点的快照来自项目根。
+}
+
+func checkpointDirectoryPresent(path string, cache map[string]bool) bool {
 	if strings.TrimSpace(path) == "" {
 		return false
 	}
 	if present, seen := cache[path]; seen {
 		return present
 	}
+	if guardWSLUncHostAccess(path) != nil {
+		cache[path] = false
+		return false
+	}
 	info, err := os.Stat(path)
 	present := err == nil && info.IsDir()
 	cache[path] = present
 	return present
+}
+
+func normalizeRewindRequest(req *rewindRequest) error {
+	if req.Mode == "" {
+		req.Mode = "conversation_and_code"
+	}
+	if req.Mode != "conversation" && req.Mode != "code" && req.Mode != "conversation_and_code" {
+		return errors.New("mode must be conversation, code, or conversation_and_code")
+	}
+	if strings.TrimSpace(req.CheckpointID) == "" {
+		return errors.New("checkpointId is required")
+	}
+	return nil
 }
 
 func (s *Server) rewindConversation(w http.ResponseWriter, r *http.Request) {
@@ -336,28 +392,57 @@ func (s *Server) rewindConversation(w http.ResponseWriter, r *http.Request) {
 	if !decodeLimited(w, r, &req, "invalid rewind request") {
 		return
 	}
-	if req.Mode == "" {
-		req.Mode = "conversation_and_code"
-	}
-	if req.Mode != "conversation" && req.Mode != "code" && req.Mode != "conversation_and_code" {
-		writeError(w, http.StatusBadRequest, errors.New("mode must be conversation, code, or conversation_and_code"))
+	if err := normalizeRewindRequest(&req); err != nil {
+		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if strings.TrimSpace(req.CheckpointID) == "" {
-		writeError(w, http.StatusBadRequest, errors.New("checkpointId is required"))
+	if _, running := s.checkpointRewinds.LoadOrStore(conversationID, ""); running {
+		writeError(w, http.StatusConflict, errCheckpointRewindRunning)
 		return
 	}
+	defer s.checkpointRewinds.Delete(conversationID)
+	s.applyCheckpointRewind(w, r.Context(), conversationID, req)
+}
+
+func (s *Server) checkpointRewindInProgress(conversationID string) bool {
+	_, active := s.checkpointRewinds.Load(conversationID)
+	return active
+}
+
+func (s *Server) rejectCheckpointRewind(w http.ResponseWriter, conversationID string) bool {
+	if !s.checkpointRewindInProgress(conversationID) {
+		return false
+	}
+	writeError(w, http.StatusConflict, errCheckpointRewindRunning)
+	return true
+}
+
+func (s *Server) projectHasCheckpointRewind(ctx context.Context, projectID string) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, `select id from conversations where project_id=?`, projectID)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return false, err
+		}
+		if s.checkpointRewindInProgress(id) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func (s *Server) applyCheckpointRewind(w http.ResponseWriter, requestCtx context.Context, conversationID string, req rewindRequest) {
 	// 自动编排接管的会话是只读的（与 clearConversation / 发送消息同一条）：桌面端只是把按钮
 	// 禁掉了，手机与直接调用没有那层保护。
-	if s.isOrchestrationConversation(r.Context(), conversationID) {
+	if s.isOrchestrationConversation(requestCtx, conversationID) {
 		writeError(w, http.StatusConflict, errors.New("automatic orchestration conversations are read-only"))
 		return
 	}
-	if err := s.rejectImportedConversationCapability(r.Context(), conversationID); err != nil {
-		writeError(w, http.StatusConflict, err)
-		return
-	}
-	if err := rejectActiveSupervisionConversation(r.Context(), s.db, conversationID); err != nil {
+	if err := s.rejectImportedConversationCapability(requestCtx, conversationID); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
 	}
@@ -367,10 +452,19 @@ func (s *Server) rewindConversation(w http.ResponseWriter, r *http.Request) {
 	// 那条（"客户端放弃等待不能回滚破坏性工作"）同一条。
 	ctx, cancel := context.WithTimeout(s.runtimeCtx, checkpointRewindTimeout)
 	defer cancel()
+	if req.Fork {
+		if s.finalizingRunIDForConversation(conversationID) != "" {
+			writeError(w, http.StatusConflict, errors.New("正在保存回退快照，请稍后重试"))
+			return
+		}
+		// 分支复制快照引用期间，节点和快照不能被同一会话的留存清理移除。
+		unlock := s.checkpointLocks.lock(conversationID)
+		defer unlock()
+	}
 	var projectID, projectPath, snapshotPath, snapshotRef string
 	var projectRunner string
 	var checkpoint conversationCheckpoint
-	err := s.db.QueryRowContext(r.Context(), `select c.id,c.conversation_id,c.parent_id,c.agent_id,c.native_session_id,c.native_turn_id,c.run_id,c.prompt,c.snapshot_path,c.snapshot_ref,c.status,c.created_at,c.rewound_at,c.metadata,c.workspace_path,p.id,p.path,coalesce(nullif(p.runner_id,''),p.runner) from conversation_checkpoints c join conversations v on v.id=c.conversation_id join projects p on p.id=v.project_id where c.id=? and c.conversation_id=?`, req.CheckpointID, conversationID).Scan(&checkpoint.ID, &checkpoint.ConversationID, &checkpoint.ParentID, &checkpoint.AgentID, &checkpoint.NativeSessionID, &checkpoint.NativeTurnID, &checkpoint.RunID, &checkpoint.Prompt, &snapshotPath, &snapshotRef, &checkpoint.Status, &checkpoint.CreatedAt, &checkpoint.RewoundAt, &checkpoint.Metadata, &checkpoint.WorkspacePath, &projectID, &projectPath, &projectRunner)
+	err := s.db.QueryRowContext(requestCtx, `select c.id,c.conversation_id,c.parent_id,c.agent_id,c.native_session_id,c.native_turn_id,c.run_id,c.prompt,c.snapshot_path,c.snapshot_ref,c.status,c.created_at,c.rewound_at,c.metadata,c.workspace_path,p.id,p.path,coalesce(nullif(p.runner_id,''),p.runner) from conversation_checkpoints c join conversations v on v.id=c.conversation_id join projects p on p.id=v.project_id where c.id=? and c.conversation_id=?`, req.CheckpointID, conversationID).Scan(&checkpoint.ID, &checkpoint.ConversationID, &checkpoint.ParentID, &checkpoint.AgentID, &checkpoint.NativeSessionID, &checkpoint.NativeTurnID, &checkpoint.RunID, &checkpoint.Prompt, &snapshotPath, &snapshotRef, &checkpoint.Status, &checkpoint.CreatedAt, &checkpoint.RewoundAt, &checkpoint.Metadata, &checkpoint.WorkspacePath, &projectID, &projectPath, &projectRunner)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, errors.New("checkpoint not found"))
 		return
@@ -390,7 +484,7 @@ func (s *Server) rewindConversation(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, err)
 			return
 		}
-		writeJSON(w, http.StatusCreated, map[string]any{"conversation": forked, "checkpoint": clientCheckpoint(checkpoint), "forked": true})
+		writeJSON(w, http.StatusCreated, map[string]any{"conversation": forked, "checkpoint": clientCheckpoint(checkpoint, projectPath), "forked": true})
 		return
 	}
 	if req.Mode != "conversation" && !localWorkspace {
@@ -401,14 +495,24 @@ func (s *Server) rewindConversation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, errors.New("checkpoint has no file snapshot; conversation rewind is still available"))
 		return
 	}
-	// 非 fork 的回退会**改工作区文件**（真回退还会删掉快照之后新建的文件），必须与
-	// "接纳新消息 / 起新进程"互斥：sendMessage 走同一把锁。少了它，恢复大工作区的这几秒里
-	// 新的一轮可以被接纳并开跑，两边同时动工作区 —— 而工作区锁正是为此存在的。
-	// （fork 分支自己已经拿了这把锁，且 sync.Mutex 不可重入，所以放在它之后。）
+	// 先在生命周期锁下完成会话准入，再让会话标记和工作区保护覆盖慢操作。
 	s.projectLifecycleMu.Lock()
-	defer s.projectLifecycleMu.Unlock()
-	if err := rejectActiveSupervisionConversation(r.Context(), s.db, conversationID); err != nil {
+	lifecycleLocked := true
+	defer func() {
+		if lifecycleLocked {
+			s.projectLifecycleMu.Unlock()
+		}
+	}()
+	if err := rejectActiveSupervisionConversation(requestCtx, s.db, conversationID); err != nil {
 		writeError(w, http.StatusConflict, err)
+		return
+	}
+	var checkpointExists bool
+	if err := s.db.QueryRowContext(ctx, `select exists(select 1 from conversation_checkpoints where conversation_id=? and id=?)`, conversationID, checkpoint.ID).Scan(&checkpointExists); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	} else if !checkpointExists {
+		writeError(w, http.StatusNotFound, errors.New("checkpoint not found"))
 		return
 	}
 
@@ -419,35 +523,33 @@ func (s *Server) rewindConversation(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, errors.New("conversation has an active run"))
 		return
 	}
-	// A persistent CLI process retains the old native context even after the
-	// workspace is restored. Retire it before the next turn can be admitted.
-	if !s.sessionManager.retireForConfiguration(conversationID) && !s.awaitSessionRetired(conversationID, modelSwitchRetireTimeout) {
-		writeError(w, http.StatusConflict, errors.New("native agent session is still stopping"))
+	if s.finalizingRunIDForConversation(conversationID) != "" {
+		writeError(w, http.StatusConflict, errors.New("正在保存回退快照，请稍后重试"))
 		return
 	}
-	nativeReverted := false
+	if handingOff, err := s.conversationHandoffInProgress(ctx, conversationID); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	} else if handingOff {
+		writeError(w, http.StatusConflict, errors.New("context handoff is in progress"))
+		return
+	}
+	var beforeTurnID string
 	if req.Mode != "code" && checkpoint.AgentID == "codex" && localWorkspace {
-		beforeTurnID, err := s.nextCodexTurnID(ctx, conversationID, checkpoint.CreatedAt)
+		beforeTurnID, err = s.nextCodexTurnID(ctx, conversationID, checkpoint.NativeSessionID, checkpoint.CreatedAt)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
-		if beforeTurnID != "" && checkpoint.NativeSessionID != "" {
-			if err := s.codexRevertThread(ctx, projectPath, checkpoint.NativeSessionID, beforeTurnID); err != nil {
-				writeError(w, http.StatusConflict, fmt.Errorf("Codex 原生对话回退失败：%w", err))
-				return
-			}
-			// Codex 有原生回退：它的会话真的回到了那个回合，且保留下来的部分保真度更高，
-			// 不需要重置会话、也不需要重建上下文。
-			nativeReverted = true
-		}
 	}
-	// 从恢复工作区到翻节点状态，整段都在会话的快照锁里：否则一次刚好在最坏时刻收尾的 run
-	// 会在这两步之间插进一个新节点（它逃过这次回退，而快照可能拍在恢复过程中）。
+	s.projectLifecycleMu.Unlock()
+	lifecycleLocked = false
 	unlockCheckpoints := s.checkpointLocks.lock(conversationID)
 	defer unlockCheckpoints()
+	project := Project{ID: projectID, Path: projectPath, Runner: projectRunner}
+	var restore *preparedCheckpointRestore
 	if req.Mode != "conversation" {
-		if err := s.restoreCheckpointCode(ctx, checkpointRestoreRequest{
+		restore, err = s.prepareCheckpointCodeRestore(ctx, checkpointRestoreRequest{
 			ProjectID:     projectID,
 			ProjectPath:   projectPath,
 			WorkspacePath: checkpoint.WorkspacePath,
@@ -455,31 +557,71 @@ func (s *Server) rewindConversation(w http.ResponseWriter, r *http.Request) {
 			SnapshotDir:   snapshotPath,
 			SnapshotRef:   snapshotRef,
 			Engine:        checkpointEngineOf(checkpoint.Metadata, snapshotRef),
-		}); err != nil {
+		})
+		if err != nil {
 			writeError(w, http.StatusConflict, err)
 			return
 		}
+		defer restore.release()
 	}
-	// "恢复对话"的另一半：消息被时间戳挡在界面之外，但长驻 CLI 的原生会话还记得它们，
-	// 下一轮 `--resume` 会把被丢掉的回合带回来。所以只要真的丢了回合（回退到最新节点是个
-	// 空操作，不该动会话），就把原生会话重置，并让下一轮把保留的历史重新喂回去。
-	// 顺序：重置会话 → 落库。任何一步失败，整次回退按失败返回；但注意**工作区可能已经被
-	// 改过了**（恢复在前），所以"失败"不等于"什么都没发生"—— 客户端文案只说"回退失败"，
-	// 不复述状态。这个窗口换来的是：绝不出现"界面回退了、模型没回退"的死角。
-	if req.Mode != "code" && !nativeReverted {
-		discarded, countErr := countDiscardedTurns(ctx, s.db, conversationID, checkpoint.CreatedAt)
-		if countErr != nil {
-			writeError(w, http.StatusInternalServerError, countErr)
-			return
+	if beforeTurnID != "" && (restore == nil || !sameCleanPath(restore.workTree, projectPath)) {
+		release, err := s.beginCheckpointWorkspaceOperation(project, projectPath)
+		if err != nil {
+			// 无法独占原生 CLI 的工作目录时，仍可用保留的历史重建。
+			beforeTurnID = ""
+			log.Printf("[checkpoint] reserve Codex rewind workspace for %s: %v", conversationID, err)
+		} else {
+			defer release()
 		}
-		if discarded > 0 {
-			if err := s.rebuildConversationSession(ctx, conversationID); err != nil {
-				writeError(w, http.StatusInternalServerError, err)
-				return
-			}
-		}
+	}
+	// A persistent CLI process retains the old native context even after the
+	// workspace is restored. Retire it before the next turn can be admitted.
+	if !s.sessionManager.retireForConfiguration(conversationID) && !s.awaitSessionRetired(conversationID, modelSwitchRetireTimeout) {
+		writeError(w, http.StatusConflict, errors.New("native agent session is still stopping"))
+		return
 	}
 	now := time.Now().UTC()
+	var rebuildSessionID string
+	if req.Mode != "code" {
+		// 先提交对话和重建身份。SQLite 提交失败时，工作区和原生线程还未改动。
+		rebuildSessionID, err = s.commitCheckpointRewind(ctx, conversationID, checkpoint, now, req.Mode, beforeTurnID != "")
+		if err != nil {
+			log.Printf("[checkpoint] commit rewind for %s: %v", conversationID, err)
+			writeError(w, http.StatusInternalServerError, errors.New("无法保存对话回退，尚未恢复代码，请重试。"))
+			return
+		}
+		checkpoint.Status = "active"
+	}
+	if restore != nil {
+		err = restore.apply()
+		if err != nil {
+			log.Printf("[checkpoint] restore code for %s: %v", conversationID, err)
+			message := "代码恢复未完成，部分文件可能已改动。请检查工作区后重试。"
+			if req.Mode == "code" {
+				var conflict checkpointCodeConflict
+				if errors.As(err, &conflict) {
+					writeError(w, http.StatusConflict, conflict)
+				} else {
+					writeError(w, http.StatusConflict, errors.New(message))
+				}
+			} else {
+				writeJSON(w, http.StatusConflict, map[string]string{
+					"code":  "checkpoint_code_restore_incomplete",
+					"error": "对话已回退，" + message + "可在桌面端打开原节点的回退确认，选择「只恢复代码」。",
+				})
+			}
+			return
+		}
+	}
+	if beforeTurnID != "" {
+		// 只有原生回退确认成功才重用旧线程。失败、超时或保存失败时，下一轮会从已提交的历史重建。
+		if err := s.codexRevertThread(ctx, projectPath, checkpoint.NativeSessionID, beforeTurnID); err != nil {
+			log.Printf("[checkpoint] revert Codex thread for %s, rebuilding from history: %v", conversationID, err)
+		} else if _, err := s.db.ExecContext(ctx, `update conversations set agent_session_id=?,agent_initialized=1,pending_context_rebuild=0
+			where id=? and agent_session_id=? and pending_context_rebuild=1`, checkpoint.NativeSessionID, conversationID, rebuildSessionID); err != nil {
+			log.Printf("[checkpoint] reuse reverted Codex thread for %s: %v", conversationID, err)
+		}
+	}
 	// 目标节点自己的 metadata 也要合并（不是覆盖）：engine 决定"恢复代码"走哪条路，
 	// 被覆盖掉之后，这个节点下次回退可能就会走错恢复路径。
 	metadata := map[string]any{}
@@ -493,25 +635,36 @@ func (s *Server) rewindConversation(w http.ResponseWriter, r *http.Request) {
 		metadata["rewoundAt"] = now.Format(time.RFC3339)
 	}
 	metadataJSON, _ := json.Marshal(metadata)
-	if req.Mode != "code" {
-		if err := s.markCheckpointsRewound(ctx, conversationID, checkpoint, now, req.Mode); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		checkpoint.Status = "active"
-	}
 	checkpoint.Metadata = string(metadataJSON)
-	writeJSON(w, http.StatusOK, map[string]any{"checkpoint": clientCheckpoint(checkpoint), "forked": false})
+	writeJSON(w, http.StatusOK, map[string]any{"checkpoint": clientCheckpoint(checkpoint, projectPath), "forked": false})
 }
 
-// markCheckpointsRewound 把目标节点标成落点、比它晚的全部标成已被回退，并**逐个**合并
-// metadata（只加 mode / rewoundAt）。
-//
-// 不能拿目标节点那份 metadata 一把刷给所有节点：那里面的 engine 决定"恢复代码"走哪条路
-// （git-legacy 只能用覆盖式回写，换成 git 就会把旧机制当初没能存进去的大文件/符号链接
-// 当成"该删"删掉）。一次覆盖等于把之后每次回退都变成可能的数据丢失。
-func (s *Server) markCheckpointsRewound(ctx context.Context, conversationID string, checkpoint conversationCheckpoint, now time.Time, mode string) error {
-	rows, err := s.db.QueryContext(ctx, `select id,metadata from conversation_checkpoints where conversation_id=? and (created_at>? or (created_at=? and id>?))`, conversationID, checkpoint.CreatedAt, checkpoint.CreatedAt, checkpoint.ID)
+func (s *Server) commitCheckpointRewind(ctx context.Context, conversationID string, checkpoint conversationCheckpoint, now time.Time, mode string, nativeRevert bool) (string, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	discarded, err := countDiscardedTurns(ctx, tx, conversationID, checkpoint)
+	if err != nil {
+		return "", err
+	}
+	var sessionID string
+	if discarded > 0 || nativeRevert {
+		sessionID, err = rebuildConversationSession(ctx, tx, conversationID)
+		if err != nil {
+			return "", err
+		}
+	}
+	if err := markCheckpointsRewound(ctx, tx, conversationID, checkpoint, now, mode); err != nil {
+		return "", err
+	}
+	return sessionID, tx.Commit()
+}
+
+// 逐个合并被回退节点的 metadata，保留各自的快照引擎。git-legacy 只能覆盖快照中的文件。
+func markCheckpointsRewound(ctx context.Context, tx *sql.Tx, conversationID string, checkpoint conversationCheckpoint, now time.Time, mode string) error {
+	rows, err := tx.QueryContext(ctx, `select id,metadata from conversation_checkpoints where conversation_id=? and (created_at>? or (created_at=? and id>?))`, conversationID, checkpoint.CreatedAt, checkpoint.CreatedAt, checkpoint.ID)
 	if err != nil {
 		return err
 	}
@@ -532,11 +685,6 @@ func (s *Server) markCheckpointsRewound(ctx context.Context, conversationID stri
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	for _, item := range nodes {
 		metadata := map[string]any{}
 		if strings.TrimSpace(item.metadata) != "" {
@@ -552,18 +700,33 @@ func (s *Server) markCheckpointsRewound(ctx context.Context, conversationID stri
 	if _, err := tx.ExecContext(ctx, `update conversation_checkpoints set status='active' where id=?`, checkpoint.ID); err != nil {
 		return err
 	}
-	// 可见性边界与状态翻转放在同一个事务里：落点时间决定"藏到哪儿"，回退时刻决定
-	// "从哪儿开始重新显示"（回退之后新发生的回合，哪怕失败/被停止，都要照常显示）。
+	// 移动边界前把之前的隐藏区间也固化下来，兼容升级前只写过时间边界的会话。
+	cutoff, rewoundAt, err := checkpointVisibilityFor(ctx, tx, conversationID)
+	if err != nil {
+		return err
+	}
+	discard := afterCheckpoint
+	args := []any{conversationID, checkpoint.CreatedAt, checkpoint.RunID, conversationID}
+	if clause, values := checkpointVisibilityClause("created_at", cutoff, rewoundAt); clause != "" {
+		discard += " or not (" + clause + ")"
+		args = append(args, values...)
+	}
+	for _, table := range []string{"messages", "events"} {
+		if _, err := tx.ExecContext(ctx, "update "+table+" set checkpoint_hidden=1 where conversation_id=? and checkpoint_hidden=0 and ("+discard+")", args...); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `update conversations set checkpoint_hidden_after=?,checkpoint_rewound_at=? where id=?`, checkpoint.CreatedAt, now, conversationID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 // clientCheckpoint 去掉不该外泄的服务器路径（与列表接口同一条规矩：快照在不在由
 // hasSnapshot 表达，工作区路径与仓库位置都留在服务端）。
-func clientCheckpoint(checkpoint conversationCheckpoint) conversationCheckpoint {
-	checkpoint.HasSnapshot = checkpointSnapshotPresent(checkpoint.SnapshotPath, map[string]bool{})
+func clientCheckpoint(checkpoint conversationCheckpoint, projectPath string) conversationCheckpoint {
+	checkpoint.HasSnapshot = checkpointCodeAvailable(checkpoint, projectPath, map[string]bool{})
+	checkpoint.CodeRestoreOverlay = checkpoint.HasSnapshot && checkpointEngineOf(checkpoint.Metadata, checkpoint.SnapshotRef) != checkpointEngineGit
 	checkpoint.SnapshotPath = ""
 	checkpoint.SnapshotRef = ""
 	checkpoint.WorkspacePath = ""
@@ -585,9 +748,19 @@ func checkpointEngineOf(metadataJSON, snapshotRef string) string {
 	return checkpointEngineGit
 }
 
-func (s *Server) nextCodexTurnID(ctx context.Context, conversationID string, createdAt time.Time) (string, error) {
+func (s *Server) nextCodexTurnID(ctx context.Context, conversationID, threadID string, createdAt time.Time) (string, error) {
+	if threadID == "" {
+		return "", nil
+	}
 	var payload string
-	err := s.db.QueryRowContext(ctx, `select e.payload from events e join runs r on r.id=e.run_id where e.conversation_id=? and e.type='turn.started' and e.created_at>? order by e.created_at asc,e.id asc limit 1`, conversationID, createdAt).Scan(&payload)
+	// 重建上下文后旧节点仍可回退，但新线程的 turn 不能发给旧线程。
+	// 无法证明两个回合属于当前线程时，调用方会按可见历史重建。
+	err := s.db.QueryRowContext(ctx, `select e.payload from events e join runs r on r.id=e.run_id
+		join conversations c on c.id=e.conversation_id
+		where e.conversation_id=? and r.agent_run_id=? and c.agent_session_id=r.agent_run_id
+		and e.checkpoint_hidden=0 and e.type='turn.started' and e.created_at>?
+		and (c.checkpoint_hidden_after is null or e.created_at<=c.checkpoint_hidden_after or e.created_at>c.checkpoint_rewound_at)
+		order by e.created_at asc,e.id asc limit 1`, conversationID, threadID, createdAt).Scan(&payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -614,11 +787,6 @@ func (s *Server) nextCodexTurnID(ctx context.Context, conversationID string, cre
 }
 
 func (s *Server) codexRevertThread(ctx context.Context, projectPath, threadID, beforeTurnID string) error {
-	releaseWorkspace, err := s.beginWorkspaceOperationAtPath(Project{Runner: s.localRunnerID()}, projectPath, "codex-rewind")
-	if err != nil {
-		return err
-	}
-	defer releaseWorkspace()
 	binary := s.config.CodexPath
 	if binary == "" {
 		binary = "codex"
@@ -696,10 +864,16 @@ func (s *Server) codexRevertThread(ctx context.Context, projectPath, threadID, b
 func (s *Server) forkConversationAtCheckpoint(ctx context.Context, sourceID string, checkpoint conversationCheckpoint) (Conversation, error) {
 	s.projectLifecycleMu.Lock()
 	defer s.projectLifecycleMu.Unlock()
+	if err := rejectActiveSupervisionConversation(ctx, s.db, sourceID); err != nil {
+		return Conversation{}, err
+	}
 	if _, found, err := s.activeRunIDForConversation(ctx, sourceID); err != nil {
 		return Conversation{}, err
 	} else if found {
 		return Conversation{}, errors.New("conversation has an active run")
+	}
+	if s.finalizingRunIDForConversation(sourceID) != "" {
+		return Conversation{}, errors.New("正在保存回退快照，请稍后重试")
 	}
 	var source Conversation
 	var current int
@@ -707,11 +881,22 @@ func (s *Server) forkConversationAtCheckpoint(ctx context.Context, sourceID stri
 	if err != nil {
 		return Conversation{}, err
 	}
+	// 归档期间暂时释放生命周期锁，但仍持有项目租约。此时不能绑定正在移除的目录。
+	s.mu.Lock()
+	lease := s.projectWorkspaceLeases[source.ProjectID]
+	archiving := lease != nil && strings.HasPrefix(lease.owner, "workspace-archive:")
+	s.mu.Unlock()
+	if archiving {
+		return Conversation{}, errors.New("工作区正在移除，请完成后再创建会话分支")
+	}
 	now := time.Now().UTC()
 	child := source
 	child.ID = uuid.NewString()
 	child.ClaudeSessionID = uuid.NewString()
 	child.AgentSessionID = child.ClaudeSessionID
+	child.ClaudeInitialized = false
+	child.AgentInitialized = false
+	child.PendingContextRebuild = true
 	child.Status = "idle"
 	child.IsCurrent = true
 	child.CreatedAt = now
@@ -725,10 +910,55 @@ func (s *Server) forkConversationAtCheckpoint(ctx context.Context, sourceID stri
 	if _, err := tx.ExecContext(ctx, `update conversations set is_current=0 where project_id=? and is_current=1`, source.ProjectID); err != nil {
 		return Conversation{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `insert into conversations (id,project_id,claude_session_id,agent_id,agent_session_id,agent_runtime_id,agent_profile_revision_id,project_agent_route_revision_id,execution_policy,status,permission_mode,model_override,title,last_activity_at,claude_initialized,agent_initialized,is_current,created_at) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, child.ID, child.ProjectID, child.ClaudeSessionID, child.AgentID, child.AgentSessionID, child.AgentRuntimeID, child.AgentProfileRevisionID, child.ProjectAgentRouteRevisionID, child.ExecutionPolicy, child.Status, child.PermissionMode, child.ModelOverride, child.Title, child.LastActivityAt, false, false, true, child.CreatedAt); err != nil {
+	if _, err := tx.ExecContext(ctx, `insert into conversations (id,project_id,claude_session_id,agent_id,agent_session_id,agent_runtime_id,agent_profile_revision_id,project_agent_route_revision_id,execution_policy,status,permission_mode,model_override,title,last_activity_at,claude_initialized,agent_initialized,is_current,created_at,pending_context_rebuild) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, child.ID, child.ProjectID, child.ClaudeSessionID, child.AgentID, child.AgentSessionID, child.AgentRuntimeID, child.AgentProfileRevisionID, child.ProjectAgentRouteRevisionID, child.ExecutionPolicy, child.Status, child.PermissionMode, child.ModelOverride, child.Title, child.LastActivityAt, false, false, true, child.CreatedAt, child.PendingContextRebuild); err != nil {
 		return Conversation{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `insert into messages (id,conversation_id,run_id,role,content,client_request_id,parent_tool_use_id,created_at,attachments) select lower(hex(randomblob(16))),?, '',role,content,'',parent_tool_use_id,created_at,attachments from messages where conversation_id=? and created_at<=?`, child.ID, sourceID, checkpoint.CreatedAt); err != nil {
+	// 继承的节点仍引用原会话的运行。按同项目内的原运行或节点记录定位目录。
+	var workspaceID, workspacePath, activeWorkspaceID, projectPath string
+	if err := tx.QueryRowContext(ctx, `select coalesce(r.workspace_id,''),coalesce(nullif(r.workspace_path,''),?),c.active_workspace_id,p.path
+		from conversations c join projects p on p.id=c.project_id
+		left join runs r on r.id=? and r.conversation_id in (select id from conversations where project_id=c.project_id)
+		where c.id=?`, checkpoint.WorkspacePath, checkpoint.RunID, sourceID).
+		Scan(&workspaceID, &workspacePath, &activeWorkspaceID, &projectPath); err != nil {
+		return Conversation{}, err
+	}
+	if workspaceID == "" {
+		if workspacePath == "" {
+			// 升级前的节点可能没有记录目录，沿用源会话的工作区。
+			workspaceID = activeWorkspaceID
+		} else if sameCleanPath(workspacePath, projectPath) {
+			workspacePath = "" // 项目根可以由新会话建立共享工作区引用。
+		}
+	}
+	if workspaceID != "" || workspacePath != "" {
+		// 同一物理工作区可能仍由其他会话持有。已移除的历史目录不能悄悄切到项目根。
+		err := tx.QueryRowContext(ctx, `select w.id from conversation_workspaces w
+			join conversations c on c.id=w.conversation_id
+			left join conversation_workspaces selected on selected.id=?
+			where c.project_id=? and w.state='ready' and
+				case when selected.id is null then w.path=? else w.path=selected.path and w.mode=selected.mode end
+			order by (w.id=selected.id) desc,w.created_at,w.id limit 1`, workspaceID, source.ProjectID, workspacePath).Scan(&workspaceID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return Conversation{}, errors.New("该节点的工作区已不可用，无法从此节点创建分支")
+		}
+		if err != nil {
+			return Conversation{}, err
+		}
+	}
+	if err := ensureConversationWorkspaceTx(ctx, tx, child.ID, child.ProjectID, now, workspaceID); err != nil {
+		return Conversation{}, err
+	}
+	cutoff, rewoundAt, err := checkpointVisibilityFor(ctx, tx, sourceID)
+	if err != nil {
+		return Conversation{}, err
+	}
+	query := `insert into messages (id,conversation_id,run_id,role,content,client_request_id,parent_tool_use_id,created_at,attachments) select lower(hex(randomblob(16))),?, '',role,content,'',parent_tool_use_id,created_at,attachments from messages where conversation_id=? and not ` + afterCheckpoint
+	args := []any{child.ID, sourceID, checkpoint.CreatedAt, checkpoint.RunID, sourceID}
+	if clause, values := checkpointVisibilityClause("created_at", cutoff, rewoundAt); clause != "" {
+		query += " and " + clause
+		args = append(args, values...)
+	}
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 		return Conversation{}, err
 	}
 	metadata := checkpoint.Metadata
@@ -736,7 +966,7 @@ func (s *Server) forkConversationAtCheckpoint(ctx context.Context, sourceID stri
 		metadata = "{}"
 	}
 	childCheckpointID := uuid.NewString()
-	if _, err := tx.ExecContext(ctx, `insert into conversation_checkpoints (id,conversation_id,parent_id,agent_id,native_session_id,native_turn_id,run_id,prompt,snapshot_path,snapshot_ref,workspace_path,status,metadata,created_at) values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, childCheckpointID, child.ID, "", child.AgentID, child.AgentSessionID, checkpoint.NativeTurnID, checkpoint.RunID, checkpoint.Prompt, checkpoint.SnapshotPath, checkpoint.SnapshotRef, checkpoint.WorkspacePath, "active", metadata, checkpoint.CreatedAt); err != nil {
+	if _, err := tx.ExecContext(ctx, `insert into conversation_checkpoints (id,conversation_id,parent_id,agent_id,run_id,prompt,snapshot_path,snapshot_ref,workspace_path,status,metadata,created_at) values (?,?,?,?,?,?,?,?,?,?,?,?)`, childCheckpointID, child.ID, "", child.AgentID, checkpoint.RunID, checkpoint.Prompt, checkpoint.SnapshotPath, checkpoint.SnapshotRef, checkpoint.WorkspacePath, "active", metadata, checkpoint.CreatedAt); err != nil {
 		return Conversation{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -866,9 +1096,16 @@ func (s *Server) pruneConversationCheckpoints(ctx context.Context, conversationI
 			continue
 		}
 		removed++
-		// 只有"一节点一目录"的遗留拷贝快照能随行删除；影子仓库是整会话共用的，删目录会把
-		// 其它节点的快照一起带走。
+		// 分支可以继续引用原会话的旧快照。只清理已没有节点引用的拷贝目录。
 		if item.ref == "" && checkpointIsLegacyCopyDir(item.path) {
+			referenced, err := s.checkpointPathReferenced(ctx, item.path)
+			if err != nil {
+				log.Printf("inspect legacy checkpoint snapshot %s: %v", item.path, err)
+				continue
+			}
+			if referenced {
+				continue
+			}
 			if err := os.RemoveAll(item.path); err != nil {
 				log.Printf("remove legacy checkpoint snapshot %s: %v", item.path, err)
 			}
@@ -909,6 +1146,10 @@ func (s *Server) checkpointStorageRoot() string {
 // checkpointShadowDir 返回会话影子仓库的目录（在数据目录下）。
 func checkpointShadowDir(storageRoot, conversationID string) string {
 	return filepath.Join(storageRoot, "checkpoints", conversationID, checkpointShadowRepoName)
+}
+
+func (s *Server) lockCheckpointRepo(dir string) func() {
+	return s.checkpointLocks.lock("repo:" + filepath.Clean(dir))
 }
 
 // checkpointGitPaths 把影子仓库与工作区两侧都换算成目标 runner 能直接用的路径。
@@ -1051,12 +1292,16 @@ func readCheckpointRepoRef(ctx context.Context, runner GitRunner, repo, gitDir, 
 
 // checkpointGitRunner 返回目标项目的 git runner，但把命令预算放宽到快照档（见 checkpointGitTimeout）。
 // 只换 timeout、复用同一个 backend：本地 / WSL 两条路径的分支逻辑仍只有 gitRunnerForProject 一处。
-func (s *Server) checkpointGitRunner(ctx context.Context, projectID string) (GitRunner, string, error) {
+func (s *Server) checkpointGitRunner(ctx context.Context, projectID string) (*gitCLIRunner, string, error) {
 	runner, repo, err := s.gitRunnerForProject(ctx, projectID)
 	if err != nil {
 		return nil, "", err
 	}
-	return withCheckpointGitTimeout(runner, checkpointGitTimeout), repo, nil
+	cli, ok := withCheckpointGitTimeout(runner, checkpointGitTimeout).(*gitCLIRunner)
+	if !ok {
+		return nil, "", errors.New("checkpoint requires the Git command runner")
+	}
+	return cli, repo, nil
 }
 
 // withCheckpointGitTimeout 把 git runner 的命令预算换成 timeout。
@@ -1091,6 +1336,8 @@ func (s *Server) createWorkspaceSnapshot(ctx context.Context, projectID, project
 		return "", "", nil, err
 	}
 	gitDir := checkpointShadowDir(s.checkpointStorageRoot(), conversationID)
+	unlockRepo := s.lockCheckpointRepo(gitDir)
+	defer unlockRepo()
 	workTree, gitDirArg, err := s.checkpointGitPaths(projectPath, projectRunner, gitDir)
 	if err != nil {
 		return "", "", nil, err
@@ -1106,7 +1353,7 @@ func (s *Server) createWorkspaceSnapshot(ctx context.Context, projectID, project
 		return "", "", nil, err
 	}
 	clearStaleCheckpointRepoLock(gitDir)
-	if _, err := git("add", "-A", "--", ":/"); err != nil {
+	if err := stageCheckpointWorkspace(ctx, runner, repo, base); err != nil {
 		return "", "", nil, checkpointGitError("stage workspace snapshot", err)
 	}
 	// --allow-empty：这一轮没改任何文件时也要留下节点（它仍然是一个可以回到的时间点）。
@@ -1118,6 +1365,22 @@ func (s *Server) createWorkspaceSnapshot(ctx context.Context, projectID, project
 		return "", "", nil, err
 	}
 	return gitDir, ref, map[string]any{"engine": checkpointEngineGit}, nil
+}
+
+func stageCheckpointWorkspace(ctx context.Context, runner *gitCLIRunner, repo string, base []string) error {
+	args := func(extra ...string) []string { return append(append([]string{}, base...), extra...) }
+	// Git 仍会暂存已跟踪的忽略文件。先移出影子索引，工作区中的文件留在原处。
+	ignored, err := runner.runGit(ctx, repo, args("ls-files", "--cached", "--ignored", "--exclude-standard", "-z")...)
+	if err != nil {
+		return err
+	}
+	if len(ignored) > 0 {
+		if _, err := runner.backend.runGitStdin(ctx, repo, args("update-index", "--force-remove", "-z", "--stdin"), ignored); err != nil {
+			return err
+		}
+	}
+	_, err = runner.runGit(ctx, repo, args("add", "-A", "--", ":/")...)
+	return err
 }
 
 type checkpointRestoreRequest struct {
@@ -1133,72 +1396,196 @@ type checkpointRestoreRequest struct {
 	Engine        string
 }
 
-func (s *Server) restoreCheckpointCode(ctx context.Context, req checkpointRestoreRequest) error {
+type preparedCheckpointRestore struct {
+	workTree string
+	apply    func() error
+	release  func()
+}
+
+func (s *Server) beginCheckpointWorkspaceOperation(project Project, path string) (func(), error) {
+	if sameCleanPath(path, project.Path) {
+		s.rememberWorkspaceScope(project.ID, path, project.Runner)
+		return s.beginWorkspaceOperation(project.ID, checkpointRewindWorkspaceOwner)
+	}
+	return s.beginWorkspaceOperationAtPath(project, path, checkpointRewindWorkspaceOwner)
+}
+
+func (s *Server) prepareCheckpointCodeRestore(ctx context.Context, req checkpointRestoreRequest) (*preparedCheckpointRestore, error) {
 	if strings.TrimSpace(req.SnapshotDir) == "" {
-		return errors.New("checkpoint has no file snapshot")
+		return nil, errors.New("checkpoint has no file snapshot")
 	}
-	if _, err := os.Stat(req.SnapshotDir); err != nil {
-		return errors.New("checkpoint snapshot unavailable")
+	if info, err := os.Stat(req.SnapshotDir); err != nil || !info.IsDir() {
+		return nil, errors.New("checkpoint snapshot unavailable")
 	}
-	workTree := strings.TrimSpace(req.WorkspacePath)
-	if workTree == "" {
-		// 升级前的节点（或工作区从未记录）：那时拍的就是项目根。
-		workTree = req.ProjectPath
-	}
+	workTree := checkpointWorkspacePath(req.ProjectPath, req.WorkspacePath)
 	// 历史节点的工作区可能是 \\wsl$ UNC。本机没装 WSL 时不要 stat：它会触发 Windows
 	// 拉起 wsl.exe 安装提示（见 errWSLUncHostAccess），按"工作区不可用"返回即可。
 	if err := guardWSLUncHostAccess(workTree); err != nil {
-		return errors.New("checkpoint workspace unavailable")
-	}
-	if _, err := os.Stat(workTree); err != nil {
-		return errors.New("checkpoint workspace unavailable")
+		return nil, errCheckpointWorkspaceUnavailable
 	}
 	req.WorkspacePath = workTree
-	release, err := s.beginWorkspaceOperationAtPath(Project{ID: req.ProjectID, Runner: req.Runner}, workTree, "checkpoint-restore")
+	release, err := s.beginCheckpointWorkspaceOperation(Project{ID: req.ProjectID, Path: req.ProjectPath, Runner: req.Runner}, workTree)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer release()
+	// 取得工作区租约后再确认目录，避免与移除工作区并发。
+	if info, err := os.Stat(workTree); err != nil || !info.IsDir() {
+		release()
+		return nil, errCheckpointWorkspaceUnavailable
+	}
+	var apply func() error
 	switch req.Engine {
 	case checkpointEngineGit, checkpointEngineGitLegacy:
-		return s.restoreGitCheckpointSnapshot(ctx, req)
+		unlockRepo := s.lockCheckpointRepo(req.SnapshotDir)
+		releaseWorkspace := release
+		release = func() {
+			unlockRepo()
+			releaseWorkspace()
+		}
+		apply, err = s.prepareGitCheckpointRestore(ctx, req)
+		if err != nil {
+			release()
+			return nil, err
+		}
 	default:
-		return restoreLegacyCheckpointSnapshot(req.SnapshotDir, workTree)
+		apply = func() error { return restoreLegacyCheckpointSnapshot(req.SnapshotDir, workTree) }
 	}
+	return &preparedCheckpointRestore{workTree: workTree, apply: apply, release: release}, nil
 }
 
-func (s *Server) restoreGitCheckpointSnapshot(ctx context.Context, req checkpointRestoreRequest) error {
+func (s *Server) prepareGitCheckpointRestore(ctx context.Context, req checkpointRestoreRequest) (func() error, error) {
 	runner, repo, err := s.checkpointGitRunner(ctx, req.ProjectID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	workTree, gitDirArg, err := s.checkpointGitPaths(req.WorkspacePath, req.Runner, req.SnapshotDir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	base := []string{"--git-dir=" + gitDirArg, "--work-tree=" + workTree}
 	git := func(args ...string) ([]byte, error) {
 		return runner.runGit(ctx, repo, append(append([]string{}, base...), args...)...)
 	}
-	// 会话级串行由调用方（rewindConversation）持有 —— 它要覆盖"恢复 + 翻状态"整段。
+	rev, err := git("rev-parse", "--verify", req.SnapshotRef+"^{tree}")
+	if err != nil {
+		return nil, fmt.Errorf("checkpoint snapshot unavailable: %w", err)
+	}
+	tree := strings.TrimSpace(string(rev))
+	if tree == "" {
+		return nil, errors.New("checkpoint snapshot unavailable")
+	}
 	clearStaleCheckpointRepoLock(req.SnapshotDir)
 	if req.Engine == checkpointEngineGitLegacy {
-		// 转换自遗留拷贝的快照树可能缺文件（旧机制跳过大文件与符号链接），只覆盖回写：
-		// 宁可留下多出来的文件，也不能把当时没能存进去的东西当"该删"删掉。
-		if _, err := git("checkout", req.SnapshotRef, "--", "."); err != nil {
-			return fmt.Errorf("checkpoint snapshot unavailable: %w", err)
+		// 导入仓库的索引只用来预检，不写工作区。不要让旧版覆盖式检出删除目录中的额外文件。
+		if _, err := git("read-tree", tree); err != nil {
+			return nil, fmt.Errorf("read legacy checkpoint tree: %w", err)
+		}
+		checkConflicts := func() error {
+			// 不使用忽略规则过滤：被忽略的目录也可能处于快照文件的位置。
+			conflicts, err := git("ls-files", "--killed", "--directory", "-z")
+			if err != nil {
+				return fmt.Errorf("inspect legacy checkpoint conflicts: %w", err)
+			}
+			if len(conflicts) > 0 {
+				conflict, _, _ := bytes.Cut(conflicts, []byte{0})
+				return checkpointCodeConflict(fmt.Sprintf("工作区路径 %q 与旧快照的文件或目录冲突。", conflict))
+			}
+			return nil
+		}
+		if err := checkConflicts(); err != nil {
+			return nil, err
+		}
+		return func() error {
+			if err := checkConflicts(); err != nil {
+				return err
+			}
+			_, err := git("checkout", tree, "--", ".")
+			return err
+		}, nil
+	}
+	if err := stageCheckpointWorkspace(ctx, runner, repo, base); err != nil {
+		return nil, fmt.Errorf("stage workspace before restore: %w", err)
+	}
+	current, err := git("write-tree")
+	if err != nil {
+		return nil, fmt.Errorf("capture current workspace tree: %w", err)
+	}
+	currentTree := strings.TrimSpace(string(current))
+	foldCase := runtime.GOOS == "windows" && !isWSLUncPath(req.WorkspacePath)
+	var changed []byte
+	checkIgnored := func() error {
+		ignored, err := git("ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory", "-z")
+		if err != nil {
+			return fmt.Errorf("inspect ignored workspace files: %w", err)
+		}
+		if len(ignored) == 0 {
+			return nil
+		}
+		if changed == nil {
+			changed, err = git("diff-tree", "-r", "--no-commit-id", "--name-only", "--no-renames", "-z", currentTree, tree)
+			if err != nil {
+				return fmt.Errorf("inspect checkpoint changes: %w", err)
+			}
+		}
+		if conflict := checkpointIgnoredConflict(ignored, changed, foldCase); conflict != "" {
+			return checkpointCodeConflict(fmt.Sprintf("快照路径 %q 与当前被忽略的文件冲突。", conflict))
 		}
 		return nil
 	}
-	// 真回退：先把工作区现状记进索引，再让工作区对齐目标树。这样"快照之后新建的文件"
-	// 也会被删掉，而 .gitignore 命中的文件从不在索引里，永远不会被动到。
-	if _, err := git("add", "-A", "--", ":/"); err != nil {
-		return fmt.Errorf("stage workspace before restore: %w", err)
+	if err := checkIgnored(); err != nil {
+		return nil, err
 	}
-	if _, err := git("read-tree", "--reset", "-u", req.SnapshotRef); err != nil {
-		return fmt.Errorf("checkpoint snapshot unavailable: %w", err)
+	// 先检查 Git 识别的其它工作区冲突，再提交对话回退。
+	if _, err := git("read-tree", "--dry-run", "-m", "-u", currentTree, tree); err != nil {
+		log.Printf("[checkpoint] code restore preflight for project %s: %v", req.ProjectID, err)
+		return nil, checkpointCodeConflict("无法安全恢复代码。")
 	}
-	return nil
+	return func() error {
+		// 外部进程可能在预检后创建被忽略的文件，实际写盘前再次核对。
+		if err := checkIgnored(); err != nil {
+			return err
+		}
+		_, err := git("read-tree", "-m", "-u", currentTree, tree)
+		return err
+	}, nil
+}
+
+// 旧快照里的文件可能与当前忽略目录同名，或位于同一个忽略目录内。
+func checkpointIgnoredConflict(ignored, changed []byte, foldCase bool) string {
+	key := func(name string) string {
+		name = strings.TrimSuffix(name, "/")
+		if foldCase {
+			return strings.ToLower(name)
+		}
+		return name
+	}
+	protected := make(map[string]bool)
+	parents := make(map[string]bool)
+	for _, entry := range bytes.Split(ignored, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		name := key(string(entry))
+		protected[name] = true
+		for parent := path.Dir(name); parent != "." && !parents[parent]; parent = path.Dir(parent) {
+			parents[parent] = true
+		}
+	}
+	for _, entry := range bytes.Split(changed, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		name := key(string(entry))
+		if protected[name] || parents[name] {
+			return string(entry)
+		}
+		for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
+			if protected[parent] {
+				return string(entry)
+			}
+		}
+	}
+	return ""
 }
 
 // ── 启动期维护 ──────────────────────────────────────────────────────────────
@@ -1480,6 +1867,10 @@ func (s *Server) convertLegacyCheckpointSnapshot(ctx context.Context, conversati
 	// 仓库名取第一条（稳定）：同一份拷贝目录被多条行引用时，它们共用这一个导入仓库。
 	nodeID := nodeIDs[0]
 	gitDir := filepath.Join(filepath.Dir(legacyDir), checkpointImportRepoPrefix+nodeID+".git")
+	unlock := s.checkpointLocks.lock(conversationID)
+	defer unlock()
+	unlockRepo := s.lockCheckpointRepo(gitDir)
+	defer unlockRepo()
 	if err := os.MkdirAll(gitDir, 0o700); err != nil {
 		return err
 	}
@@ -1492,8 +1883,6 @@ func (s *Server) convertLegacyCheckpointSnapshot(ctx context.Context, conversati
 	git := func(args ...string) ([]byte, error) {
 		return runner.runGit(ctx, legacyDir, append(append([]string{}, base...), args...)...)
 	}
-	unlock := s.checkpointLocks.lock(conversationID)
-	defer unlock()
 	clearStaleCheckpointRepoLock(gitDir)
 	// -f：遗留拷贝快照里有 node_modules 这类被 .gitignore 命中的文件（旧机制不看忽略规则），
 	// 转换要照单全收，否则转换完的快照会比原快照少文件。
@@ -1518,12 +1907,19 @@ func (s *Server) convertLegacyCheckpointSnapshot(ctx context.Context, conversati
 	metadata["convertedAt"] = time.Now().UTC().Format(time.RFC3339)
 	metadataJSON, _ := json.Marshal(metadata)
 	for _, id := range nodeIDs {
-		if _, err := s.db.ExecContext(ctx, `update conversation_checkpoints set snapshot_path=?,snapshot_ref=?,metadata=? where id=? and snapshot_ref=''`, gitDir, ref, string(metadataJSON), id); err != nil {
+		if _, err := s.db.ExecContext(ctx, `update conversation_checkpoints set snapshot_path=?,snapshot_ref=?,metadata=?,workspace_path='' where id=? and snapshot_ref=''`, gitDir, ref, string(metadataJSON), id); err != nil {
 			return err
 		}
 	}
-	if err := os.RemoveAll(legacyDir); err != nil {
-		log.Printf("[checkpoint] remove converted snapshot dir %s: %v", legacyDir, err)
+	// 扫描候选后可能创建了新分支。还有引用时保留拷贝，等待后续转换。
+	referenced, err := s.checkpointPathReferenced(ctx, legacyDir)
+	if err != nil {
+		return err
+	}
+	if !referenced {
+		if err := os.RemoveAll(legacyDir); err != nil {
+			log.Printf("[checkpoint] remove converted snapshot dir %s: %v", legacyDir, err)
+		}
 	}
 	return nil
 }
@@ -1549,18 +1945,30 @@ const contextRebuildBudgetChars = 48000
 
 // countDiscardedTurns 数这个节点之后还剩几轮（顶层用户消息）。它是"这次回退到底丢了东西没有"
 // 的判据：回退到最新节点是个空操作，那时不该重置会话、也不该重建上下文。
-func countDiscardedTurns(ctx context.Context, q checkpointQueryer, conversationID string, createdAt time.Time) (int, error) {
+func countDiscardedTurns(ctx context.Context, q checkpointQueryer, conversationID string, checkpoint conversationCheckpoint) (int, error) {
+	cutoff, rewoundAt, err := checkpointVisibilityFor(ctx, q, conversationID)
+	if err != nil {
+		return 0, err
+	}
+	query := `select count(distinct coalesce(nullif(run_id,''),id)) from messages where conversation_id=? and parent_tool_use_id='' and role='user' and ` + afterCheckpoint
+	args := []any{conversationID, checkpoint.CreatedAt, checkpoint.RunID, conversationID}
+	if clause, values := checkpointVisibilityClause("created_at", cutoff, rewoundAt); clause != "" {
+		query += " and " + clause
+		args = append(args, values...)
+	}
 	var count int
-	err := q.QueryRowContext(ctx, `select count(*) from messages where conversation_id=? and parent_tool_use_id='' and role='user' and created_at > ?`, conversationID, createdAt).Scan(&count)
+	err = q.QueryRowContext(ctx, query, args...).Scan(&count)
 	return count, err
 }
 
 // rebuildConversationSession 重置原生会话身份并置位"下一轮重建上下文"。
 // 只改身份与标志：消息、节点、工作区都不动。
-func (s *Server) rebuildConversationSession(ctx context.Context, conversationID string) error {
+func rebuildConversationSession(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, conversationID string) (string, error) {
 	sessionID := uuid.NewString()
-	_, err := s.db.ExecContext(ctx, `update conversations set agent_session_id=?, claude_session_id=case when agent_id='claude-code' then ? else claude_session_id end, agent_initialized=0, claude_initialized=0, pending_context_rebuild=1 where id=?`, sessionID, sessionID, conversationID)
-	return err
+	_, err := db.ExecContext(ctx, `update conversations set agent_session_id=?, claude_session_id=case when agent_id='claude-code' then ? else claude_session_id end, agent_initialized=0, claude_initialized=0, pending_context_rebuild=1 where id=?`, sessionID, sessionID, conversationID)
+	return sessionID, err
 }
 
 // clearContextRebuildFlag 在**这一轮真的跑完**之后清位（finishRun，status=completed）。
@@ -1642,9 +2050,12 @@ func (s *Server) contextRebuildPreamble(ctx context.Context, tx *sql.Tx, convers
 		lines[left], lines[right] = lines[right], lines[left]
 	}
 	var builder strings.Builder
-	builder.WriteString("【会话回退】这条会话已回退到此前某个节点：项目工作区里的代码已恢复到那一刻的状态，\n")
-	builder.WriteString("那之后做过的改动全部作废。你是刚启动的新进程，只保留下面这段历史；\n")
-	builder.WriteString("不要把回退之后做过的事当成现状，也不要引用它。\n")
+	if cutoff != nil {
+		builder.WriteString("【会话回退】只沿用下面保留的历史，不要引用已回退的对话。\n")
+	} else {
+		builder.WriteString("【历史重建】请根据下面保留的对话历史继续工作。\n")
+	}
+	builder.WriteString("历史记录中的文件状态可能已变化，请以当前工作区的实际内容为准。\n")
 	if omitted > 0 {
 		fmt.Fprintf(&builder, "（更早的 %d 条消息已省略）\n", omitted)
 	}

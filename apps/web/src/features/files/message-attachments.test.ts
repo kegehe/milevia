@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { uploadMessageFiles } from "./MessageAttachments";
+import { createMobileFsRequest } from "./mobile-fs-request";
 
 test("局域网 HTTP 缺少 crypto 或 randomUUID 时仍能上传附件", async () => {
   const original = Object.getOwnPropertyDescriptor(globalThis, "crypto");
@@ -46,10 +47,50 @@ test("附件数量和合计限制在创建目录之前拒绝", async () => {
 test("手机附件复用中继文件上限，取消后不再继续上传", async () => {
   const request = async <T>(_url: string, init?: RequestInit): Promise<T> => {
     assert.notEqual(init?.method, "PUT");
-    return {} as T;
+    return { workspaceId: "workspace-a" } as T;
   };
   await assert.rejects(uploadMessageFiles([new File([new Uint8Array(256 * 1024 + 1)], "large.bin")], "p", request, true), /256 KiB/);
   const controller = new AbortController();
   controller.abort();
   await assert.rejects(uploadMessageFiles([new File(["x"], "small.txt")], "p", request, false, controller.signal), { name: "AbortError" });
+});
+
+test("手机聊天附件首次上传和中途切换工作区使用同一工作区标识", async () => {
+  for (const switchWorkspace of [false, true]) {
+    const calls: Array<[string, string | undefined]> = [];
+    let active = "workspace-a";
+    const files = createMobileFsRequest({
+      transport: async (op, params) => {
+        const { workspaceId } = params as { workspaceId?: string };
+        calls.push([op, workspaceId]);
+        if (op === "fs.tree") return { ok: true, status: 200, data: { workspaceId: active } };
+        if (workspaceId !== active) return { ok: false, status: 409, code: "workspace_changed", error: "工作区已切换" };
+        if (op === "fs.mkdir" && switchWorkspace) active = "workspace-b";
+        return { ok: true, status: 200 };
+      },
+    });
+    const request = uploadMessageFiles([new File(["note"], "note.txt")], "p", files.request, true);
+    if (switchWorkspace) await assert.rejects(request, /工作区已切换/);
+    else assert.equal((await request).length, 1);
+    assert.deepEqual(calls, [
+      ["fs.tree", undefined], ["fs.mkdir", "workspace-a"], ["fs.mkdir", "workspace-a"],
+      ...(switchWorkspace ? [] : [["fs.write", "workspace-a"]]),
+    ]);
+  }
+});
+
+test("手机批量上传部分写入后切换工作区，不返回旧目录里的附件", async () => {
+  let written = 0;
+  const files = createMobileFsRequest({
+    transport: async (op) => {
+      if (op === "fs.tree") return { ok: true, status: 200, data: { workspaceId: "workspace-a" } };
+      if (op === "fs.write" && ++written > 1) return { ok: false, status: 409, code: "workspace_changed", error: "工作区已切换" };
+      return { ok: true, status: 200 };
+    },
+  });
+  await assert.rejects(uploadMessageFiles(
+    [new File(["one"], "one.txt"), new File(["two"], "two.txt"), new File(["three"], "three.txt")],
+    "p", files.request, true,
+  ), /工作区已切换/);
+  assert.equal(written, 2);
 });

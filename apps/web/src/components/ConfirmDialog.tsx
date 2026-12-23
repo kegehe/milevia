@@ -37,6 +37,7 @@ export interface ConfirmDialogProps {
   object?: ConfirmDialogObject;
   /** 触发控件已移除或不可用时的焦点落点。 */
   fallbackFocus?: () => HTMLElement | null;
+  alternateActions?: { label: string; onClick: () => void }[];
   /** 确认失败且弹窗仍打开时，显示抛出的错误以便重试。 */
   onConfirm: () => void | Promise<void>;
   onCancel: () => void;
@@ -97,7 +98,7 @@ function tabbableElements(scope: HTMLElement) {
     .sort((a, b) => (a.tabIndex > 0 ? a.tabIndex : Infinity) - (b.tabIndex > 0 ? b.tabIndex : Infinity));
 }
 
-export function ConfirmDialog({ title, message, confirmLabel = "确认", busyLabel = "处理中", danger, busy, className, icon, centered, holdMs, holdLabel = "按住确认", meta, impact, object, fallbackFocus, onConfirm, onCancel }: ConfirmDialogProps) {
+export function ConfirmDialog({ title, message, confirmLabel = "确认", busyLabel = "处理中", danger, busy, className, icon, centered, holdMs, holdLabel = "按住确认", meta, impact, object, fallbackFocus, alternateActions, onConfirm, onCancel }: ConfirmDialogProps) {
   const [confirmError, setConfirmError] = useState("");
   // holdMs 模式：按住期间 fill 从 0 过渡到 100%，transitionend 才真正提交确认；
   // 提前松手（鼠标抬起 / 指针丢失 / 按键抬起）走 cancelHold，宽度退回 0。
@@ -332,6 +333,7 @@ export function ConfirmDialog({ title, message, confirmLabel = "确认", busyLab
           </div>
         ) : (
           <footer>
+            {alternateActions?.map(({ label, onClick }) => <button key={label} type="button" className="secondary" disabled={busy} onClick={onClick}>{label}</button>)}
             <button ref={cancelRef} type="button" className="secondary" disabled={busy} onClick={onCancel}>取消</button>
             <button type="button" className={danger ? "primary danger" : "primary"} disabled={busy} onClick={() => void handleConfirm()}>
               {busy ? busyLabel : confirmLabel}

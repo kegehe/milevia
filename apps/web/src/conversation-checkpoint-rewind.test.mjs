@@ -66,24 +66,23 @@ test("节点列表跟着回合刷新，否则刚跑完的那一轮永远不出�
 test("确认框说清代价：丢几轮、代码会不会被改回去、两端同一份文案", () => {
   // 回退是不可撤销的破坏性操作：早先那句"这会停止当前会话上下文"既没说丢几轮，
   // 也没说快照之后新建的文件会被删除。文案收口在 lib/conversation-rewind，两端共用。
-  assert.match(conversationPage, /import \{ checkpointHasCode, rewindConfirmAction, rewindConfirmBody, rewindConfirmTitle, rewindPrimaryMode \} from "\.\.\/lib\/conversation-rewind";/);
+  assert.match(conversationPage, /import \{ checkpointHasCode, countDiscardedTurns, rewindConfirmAction, rewindConfirmBody, rewindConfirmTitle, rewindPrimaryMode \} from "\.\.\/lib\/conversation-rewind";/);
   assert.match(conversationPage, /const request = \{ mode, fork, discarded: discardedTurnsAfter\(checkpoint\) \};/);
   // 桌面端用自绘 ConfirmDialog（标题 + 正文分开），不再弹原生 window.confirm。
   assert.match(conversationPage, /title: rewindConfirmTitle\(request\),\s*message: rewindConfirmBody\(checkpoint, request\),\s*confirmLabel: rewindConfirmAction\(request, false\),\s*busyLabel: rewindConfirmAction\(request, true\),/);
   assert.doesNotMatch(conversationPage, /window\.confirm\(/);
   // 手机端的两个数（默认动作 / 会丢几轮）在一次渲染里算一次，判据与桌面端同源。
-  assert.match(mobilePage, /const rewindRequest = rewindTarget \? \{ mode: rewindPrimaryMode\(rewindTarget\), discarded: rewindDiscardedTurns\(rewindTarget\) \} : null;/);
+  assert.match(mobilePage, /const rewindRequest = rewindTarget \? \{ mode: rewindTarget\.mode, discarded: rewindDiscardedTurns\(rewindTarget\.checkpoint\) \} : null;/);
   assert.match(mobilePage, /<h2 id="mobile-rewind-title">\{rewindConfirmTitle\(rewindRequest\)\}<\/h2>/);
   // 标题已经在 h2 里，正文不能再重复一遍标题 —— 两端都吃 rewindConfirmBody。
-  assert.match(mobilePage, /<p>\{rewindConfirmBody\(rewindTarget, rewindRequest\)\}<\/p>/);
+  assert.match(mobilePage, /<p>\{rewindConfirmBody\(rewindTarget\.checkpoint, rewindRequest\)\}<\/p>/);
   // 手机端**只**有一次确认：确认框本身就是那一层（再套一个原生 window.confirm 等于对同一个
   // 不可撤销动作确认两次，而手机端别处从不使用原生 confirm）。
   assert.doesNotMatch(mobilePage, /window\.confirm\(/);
-  assert.match(mobilePage, /const request = \{ mode: rewindPrimaryMode\(target\), discarded: rewindDiscardedTurns\(target\) \};\s*setRewindTarget\(null\);/);
-  // 丢几轮 = 节点之后还剩几条顶层用户消息（子代理消息不算一轮）。
-  assert.match(conversationPage, /messages\.filter\(\(message\) => message\.role === "user" && !message\.parentToolUseId && message\.createdAt > checkpoint\.createdAt\)\.length/);
+  assert.match(conversationPage, /countDiscardedTurns\(messages, checkpoint\)/);
+  assert.match(mobilePage, /return countDiscardedTurns\(conversationTimeline/);
   // 共用模块本身：三句代价必须都在，且"不可撤销"的后果要具体到文件。
-  assert.match(rewindLib, /快照之后新建的文件会被删除/);
+  assert.match(rewindLib, /快照之后新建的文件可能被删除/);
   // "重建模型上下文"必须写进去：服务端真的换了原生会话并把历史喂回去，说"模型不受影响"
   // 是旧行为（用户会以为模型还记得被回退掉的回合）。
   assert.match(rewindLib, /重建模型上下文/);
@@ -110,7 +109,7 @@ test("时间线回退回调身份稳定，不把 memo 的时间线整条拖着�
 test("手机端的回退入口在消息 ⋯ 菜单里，且破坏性动作要有自己的确认层", () => {
   // 入口：用户消息、这一轮有节点时才出现；点它只**打开确认框**，不在菜单里直接执行。
   assert.match(mobilePage, /entry\.message\.role === "user" && checkpointByRun\.has\(entry\.message\.runId \|\| ""\) && <button/);
-  assert.match(mobilePage, /const target = checkpointByRun\.get\(entry\.message\.runId \|\| ""\); closeMessageActions\(\); if \(target\) setRewindTarget\(target\);/);
+  assert.match(mobilePage, /const target = checkpointByRun\.get\(entry\.message\.runId \|\| ""\); closeMessageActions\(\); if \(target\) setRewindTarget\(\{ checkpoint: target, mode: rewindPrimaryMode\(target\) \}\);/);
   // 确认层是 position: fixed 的一层，必须被返回键优先收掉（与「强制停止」同一条：
   // 漏掉这一句，返回键会一路退掉会话层，而「确认回退」仍可点）。
   assert.match(mobilePage, /if \(rewindTarget\) \{ setRewindTarget\(null\); return true; \}/);
@@ -118,10 +117,10 @@ test("手机端的回退入口在消息 ⋯ 菜单里，且破坏性动作要有
   // 复位语义不变（换会话就无条件复位）；2026-11 起同一个 effect 里还挂了交接 / 面板
   // 的复位，断言只要求这三句都在、且仍挂在 [conversation?.id] 上，不锁死中间的行。
   assert.match(mobilePage, /useEffect\(\(\) => \{\s*setStoppingConversation\(false\);\s*setStopConfirmTarget\(""\);\s*setRewindTarget\(null\);[^}]*\}, \[conversation\?\.id\]\);/);
-  // 回退走中继上那条与桌面端同形的端点，只发 mode（"从节点分支"是电脑端才有的动作）。
-  assert.match(mobilePage, /rpcTransport\("conversation\.rewind", \{ checkpointId: target\.id, mode: request\.mode \}, checkpointRewindRPCTimeoutMs\)/);
-  // 回退改了电脑端的工作区与对话：必须重读权威快照，否则手机端还停在旧内容上。
-  assert.match(mobilePage, /void loadSnapshot\(\{ force: true \}\);\s*void reloadConversationHistory\(projectID, target\.conversationId\);\s*void loadCheckpoints\(\);/);
+  assert.match(mobilePage, /startCheckpointRewind\(target\.checkpoint\.id, target\.mode, idempotencyKey\(\)\)/);
+  assert.match(mobilePage, /disabled=\{conversationProcessing \|\| rewinding\}/);
+  assert.match(mobilePage, /if \(result\.refresh && project\?\.id && conversation\?\.id\) \{\s*void loadSnapshot\(\{ force: true, silent: Boolean\(result\.error\) \}\);\s*void reloadConversationHistory\(project\.id, conversation\.id\);\s*\}/);
+  assert.match(mobilePage, /if \(result\.refresh \|\| result\.refreshCheckpoints\) void loadCheckpoints\(\);/);
 });
 
 test("conversation.css 承载常驻玻璃动作行（F′）与提示卡", () => {

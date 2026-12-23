@@ -44,7 +44,7 @@ function mergeEvent(
     if (event.startedAt != null) next.runStartedAt = event.startedAt;
     else if (existing.runStartedAt !== undefined) next.runStartedAt = existing.runStartedAt;
   }
-  if (existing.runUpdatedAt !== undefined && sameStatus(next, existing)) return prev;
+  if (existing.runUpdatedAt !== undefined && existing.runSequence === next.runSequence && sameStatus(next, existing)) return prev;
   return { ...prev, [id]: next };
 }
 

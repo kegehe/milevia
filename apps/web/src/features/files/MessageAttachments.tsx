@@ -29,11 +29,22 @@ export async function uploadMessageFiles(files: File[], projectID: string, reque
   const id = globalThis.crypto?.randomUUID?.() ?? `upload-${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
   const dir = `${base}/${id}`;
   const endpoint = `/api/projects/${projectID}/fs`;
-  // The filesystem endpoints enforce the conversation workspace and write lease.
-  await request(`${endpoint}/mkdir`, { method: "POST", body: JSON.stringify({ path: base }), signal });
-  await request(`${endpoint}/mkdir`, { method: "POST", body: JSON.stringify({ path: dir }), signal });
-  const result = await uploadFiles({ files, dirPath: dir, endpoint: `${endpoint}/write`, request, mobile, signal });
+  let workspaceId: string | undefined;
+  if (mobile) {
+    const workspace = await request<{ workspaceId?: string }>(`${endpoint}/tree?workspaceOnly=true`, { signal });
+    workspaceId = workspace?.workspaceId;
+    if (!workspaceId) throw new Error("无法确认附件上传的工作区，请重试");
+  }
+  // 两次建目录和本批文件都使用开始上传时的工作区。
+  for (const path of [base, dir]) {
+    signal.throwIfAborted();
+    await request(`${endpoint}/mkdir`, { method: "POST", body: JSON.stringify({ path, workspaceId }), signal });
+  }
+  const result = await uploadFiles({ files, dirPath: dir, workspaceId, endpoint: `${endpoint}/write`, request, mobile, signal });
   signal.throwIfAborted();
+  if (result.workspaceChanged) {
+    throw new Error(result.failures[0]?.message || "工作区已切换，请重新添加附件");
+  }
   if (result.failures.length) {
     const message = result.failures.map((failure) => `${failure.name}：${failure.message}`).join("；");
     if (!result.uploaded.length) throw new Error(message);

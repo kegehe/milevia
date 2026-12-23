@@ -331,7 +331,7 @@ func TestProjectMCPAllowMcpJsonControlsStrictMode(t *testing.T) {
 		t.Fatal("strict mode must be on by default")
 	}
 
-	if err := s.setProjectMCPAllowMcpJson(ctx, projectID, true); err != nil {
+	if err := setProjectMCPAllowMcpJson(ctx, s.db, projectID, true); err != nil {
 		t.Fatalf("allow mcp.json: %v", err)
 	}
 	injection2 := s.prepareMCPInjection(ctx, projectID, projectPath, "claude-code", "windows-local", "run-2")

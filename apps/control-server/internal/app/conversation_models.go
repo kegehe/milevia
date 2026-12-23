@@ -301,6 +301,9 @@ func (s *Server) setConversationReasoningEffort(w http.ResponseWriter, r *http.R
 	}
 	s.projectLifecycleMu.Lock()
 	defer s.projectLifecycleMu.Unlock()
+	if s.rejectCheckpointRewind(w, id) {
+		return
+	}
 	if err := rejectActiveSupervisionConversation(r.Context(), s.db, id); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
@@ -468,6 +471,9 @@ func (s *Server) setConversationModel(w http.ResponseWriter, r *http.Request) {
 	// 与清空会话、激活会话、改权限保持同一把顺序锁。
 	s.projectLifecycleMu.Lock()
 	defer s.projectLifecycleMu.Unlock()
+	if s.rejectCheckpointRewind(w, chi.URLParam(r, "conversationID")) {
+		return
+	}
 	if err := rejectActiveSupervisionConversation(r.Context(), s.db, chi.URLParam(r, "conversationID")); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return

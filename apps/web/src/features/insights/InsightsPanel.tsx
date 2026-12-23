@@ -143,7 +143,7 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
   const [isSubmittingVerification, setIsSubmittingVerification] = useState(false);
   const [addAllBusy, setAddAllBusy] = useState(false);
   // 「全部添加为任务」的确认框：批量转换会一次硬删全部建议，误触成本高，需确认。
-  const [confirmAddAll, setConfirmAddAll] = useState(false);
+  const [confirmAddAll, setConfirmAddAll] = useState<{ findings: InsightFinding[]; count: number; revision: string } | null>(null);
   // 批量删除：选择模式 + 选择集（跨有效 / 已失效 / 已忽略三个列表共用一份 id 集）。
   // 记录打开确认框时的范围，后续列表刷新不会替用户确认新范围。
   const [selectMode, setSelectMode] = useState(false);
@@ -351,7 +351,7 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
     setSelectMode(false);
     setSelected(new Set());
     setConfirmBulkDelete(null);
-    setConfirmAddAll(false);
+    setConfirmAddAll(null);
     setListError("");
   }, [defaultAgentID, projectID]);
 
@@ -525,13 +525,14 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
   // 一键把当前全部有效建议添加为任务：后端逐条转换并硬删建议，复核中/已失效自动跳过。
   // 返回 created/skipped/failed 汇总；刷新后已转换的建议从列表消失。
   const addAllToTasks = async () => {
-    if (addAllBusy || running || busy) return;
+    if (!confirmAddAll || addAllBusy || running || busy) return;
+    if (confirmAddAll.revision !== openRevision) throw new Error("有效建议已变化，请关闭弹窗并重新确认");
     setAddAllBusy(true);
     try {
       const res = await request<{ created: number; skipped: number; failed: number }>(`/api/projects/${projectID}/insights/to-task`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: "{}",
+        body: JSON.stringify({ expectedOpenRevision: confirmAddAll.revision }),
       });
       if (!isActiveProject()) return;
       if (res.created > 0) {
@@ -548,9 +549,10 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
       } else {
         toast.info("当前没有可添加为任务的建议");
       }
-      setConfirmAddAll(false); // 后端已返回（含 created=0）：关闭确认框，toast 已说明结果
+      setConfirmAddAll(null); // 后端已返回（含 created=0）：关闭确认框，toast 已说明结果
       await loadInsights().catch(() => undefined);
     } catch (cause) {
+      if (isActiveProject()) void loadInsights().catch(() => undefined);
       if (isActiveProject()) throw cause instanceof Error ? cause : new Error("批量添加任务失败，请重试");
     } finally {
       if (isActiveProject()) setAddAllBusy(false);
@@ -1020,8 +1022,8 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
               <button
                 type="button"
                 className="insight-add-all"
-                onClick={() => setConfirmAddAll(true)}
-                disabled={running || busy || addAllBusy || openCount === 0}
+                onClick={() => { if (openRevision) setConfirmAddAll({ findings, count: openCount, revision: openRevision }); }}
+                disabled={running || busy || addAllBusy || openCount === 0 || !openRevision}
                 title="把当前全部有效建议一键添加为任务（复核中的、已有未完成任务的自动跳过）"
               >
                 {addAllBusy ? "正在添加…" : "全部添加为任务"}
@@ -1271,11 +1273,11 @@ export function InsightsPanel({ variant, projectID, runnerID, request, fail, onO
       {confirmAddAll && (
         <AddAllTasksDialog
           mobile={isMobile}
-          findings={findings}
-          openCount={openCount}
+          findings={confirmAddAll.findings}
+          openCount={confirmAddAll.count}
           busy={addAllBusy}
           onConfirm={addAllToTasks}
-          onCancel={() => setConfirmAddAll(false)}
+          onCancel={() => setConfirmAddAll(null)}
         />
       )}
 

@@ -950,6 +950,34 @@ func TestCredentialPoolSkipsCoolingMember(t *testing.T) {
 	if selectedRevisionID != second.CurrentRevisionID {
 		t.Fatalf("selected cooling member %q, want available member %q", selectedRevisionID, second.CurrentRevisionID)
 	}
+
+	// 解除冷却并允许并发。第一位成员仍有任务时，第二次轮询不能再次命中它。
+	for _, stmt := range []string{
+		`update quota_group_state set cooldown_until=null`,
+		`update quota_groups set max_concurrency=2`,
+		`update credential_pool_state set next_member_offset=0`,
+		`insert into conversations(id,project_id,claude_session_id,status,is_current,created_at) values ('pool-c','cooling-project','pool-s','idle',1,CURRENT_TIMESTAMP)`,
+		`insert into runs(id,conversation_id,status,created_at) values ('pool-r','pool-c','running',CURRENT_TIMESTAMP)`,
+	} {
+		if _, err := tx.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pick := func() string {
+		t.Helper()
+		id, err := server.selectPoolProfileRevisionTx(context.Background(), tx, selection.RouteRevisionID, server.localRunnerID(), "claude-code")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	busy := pick()
+	if err := server.reserveProfileQuotaTx(context.Background(), tx, "pool-r", busy); err != nil {
+		t.Fatal(err)
+	}
+	if pick() == busy {
+		t.Fatal("round robin selected the busy member twice")
+	}
 }
 
 func TestCredentialPoolPreservesMemberRevisionSnapshot(t *testing.T) {

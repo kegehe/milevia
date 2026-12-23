@@ -29,6 +29,7 @@ interface FilesPanelProps {
   onOpenInExplorer?: (path: string, workspaceId: string) => Promise<unknown>;
   nativeDownload?: boolean;
   registerNavigationGuard: (guard: NavigationGuard | null) => void;
+  onRefreshTree?: () => void;
   // 进入面板时自动打开的文件（相对项目根的路径）。用于从其它页面深链跳到某个文件，
   // 例如优化建议卡片的「查看文件」。只在挂载后消费一次。
   initialPath?: string | null;
@@ -87,18 +88,18 @@ type FileDropTarget = (FileUploadTarget & { itemPath?: string }) | { dirPath: nu
 
 const unavailableDropTargetMessage = "目标条目已失效，请在文件树加载后重新拖入";
 
-function fileDropTarget(target: EventTarget | null, resolveTarget: ResolveTreeUploadTarget | null, requireWorkspace: boolean): FileDropTarget {
+function fileDropTarget(target: EventTarget | null, resolveTarget: ResolveTreeUploadTarget | null): FileDropTarget {
   // 箭头、缩进与行内留白都属于该条目，但在 react-complex-tree 中不在标题节点里。
   const row = target instanceof Element ? target.closest("[data-rct-item-container]") : null;
   if (!row) {
     const workspaceId = resolveTarget?.("root")?.workspaceId;
-    return requireWorkspace && !workspaceId ? { dirPath: null } : { dirPath: "", workspaceId };
+    return !workspaceId ? { dirPath: null } : { dirPath: "", workspaceId };
   }
   const itemId = row.querySelector("[data-rct-item-id]")?.getAttribute("data-rct-item-id");
   const entry = itemId ? resolveTarget?.(itemId) : undefined;
   const title = row.querySelector<HTMLElement>("[data-file-upload-directory]");
   // 工作区切换或刷新期间，旧行可能还留在 DOM 上。命中旧行时阻止上传。
-  if (!entry || (requireWorkspace && !entry.workspaceId) ||
+  if (!entry || !entry.workspaceId ||
       entry.dirPath !== title?.dataset.fileUploadDirectory || entry.workspaceId !== title?.dataset.fileUploadWorkspace) {
     return { dirPath: null };
   }
@@ -116,6 +117,7 @@ export function FilesPanel({
   onOpenInExplorer,
   nativeDownload,
   registerNavigationGuard,
+  onRefreshTree,
   initialPath,
   onInitialPathConsumed,
   media,
@@ -201,7 +203,7 @@ export function FilesPanel({
   const uploadControllerRef = useRef<AbortController | null>(null);
   const occupiedRef = useRef(isWorkspaceOccupied);
   occupiedRef.current = isWorkspaceOccupied;
-  const [pendingDiscard, setPendingDiscard] = useState<{ files: OpenFile[]; proceed: () => void } | null>(null);
+  const [pendingDiscard, setPendingDiscard] = useState<{ files: OpenFile[]; proceed: () => void; cancel?: () => void } | null>(null);
   const [mobileView, setMobileView] = useState<"tree" | "editor">("tree");
   const [openingFile, setOpeningFile] = useState<{ path: string; name: string } | null>(null);
   const openSelectionRef = useRef(0);
@@ -268,10 +270,10 @@ export function FilesPanel({
 
   const checkFileWorkspace = useCallback((expectedWorkspace?: string) => {
     if (tabScopeRef.current !== tabScope) return false;
-    if (mobile || (expectedWorkspace && expectedWorkspace === workspaceId)) return true;
+    if (expectedWorkspace && expectedWorkspace === workspaceId) return true;
     setError(workspaceChangedMessage);
     return false;
-  }, [mobile, tabScope, workspaceId]);
+  }, [tabScope, workspaceId]);
 
   const viewerRequest = useCallback(<T,>(url: string, init?: RequestInit) => (
     request<T>(workspaceId ? `${url}${url.includes("?") ? "&" : "?"}workspaceId=${encodeURIComponent(workspaceId)}` : url, init)
@@ -329,7 +331,7 @@ export function FilesPanel({
   const chooseUpload = useCallback((target: FileUploadTarget) => {
     if (moveInFlight.current) return;
     if (occupiedRef.current || uploadControllerRef.current) return;
-    if (!mobile && !target.workspaceId) {
+    if (!target.workspaceId) {
       setError("无法确认上传工作区，请刷新文件树后重试。");
       return;
     }
@@ -337,14 +339,17 @@ export function FilesPanel({
     uploadInputRef.current?.click();
   }, [mobile, projectId, conversationId, request]);
 
-  const requestDiscard = useCallback((files: OpenFile[], proceed: () => void) => {
-    if (moveInFlight.current) return;
+  const requestDiscard = useCallback((files: OpenFile[], proceed: () => void, cancel?: () => void) => {
+    if (moveInFlight.current) {
+      cancel?.();
+      return;
+    }
     const dirtyFiles = files.filter((file) => file.isDirty);
     if (dirtyFiles.length === 0) {
       proceed();
       return;
     }
-    setPendingDiscard({ files: dirtyFiles, proceed });
+    setPendingDiscard({ files: dirtyFiles, proceed, cancel });
   }, []);
 
   const hasDirtyFiles = [...tabsByWorkspace.values()].some((files) => files.some((file) => file.isDirty));
@@ -354,7 +359,7 @@ export function FilesPanel({
       registerNavigationGuard(null);
       return;
     }
-    registerNavigationGuard((proceed) => requestDiscard([...allTabsRef.current.values()].flat(), proceed));
+    registerNavigationGuard((proceed, cancel) => requestDiscard([...allTabsRef.current.values()].flat(), proceed, cancel));
     return () => registerNavigationGuard(null);
   }, [hasDirtyFiles, moving, registerNavigationGuard, requestDiscard]);
 
@@ -374,8 +379,9 @@ export function FilesPanel({
     setShowDeleteConfirm(null);
     setMoveSelection(null);
     // ESC / 点遮罩 = 取消放弃，用户的未保存编辑照旧留着
+    pendingDiscard?.cancel?.();
     setPendingDiscard(null);
-  }, []);
+  }, [pendingDiscard]);
 
   useEffect(() => {
     if (!activeDialog) return;
@@ -596,7 +602,7 @@ export function FilesPanel({
   const initialPathConsumedRef = useRef<string | null>(null);
   useEffect(() => {
     const target = initialPath?.trim();
-    if (!target || initialPathConsumedRef.current === target || (!mobile && !workspaceId)) return;
+    if (!target || initialPathConsumedRef.current === target || !workspaceId) return;
     initialPathConsumedRef.current = target;
     const name = target.split(/[\\/]/).pop() || target;
     void openFile(target, name, workspaceId, !mobile);
@@ -1176,7 +1182,7 @@ export function FilesPanel({
           event.dataTransfer.dropEffect = "none";
           return;
         }
-        const target = fileDropTarget(event.target, resolveUploadTargetRef.current, !mobile);
+        const target = fileDropTarget(event.target, resolveUploadTargetRef.current);
         event.dataTransfer.dropEffect = uploadBlocked || target.dirPath === null ? "none" : "copy";
         setDropTarget((current) => current?.dirPath === target.dirPath && current?.itemPath === target.itemPath &&
           current?.workspaceId === target.workspaceId ? current : target);
@@ -1190,7 +1196,7 @@ export function FilesPanel({
         event.stopPropagation();
         setDropTarget(null);
         if (nativeDownload && projectDownload.isDraggingOut()) return;
-        const target = fileDropTarget(event.target, resolveUploadTargetRef.current, !mobile);
+        const target = fileDropTarget(event.target, resolveUploadTargetRef.current);
         if (uploadBlocked || target.dirPath === null) {
           setError(uploadBlocked ?? unavailableDropTargetMessage);
           return;
@@ -1308,6 +1314,7 @@ export function FilesPanel({
             onCreateFile={handleCreateFile}
             onCreateDir={handleCreateDir}
             onWorkspaceLoaded={onWorkspaceLoaded}
+            onRefresh={onRefreshTree}
             onUpload={chooseUpload}
             uploadToSelection={!mobile}
             uploading={uploadProgress !== null}

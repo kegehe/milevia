@@ -502,6 +502,103 @@ func TestSuccessfulSSHReconnectReplacesAndClosesOldRunner(t *testing.T) {
 	}
 }
 
+func TestSSHReconnectAllowsLocalAdmissionAndRejectsStaleCandidate(t *testing.T) {
+	server := newTestServer(t)
+	seedCheckpointConversation(t, server)
+	server.runner = &stubRunner{ready: true}
+	connection := seedSSHConnectionForTest(t, server, "disconnected")
+	client := &sshClient{}
+	entered, resume := make(chan struct{}), make(chan struct{})
+	server.sshPrepare = func(ctx context.Context, c SSHConnection) (*sshRunner, RunnerMeta, error) {
+		close(entered)
+		select {
+		case <-ctx.Done():
+			return nil, RunnerMeta{}, ctx.Err()
+		case <-resume:
+			return &sshRunner{client: client, rootPath: c.RootPath}, RunnerMeta{ID: "ssh-" + c.ID}, nil
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	reconnect := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		server.routes().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/ssh-connections/"+connection.ID+"/connect", nil).WithContext(ctx))
+		reconnect <- w
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("SSH preparation never started")
+	}
+	local := make(chan error, 1)
+	go func() {
+		_, _, _, status, err := server.startMessage(ctx, "checkpoint-conversation", "local message", "", nil)
+		if status != http.StatusAccepted {
+			local <- fmt.Errorf("local admission status=%d: %v", status, err)
+			return
+		}
+		local <- nil
+	}()
+	select {
+	case err := <-local:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("local message admission was blocked by SSH preparation")
+	}
+
+	disconnected := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		server.routes().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/ssh-connections/"+connection.ID+"/disconnect", nil).WithContext(ctx))
+		disconnected <- w
+	}()
+	select {
+	case w := <-disconnected:
+		if w.Code != http.StatusOK {
+			t.Fatalf("disconnect status=%d body=%s", w.Code, w.Body)
+		}
+	case <-ctx.Done():
+		t.Fatal("disconnect was blocked by SSH preparation")
+	}
+	close(resume)
+	select {
+	case w := <-reconnect:
+		if w.Code != http.StatusConflict || !client.closed {
+			t.Fatalf("stale reconnect status=%d closed=%v body=%s", w.Code, client.closed, w.Body)
+		}
+	case <-ctx.Done():
+		t.Fatal("reconnect did not finish")
+	}
+	if _, ok := server.runnerRegistry.get("ssh-" + connection.ID); ok {
+		t.Fatal("stale SSH client was registered after disconnect")
+	}
+}
+
+func TestSSHReconnectRechecksActivityAfterPreparation(t *testing.T) {
+	server := newTestServer(t)
+	seedCheckpointConversation(t, server)
+	connection := seedSSHConnectionForTest(t, server, "connected")
+	runnerID := "ssh-" + connection.ID
+	oldRunner := &sshRunner{client: &sshClient{}, rootPath: connection.RootPath}
+	server.runnerRegistry.register(runnerID, oldRunner, RunnerMeta{ID: runnerID})
+	candidate := &sshClient{}
+	server.sshPrepare = func(ctx context.Context, c SSHConnection) (*sshRunner, RunnerMeta, error) {
+		_, err := server.db.ExecContext(ctx, "insert into runs(id,conversation_id,agent_runtime_id,status,created_at) values ('new-ssh-run','checkpoint-conversation',?,'queued',?)", runnerID, time.Now().UTC())
+		if err != nil {
+			return nil, RunnerMeta{}, err
+		}
+		return &sshRunner{client: candidate, rootPath: c.RootPath}, RunnerMeta{ID: runnerID}, nil
+	}
+	err := server.tryConnectAndRegister(t.Context(), connection)
+	runner, _ := server.runnerRegistry.get(runnerID)
+	if !errors.Is(err, errSSHRunnerActive) || runner != oldRunner || oldRunner.client.closed || !candidate.closed {
+		t.Fatalf("reconnect error=%v old retained=%v old closed=%v candidate closed=%v", err, runner == oldRunner, oldRunner.client.closed, candidate.closed)
+	}
+}
+
 func TestActiveSSHRunnerCannotReconnectOrDisconnect(t *testing.T) {
 	server := newTestServer(t)
 	connection := seedSSHConnectionForTest(t, server, "connected")
@@ -560,6 +657,26 @@ func TestRecoverSSHConnectionsReleasesRowsBeforeReconnecting(t *testing.T) {
 	}
 	if _, ok := server.runnerRegistry.get("ssh-connection"); !ok {
 		t.Fatal("recovered SSH runner was not registered")
+	}
+}
+
+func TestRecoverSSHConnectionWithRetainedRun(t *testing.T) {
+	server := newTestServer(t)
+	seedCheckpointConversation(t, server)
+	connection := seedSSHConnectionForTest(t, server, "connected")
+	runnerID := "ssh-" + connection.ID
+	// 恢复阶段可能仍有监管任务的待处理记录，且这时没有旧连接可替换。
+	if _, err := server.db.Exec("insert into runs(id,conversation_id,agent_runtime_id,status,created_at) values ('retained-run','checkpoint-conversation',?,'queued',?)", runnerID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	server.sshPrepare = func(_ context.Context, c SSHConnection) (*sshRunner, RunnerMeta, error) {
+		return &sshRunner{client: &sshClient{}, rootPath: c.RootPath}, RunnerMeta{ID: runnerID}, nil
+	}
+	if err := server.recoverSSHConnections(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := server.runnerRegistry.get(runnerID); !ok {
+		t.Fatal("startup recovery did not restore the SSH runner")
 	}
 }
 
@@ -787,11 +904,15 @@ func TestUpdateConnectedConnectionFailingReconnectKeepsConnectedStatus(t *testin
 	server.sshPrepare = func(context.Context, SSHConnection) (*sshRunner, RunnerMeta, error) {
 		return nil, RunnerMeta{}, errors.New("remote host unreachable")
 	}
-	body := `{"name":"renamed","host":"example.test","user":"dev","privateKeyPath":"/tmp/test-key","authMethod":"key","password":"","rootPath":"/srv/projects","hostKey":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBd875TBQVvl6l2xrvhta9tuJAvo0toGSWCQaQsBRzYd","connect":true}`
+	body := `{"name":"renamed","host":"other.example.test","user":"dev","privateKeyPath":"/tmp/test-key","authMethod":"key","password":"","rootPath":"/srv/projects","hostKey":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBd875TBQVvl6l2xrvhta9tuJAvo0toGSWCQaQsBRzYd","connect":true}`
 	response := httptest.NewRecorder()
 	server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/api/ssh-connections/"+connection.ID, strings.NewReader(body)))
-	if response.Code != http.StatusOK {
+	if response.Code != http.StatusBadRequest {
 		t.Fatalf("update status=%d body=%s", response.Code, response.Body.String())
+	}
+	updated, err := server.loadSSHConnection(context.Background(), connection.ID)
+	if err != nil || updated.Host != connection.Host || updated.Name != connection.Name {
+		t.Fatal("failed reconnect changed the saved target")
 	}
 	// 旧 runner 应仍存活。
 	if runner, ok := server.runnerRegistry.get(runnerID); !ok || runner != oldRunner {

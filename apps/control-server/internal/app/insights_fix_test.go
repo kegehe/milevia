@@ -473,7 +473,7 @@ func TestInsightDismissHidesAndSuppressesRescan(t *testing.T) {
 	if len(targets) != 0 {
 		t.Fatalf("dismissed finding should not be a verify target, got %d", len(targets))
 	}
-	toTask, err := server.resolveToTaskTargets(context.Background(), projectID, nil)
+	toTask, err := server.resolveToTaskTargets(context.Background(), projectID, nil, "")
 	if err != nil {
 		t.Fatalf("resolve to-task targets: %v", err)
 	}

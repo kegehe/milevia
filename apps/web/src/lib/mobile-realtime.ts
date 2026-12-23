@@ -1,3 +1,5 @@
+import { timestampIsAfter } from "./conversation-cutoff";
+
 export type MobileRealtimeMessage = {
   id: string;
   role: string;
@@ -36,9 +38,28 @@ export type MobileRealtimeSnapshot = {
 export type MobileRealtimeEvent = {
   type?: unknown;
   taskId?: unknown;
+  taskRunId?: unknown;
   createdAt?: unknown;
   payload?: unknown;
 };
+
+// 会话事件的 taskRunId 是该轮 run ID。旧终态不能覆盖已经开始的下一轮。
+export function staleMobileTerminal(
+  event: MobileRealtimeEvent,
+  messages: Iterable<{ id?: string; runId?: string; createdAt: string }>,
+  streaming = false,
+): boolean {
+  const runID = text(event.taskRunId) || text(record(event.payload).runId);
+  const endedAt = text(event.createdAt);
+  for (const message of messages) {
+    if (runID && message.runId === runID) continue;
+    if (timestampIsAfter(message.createdAt, endedAt)) return true;
+    // 旧流的占位可能因漏回执残留。只有时间不足以比较时才保留无法判断的另一轮流。
+    if (runID && message.runId && (streaming || message.id?.startsWith("stream-")) &&
+      (!Number.isFinite(Date.parse(message.createdAt)) || !Number.isFinite(Date.parse(endedAt)))) return true;
+  }
+  return false;
+}
 
 type RecordValue = Record<string, unknown>;
 
@@ -71,6 +92,12 @@ export function applyMobileTerminalEvent<T extends MobileRealtimeSnapshot>(snaps
   const conversationId = text(payload.conversationId);
   const taskId = text(event.taskId) || text(payload.taskId);
   const conversationStatus = terminalConversationStatus(type);
+  if (conversationStatus && conversationId) {
+    for (const project of snapshot.projects) {
+      const current = project.conversations.find((item) => item.id === conversationId);
+      if (current && staleMobileTerminal(event, current.messages)) return { snapshot, conversationId, changed: false };
+    }
+  }
   // run.* payload.status describes the run itself. Task cards use their own
   // lifecycle, so only task.* events may apply payload.status directly.
   // A stopped/failed run is known to return the task to action_required;
@@ -92,6 +119,7 @@ export function applyMobileTerminalEvent<T extends MobileRealtimeSnapshot>(snaps
     if (taskId && (taskStatus || type.startsWith("task."))) {
       const nextTasks = project.tasks.map((task) => {
         if (task.id !== taskId || !taskStatus || task.status === taskStatus) return task;
+        if (timestampIsAfter(task.updatedAt || "", createdAt)) return task;
         // A late terminal event must not regress a task that the authoritative
         // snapshot has already moved past its running state.
         if (derivedTaskStatus && task.status !== "running") return task;

@@ -365,7 +365,7 @@ test("all composer text sources are cached and conversation switches use the tar
 });
 
 test("input-history previews do not replace the unsent draft when the page closes", () => {
-  assert.match(conversationPage, /let textToPersist = historyIndex\.current === null \? textRef\.current : draftBeforeHistory\.current;/);
+  assert.match(conversationPage, /const textToPersist = historyIndex\.current === null \? textRef\.current : draftBeforeHistory\.current;/);
   assert.match(conversationPage, /saveConversationDraft\(projectId, conversationID, textToPersist\);/);
 });
 
@@ -388,7 +388,7 @@ test("scheduled send holds input until the conversation plus subagents go idle",
   assert.doesNotMatch(conversationPage, /if \(!pendingSendRef\.current\) \{/, "预约判据不许用真值");
   assert.match(conversationPage, /if \(!fired && pendingSendRef\.current !== null\)/, "拦截重试同样区分空串");
   // 触发：空闲才真正 sendContent（第一个参数是用户正文 draft，技能引用另走 skillRefs 选项）
-  assert.match(conversationPage, /if \(!isConversationIdle\(\)\) return false;\s*[\s\S]*?await sendContent(?:Ref\.current)?\(draft[,;]/s);
+  assert.match(conversationPage, /if \(!isConversationIdle\(\)\) return false;\s*[\s\S]*?const request = sendContentRef\.current\(draft[,;][\s\S]*?await request;/s);
   // 预约进行中的提示条与取消按钮。
   // 判据是 `!== null` 而不是真值：只引用了一颗技能、一行正文都没写时 content 是空串，
   // 用真值判断会让"预约条"整条消失（预约其实已经生效），用户看不到也取消不掉。
@@ -413,13 +413,15 @@ test("user-triggered stop or clear cancels a pending scheduled send", () => {
   assert.match(conversationPage, /const send = \(event: FormEvent\) => \{\s*event\.preventDefault\(\);\s*if \(changingModel\) return;\s*setShowSendMenu\(false\);/s);
 });
 
-test("a failed send restores its draft only while the original conversation remains active", () => {
+test("a failed send restores the original draft without changing another conversation's editor", () => {
   assert.match(conversationPage, /const conversationID = conversation\.id;\s*const clientRequestId = options\.clientRequestId \?\? crypto\.randomUUID\(\);\s*const routeVersion = conversationRouteVersion\.current;\s*const content = composeSkillMessage\(draft, refs\);\s*setSending\(true\);/s);
-  const catchBody = conversationPage.match(/catch \(cause\) \{\s*if \(conversationRef\.current\?\.id !== conversationID \|\| conversationRouteVersion\.current !== routeVersion\) \{([\s\S]*?)return false;\s*\}\s*if \(notifyFailure\) fail\(cause instanceof Error \? cause\.message : "无法发送消息"\);\s*if \(clearDraft && restoreOnFailure\) \{/s)?.[1];
+  const catchBody = conversationPage.match(/catch \(cause\) \{\s*if \(!conversationPageActiveRef\.current \|\| conversationRef\.current\?\.id !== conversationID \|\| projectIDRef\.current !== projectId\) \{([\s\S]*?)return false;/s)?.[1];
   assert.ok(catchBody, "离开原会话后应先退出，再恢复当前视图草稿");
+  assert.match(catchBody, /restoreStoredDraft\(conversationID, rawContent, files, refs\)/);
   // 合并恢复草稿时不能按发送上限截断，超出的附件应保留给用户处理。
-  assert.match(catchBody, /localStorage\.setItem\(key, JSON\.stringify\(merged\)\)/);
-  assert.doesNotMatch(catchBody, /\.slice\(0, 8\)/);
+  const restore = conversationPage.match(/const restoreStoredDraft = useCallback\([\s\S]*?\n  \}, \[/)?.[0] ?? "";
+  assert.match(restore, /localStorage\.setItem\(key, JSON\.stringify\(merged\)\)/);
+  assert.doesNotMatch(restore, /\.slice\(0, 8\)/);
   assert.doesNotMatch(catchBody, /setComposerText|setSkillRefs|updateAttachments|setAttachments/);
 });
 
