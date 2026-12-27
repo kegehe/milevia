@@ -5,6 +5,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -315,7 +316,21 @@ func TestProjectBotBoardMemoryAndAutomaticRecovery(t *testing.T) {
 	if retry.TaskID == "" || retry.TaskID != worker.TaskID {
 		t.Fatalf("wrong retry: %+v", retry)
 	}
-	finish(retry, errProjectBotServiceBusy)
+	for i := 0; i < 3; i++ {
+		finish(retry, errProjectBotServiceBusy)
+		status(taskTodo)
+		if early, err := s.claimProjectBotTurn(ctx); err != nil || early.ID != "" {
+			t.Fatalf("hot retry: %+v %v", early, err)
+		}
+		if _, err := s.db.Exec("update project_bot_wakeups set ready_at=0 where assignment_id=?", a.ID); err != nil {
+			t.Fatal(err)
+		}
+		retry = claim()
+		if retry.TaskID != worker.TaskID {
+			t.Fatal("lost worker")
+		}
+	}
+	finish(retry, context.DeadlineExceeded)
 	status(taskActionRequired)
 	if _, err := s.db.Exec(`update tasks set status='done',updated_at='2099-01-01 00:00:00' where id='board'`); err != nil {
 		t.Fatal(err)
@@ -841,5 +856,185 @@ when new.action_key='apply_results:workspace' begin insert into apply_test_child
 		if staged, err := projectBotGit(ctx, root, 1024, "diff", "--cached", "--name-only"); err != nil || len(staged) != 0 {
 			t.Fatalf("apply staged files: %q %v", staged, err)
 		}
+	}
+}
+
+func TestProjectBotBusyChatRecoversWithoutAnotherMessage(t *testing.T) {
+	ctx := context.Background()
+	s := projectBotTestServer(t, t.TempDir())
+	a, err := s.acceptProjectBotMessage(ctx, "bot-project", "", "", projectBotInput{Mode: "chat", Text: "核对项目入口", RequestID: "wait"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat, err := s.claimProjectBotTurn(ctx)
+	if err != nil || !chat.chat() {
+		t.Fatalf("claim: %+v %v", chat, err)
+	}
+	if err = s.finishProjectBotTurn(ctx, chat, "", true, errProjectBotServiceBusy); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := loadProjectBotAssignment(ctx, s.db, a.ProjectID, a.ID)
+	if err != nil || saved.chatNeedsRetry || saved.chatCursor != 0 || saved.chatActive != "" {
+		t.Fatalf("retained cursor: %+v %v", saved, err)
+	}
+	if early, err := s.claimProjectBotTurn(ctx); err != nil || early.ID != "" {
+		t.Fatalf("early retry: %+v %v", early, err)
+	}
+	if _, err = s.db.Exec("update project_bot_wakeups set ready_at=0 where assignment_id=?", a.ID); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := s.claimProjectBotTurn(ctx)
+	if err != nil || !retry.chat() || retry.ChatThrough != chat.ChatThrough || retry.ID == chat.ID {
+		t.Fatalf("retry: %+v %v", retry, err)
+	}
+	if err = s.finishProjectBotTurn(ctx, retry, "入口已核对", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err = s.db.QueryRow("select count(*) from project_bot_wakeups where assignment_id=?", a.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("stale timer: %d %v", count, err)
+	}
+}
+
+func TestProjectBotUnresolvedBlockerAsksAndResumes(t *testing.T) {
+	ctx := context.Background()
+	s := projectBotTestServer(t, t.TempDir())
+	a, err := s.acceptProjectBotMessage(ctx, "bot-project", "", "", projectBotInput{Mode: "work", Text: "核对数据来源", RequestID: "decision"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec("insert into project_bot_tasks(id,assignment_id,title,instruction,state,report) values('investigate',?,'调查来源','读取样例','blocked','缺少可复现的样例')", a.ID); err != nil {
+		t.Fatal(err)
+	}
+	coordinator, err := s.claimProjectBotTurn(ctx)
+	if err != nil || coordinator.ID == "" || !coordinator.AllowWork {
+		t.Fatalf("coordinator: %+v %v", coordinator, err)
+	}
+	if err = s.finishProjectBotTurn(ctx, coordinator, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	var question string
+	if err = s.db.QueryRow(`select q.id from project_bot_questions q join project_bot_events e on e.assignment_id=q.assignment_id and e.task_id=q.task_id
+ where q.assignment_id=? and q.closed=0 and e.kind='question' and e.text=q.text and q.text like '%样例%'`, a.ID).Scan(&question); err != nil {
+		t.Fatal(err)
+	}
+	if idle, err := s.claimProjectBotTurn(ctx); err != nil || idle.ID != "" {
+		t.Fatalf("loop while waiting: %+v %v", idle, err)
+	}
+	if _, err = s.acceptProjectBotMessage(ctx, a.ProjectID, a.ID, question, projectBotInput{Mode: "answer", Text: "用 fixtures/example.json", RequestID: "answer"}); err != nil {
+		t.Fatal(err)
+	}
+	answer, err := s.claimProjectBotTurn(ctx)
+	if err != nil || answer.ID == "" {
+		t.Fatalf("claim answer: %+v %v", answer, err)
+	}
+	if err = s.finishProjectBotTurn(ctx, answer, "", true, nil); err != nil {
+		t.Fatal(err)
+	}
+	worker, err := s.claimProjectBotTurn(ctx)
+	if err != nil || worker.TaskID != "investigate" {
+		t.Fatalf("lost work: %+v %v", worker, err)
+	}
+}
+
+func TestProjectBotPlannerInterruptionDiagnosesAndAsks(t *testing.T) {
+	ctx := context.Background()
+	s := projectBotTestServer(t, t.TempDir())
+	a, err := s.acceptProjectBotMessage(ctx, "bot-project", "", "", projectBotInput{Mode: "work", Text: "核对数据来源", RequestID: "coordinator-problem"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, phase := range []string{"original", "diagnostic"} {
+		turn, err := s.claimProjectBotTurn(ctx)
+		if err != nil || turn.ID == "" || turn.TaskID != "" || turn.chat() {
+			t.Fatalf("%s: %+v %v", phase, turn, err)
+		}
+		if err = s.finishProjectBotTurn(ctx, turn, "", true, context.DeadlineExceeded); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var question string
+	if err = s.db.QueryRow("select id from project_bot_questions where assignment_id=? and closed=0", a.ID).Scan(&question); err != nil {
+		t.Fatal(err)
+	}
+	if idle, err := s.claimProjectBotTurn(ctx); err != nil || idle.ID != "" {
+		t.Fatalf("unexpected retry: %+v %v", idle, err)
+	}
+	if _, err = s.acceptProjectBotMessage(ctx, a.ProjectID, a.ID, question, projectBotInput{Mode: "answer", Text: "本机已经恢复，检查本地测试", RequestID: "recovered"}); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := s.claimProjectBotTurn(ctx)
+	if err != nil || turn.ID == "" || !turn.AllowWork || turn.Assignment.State != "open" {
+		t.Fatalf("answer did not resume planner: %+v %v", turn, err)
+	}
+}
+
+func TestProjectBotWatchdogTracksEvidenceInsteadOfElapsedTime(t *testing.T) {
+	s := projectBotTestServer(t, t.TempDir())
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(context.Canceled)
+	s.projectBot = &projectBotRuntime{}
+	t.Cleanup(func() { s.projectBot = nil })
+	turn := projectBotTurn{ID: "watchdog", Assignment: projectBotAssignment{ProjectID: "bot-project"}}
+	bridge := &projectBotBridge{server: s, turn: turn}
+	done := s.monitorProjectBotTurn(ctx, turn)
+	defer func() { cancel(context.Canceled); done() }()
+	live := s.projectBot.activityFor(turn)
+	past := time.Now().Add(-projectBotTurnTimeout - time.Second)
+	bridge.verifiedProgress("changed")
+	live.mu.Lock()
+	live.progressSince = past
+	live.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		bridge.noteActivity("")
+		bridge.verifiedProgress("changed")
+	}
+	live.mu.Lock()
+	unchanged := live.progressSince.Equal(past)
+	live.mu.Unlock()
+	if !unchanged {
+		t.Fatal("repeated evidence counted as progress")
+	}
+	bridge.verifiedProgress("new independent evidence")
+	live.mu.Lock()
+	renewed := live.progressSince.After(past)
+	live.progressSince = past
+	live.mu.Unlock()
+	if !renewed {
+		t.Fatal("healthy work did not renew its activity window")
+	}
+	s.watchProjectBotProgress(ctx, turn, cancel)
+	if !errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+		t.Fatalf("watchdog did not recover inactive CLI: %v", context.Cause(ctx))
+	}
+}
+
+func TestProjectBotSetupFailurePreservesRequestAndExplainsRecovery(t *testing.T) {
+	ctx := context.Background()
+	s := projectBotTestServer(t, t.TempDir())
+	a, err := s.acceptProjectBotMessage(ctx, "bot-project", "", "", projectBotInput{Mode: "chat", Text: "检查计算", RequestID: "setup"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.claimProjectBotTurn(ctx)
+	if err != nil || !c.chat() {
+		t.Fatalf("claim: %+v %v", c, err)
+	}
+	if err = s.finishProjectBotTurn(ctx, c, "", true, errProjectBotClaudeSetup); err != nil {
+		t.Fatal(err)
+	}
+	var shown int
+	if err = s.db.QueryRow(`select count(*) from project_bot_events where assignment_id=? and kind='status' and text like '%请确认本机 Claude Code%'`, a.ID).Scan(&shown); err != nil || shown != 1 {
+		t.Fatalf("missing recovery question %d %v", shown, err)
+	}
+	if again, err := s.claimProjectBotTurn(ctx); err != nil || again.ID != "" {
+		t.Fatalf("setup loops: %+v %v", again, err)
+	}
+	if _, err = s.acceptProjectBotMessage(ctx, a.ProjectID, a.ID, "", projectBotInput{Mode: "chat", Text: "本机已经能正常打开", RequestID: "setup-recovered"}); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := s.claimProjectBotTurn(ctx)
+	if err != nil || retry.ChatThrough <= c.ChatThrough || retry.Assignment.chatCursor != 0 {
+		t.Fatalf("lost original instruction: %+v %v", retry, err)
 	}
 }

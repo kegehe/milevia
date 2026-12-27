@@ -81,11 +81,13 @@ test("stopping an unanswered direct prompt restores it to the composer", () => {
   // 改这里就必须同步改后端，否则判据会静默失真。
   assert.match(types, /export const NON_GIT_BRANCH = "非 Git 目录";/);
   assert.match(conversationPage, /`\/api\/projects\/\$\{projectID\}\/git\/summary\$\{query\}`/);
-  // 工具坞必须有 MCP 托盘与上下文进度环，且都在卡片（composer-card）之内。
+  // MCP 托盘和可直接打开用量详情的读数都在工具坞内。
   const dockBlock = conversationPage.match(/<div className="composer-dock">[\s\S]*?<\/div>\s*<\/div>/)?.[0] ?? "";
   assert.ok(dockBlock, "找不到工具坞区块");
   assert.match(dockBlock, /<ComposerMcpTray projectID=\{project\.id\} agentID=\{conversation\?\.agentId \|\| "claude-code"\} runKey=\{run\} \/>/);
-  assert.match(dockBlock, /<ContextRing usage=\{usage\} \/>/);
+  assert.match(dockBlock, /<ComposerContext usage=\{usage\} run=\{run\} loadFailed=\{usageLoadFailed\} to=\{dialogParamURL\(location, "usage", "true"\)/);
+  assert.match(conversationPage, /<Link className="composer-usage-open" to=\{to\} aria-haspopup="dialog"/);
+  assert.match(conversationPage, /<UsageDialog [^>]*usage=\{usage\}[^>]*detailed=\{usageIsDetailed\}/);
   assert.match(dockBlock, /composer-send-wrap/);
   // MCP 托盘只摆前 4 个，其余在 ⋯ 里（菜单本来就逐条列全）。
   // 上限来自实测，不是拍脑袋：托盘 flex:none 不缩，1200–1300px 视口下右栏占掉栅格第三列、
@@ -181,7 +183,7 @@ test("persisted conversation history loads without waiting for the realtime sock
   assert.match(conversationPage, /const initialHistoryLoad = reload\(\);\s*connect\(\);/);
   assert.match(conversationPage, /void initialHistoryLoad\.then\(\(loaded\) => \{\s*if \(!loaded && isCurrentConversation\(\)\) void reload\(\);\s*}\);/s);
   assert.match(conversationPage, /let hasOpenedSocket = false;/);
-  assert.match(conversationPage, /const reconnecting = hasOpenedSocket;\s*hasOpenedSocket = true;\s*if \(reconnecting\) \{\s*void reload\(\);\s*void refreshUsage\(\)\.catch\(\(\) => undefined\);\s*void refreshConversationCheckpoints\(conversation\.id\);\s*return;\s*}/s);
+  assert.match(conversationPage, /const reconnecting = hasOpenedSocket;\s*hasOpenedSocket = true;\s*if \(reconnecting\) \{\s*void reload\(\);\s*void refreshUsage\(\);\s*void refreshConversationCheckpoints\(conversation\.id\);\s*return;\s*}/s);
   assert.match(conversationPage, /const abort = new AbortController\(\);/);
   assert.match(conversationPage, /`\/api\/conversations\/\$\{urlConversationId\}\?limit=1`, \{ signal: abort\.signal \}/);
   assert.match(conversationPage, /if \(!isCurrentRoute\(\)\) return;[\s\S]*?rememberConversationTab\(detail\.conversation\.id\)/);

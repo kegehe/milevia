@@ -1,0 +1,38 @@
+[[permission]]
+identifier = "desktop-workspace"
+description = "Local commands for the main window and tray panel"
+commands.allow = [
+  "show_main_window",
+  "close_panel",
+  "quit_app",
+  "restart_app",
+  "set_panel_size",
+  "show_system_notification",
+  "dismiss_system_notification",
+  "enroll_remote_agent",
+  "open_app_data_directory",
+  "open_terminal_directory",
+  "open_project_entry_in_explorer",
+  "download_project_entry",
+  "cancel_project_download",
+  "drag_project_entry",
+  "open_external",
+  "get_updater_status",
+  "check_for_update_now",
+  "install_update",
+]
+
+[[permission]]
+identifier = "allow-navigate-main"
+description = "Navigate the main window to a Milevia route"
+commands.allow = ["navigate_main"]
+
+[[permission]]
+identifier = "allow-open-desktop-assistant"
+description = "Open the desktop assistant from an existing desktop window"
+commands.allow = ["open_desktop_assistant"]
+
+[[permission]]
+identifier = "allow-desktop-assistant"
+description = "Access the local desktop assistant"
+commands.allow = ["desktop_assistant"]

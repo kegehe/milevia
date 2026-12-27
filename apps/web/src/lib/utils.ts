@@ -67,32 +67,50 @@ export function runDuration(run: import("./types").RunUsage | undefined, now: nu
   return Number.isNaN(startedAt) ? 0 : Math.max(0, now - startedAt);
 }
 
-export function contextLabel(context: import("./types").RunUsage | undefined): string {
-  if (context?.available === false) return "上下文暂不可用";
-  const tokens = context?.contextInputTokens;
-  if (!tokens) return context?.hasResult ? "上下文暂不可用" : "上下文计算中";
-  if (!context?.contextWindow) return `上下文 ${formatTokens(tokens)}`;
-  const percent = Math.min(100, Math.round(tokens / context.contextWindow * 100));
-  const tokensDisplay = formatTokens(tokens);
-  const windowDisplay = formatTokens(context.contextWindow);
-  return `上下文 ${tokensDisplay} / ${windowDisplay} (${percent}%)`;
+export function usageInputWithoutCache(
+  agentID: import("./types").AgentID,
+  usage: Pick<import("./types").RunUsage, "inputTokens" | "cacheReadTokens" | "cacheCreationTokens">,
+): number {
+  // Codex reports cache reads and writes as subsets of input_tokens.
+  if (agentID === "codex") {
+    return Math.max(0, usage.inputTokens - usage.cacheReadTokens - usage.cacheCreationTokens);
+  }
+  return usage.inputTokens;
 }
 
-export function contextLevel(context: import("./types").RunUsage | undefined): string {
-  const tokens = context?.contextInputTokens;
-  if (!tokens || !context?.contextWindow) return "pending";
-  const percent = tokens / context.contextWindow * 100;
-  return percent >= 85 ? "danger" : percent >= 70 ? "warning" : "normal";
-}
+export function conversationContextView(
+  usage: import("./types").ConversationUsageResponse | null,
+  run: string | boolean,
+  loadFailed: boolean,
+) {
+  const context = usage?.context;
+  const current = !run || (typeof run === "string" ? context?.runId === run : context?.status === "running");
+  const reading = context?.contextInputTokens ? context : usage?.previousContext;
+  const previous = Boolean(reading && (reading !== context || !current || loadFailed));
+  const recordedAt = previous ? (reading === context ? context?.completedAt : usage?.previousContext?.recordedAt) : undefined;
+  const tokens = reading?.contextInputTokens ?? 0;
+  const window = reading?.contextWindow ?? context?.contextWindow ?? 0;
+  const ratio = tokens > 0 && window > 0 ? tokens / window * 100 : null;
+  const percent = ratio === null ? null : Math.min(100, Math.round(ratio));
+  const level = previous || ratio === null ? "pending" : ratio >= 85 ? "danger" : ratio >= 70 ? "warning" : "normal";
+  let status: string;
+  if (previous) status = "最近一次读数";
+  else if (ratio !== null) status = level === "danger" ? "上下文即将用尽" : level === "warning" ? "上下文接近上限" : "余量充足";
+  else if (tokens) status = "窗口大小未知";
+  else if (loadFailed) status = "上下文读取失败";
+  else if (usage?.contextReason) status = usage.contextReason;
+  else if (run || context?.status === "running") status = "等待工具上报";
+  else if (!usage) status = "正在读取上下文";
+  else if (context?.runId) status = "工具未提供上下文读数";
+  else status = "暂无上下文读数";
 
-// 使用状态弹窗的状态徽章短文案。与 contextLabel/contextLevel 读同一个 context 判据，
-// 只是换成更短的措辞；「读不到」仍然不并进「没有」—— 不可用与计算中各说各的。
-export function contextStateText(context: import("./types").RunUsage | undefined): string {
-  if (context?.available === false) return "上下文暂不可用";
-  const tokens = context?.contextInputTokens;
-  if (!tokens || !context?.contextWindow) return context?.hasResult ? "上下文暂不可用" : "上下文计算中";
-  const percent = tokens / context.contextWindow * 100;
-  return percent >= 85 ? "上下文即将用尽" : percent >= 70 ? "上下文接近上限" : "余量充足";
+  let used = "—";
+  if (percent !== null) used = `${formatTokens(tokens)} / ${formatTokens(window)}`;
+  else if (tokens) used = `已用 ${formatTokens(tokens)} tokens`;
+  else if (window > 0) used = `窗口 ${formatTokens(window)} tokens`;
+  const label = percent !== null ? `上下文 ${used}（${percent}%） · ${status}`
+    : used !== "—" ? `上下文 ${used} · ${status}` : status;
+  return { percent, level, status, used, label, previous, recordedAt, tokens, window };
 }
 
 export function requiredShortcutVariables(template: string): ("selection" | "error")[] {

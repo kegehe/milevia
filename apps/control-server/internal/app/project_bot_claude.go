@@ -19,19 +19,22 @@ const projectBotClaudeBaseSettings = `{"disableAllHooks":true,"disableBundledSki
 
 const projectBotClaudeProbeEnv = `{"ANTHROPIC_BASE_URL":"http://127.0.0.1:9","ANTHROPIC_API_KEY":"milevia-bot-probe","ANTHROPIC_AUTH_TOKEN":"","CLAUDE_CODE_USE_BEDROCK":"0","CLAUDE_CODE_USE_VERTEX":"0"}`
 
-// 插件清单按 CLI 路径与版本缓存：每一轮调度都重新探测只是把同一份事实再读一遍。
-// 正式运行没能建立隔离环境时清掉对应条目，让下一轮重新探测（用户可能刚装了插件）。
+type projectBotClaudeInstallation struct {
+	file    os.FileInfo
+	plugins []string
+}
+
+// The executable identity invalidates the inventory on replacement without
+// starting a separate version process. The real init still checks the tools.
 var projectBotClaudePluginCache = struct {
 	sync.Mutex
-	entries map[string][]string
-}{entries: map[string][]string{}}
+	entries map[string]projectBotClaudeInstallation
+}{entries: map[string]projectBotClaudeInstallation{}}
 
-func projectBotClaudePluginCacheKey(binary, version string) string { return binary + "\x00" + version }
-
-func forgetProjectBotClaudePlugins(binary, version string) {
+func forgetProjectBotClaudePlugins(binary string) {
 	projectBotClaudePluginCache.Lock()
 	defer projectBotClaudePluginCache.Unlock()
-	delete(projectBotClaudePluginCache.entries, projectBotClaudePluginCacheKey(binary, version))
+	delete(projectBotClaudePluginCache.entries, binary)
 }
 
 // projectBotClaudeSettings 在固定设置之外，把本机 CLI 实际会
@@ -39,7 +42,7 @@ func forgetProjectBotClaudePlugins(binary, version string) {
 // 硬编码名单会过期；这里用一次不触发模型调用的探测读回真实清单。探测不出清单时
 // 直接失败：正式运行的 init 清单（plugins 必须为空）会拒绝继续，提前失败能说清
 // 原因，而不是让每一轮都撞上同一句“未建立隔离环境”。
-func projectBotClaudeSettings(ctx context.Context, binary, dir, version string, env []string) (string, error) {
+func projectBotClaudeSettings(ctx context.Context, binary, dir string, env []string) (string, error) {
 	settings := map[string]any{}
 	if json.Unmarshal([]byte(projectBotClaudeBaseSettings), &settings) != nil {
 		return "", errors.New("Bot CLI 固定隔离设置损坏")
@@ -48,21 +51,24 @@ func projectBotClaudeSettings(ctx context.Context, binary, dir, version string, 
 	if plugins == nil {
 		plugins = map[string]any{}
 	}
-	key := projectBotClaudePluginCacheKey(binary, version)
+	info, err := os.Stat(binary)
+	if err != nil {
+		return "", errors.New("无法读取本机 Claude 程序文件")
+	}
 	projectBotClaudePluginCache.Lock()
-	discovered, cached := projectBotClaudePluginCache.entries[key]
+	installation, cached := projectBotClaudePluginCache.entries[binary]
 	projectBotClaudePluginCache.Unlock()
-	if !cached {
+	if !cached || !os.SameFile(installation.file, info) || installation.file.Size() != info.Size() || !installation.file.ModTime().Equal(info.ModTime()) {
 		found, err := discoverProjectBotClaudePlugins(ctx, binary, dir, env)
 		if err != nil {
 			return "", err
 		}
-		discovered = found
+		installation = projectBotClaudeInstallation{file: info, plugins: found}
 		projectBotClaudePluginCache.Lock()
-		projectBotClaudePluginCache.entries[key] = discovered
+		projectBotClaudePluginCache.entries[binary] = installation
 		projectBotClaudePluginCache.Unlock()
 	}
-	for _, id := range discovered {
+	for _, id := range installation.plugins {
 		plugins[id] = false
 	}
 	settings["enabledPlugins"] = plugins
@@ -173,7 +179,10 @@ func discoverProjectBotClaudePlugins(ctx context.Context, binary, dir string, en
 		}
 		return found.plugins, nil
 	case <-probeCtx.Done():
-		return nil, errors.New("探测Bot CLI 插件清单超时")
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, errors.New("探测 Bot CLI 插件清单超时，Claude 尚未返回初始化事件")
 	}
 }
 

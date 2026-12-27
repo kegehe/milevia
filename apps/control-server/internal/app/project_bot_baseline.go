@@ -249,7 +249,7 @@ func (s *Server) prepareProjectBotBaseline(ctx context.Context, project Project,
 	if err != nil || !projectBotGitID.MatchString(revision) {
 		return "", errors.New("项目需要一个可读取的 Git 提交作为调查基线")
 	}
-	result, err := s.db.ExecContext(ctx, `update project_bot_assignments set revision=? where id=? and `+turn.activeColumn()+`=? and revision=?`, revision, a.ID, turn.ID, a.Revision)
+	result, err := s.db.ExecContext(ctx, `update project_bot_assignments set revision=? where id=? and `+turn.leaseSQL("")+` and revision=?`, revision, a.ID, turn.ID, a.Revision)
 	if err != nil {
 		return "", err
 	}

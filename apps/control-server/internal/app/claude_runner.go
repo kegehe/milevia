@@ -1141,16 +1141,21 @@ type assistantDeltaSink interface {
 	AssistantDelta(delta string)
 }
 
-// handleClaudePartialMessage turns one raw streaming envelope into a coalesced
-// assistant.delta. Everything except visible text is ignored: thinking deltas
-// are excluded for the same reason thinking_tokens never reach the transcript,
-// and block boundaries carry no content of their own.
+type assistantContextSink interface {
+	recordAssistantContext(model string, usage claudeResultTokenUsage)
+}
+
+// handleClaudePartialMessage consumes prompt usage and visible text from the
+// stream. Thinking deltas and block boundaries stay out of the transcript.
 func handleClaudePartialMessage(line json.RawMessage, sink AgentRunSink) {
 	var envelope struct {
-		Event struct {
+		ParentToolUseID string `json:"parent_tool_use_id"`
+		Event           struct {
 			Type    string `json:"type"`
 			Message *struct {
-				ID string `json:"id"`
+				ID    string                  `json:"id"`
+				Model string                  `json:"model"`
+				Usage *claudeResultTokenUsage `json:"usage"`
 			} `json:"message"`
 			Delta *struct {
 				Type string `json:"type"`
@@ -1163,8 +1168,15 @@ func handleClaudePartialMessage(line json.RawMessage, sink AgentRunSink) {
 	}
 	switch envelope.Event.Type {
 	case "message_start":
-		if setter, ok := sink.(assistantMessageIDSetter); ok && envelope.Event.Message != nil {
-			setter.SetAssistantMessageID(envelope.Event.Message.ID)
+		message := envelope.Event.Message
+		if message == nil {
+			return
+		}
+		if setter, ok := sink.(assistantMessageIDSetter); ok {
+			setter.SetAssistantMessageID(message.ID)
+		}
+		if target, ok := sink.(assistantContextSink); ok && envelope.ParentToolUseID == "" && message.Usage != nil {
+			target.recordAssistantContext(message.Model, *message.Usage)
 		}
 	case "content_block_delta":
 		delta := envelope.Event.Delta
@@ -2376,15 +2388,7 @@ func claudeGovernanceFailure(waitErr error) bool {
 		errors.Is(waitErr, targetexec.ErrProtocol)
 }
 
-// 下面两个方法让包装层对调用方 sink 的**可选能力**保持透明。
-//
-// readOutput 会对 sink 做可选接口断言（assistantMessageIDSetter / assistantDeltaSink，
-// 见 handleClaudePartialMessage），断言失败时那两个分支被**静默跳过**——包装层若不显式
-// 实现并转发，"增量输出 / 采纳 assistant message id"这类能力就被无声吞掉。内层 sink 没
-// 实现对应能力时转发目标也不存在：两个调用点都没有 else 分支，故"什么都不做"与原行为
-// （断言失败跳过）等价。
-//
-// 维护提示：若 readOutput 里又出现新的可选接口断言，必须在这里同步补一个转发方法。
+// 转发 handleClaudePartialMessage 使用的可选能力，让包装层保留流式消息和用量更新。
 func (s *claudeResultErrorSink) SetAssistantMessageID(messageID string) {
 	if setter, ok := s.AgentRunSink.(assistantMessageIDSetter); ok {
 		setter.SetAssistantMessageID(messageID)
@@ -2394,6 +2398,12 @@ func (s *claudeResultErrorSink) SetAssistantMessageID(messageID string) {
 func (s *claudeResultErrorSink) AssistantDelta(delta string) {
 	if target, ok := s.AgentRunSink.(assistantDeltaSink); ok {
 		target.AssistantDelta(delta)
+	}
+}
+
+func (s *claudeResultErrorSink) recordAssistantContext(model string, usage claudeResultTokenUsage) {
+	if target, ok := s.AgentRunSink.(assistantContextSink); ok {
+		target.recordAssistantContext(model, usage)
 	}
 }
 

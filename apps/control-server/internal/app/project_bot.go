@@ -21,7 +21,6 @@ import (
 
 const (
 	projectBotMessageLimit = 8000
-	projectBotTaskLimit    = 24
 	projectBotRulesLimit   = 4000
 	projectBotNewTitle     = "新对话"
 	projectBotDefaultAgent = "claude-code"
@@ -67,15 +66,17 @@ type projectBotAssignment struct {
 	Result    int64     `json:"resultVersion"`
 	AgentID   string    `json:"agentId"`
 
-	coord          bool
-	work           bool
-	active         string
-	chatActive     string
-	turns          int
-	requirements   int64
-	rules          string
-	chatCursor     int64
-	chatNeedsRetry bool
+	coord             bool
+	work              bool
+	active            string
+	peer              string
+	chatActive        string
+	turns             int
+	requirements      int64
+	rules             string
+	chatCursor        int64
+	chatNeedsRetry    bool
+	goalReviewVersion int64
 }
 
 type projectBotSettings struct {
@@ -125,6 +126,51 @@ create table if not exists project_bot_tasks (
  priority integer not null default 0, attempts integer not null default 0, report text not null default ''
 );
 create index if not exists project_bot_task_queue on project_bot_tasks(assignment_id, state, priority);
+create table if not exists project_bot_goal_reviews (
+ assignment_id text not null references project_bot_assignments(id) on delete cascade,
+ result_version integer not null, requirements integer not null,
+ task_id text not null references project_bot_tasks(id) on delete cascade,
+ task_revision integer not null, instruction text not null,
+ check_id text not null, explanation text not null, turn_id text not null, created_at datetime not null,
+ primary key(assignment_id,result_version,requirements,task_id,task_revision)
+);
+create table if not exists project_bot_planner_faults (
+ assignment_id text primary key references project_bot_assignments(id) on delete cascade,
+ fingerprint text not null, question_id text not null default ''
+);
+create table if not exists project_bot_worker_notes (
+ id integer primary key autoincrement,
+ assignment_id text not null references project_bot_assignments(id) on delete cascade,
+ sender_id text not null references project_bot_tasks(id) on delete cascade,
+ target_id text not null references project_bot_tasks(id) on delete cascade,
+ target_revision integer not null, requirements integer not null,
+ text text not null, created_at datetime not null,
+ unique(assignment_id,sender_id,target_id,target_revision,requirements,text)
+);
+create table if not exists project_bot_wakeups (
+ assignment_id text not null references project_bot_assignments(id) on delete cascade,
+ lane text not null, failures integer not null, ready_at integer not null,
+ primary key(assignment_id,lane)
+);
+create table if not exists project_bot_verified_progress (
+ task_id text not null references project_bot_tasks(id) on delete cascade,
+ task_revision integer not null, candidate_id text not null,
+ command text not null,
+ primary key(task_id,task_revision,candidate_id,command)
+);
+create table if not exists project_bot_rework (
+ task_id text primary key references project_bot_tasks(id) on delete cascade,
+ candidate_id text not null, generation integer not null, observation text not null
+);
+create table if not exists project_bot_diagnostics (
+ task_id text primary key references project_bot_tasks(id) on delete cascade,
+ candidate_id text not null, generation integer not null, evidence integer not null
+);
+create table if not exists project_bot_review_answers (
+ question_id text primary key references project_bot_questions(id) on delete cascade,
+ candidate_id text not null references project_bot_candidates(id) on delete cascade,
+ generation integer not null
+);
 create table if not exists project_bot_questions (
  id text primary key, assignment_id text not null references project_bot_assignments(id) on delete cascade,
  task_id text not null default '', text text not null, answer text not null default '', closed integer not null default 0
@@ -182,6 +228,18 @@ create index if not exists project_bot_turn_assignment on project_bot_turns(assi
 	if err := ensureColumn(ctx, s.db, "project_bot_assignments", "chat_cursor", "integer not null default 0"); err != nil {
 		return err
 	}
+	if err := ensureColumn(ctx, s.db, "project_bot_assignments", "pending_goal_version", "integer not null default 0"); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, s.db, "project_bot_assignments", "goal_review_version", "integer not null default 0"); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, s.db, "project_bot_assignments", "worker_followup", "integer not null default 0"); err != nil {
+		return err
+	}
+	if err := ensureColumn(ctx, s.db, "project_bot_assignments", "peer_active", "text not null default ''"); err != nil {
+		return err
+	}
 	if err := ensureColumn(ctx, s.db, "project_bot_assignments", "chat_active", "text not null default ''"); err != nil {
 		return err
 	}
@@ -235,6 +293,9 @@ create index if not exists project_bot_turn_assignment on project_bot_turns(assi
 	if _, err := s.db.ExecContext(ctx, projectBotSnapshotSchema); err != nil {
 		return err
 	}
+	if err := s.migrateProjectBotGoalReviews(ctx); err != nil {
+		return err
+	}
 	if err := ensureColumn(ctx, s.db, "project_bot_snapshot_files", "directory", "integer not null default 0"); err != nil {
 		return err
 	}
@@ -244,11 +305,11 @@ where a.active<>'' and a.chat_active='' and exists(select 1 from project_bot_tur
 	return err
 }
 
-const projectBotAssignmentFields = `id,project_id,title,state,revision,updated_at,version,coord,work,active,chat_active,turns,code_enabled,result_version,requirements,rules,chat_cursor,chat_needs_retry,agent_id`
+const projectBotAssignmentFields = `id,project_id,title,state,revision,updated_at,version,coord,work,active,peer_active,chat_active,turns,code_enabled,result_version,requirements,rules,chat_cursor,chat_needs_retry,agent_id,goal_review_version`
 
 func scanProjectBotAssignment(row interface{ Scan(...any) error }) (a projectBotAssignment, err error) {
 	err = row.Scan(&a.ID, &a.ProjectID, &a.Title, &a.State, &a.Revision, &a.UpdatedAt, &a.Version,
-		&a.coord, &a.work, &a.active, &a.chatActive, &a.turns, &a.Code, &a.Result, &a.requirements, &a.rules, &a.chatCursor, &a.chatNeedsRetry, &a.AgentID)
+		&a.coord, &a.work, &a.active, &a.peer, &a.chatActive, &a.turns, &a.Code, &a.Result, &a.requirements, &a.rules, &a.chatCursor, &a.chatNeedsRetry, &a.AgentID, &a.goalReviewVersion)
 	return a, err
 }
 
@@ -290,26 +351,44 @@ func appendProjectBotEvent(ctx context.Context, tx *sql.Tx, id, kind, body, task
 }
 
 type projectBotDetail struct {
-	Assignment       projectBotAssignment     `json:"assignment"`
-	Activity         *projectBotActivity      `json:"activity,omitempty"`
-	ChatActivity     *projectBotActivity      `json:"chatActivity,omitempty"`
-	Usage            *projectBotUsageSummary  `json:"usage,omitempty"`
-	Active           bool                     `json:"active"`
-	WorkActive       bool                     `json:"workActive"`
-	CheckExitPending bool                     `json:"checkExitPending,omitempty"`
-	Queued           bool                     `json:"queued"`
-	ChatPending      bool                     `json:"chatPending"`
-	ChatActive       bool                     `json:"chatActive"`
-	ChatNeedsRetry   bool                     `json:"chatNeedsRetry"`
-	Tasks            []projectBotTask         `json:"tasks"`
-	Questions        []projectBotQuestion     `json:"questions"`
-	Events           []projectBotEvent        `json:"events"`
-	Changes          []projectBotChangedPath  `json:"changes"`
-	Checks           []projectBotCheckSummary `json:"checks"`
+	GoalReview        []projectBotGoalItem     `json:"goalReview,omitempty"`
+	ResultDeliverable bool                     `json:"resultDeliverable"`
+	ParallelTasks     int                      `json:"parallelTasks,omitempty"`
+	Assignment        projectBotAssignment     `json:"assignment"`
+	Activity          *projectBotActivity      `json:"activity,omitempty"`
+	ChatActivity      *projectBotActivity      `json:"chatActivity,omitempty"`
+	Usage             *projectBotUsageSummary  `json:"usage,omitempty"`
+	Active            bool                     `json:"active"`
+	WorkActive        bool                     `json:"workActive"`
+	CheckExitPending  bool                     `json:"checkExitPending,omitempty"`
+	Queued            bool                     `json:"queued"`
+	ChatPending       bool                     `json:"chatPending"`
+	ChatActive        bool                     `json:"chatActive"`
+	ServiceWaiting    bool                     `json:"serviceWaiting,omitempty"`
+	ChatNeedsRetry    bool                     `json:"chatNeedsRetry"`
+	Tasks             []projectBotTask         `json:"tasks"`
+	Questions         []projectBotQuestion     `json:"questions"`
+	Events            []projectBotEvent        `json:"events"`
+	Changes           []projectBotChangedPath  `json:"changes"`
+	Checks            []projectBotCheckSummary `json:"checks"`
 }
 
 func loadProjectBotDetail(ctx context.Context, tx *sql.Tx, a projectBotAssignment) (projectBotDetail, error) {
 	detail := projectBotDetail{Assignment: a, Active: a.active != "" || a.chatActive != "", WorkActive: a.active != "", ChatActive: a.chatActive != "", Queued: a.coord, ChatNeedsRetry: a.chatNeedsRetry, Tasks: []projectBotTask{}, Questions: []projectBotQuestion{}, Events: []projectBotEvent{}}
+	if a.peer != "" {
+		detail.ParallelTasks = 2
+	}
+	if a.Result > 0 {
+		items, err := loadProjectBotGoals(ctx, tx, a)
+		if err != nil {
+			return detail, err
+		}
+		detail.GoalReview = items
+		detail.ResultDeliverable, err = projectBotDeliveryReadyForGoals(ctx, tx, a, items)
+		if err != nil {
+			return detail, err
+		}
+	}
 	if a.active == "" && a.Code {
 		checking, err := projectBotHasUnconfirmedChecks(ctx, tx, a.ID)
 		if err != nil {
@@ -324,6 +403,15 @@ func loadProjectBotDetail(ctx context.Context, tx *sql.Tx, a projectBotAssignmen
 		return detail, err
 	}
 	detail.ChatPending = pending
+	if a.State == "open" && !detail.Active {
+		lane := "work"
+		if pending {
+			lane = "chat"
+		}
+		if err := tx.QueryRowContext(ctx, `select exists(select 1 from project_bot_wakeups where assignment_id=? and lane=? and ready_at>?)`, a.ID, lane, time.Now().Unix()).Scan(&detail.ServiceWaiting); err != nil {
+			return detail, err
+		}
+	}
 	rows, err := tx.QueryContext(ctx, `select t.id,t.title,t.instruction,t.state,t.priority,t.attempts,t.report,t.kind,t.rowid,
 coalesce((select group_concat(d.precedent_id) from project_bot_dependencies d where d.task_id=t.id),''),
  exists(select 1 from project_bot_candidates c where c.task_id=t.id and c.assignment_id=t.assignment_id),t.cargo_test,t.board_task_id,`+projectBotBoardBindingCurrent+`
@@ -909,6 +997,10 @@ not exists(select 1 from project_bot_events where assignment_id=? and kind='chat
 		}
 	}
 	if input.Mode == "chat" {
+		// Fresh user input (including pause and corrections) takes priority over a delayed chat retry.
+		if _, err := tx.ExecContext(ctx, "delete from project_bot_wakeups where assignment_id=? and lane='chat'", a.ID); err != nil {
+			return err
+		}
 		resetTurns := !projectBotReadOnlyQuery(a.Revision, input.Text, len(input.TaskIDs) > 0)
 		_, err := tx.ExecContext(ctx, `update project_bot_assignments set version=version+1,updated_at=?,chat_needs_retry=0,
  turns=case when ? and active='' then 0 else turns end,
@@ -927,11 +1019,23 @@ func recordProjectBotAnswer(ctx context.Context, tx *sql.Tx, assignmentID, quest
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", errBotConflict
 	}
-	if err != nil || taskID == "" {
+	if err != nil {
+		return "", err
+	}
+	if taskID == "" {
+		// A project-level question has no worker row to requeue.
+		if _, err = tx.ExecContext(ctx, "delete from project_bot_planner_faults where assignment_id=? and question_id=?", assignmentID, questionID); err != nil {
+			return "", err
+		}
+		_, err = tx.ExecContext(ctx, `update project_bot_assignments set coord=1,work=1 where id=? and state='open'`, assignmentID)
 		return taskID, err
 	}
-	_, err = tx.ExecContext(ctx, `update project_bot_tasks set state=case when state='paused_waiting' then 'paused_queued' else 'queued' end
-where id=? and assignment_id=? and state in ('waiting','paused_waiting')`, taskID, assignmentID)
+	_, err = tx.ExecContext(ctx, `update project_bot_tasks set state=case when state='paused_waiting' then 'paused_queued'
+ when exists(select 1 from project_bot_review_answers r join project_bot_candidates c on c.id=r.candidate_id
+ join project_bot_assignments a on a.id=c.assignment_id
+ where r.question_id=? and c.task_id=project_bot_tasks.id and c.generation=r.generation and c.parent=a.result_version and c.requirements=a.requirements
+ and c.rowid=(select max(rowid) from project_bot_candidates where task_id=c.task_id)) then 'review' else 'queued' end
+where id=? and assignment_id=? and state in ('waiting','paused_waiting')`, questionID, taskID, assignmentID)
 	return taskID, err
 }
 

@@ -239,6 +239,82 @@ func TestConversationUsageSummaryMatchesFullContextAndRoundCount(t *testing.T) {
 		}
 	}
 	check("current", 500, 200000)
+	server.collectUsageEvent("current", "checkpoint-conversation", "assistant", json.RawMessage(
+		`{"type":"assistant","message":{"id":"synthetic","model":"other-model","usage":{}}}`))
+	check("current", 500, 200000)
+	server.collectUsageEvent("current", "checkpoint-conversation", "assistant", json.RawMessage(
+		`{"type":"assistant","message":{"id":"unknown-model","usage":{"input_tokens":750}}}`))
+	check("current", 750, 0)
 	exec(`update runs set status='failed',completed_at=? where id='current'`, now)
 	check("current", 0, 0)
+}
+
+func TestConversationUsageKeepsVisibleContextAfterCheckpointRewind(t *testing.T) {
+	server := newTestServer(t)
+	seedCheckpointConversation(t, server)
+	now := time.Now().UTC()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := server.db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`insert into runs(id,conversation_id,status,created_at,completed_at) values
+		('old-branch','checkpoint-conversation','completed',?,?),
+		('target','checkpoint-conversation','completed',?,?),
+		('queued-after-target','checkpoint-conversation','completed',?,?)`,
+		now.Add(-9*time.Minute), now.Add(-8*time.Minute), now.Add(-6*time.Minute), now.Add(-5*time.Minute), now.Add(-7*time.Minute), now.Add(-4*time.Minute))
+	exec(`insert into messages(id,conversation_id,run_id,role,content,created_at,checkpoint_hidden) values
+		('old-user','checkpoint-conversation','old-branch','user','old branch',?,1),
+		('queued-user','checkpoint-conversation','queued-after-target','user','queued branch',?,1)`, now.Add(-9*time.Minute), now.Add(-7*time.Minute))
+	exec(`insert into run_usage(run_id,conversation_id,context_input_tokens,completed_at) values
+		('old-branch','checkpoint-conversation',50000,?),
+		('target','checkpoint-conversation',60000,?),
+		('queued-after-target','checkpoint-conversation',90000,?)`, now.Add(-8*time.Minute), now.Add(-5*time.Minute), now.Add(-4*time.Minute))
+	exec(`insert into run_model_usage(run_id,model,context_window) values
+		('target','test-model',100000),('queued-after-target','test-model',200000)`)
+	exec(`update conversations set checkpoint_hidden_after=?,checkpoint_rewound_at=? where id='checkpoint-conversation'`, now.Add(-3*time.Minute), now.Add(-2*time.Minute))
+
+	for _, running := range []bool{false, true} {
+		if running {
+			exec(`insert into runs(id,conversation_id,status,created_at) values ('new','checkpoint-conversation','running',?)`, now)
+			server.beginRunUsage("new", "checkpoint-conversation")
+		}
+		for _, query := range []string{"", "?summaryOnly=true"} {
+			response := httptest.NewRecorder()
+			server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/conversations/checkpoint-conversation/usage"+query, nil))
+			var result ConversationUsageResponse
+			if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s err=%v", response.Code, response.Body.String(), err)
+			}
+			if running {
+				if result.Context.RunID != "new" || result.PreviousContext == nil || result.PreviousContext.ContextInputTokens != 60000 {
+					t.Fatalf("running context used a discarded branch: %+v", result)
+				}
+			} else if result.Context.RunID != "target" || result.Context.ContextInputTokens != 60000 {
+				t.Fatalf("idle context used a discarded branch: %+v", result)
+			}
+		}
+	}
+
+	server.collectUsageEvent("new", "checkpoint-conversation", "assistant", json.RawMessage(
+		`{"message":{"id":"first","model":"test-model","usage":{"input_tokens":70000}}}`))
+	live := server.liveRunUsage("new", "running")
+	if err := server.fillLiveContextWindow(t.Context(), live); err != nil || live.ContextWindow != 100000 {
+		t.Fatalf("window used discarded branch metadata: usage=%+v err=%v", live, err)
+	}
+	exec(`update runs set agent_profile_revision_id='new-profile' where id='new'`)
+	live = server.liveRunUsage("new", "running")
+	if err := server.fillLiveContextWindow(t.Context(), live); err != nil || live.ContextWindow != 0 {
+		t.Fatalf("window used a different execution profile: usage=%+v err=%v", live, err)
+	}
+	exec(`update runs set agent_profile_revision_id='' where id='new'`)
+	if err := server.persistRunUsage("new", "completed"); err != nil {
+		t.Fatal(err)
+	}
+	server.discardRunUsage("new")
+	usage, err := server.currentConversationRunUsage(t.Context(), "checkpoint-conversation")
+	if err != nil || usage == nil || usage.ContextInputTokens != 70000 || usage.ContextWindow != 100000 {
+		t.Fatalf("context lost while finalizing: usage=%+v err=%v", usage, err)
+	}
 }

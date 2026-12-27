@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 )
@@ -42,7 +41,7 @@ func TestProjectBotSandboxedRuntimes(t *testing.T) {
 	} {
 		t.Run(test.command.Program, func(t *testing.T) {
 			t.Parallel()
-			ctx, cancel := context.WithTimeout(context.Background(), 80*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), projectBotCheckTimeout(test.command.Program))
 			defer cancel()
 			root := t.TempDir()
 			work := filepath.Join(root, "candidate")
@@ -54,7 +53,8 @@ func TestProjectBotSandboxedRuntimes(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			output, quiet, err := runProjectBotSandboxedCheck(ctx, root, work, supervisionJobPrefix+uuid.NewString(), test.command)
+			stdout, stderr, quiet, err := runProjectBotSandboxedCheck(ctx, root, work, supervisionJobPrefix+uuid.NewString(), test.command)
+			output := stdout + "\n" + stderr
 			if err != nil || !quiet || !strings.Contains(output, test.token) {
 				t.Fatalf("quiet=%v error=%v output=%q", quiet, err, output)
 			}

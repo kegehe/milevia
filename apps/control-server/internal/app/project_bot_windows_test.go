@@ -274,7 +274,7 @@ func TestProjectBotPersistsReportedUsage(t *testing.T) {
 	}
 }
 
-func TestProjectBotReadOnlyChatDoesNotResetWorkTurnLimit(t *testing.T) {
+func TestProjectBotChatDoesNotSuspendLongRunningWork(t *testing.T) {
 	ctx := context.Background()
 	for _, test := range []struct {
 		name, message, revision string
@@ -292,7 +292,7 @@ func TestProjectBotReadOnlyChatDoesNotResetWorkTurnLimit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.db.Exec("update project_bot_assignments set turns=?,revision=? where id=?", projectBotTurnLimit, test.revision, a.ID); err != nil {
+			if _, err := s.db.Exec("update project_bot_assignments set turns=?,revision=? where id=?", 1000, test.revision, a.ID); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := s.acceptProjectBotMessage(ctx, a.ProjectID, a.ID, "", projectBotInput{
@@ -317,10 +317,10 @@ func TestProjectBotReadOnlyChatDoesNotResetWorkTurnLimit(t *testing.T) {
 			}
 			if test.wantReset {
 				if work.ID == "" || work.chat() || saved.State != "open" || saved.turns != 1 {
-					t.Fatalf("new instruction did not reset the limit: %+v %+v", work, saved)
+					t.Fatalf("new instruction did not reset telemetry: %+v %+v", work, saved)
 				}
-			} else if work.ID != "" || saved.State != "paused" || saved.turns != projectBotTurnLimit {
-				t.Fatalf("read-only chat reset the limit: %+v %+v", work, saved)
+			} else if work.ID == "" || work.chat() || saved.State != "open" || saved.turns != 1001 {
+				t.Fatalf("long running assignment failed to advance: %+v %+v", work, saved)
 			}
 		})
 	}
@@ -1051,12 +1051,12 @@ func TestProjectBotLiveTaskHandoff(t *testing.T) {
 	if os.Getenv("MILEVIA_TEST_LIVE_PROJECT_BOT") != "1" {
 		t.Skip("requires an authenticated local Claude CLI")
 	}
-	root, err := filepath.Abs("../../../..")
-	if err != nil {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "README.md"), []byte("# Milevia Bot handoff fixture\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	s := projectBotTestServer(t, root)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	if _, err := s.db.Exec(`insert into project_bot_settings(project_id,enabled) values('bot-project',1)`); err != nil {
 		t.Fatal(err)

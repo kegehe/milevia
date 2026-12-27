@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -62,29 +63,36 @@ func loadProjectBotUsageSummary(ctx context.Context, tx *sql.Tx, assignmentID st
 // Each execution slot keeps live signals in memory and saves only the bounded
 // summary with the durable outcome.
 type projectBotLiveActivity struct {
-	mu       sync.Mutex
-	value    projectBotActivity
-	base     projectBotAction
-	actions  map[uint64]projectBotAction
-	sequence uint64
-	dirty    bool
+	mu            sync.Mutex
+	value         projectBotActivity
+	base          projectBotAction
+	actions       map[uint64]projectBotAction
+	sequence      uint64
+	dirty         bool
+	progressSince time.Time
+	progressSeen  map[string]struct{}
 }
 
-func (b *projectBotRuntime) activityFor(chat bool) *projectBotLiveActivity {
-	if chat {
+func (b *projectBotRuntime) activityFor(turn projectBotTurn) *projectBotLiveActivity {
+	if turn.chat() {
 		return &b.chatActivity
+	}
+	if turn.ExtraSlot {
+		return &b.peerActivity
 	}
 	return &b.activity
 }
 
 func (s *Server) monitorProjectBotTurn(ctx context.Context, turn projectBotTurn) func() {
-	live := s.projectBot.activityFor(turn.chat())
+	live := s.projectBot.activityFor(turn)
 	now := time.Now().UTC()
 	live.mu.Lock()
 	live.value = projectBotActivity{TurnID: turn.ID, Phase: "starting", TaskID: turn.TaskID, HeartbeatAt: &now, LastActivityAt: &now}
 	live.base = projectBotAction{Phase: "starting", TaskID: turn.TaskID}
 	live.actions = make(map[uint64]projectBotAction)
 	live.dirty = false
+	live.progressSince = now
+	live.progressSeen = make(map[string]struct{})
 	live.mu.Unlock()
 	s.broadcastStateEvent(stEvProjectBot, turn.Assignment.ProjectID)
 	done := make(chan struct{})
@@ -121,15 +129,25 @@ func (s *Server) projectBotActivitySnapshot(turnID string, chat bool) (projectBo
 	if s.projectBot == nil {
 		return projectBotActivity{}, false
 	}
-	live := s.projectBot.activityFor(chat)
-	live.mu.Lock()
-	defer live.mu.Unlock()
-	if turnID == "" || live.value.TurnID != turnID {
+	if turnID == "" {
 		return projectBotActivity{}, false
 	}
-	value := live.value
-	value.Recent = append([]projectBotAction(nil), value.Recent...)
-	return value, true
+	// Avoid acquiring runtime.mu while the caller owns a database transaction.
+	slots := []*projectBotLiveActivity{&s.projectBot.activity, &s.projectBot.peerActivity}
+	if chat {
+		slots = []*projectBotLiveActivity{&s.projectBot.chatActivity}
+	}
+	for _, live := range slots {
+		live.mu.Lock()
+		if live.value.TurnID == turnID {
+			value := live.value
+			value.Recent = append([]projectBotAction(nil), value.Recent...)
+			live.mu.Unlock()
+			return value, true
+		}
+		live.mu.Unlock()
+	}
+	return projectBotActivity{}, false
 }
 
 // updateProjectBotActivity tracks overlapping tool calls by token. When one
@@ -138,7 +156,7 @@ func (s *Server) updateProjectBotActivity(turn projectBotTurn, update func(*proj
 	if s.projectBot == nil {
 		return
 	}
-	live := s.projectBot.activityFor(turn.chat())
+	live := s.projectBot.activityFor(turn)
 	live.mu.Lock()
 	if live.value.TurnID != turn.ID {
 		live.mu.Unlock()
@@ -157,6 +175,55 @@ func (s *Server) updateProjectBotActivity(turn projectBotTurn, update func(*proj
 	live.value.LastActivityAt = &now
 	live.dirty = true
 	live.mu.Unlock()
+}
+
+// UI heartbeats and streamed text are not proof of progress. Renew only
+// after the host has committed a new observation or artifact.
+func (b *projectBotBridge) verifiedProgress(key string) {
+	b.server.updateProjectBotActivity(b.turn, func(live *projectBotLiveActivity, now time.Time) {
+		if _, seen := live.progressSeen[key]; seen {
+			return
+		}
+		if live.progressSeen == nil {
+			live.progressSeen = make(map[string]struct{})
+		}
+		live.progressSeen[key] = struct{}{}
+		live.progressSince = now
+	})
+}
+
+func (s *Server) watchProjectBotProgress(ctx context.Context, turn projectBotTurn, stop context.CancelCauseFunc) {
+	live := s.projectBot.activityFor(turn)
+	clock := time.NewTicker(time.Second)
+	defer clock.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-clock.C:
+			live.mu.Lock()
+			expires := live.progressSince.Add(projectBotTurnTimeout)
+			for _, action := range live.actions {
+				if action.Phase == "checking" && strings.HasPrefix(action.Label, "运行 ") {
+					// The verification runner has its own process timeout.
+					// Give a currently running check time to return its receipt.
+					program, _, _ := strings.Cut(strings.TrimPrefix(action.Label, "运行 "), " ")
+					deadline := action.At.Add(projectBotCheckTimeout(program) + 10*time.Second)
+					if program == "cargo" {
+						deadline = action.At.Add(projectBotCargoCheckTimeout + time.Minute)
+					}
+					if deadline.After(expires) {
+						expires = deadline
+					}
+				}
+			}
+			live.mu.Unlock()
+			if !now.Before(expires) {
+				stop(context.DeadlineExceeded)
+				return
+			}
+		}
+	}
 }
 
 func (b *projectBotBridge) noteActivity(phase string) {

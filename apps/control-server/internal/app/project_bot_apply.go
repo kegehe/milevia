@@ -261,7 +261,7 @@ join project_bot_assignments a on a.id=o.assignment_id where a.project_id=? and 
 		return "", err
 	}
 	defer tx.Rollback()
-	if err := b.validateProjectBotApplication(ctx, tx, a, messageID); err != nil {
+	if err := b.validateProjectBotApplication(ctx, tx, a, messageID, confirm); err != nil {
 		return "", err
 	}
 	reply := fmt.Sprintf("第 %d 版成果的补丁预检通过。请查看补丁，确认后单独发送「%s」。", a.Result, command)
@@ -277,6 +277,13 @@ join project_bot_assignments a on a.id=o.assignment_id where a.project_id=? and 
 		// Folder baseline reads use the database, so release this transaction first.
 		tx.Rollback()
 		return b.writeProjectBotResult(ctx, a, messageID, root, source, patch, reply, baseline, files)
+	}
+	ready, err := projectBotDeliveryReady(ctx, tx, a)
+	if err != nil {
+		return "", err
+	}
+	if !ready {
+		reply = fmt.Sprintf("第 %d 版候选的补丁预检通过。组合验收通过后可确认应用。", a.Result)
 	}
 	if _, err := tx.ExecContext(ctx, `insert into project_bot_events(assignment_id,kind,text,at,result_version) values(?,'apply_preview',?,CURRENT_TIMESTAMP,?)`, a.ID, reply, a.Result); err != nil {
 		return "", err
@@ -295,7 +302,7 @@ join project_bot_assignments a on a.id=o.assignment_id where a.project_id=? and 
 	return reply, nil
 }
 
-func (b *projectBotBridge) validateProjectBotApplication(ctx context.Context, tx *sql.Tx, a projectBotAssignment, messageID int64) error {
+func (b *projectBotBridge) validateProjectBotApplication(ctx context.Context, tx *sql.Tx, a projectBotAssignment, messageID int64, confirm bool) error {
 	current, err := loadProjectBotAssignment(ctx, tx, a.ProjectID, a.ID)
 	if err != nil || current.Result != a.Result || current.chatActive != b.turn.ID || current.chatCursor >= messageID || current.active != "" || current.State == "stopping" || current.State == "stop_uncertain" {
 		return errors.Join(err, errBotConflict)
@@ -308,6 +315,11 @@ func (b *projectBotBridge) validateProjectBotApplication(ctx context.Context, tx
 	}
 	if pending, err := projectBotHasUnconfirmedChecks(ctx, tx, a.ID); err != nil || pending {
 		return errors.Join(err, errors.New("请等待验证进程全部退出后再应用成果"))
+	}
+	if confirm {
+		if ready, err := projectBotDeliveryReady(ctx, tx, current); err != nil || !ready {
+			return errors.Join(err, errors.New("当前组合版本尚未完成验收，请在验收通过后应用到原目录"))
+		}
 	}
 	return nil
 }
@@ -361,7 +373,7 @@ values(?,?,?,?,?,?,?,?,'',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, a.ID, messageID
 		return "", err
 	}
 	defer tx.Rollback()
-	if err := b.validateProjectBotApplication(ctx, tx, a, messageID); err != nil {
+	if err := b.validateProjectBotApplication(ctx, tx, a, messageID, true); err != nil {
 		return "", err
 	}
 	if err := recordProjectBotApplyReceipt(ctx, tx, a.ID, messageID, reply); err != nil {

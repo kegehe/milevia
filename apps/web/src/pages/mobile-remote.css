@@ -942,6 +942,8 @@ html.barcode-scanner-active .mobile-remote > *:not(.mobile-scan) { visibility: h
 .mobile-composer, .mobile-composer-tools { padding-right: max(12px, calc((100vw - 860px) / 2)); padding-left: max(12px, calc((100vw - 860px) / 2)); }
 @media (min-width: 621px) { .mobile-composer, .mobile-composer-tools { padding-right: max(16px, 4vw, calc((100vw - 860px) / 2)); padding-left: max(16px, 4vw, calc((100vw - 860px) / 2)); } }
 .mobile-composer { display: flex; flex-wrap: wrap; padding-top: 8px; padding-bottom: 8px; padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
+.mobile-composer-context { display: flex; min-width: 0; flex: 0 0 100%; margin-bottom: 5px; }
+.mobile-composer-context .conversation-context-readout { padding: 3px 8px; border: 1px solid #d6e5db; border-radius: 6px; background: #f6faf7; }
 /* 盒子自己承担描边与聚焦指示（textarea 不再画自己的焦点环，见下面的 outline: none）。 */
 .mobile-composer-box { display: flex; align-items: flex-end; gap: 6px; width: 100%; min-width: 0; border: 1px solid #cfe0d7; border-radius: 22px; padding: 6px; background: #fff; box-shadow: 0 4px 14px rgba(25, 51, 44, .1); transition: border-color .16s ease, box-shadow .16s ease; }
 .mobile-composer-box:focus-within { border-color: #2c7567; box-shadow: 0 0 0 3px rgba(44, 117, 103, .13); }

@@ -98,8 +98,12 @@ func TestConversationRemoteOperationWhitelistIsExplicit(t *testing.T) {
 		t.Fatalf("conversation.rewind.status = %#v, want read-only rewind receipt", status)
 	}
 	usage, ok := operations["conversation.usage"]
-	if !ok || usage.Method != http.MethodGet || usage.Scope != relayScopeConversation || usage.Path != "/usage" || usage.Handle == nil {
+	if !ok || usage.Method != http.MethodGet || usage.Scope != relayScopeConversation || usage.Path != "/usage" || !usage.Query || usage.Handle == nil {
 		t.Fatalf("conversation.usage = %#v, want the desktop usage endpoint", usage)
+	}
+	target, body, pathParams, err := relayTarget(usage, "project-1", "conversation-real", json.RawMessage(`{"summaryOnly":"true"}`))
+	if err != nil || target != "/api/conversations/conversation-real/usage?summaryOnly=true" || len(body) != 0 || pathParams["conversationID"] != "conversation-real" {
+		t.Fatalf("usage relay target=%q body=%s params=%v err=%v", target, body, pathParams, err)
 	}
 	models, ok := operations["conversation.models"]
 	if !ok || models.Method != http.MethodGet || models.Scope != relayScopeConversation || models.Path != "/models" || models.Handle == nil {

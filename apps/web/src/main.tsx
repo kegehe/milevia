@@ -13,6 +13,7 @@ import { purgeServiceWorkerState, serviceWorkerPolicy } from "./lib/service-work
 // 托盘面板窗口通过 Rust 注入 mode:"tray" 分流渲染：绕过主应用路由，
 // 只挂载轻量的品牌弹出面板（不含 WebSocket 轮询等主窗逻辑）。
 const isTray = getDesktopRuntime()?.mode === "tray";
+const isDesktopAssistantWindow = getDesktopRuntime()?.mode === "desktop-assistant";
 
 // Service Worker 只在「真正的网页」上注册：桌面端（Tauri）与手机 App（Capacitor）
 // 的页面资源都是随包的本地文件，缓存它们没有收益，只会让 SW 缓存里的旧外壳引用
@@ -72,6 +73,11 @@ const root = createRoot(document.getElementById("root")!, { onUncaughtError: sho
 root.render(<div role="status" aria-live="polite" style={{ padding: 24 }}>正在加载页面…</div>);
 
 async function bootstrap() {
+  if (isDesktopAssistantWindow) {
+    const { DesktopAssistant } = await import("./features/desktop-assistant/DesktopAssistant");
+    root.render(<DesktopAssistant />);
+    return;
+  }
   if (isTray) {
     const { TrayPanel } = await import("./tray/TrayPanel");
     root.render(

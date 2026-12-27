@@ -251,6 +251,10 @@ func TestCLIOpenCodeMultiStepUsageForwardedAndDeduplicated(t *testing.T) {
 	if usage.inputTokens != 27 || usage.outputTokens != 6 || usage.cacheRead != 8 || usage.contextInput != 24 || usage.modelSteps != 2 || usage.agentTurns != 1 {
 		t.Fatalf("incorrect step aggregation: %+v", usage)
 	}
+	usage.collect("opencode.step_finish", json.RawMessage(`{"part":{"id":"step3","reason":"stop","tokens":{"input":0,"output":0}}}`))
+	if usage.contextInput != 24 {
+		t.Fatalf("step without an input reading erased the last context: %d", usage.contextInput)
+	}
 }
 
 func TestCLIReasoningSettingsReachArguments(t *testing.T) {

@@ -9,8 +9,11 @@ edition = "2021"
 tauri-build = { version = "2.5.6", features = [] }
 
 [dependencies]
+base64 = "0.22"
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 open = "5"
-reqwest = { version = "0.13", default-features = false, features = ["json"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -18,11 +21,17 @@ tauri = { version = "2.11.3", features = ["tray-icon", "image-ico"] }
 tauri-plugin-single-instance = "2.4.0"
 tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
+tauri-plugin-global-shortcut = "2"
 tauri-plugin-updater = "2"
 tempfile = "3"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "sync", "time"] }
 tokio-util = "0.7"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 windows = { version = "0.61", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 windows-core = "0.61"
 url = "2.5.8"
 uuid = { version = "1.19.0", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-capture = "2.0.1"
+windows = { version = "0.61", features = ["Win32_Graphics_Dwm", "Win32_Storage_Packaging_Appx", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_UI_Accessibility"] }

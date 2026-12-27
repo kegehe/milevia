@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"sort"
 	"time"
@@ -54,6 +55,7 @@ type RunUsage struct {
 	StartedAt           *time.Time   `json:"startedAt,omitempty"`
 	CompletedAt         *time.Time   `json:"completedAt,omitempty"`
 	Models              []ModelUsage `json:"models"`
+	contextModel        string
 }
 
 type ConversationUsage struct {
@@ -69,15 +71,23 @@ type ConversationUsage struct {
 	EstimatedCostUSD    float64 `json:"estimatedCostUsd"`
 }
 
+type ContextReading struct {
+	ContextInputTokens int64     `json:"contextInputTokens"`
+	ContextWindow      int64     `json:"contextWindow"`
+	RecordedAt         time.Time `json:"recordedAt"`
+}
+
 type ConversationUsageResponse struct {
-	ConversationID string            `json:"conversationId"`
-	Available      bool              `json:"available"`
-	Reason         string            `json:"reason,omitempty"`
-	Context        RunUsage          `json:"context"`
-	CurrentRun     *RunUsage         `json:"currentRun,omitempty"`
-	LatestRun      *RunUsage         `json:"latestRun,omitempty"`
-	Session        ConversationUsage `json:"session"`
-	Models         []ModelUsage      `json:"models"`
+	ConversationID  string            `json:"conversationId"`
+	Available       bool              `json:"available"`
+	Reason          string            `json:"reason,omitempty"`
+	Context         RunUsage          `json:"context"`
+	ContextReason   string            `json:"contextReason,omitempty"`
+	PreviousContext *ContextReading   `json:"previousContext,omitempty"`
+	CurrentRun      *RunUsage         `json:"currentRun,omitempty"`
+	LatestRun       *RunUsage         `json:"latestRun,omitempty"`
+	Session         ConversationUsage `json:"session"`
+	Models          []ModelUsage      `json:"models"`
 }
 
 type runUsageAccumulator struct {
@@ -183,6 +193,39 @@ func (s *Server) collectUsageEvent(runID, conversationID, eventType string, payl
 	}
 }
 
+// A Claude message_start carries the prompt size before the first output
+// arrives. Relay the updated reading without storing the raw stream frame.
+func (sink *agentRunSink) recordAssistantContext(model string, usage claudeResultTokenUsage) {
+	s := sink.server
+	s.usageMu.Lock()
+	accumulator := s.runUsage[sink.runID]
+	if accumulator == nil || !accumulator.updateAssistantContext(model, usage) {
+		s.usageMu.Unlock()
+		return
+	}
+	snapshot := accumulator.snapshot("running", nil)
+	s.usageMu.Unlock()
+	s.appendEvent(sink.runID, sink.conversationID, "usage.updated", mustJSON(snapshot))
+}
+
+func (accumulator *runUsageAccumulator) updateAssistantContext(model string, usage claudeResultTokenUsage) bool {
+	tokens := contextSnapshotTokens(usage.InputTokens, usage.CacheReadTokens, usage.CacheCreationTokens)
+	if tokens <= 0 || usage.InputTokens < 0 || usage.CacheReadTokens < 0 || usage.CacheCreationTokens < 0 {
+		return false
+	}
+	changed := accumulator.contextInput != tokens
+	accumulator.contextInput = tokens
+	if model == "" || model != accumulator.contextModel {
+		changed = changed || model != accumulator.contextModel || accumulator.contextWindow != 0
+		accumulator.contextModel = model
+		accumulator.contextWindow = accumulator.models[model].ContextWindow
+	}
+	if model != "" {
+		accumulator.model = model
+	}
+	return changed
+}
+
 func (accumulator *runUsageAccumulator) collect(eventType string, payload json.RawMessage) bool {
 	switch eventType {
 	case "opencode.step_finish":
@@ -233,7 +276,9 @@ func (accumulator *runUsageAccumulator) collect(eventType string, payload json.R
 		if event.Part.Cost != nil && *event.Part.Cost >= 0 {
 			accumulator.cost += *event.Part.Cost
 		}
-		accumulator.contextInput = contextSnapshotTokens(u.Input, u.Cache.Read, u.Cache.Write)
+		if contextTokens := contextSnapshotTokens(u.Input, u.Cache.Read, u.Cache.Write); contextTokens > 0 {
+			accumulator.contextInput = contextTokens
+		}
 		if event.Part.Reason == "stop" {
 			accumulator.hasResult = true
 			accumulator.agentTurns++
@@ -253,14 +298,9 @@ func (accumulator *runUsageAccumulator) collect(eventType string, payload json.R
 		var event struct {
 			ParentToolUseID *string `json:"parent_tool_use_id"`
 			Message         struct {
-				ID    string `json:"id"`
-				Model string `json:"model"`
-				Usage struct {
-					InputTokens         int64 `json:"input_tokens"`
-					OutputTokens        int64 `json:"output_tokens"`
-					CacheReadTokens     int64 `json:"cache_read_input_tokens"`
-					CacheCreationTokens int64 `json:"cache_creation_input_tokens"`
-				} `json:"usage"`
+				ID      string                 `json:"id"`
+				Model   string                 `json:"model"`
+				Usage   claudeResultTokenUsage `json:"usage"`
 				Content []struct {
 					Type string `json:"type"`
 					ID   string `json:"id"`
@@ -280,13 +320,10 @@ func (accumulator *runUsageAccumulator) collect(eventType string, payload json.R
 			if _, exists := accumulator.messageIDs[event.Message.ID]; !exists {
 				accumulator.messageIDs[event.Message.ID] = struct{}{}
 				accumulator.modelSteps++
-				if contextTokens := contextSnapshotTokens(event.Message.Usage.InputTokens, event.Message.Usage.CacheReadTokens, event.Message.Usage.CacheCreationTokens); contextTokens > 0 {
-					accumulator.contextInput = contextTokens
-				}
 				if event.Message.Model != "" {
 					accumulator.model = event.Message.Model
-					accumulator.contextModel = event.Message.Model
 				}
+				accumulator.updateAssistantContext(event.Message.Model, event.Message.Usage)
 				changed = true
 			}
 		}
@@ -341,7 +378,7 @@ func (accumulator *runUsageAccumulator) collect(eventType string, payload json.R
 			accumulator.models[model] = ModelUsage{Model: model, InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens, CacheReadTokens: usage.CacheReadTokens, CacheCreationTokens: usage.CacheCreationTokens, EstimatedCostUSD: usage.CostUSD, ContextWindow: usage.ContextWindow}
 		}
 		contextModel := accumulator.contextModel
-		if contextModel == "" {
+		if contextModel == "" && accumulator.contextInput == 0 {
 			contextModel = accumulator.model
 		}
 		if usage, ok := accumulator.models[contextModel]; ok {
@@ -394,11 +431,8 @@ func (accumulator *runUsageAccumulator) collect(eventType string, payload json.R
 		accumulator.modelSteps++
 		return true
 	case "turn.completed":
-		// Codex emits a usage block at the end of each turn. The usage fields
-		// are per-turn (not cumulative across the run), so each turn's tokens
-		// must be accumulated. contextInput is a snapshot of the latest turn's
-		// prompt size — it reflects the maximum context used and should NOT be
-		// accumulated.
+		// Codex exec reports aggregate usage on turn completion. A turn can
+		// contain several model requests, so these fields are only run metrics.
 		var event struct {
 			Usage *struct {
 				InputTokens           int64 `json:"input_tokens"`
@@ -418,10 +452,6 @@ func (accumulator *runUsageAccumulator) collect(eventType string, payload json.R
 		accumulator.outputTokens += event.Usage.OutputTokens
 		accumulator.cacheRead += event.Usage.CachedInputTokens
 		accumulator.cacheCreation += event.Usage.CacheWriteInputTokens
-		// contextInput is the latest turn's prompt size (a snapshot), not a
-		// cumulative total. Later turns have larger prompts, so keeping the
-		// latest value approximates peak context-window utilisation.
-		accumulator.contextInput = contextSnapshotTokens(event.Usage.InputTokens, event.Usage.CachedInputTokens, event.Usage.CacheWriteInputTokens)
 		accumulator.hasResult = true
 		return true
 	}
@@ -436,6 +466,7 @@ func (accumulator *runUsageAccumulator) snapshot(status string, completedAt *tim
 	sort.Slice(models, func(i, j int) bool { return models[i].Model < models[j].Model })
 	startedAt := accumulator.startedAt
 	snapshot := RunUsage{RunID: accumulator.runID, ConversationID: accumulator.conversationID, Available: true, Status: status, Model: accumulator.model, ContextWindow: accumulator.contextWindow, ContextInputTokens: accumulator.contextInput, InputTokens: accumulator.inputTokens, OutputTokens: accumulator.outputTokens, CacheReadTokens: accumulator.cacheRead, CacheCreationTokens: accumulator.cacheCreation, EstimatedCostUSD: accumulator.cost, AgentTurns: accumulator.agentTurns, ModelSteps: accumulator.modelSteps, ToolCalls: accumulator.toolCalls, SubagentCount: int64(len(accumulator.parentIDs)), DurationMS: accumulator.durationMS, TTFTMS: accumulator.ttftMS, TerminalReason: accumulator.terminalReason, HasResult: accumulator.hasResult, StartedAt: &startedAt, CompletedAt: completedAt, Models: models}
+	snapshot.contextModel = accumulator.contextModel
 	markUsageAvailability(&snapshot)
 	return snapshot
 }
@@ -458,6 +489,10 @@ func (s *Server) persistRunUsage(runID, status string) error {
 	snapshot := accumulator.snapshot(status, &completedAt)
 	s.usageMu.Unlock()
 
+	// Keep the same known window available after the live accumulator is gone.
+	if err := s.fillLiveContextWindow(context.Background(), &snapshot); err != nil {
+		log.Printf("resolve context window for run %s: %v", runID, err)
+	}
 	tx, err := s.db.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
@@ -489,9 +524,10 @@ func (s *Server) liveRunUsage(runID string, status string) *RunUsage {
 }
 
 func (s *Server) getConversationUsage(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	conversationID := chi.URLParam(r, "conversationID")
-	var exists string
-	if err := s.db.QueryRowContext(r.Context(), `select id from conversations where id=?`, conversationID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+	var agentID string
+	if err := s.db.QueryRowContext(ctx, `select agent_id from conversations where id=?`, conversationID).Scan(&agentID); errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, errors.New("conversation not found"))
 		return
 	} else if err != nil {
@@ -499,15 +535,19 @@ func (s *Server) getConversationUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response := ConversationUsageResponse{ConversationID: conversationID, Available: true}
+	if agentID == "codex" {
+		response.ContextReason = "当前 Codex 执行方式未提供上下文读数"
+	}
 	if r.URL.Query().Get("summaryOnly") == "true" {
-		s.getConversationUsageSummary(w, r.Context(), response)
+		s.getConversationUsageSummary(w, ctx, response)
 		return
 	}
-	if err := s.db.QueryRowContext(r.Context(), `select count(*),coalesce(sum(agent_turns),0),coalesce(sum(model_steps),0),coalesce(sum(tool_calls),0),coalesce(sum(subagent_count),0),coalesce(sum(input_tokens),0),coalesce(sum(output_tokens),0),coalesce(sum(cache_read_tokens),0),coalesce(sum(cache_creation_tokens),0),coalesce(sum(estimated_cost_usd),0) from runs r left join run_usage u on u.run_id=r.id where r.conversation_id=?`, conversationID).Scan(&response.Session.TaskCount, &response.Session.AgentTurns, &response.Session.ModelSteps, &response.Session.ToolCalls, &response.Session.SubagentCount, &response.Session.InputTokens, &response.Session.OutputTokens, &response.Session.CacheReadTokens, &response.Session.CacheCreationTokens, &response.Session.EstimatedCostUSD); err != nil {
+	current, err := s.currentConversationRunUsage(ctx, conversationID)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	latest, err := s.loadLatestTerminalRunUsage(r.Context(), conversationID)
+	latest, err := s.loadLatestTerminalRunUsage(ctx, conversationID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -515,39 +555,22 @@ func (s *Server) getConversationUsage(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		response.LatestRun = latest
 		response.Context = *latest
-	}
-	models, err := s.loadConversationModelUsage(r.Context(), conversationID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	response.Models = models
-	response.CurrentRun, err = s.currentConversationRunUsage(r.Context(), conversationID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if response.CurrentRun != nil {
-		// Fill contextWindow from model history when the run hasn't
-		// produced a result event yet.
-		if response.CurrentRun.ContextWindow == 0 && response.CurrentRun.Model != "" {
-			for _, model := range response.Models {
-				if model.Model == response.CurrentRun.Model {
-					response.CurrentRun.ContextWindow = model.ContextWindow
-					break
-				}
-			}
+		if current != nil && current.RunID == latest.RunID {
+			current = nil
 		}
-		response.Context = *response.CurrentRun
-
-		// A completion persists usage immediately before changing the run
-		// status. During that small window the SQL aggregate already
-		// contains this run, so do not add its live snapshot a second time.
-		persisted, err := s.hasPersistedRunUsage(r.Context(), response.CurrentRun.RunID)
-		if err != nil {
+	}
+	response.CurrentRun = current
+	persisted, err := s.loadConversationUsageTotals(ctx, &response)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if current != nil {
+		if err := s.fillLiveContextWindow(ctx, current); err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
+		response.Context = *current
 		if !persisted {
 			response.Session.AgentTurns += response.CurrentRun.AgentTurns
 			response.Session.ModelSteps += response.CurrentRun.ModelSteps
@@ -579,7 +602,7 @@ func (s *Server) getConversationUsage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, response)
+	s.writeConversationUsage(w, ctx, response)
 }
 
 // The conversation footer reads the round count and context. Model totals and
@@ -596,14 +619,9 @@ func (s *Server) getConversationUsageSummary(w http.ResponseWriter, ctx context.
 		return
 	}
 	if current != nil {
-		if current.ContextWindow == 0 && current.Model != "" {
-			err := s.db.QueryRowContext(ctx, `select coalesce(max(m.context_window),0)
-				from run_usage u join run_model_usage m on m.run_id=u.run_id and m.model=?
-				where u.conversation_id=?`, current.Model, id).Scan(&current.ContextWindow)
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, err)
-				return
-			}
+		if err := s.fillLiveContextWindow(ctx, current); err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
 		}
 		response.CurrentRun = current
 		response.Context = *current
@@ -618,7 +636,62 @@ func (s *Server) getConversationUsageSummary(w http.ResponseWriter, ctx context.
 			response.Context = *latest
 		}
 	}
+	s.writeConversationUsage(w, ctx, response)
+}
+
+func (s *Server) writeConversationUsage(w http.ResponseWriter, ctx context.Context, response ConversationUsageResponse) {
+	if response.Context.ContextInputTokens == 0 {
+		// Keep the current run's usage intact. The UI can show this historical
+		// sample with its own window and label while waiting for a new reading.
+		// Older Codex rows stored exec's aggregate usage in the context column.
+		var reading ContextReading
+		err := s.db.QueryRowContext(ctx, `select u.context_input_tokens,u.context_window,u.completed_at
+			from runs r join run_usage u on u.run_id=r.id
+			join conversations c on c.id=r.conversation_id
+			where r.conversation_id=? and r.status in ('completed','failed','stopped') and u.context_input_tokens>0
+			and r.agent_id<>'codex'
+			and `+visibleUsageRunSQL+`
+			order by r.completed_at desc,r.created_at desc,r.id desc limit 1`, response.ConversationID).
+			Scan(&reading.ContextInputTokens, &reading.ContextWindow, &reading.RecordedAt)
+		if err == nil {
+			response.PreviousContext = &reading
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, response)
+}
+
+// Reuse the durable rewind marker on the run's original user message. The
+// time range also covers older data and internal runs without a user message.
+const visibleUsageRunSQL = `(c.checkpoint_hidden_after is null or (
+	(coalesce(r.completed_at,r.created_at)<=c.checkpoint_hidden_after or r.created_at>c.checkpoint_rewound_at)
+	and coalesce((select m.checkpoint_hidden from messages m
+		where m.run_id=r.id and m.role='user' order by m.created_at,m.id limit 1),0)=0
+))`
+
+func (s *Server) fillLiveContextWindow(ctx context.Context, usage *RunUsage) error {
+	if usage.ContextWindow > 0 || usage.ContextInputTokens <= 0 || usage.contextModel == "" {
+		return nil
+	}
+	// Use the latest visible matching model and execution profile. The same
+	// model ID may have a different limit after a provider or profile change.
+	err := s.db.QueryRowContext(ctx, `select m.context_window
+		from runs r join run_model_usage m on m.run_id=r.id
+		join conversations c on c.id=r.conversation_id
+		join runs current on current.id=?
+		where r.conversation_id=? and r.status in ('completed','failed','stopped') and m.model=? and m.context_window>0
+		and r.agent_runtime_id=current.agent_runtime_id
+		and r.agent_profile_revision_id=current.agent_profile_revision_id
+		and r.project_agent_route_revision_id=current.project_agent_route_revision_id
+		and `+visibleUsageRunSQL+`
+		order by r.completed_at desc,r.created_at desc,r.id desc limit 1`, usage.RunID, usage.ConversationID, usage.contextModel).
+		Scan(&usage.ContextWindow)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	return err
 }
 
 func (s *Server) currentConversationRunUsage(ctx context.Context, conversationID string) (*RunUsage, error) {
@@ -630,7 +703,16 @@ func (s *Server) currentConversationRunUsage(ctx context.Context, conversationID
 	if err != nil {
 		return nil, err
 	}
-	return s.liveRunUsage(runID, "running"), nil
+	if usage := s.liveRunUsage(runID, "running"); usage != nil {
+		return usage, nil
+	}
+	// Streaming runs release the accumulator after persisting usage and
+	// before committing the run's final status.
+	usage, err := s.loadRunUsage(ctx, runID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return usage, err
 }
 
 func (s *Server) getRunUsage(w http.ResponseWriter, r *http.Request) {
@@ -661,29 +743,34 @@ func (s *Server) getRunUsage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) loadLatestTerminalRunUsage(ctx context.Context, conversationID string) (*RunUsage, error) {
 	var runID, status string
-	var startedAt, completedAt time.Time
-	if err := s.db.QueryRowContext(ctx, `select id,status,created_at,completed_at from runs where conversation_id=? and status in ('completed','failed','stopped') order by completed_at desc limit 1`, conversationID).Scan(&runID, &status, &startedAt, &completedAt); err != nil {
+	var startedAt time.Time
+	var completedAt sql.NullTime
+	if err := s.db.QueryRowContext(ctx, `select r.id,r.status,r.created_at,r.completed_at
+		from runs r join conversations c on c.id=r.conversation_id
+		where r.conversation_id=? and r.status in ('completed','failed','stopped') and `+visibleUsageRunSQL+`
+		order by r.completed_at desc,r.created_at desc,r.id desc limit 1`, conversationID).Scan(&runID, &status, &startedAt, &completedAt); err != nil {
 		return nil, err
 	}
 	usage, err := s.loadRunUsage(ctx, runID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return &RunUsage{RunID: runID, ConversationID: conversationID, Available: false, Reason: "该任务未获得可用的使用统计。", Status: status, StartedAt: &startedAt, CompletedAt: &completedAt}, nil
+		usage = &RunUsage{RunID: runID, ConversationID: conversationID, Available: false, Reason: "该任务未获得可用的使用统计。", Status: status, StartedAt: &startedAt}
+		if completedAt.Valid {
+			usage.CompletedAt = &completedAt.Time
+		}
+		return usage, nil
 	}
 	return usage, err
-}
-
-func (s *Server) hasPersistedRunUsage(ctx context.Context, runID string) (bool, error) {
-	var exists bool
-	if err := s.db.QueryRowContext(ctx, `select exists(select 1 from run_usage where run_id=?)`, runID).Scan(&exists); err != nil {
-		return false, err
-	}
-	return exists, nil
 }
 
 func (s *Server) loadRunUsage(ctx context.Context, runID string) (*RunUsage, error) {
 	usage := &RunUsage{}
 	var startedAt, completedAt time.Time
-	err := s.db.QueryRowContext(ctx, `select u.run_id,u.conversation_id,r.status,u.model,u.context_window,u.context_input_tokens,u.input_tokens,u.output_tokens,u.cache_read_tokens,u.cache_creation_tokens,u.estimated_cost_usd,u.agent_turns,u.model_steps,u.tool_calls,u.subagent_count,u.duration_ms,u.ttft_ms,u.terminal_reason,u.has_result,r.created_at,u.completed_at from run_usage u join runs r on r.id=u.run_id where u.run_id=?`, runID).Scan(&usage.RunID, &usage.ConversationID, &usage.Status, &usage.Model, &usage.ContextWindow, &usage.ContextInputTokens, &usage.InputTokens, &usage.OutputTokens, &usage.CacheReadTokens, &usage.CacheCreationTokens, &usage.EstimatedCostUSD, &usage.AgentTurns, &usage.ModelSteps, &usage.ToolCalls, &usage.SubagentCount, &usage.DurationMS, &usage.TTFTMS, &usage.TerminalReason, &usage.HasResult, &startedAt, &completedAt)
+	// Preserve legacy Codex run totals while omitting the context count
+	// calculated from those totals.
+	err := s.db.QueryRowContext(ctx, `select u.run_id,u.conversation_id,r.status,u.model,u.context_window,
+		case when r.agent_id='codex' then 0 else u.context_input_tokens end,
+		u.input_tokens,u.output_tokens,u.cache_read_tokens,u.cache_creation_tokens,u.estimated_cost_usd,u.agent_turns,u.model_steps,u.tool_calls,u.subagent_count,u.duration_ms,u.ttft_ms,u.terminal_reason,u.has_result,r.created_at,u.completed_at
+		from run_usage u join runs r on r.id=u.run_id where u.run_id=?`, runID).Scan(&usage.RunID, &usage.ConversationID, &usage.Status, &usage.Model, &usage.ContextWindow, &usage.ContextInputTokens, &usage.InputTokens, &usage.OutputTokens, &usage.CacheReadTokens, &usage.CacheCreationTokens, &usage.EstimatedCostUSD, &usage.AgentTurns, &usage.ModelSteps, &usage.ToolCalls, &usage.SubagentCount, &usage.DurationMS, &usage.TTFTMS, &usage.TerminalReason, &usage.HasResult, &startedAt, &completedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -715,8 +802,40 @@ func (s *Server) loadRunModelUsage(ctx context.Context, runID string) ([]ModelUs
 	return models, rows.Err()
 }
 
-func (s *Server) loadConversationModelUsage(ctx context.Context, conversationID string) ([]ModelUsage, error) {
-	rows, err := s.db.QueryContext(ctx, `select m.model,coalesce(sum(m.input_tokens),0),coalesce(sum(m.output_tokens),0),coalesce(sum(m.cache_read_tokens),0),coalesce(sum(m.cache_creation_tokens),0),coalesce(sum(m.estimated_cost_usd),0),max(m.context_window) from run_model_usage m join run_usage u on u.run_id=m.run_id where u.conversation_id=? group by m.model order by m.model`, conversationID)
+func (s *Server) loadConversationUsageTotals(ctx context.Context, response *ConversationUsageResponse) (bool, error) {
+	// The totals and the presence of the current run must come from the
+	// same database snapshot: the run can finish while the detail loads.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var runID string
+	if response.CurrentRun != nil {
+		runID = response.CurrentRun.RunID
+	}
+	var persisted bool
+	session := &response.Session
+	err = tx.QueryRowContext(ctx, `select count(*),coalesce(sum(agent_turns),0),coalesce(sum(model_steps),0),
+		coalesce(sum(tool_calls),0),coalesce(sum(subagent_count),0),coalesce(sum(input_tokens),0),
+		coalesce(sum(output_tokens),0),coalesce(sum(cache_read_tokens),0),coalesce(sum(cache_creation_tokens),0),
+		coalesce(sum(estimated_cost_usd),0),exists(select 1 from run_usage where run_id=?)
+		from runs r left join run_usage u on u.run_id=r.id where r.conversation_id=?`, runID, response.ConversationID).
+		Scan(&session.TaskCount, &session.AgentTurns, &session.ModelSteps, &session.ToolCalls, &session.SubagentCount, &session.InputTokens,
+			&session.OutputTokens, &session.CacheReadTokens, &session.CacheCreationTokens, &session.EstimatedCostUSD, &persisted)
+	if err != nil {
+		return false, err
+	}
+	response.Models, err = loadConversationModelUsage(ctx, tx, response.ConversationID)
+	if err != nil {
+		return false, err
+	}
+	return persisted, tx.Commit()
+}
+
+func loadConversationModelUsage(ctx context.Context, tx *sql.Tx, conversationID string) ([]ModelUsage, error) {
+	rows, err := tx.QueryContext(ctx, `select m.model,coalesce(sum(m.input_tokens),0),coalesce(sum(m.output_tokens),0),coalesce(sum(m.cache_read_tokens),0),coalesce(sum(m.cache_creation_tokens),0),coalesce(sum(m.estimated_cost_usd),0),max(m.context_window) from run_model_usage m join run_usage u on u.run_id=m.run_id where u.conversation_id=? group by m.model order by m.model`, conversationID)
 	if err != nil {
 		return nil, err
 	}

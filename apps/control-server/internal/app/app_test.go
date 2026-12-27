@@ -1293,6 +1293,10 @@ func TestCodexUsageCollectedFromEvents(t *testing.T) {
 	if usageRows != 1 {
 		t.Fatalf("Codex usage rows=%d, want 1 (turn.completed should persist usage)", usageRows)
 	}
+	var contextTokens int64
+	if err := server.db.QueryRow(`select context_input_tokens from run_usage where run_id=?`, runID).Scan(&contextTokens); err != nil || contextTokens != 0 {
+		t.Fatalf("Codex persisted a context sample from aggregate usage: tokens=%d, err=%v", contextTokens, err)
+	}
 	response = httptest.NewRecorder()
 	server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/conversations/conversation/usage", nil))
 	if response.Code != http.StatusOK {
@@ -1320,6 +1324,32 @@ func TestCodexUsageCollectedFromEvents(t *testing.T) {
 	}
 	if usage.Session.AgentTurns != 2 {
 		t.Fatalf("session agent turns=%d, want 2", usage.Session.AgentTurns)
+	}
+	if usage.Context.ContextInputTokens != 0 || usage.ContextReason == "" {
+		t.Fatalf("Codex aggregate usage presented as context: %#v", usage)
+	}
+
+	// Before this fix, a completed Codex turn stored its aggregate input in
+	// context_input_tokens. Both usage views should ignore that value.
+	if _, err := server.db.Exec(`update run_usage set context_input_tokens=5100 where run_id=?`, runID); err != nil {
+		t.Fatalf("seed legacy context: %v", err)
+	}
+	for _, query := range []string{"", "?summaryOnly=true"} {
+		response := httptest.NewRecorder()
+		server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/conversations/conversation/usage"+query, nil))
+		var view ConversationUsageResponse
+		if response.Code != http.StatusOK {
+			t.Fatalf("usage%s: status %d: %s", query, response.Code, response.Body.String())
+		}
+		if err := json.NewDecoder(response.Body).Decode(&view); err != nil {
+			t.Fatalf("decode usage%s: %v", query, err)
+		}
+		if view.Context.ContextInputTokens != 0 || view.PreviousContext != nil || view.ContextReason == "" {
+			t.Fatalf("usage%s: legacy aggregate used as context: %#v", query, view)
+		}
+		if view.LatestRun == nil || view.LatestRun.InputTokens != 4000 {
+			t.Fatalf("usage%s: recorded task usage missing: %#v", query, view.LatestRun)
+		}
 	}
 }
 
@@ -1539,7 +1569,7 @@ func TestBeginRunUsageDoesNotReportPriorRunContextAsCurrent(t *testing.T) {
 	if _, err := server.db.Exec(`insert into runs (id,conversation_id,status,created_at,completed_at) values ('previous','conversation','completed',?,?),('current','conversation','running',?,null)`, now, now, now); err != nil {
 		t.Fatalf("insert runs: %v", err)
 	}
-	if _, err := server.db.Exec(`insert into run_usage (run_id,conversation_id,context_input_tokens,completed_at) values ('previous','conversation',48000,?)`, now); err != nil {
+	if _, err := server.db.Exec(`insert into run_usage (run_id,conversation_id,context_input_tokens,context_window,completed_at) values ('previous','conversation',48000,200000,?)`, now); err != nil {
 		t.Fatalf("insert prior usage: %v", err)
 	}
 
@@ -1548,6 +1578,38 @@ func TestBeginRunUsageDoesNotReportPriorRunContextAsCurrent(t *testing.T) {
 	if usage == nil || usage.ContextInputTokens != 0 {
 		t.Fatalf("live usage=%#v, want no stale context snapshot", usage)
 	}
+
+	checkContext := func(tokens int64) {
+		t.Helper()
+		for _, query := range []string{"", "?summaryOnly=true"} {
+			response := httptest.NewRecorder()
+			server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/conversations/conversation/usage"+query, nil))
+			var view ConversationUsageResponse
+			if response.Code != http.StatusOK {
+				t.Fatalf("usage%s: status %d: %s", query, response.Code, response.Body.String())
+			}
+			if err := json.NewDecoder(response.Body).Decode(&view); err != nil {
+				t.Fatalf("decode usage%s: %v", query, err)
+			}
+			if view.CurrentRun == nil || view.CurrentRun.RunID != "current" || view.Context.RunID != "current" || view.Context.ContextInputTokens != tokens {
+				t.Fatalf("usage%s: context=%#v, want %d current tokens", query, view.Context, tokens)
+			}
+			if tokens == 0 {
+				if view.PreviousContext == nil || view.PreviousContext.ContextInputTokens != 48000 || view.PreviousContext.ContextWindow != 200000 || !view.PreviousContext.RecordedAt.Equal(now) {
+					t.Fatalf("usage%s: previous context=%#v, want the historical snapshot", query, view.PreviousContext)
+				}
+			} else if view.PreviousContext != nil || view.CurrentRun.HasResult || view.CurrentRun.ModelSteps != 0 || view.Session.InputTokens != 0 {
+				t.Fatalf("usage%s: early context changed task statistics: %#v", query, view)
+			}
+		}
+	}
+
+	checkContext(0)
+	sink := newTerminalSignalSink(&claudeResultErrorSink{AgentRunSink: &agentRunSink{server: server, runID: "current", conversationID: "conversation"}}, "result")
+	handleClaudePartialMessage(json.RawMessage(`{"parent_tool_use_id":"child-tool","event":{"type":"message_start","message":{"id":"child","model":"haiku","usage":{"input_tokens":800}}}}`), sink)
+	checkContext(0)
+	handleClaudePartialMessage(json.RawMessage(`{"parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"main","model":"claude-sonnet","usage":{"input_tokens":5000,"cache_read_input_tokens":45000,"cache_creation_input_tokens":1000}}}}`), sink)
+	checkContext(51000)
 }
 
 // defaultModelRunner 是一个可报告默认 Codex 模型的 AgentRunner 桩，供 seed 测试使用。
@@ -1640,25 +1702,31 @@ func TestConversationUsageDoesNotDoubleCountPersistedRunningUsage(t *testing.T) 
 
 	server.beginRunUsage("run", "conversation")
 	server.collectUsageEvent("run", "conversation", "result", json.RawMessage(`{"type":"result","num_turns":2,"total_cost_usd":0.01,"usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":500,"cache_creation_input_tokens":10},"modelUsage":{"claude-sonnet":{"inputTokens":100,"outputTokens":20,"cacheReadInputTokens":500,"cacheCreationInputTokens":10,"costUSD":0.01,"contextWindow":200000}}}`))
+	checkTotals := func(phase string) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/conversations/conversation/usage", nil))
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s: get usage status: %d body=%s", phase, response.Code, response.Body.String())
+		}
+		var usage ConversationUsageResponse
+		if err := json.NewDecoder(response.Body).Decode(&usage); err != nil {
+			t.Fatalf("%s: decode usage: %v", phase, err)
+		}
+		if usage.Session.TaskCount != 1 || usage.Session.AgentTurns != 2 || usage.Session.InputTokens != 100 || usage.Session.OutputTokens != 20 || usage.Session.CacheReadTokens != 500 || usage.Session.EstimatedCostUSD != 0.01 {
+			t.Fatalf("%s: unexpected conversation totals: %#v", phase, usage.Session)
+		}
+		if len(usage.Models) != 1 || usage.Models[0].Model != "claude-sonnet" || usage.Models[0].InputTokens != 100 || usage.Models[0].OutputTokens != 20 || usage.Models[0].CacheReadTokens != 500 || usage.Models[0].CacheCreationTokens != 10 || usage.Models[0].EstimatedCostUSD != 0.01 {
+			t.Fatalf("%s: unexpected model totals: %#v", phase, usage.Models)
+		}
+	}
+	checkTotals("live")
 	if err := server.persistRunUsage("run", "completed"); err != nil {
 		t.Fatalf("persist usage: %v", err)
 	}
-
-	response := httptest.NewRecorder()
-	server.routes().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/conversations/conversation/usage", nil))
-	if response.Code != http.StatusOK {
-		t.Fatalf("get conversation usage status: %d body=%s", response.Code, response.Body.String())
-	}
-	var usage ConversationUsageResponse
-	if err := json.NewDecoder(response.Body).Decode(&usage); err != nil {
-		t.Fatalf("decode conversation usage: %v", err)
-	}
-	if usage.Session.AgentTurns != 2 || usage.Session.InputTokens != 100 || usage.Session.OutputTokens != 20 || usage.Session.CacheReadTokens != 500 || usage.Session.EstimatedCostUSD != 0.01 {
-		t.Fatalf("persisted running usage was counted more than once: %#v", usage.Session)
-	}
-	if len(usage.Models) != 1 || usage.Models[0].Model != "claude-sonnet" || usage.Models[0].InputTokens != 100 || usage.Models[0].OutputTokens != 20 || usage.Models[0].CacheReadTokens != 500 || usage.Models[0].CacheCreationTokens != 10 || usage.Models[0].EstimatedCostUSD != 0.01 {
-		t.Fatalf("persisted running model usage was counted more than once: %#v", usage.Models)
-	}
+	checkTotals("persisted with live snapshot")
+	server.discardRunUsage("run")
+	checkTotals("persisted before terminal status")
 }
 
 func TestConversationUsageDoesNotFallBackToPriorRunAfterUsagePersistenceFailure(t *testing.T) {
@@ -1692,6 +1760,9 @@ func TestConversationUsageDoesNotFallBackToPriorRunAfterUsagePersistenceFailure(
 	}
 	if conversationUsage.Context.RunID != "failed" || conversationUsage.Context.Available || conversationUsage.Context.ContextInputTokens != 0 {
 		t.Fatalf("context fell back to prior usage: %#v", conversationUsage.Context)
+	}
+	if conversationUsage.PreviousContext == nil || conversationUsage.PreviousContext.ContextInputTokens != 48000 {
+		t.Fatalf("historical context missing: %#v", conversationUsage.PreviousContext)
 	}
 
 	runResponse := httptest.NewRecorder()

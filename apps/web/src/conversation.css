@@ -8,9 +8,7 @@
    分组标签 / 提示）下限 11px；真正要逐字读的信息（命令与工具参数、子代理
    日志正文、命令选择器条目、错误详情）用 12px 起；正文 12–14px。9–10px 在
    1080p 与 125% 缩放的高 DPI 屏上只剩纹理 —— 别为了省一行高把字号降回去；
-   改字号时一并看所在容器（固定高度的标签 / 药丸 / 角标）是否还装得下。
-   唯一例外是 .ctx-ring b（22px 画布里的环形百分比读数）：它是图形标注，
-   放大到 11px 会压出环外；完整语义由 title / aria-label 承担，不属于辅助文本。 */
+   改字号时一并看所在容器（固定高度的标签 / 药丸 / 角标）是否还装得下。 */
 
 /* ---- 权限菜单 ---------------------------------------------------------- */
 .permission-menu { position: relative; }
@@ -2540,28 +2538,20 @@ button.mcp-tile:hover { transform: translateY(-1px); box-shadow: 0 0 0 3px #2c75
 .mcp-menu-note button { border: 0; padding: 0; color: #2c7567; background: transparent; font-size: 11px; font-weight: 700; cursor: pointer; text-decoration: underline; }
 .mcp-menu-foot { margin: 0; padding: 7px 4px 0; border-top: 1px solid #e2efe7; color: #7a9187; font-size: 11px; }
 
-/* ── 上下文进度环：有「窗口+读数」两个可信值才画弧，读不到显示 "--" ── */
-.ctx-ring { position: relative; display: inline-grid; place-items: center; width: 22px; height: 22px; flex: none; }
-.ctx-ring svg { width: 22px; height: 22px; transform: rotate(-90deg); }
-.ctx-ring-track { fill: none; stroke: #dcebe2; stroke-width: 3; }
-.ctx-ring-fill { fill: none; stroke: #2c8a73; stroke-width: 3; stroke-linecap: round; transition: stroke-dasharray .3s ease; }
-.ctx-ring b {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  color: #31594f;
-  font-size: 7.5px;
-  font-weight: 800;
-  letter-spacing: -.02em;
+.composer-usage-open {
+  display: inline-flex;
+  min-width: 0;
+  min-height: 28px;
+  max-width: 100%;
+  align-items: center;
+  padding: 3px 8px;
+  border: 1px solid #d6e5db;
+  border-radius: 6px;
+  background: #f6faf7;
+  text-decoration: none;
 }
-.ctx-ring.ctx-warning .ctx-ring-fill { stroke: #c19e40; }
-.ctx-ring.ctx-warning b { color: #85671c; }
-.ctx-ring.ctx-danger .ctx-ring-fill { stroke: #ad4835; }
-.ctx-ring.ctx-danger b { color: #ad4835; }
-/* pending（计算中/暂不可用）：不画弧，数字与轨道都用灰，与"余量充足"的绿色区分 */
-.ctx-ring.ctx-pending b { color: #809188; }
-.ctx-ring.ctx-pending .ctx-ring-track { stroke: #e3ece7; }
+.composer-usage-open:hover { background: #eaf5ed; }
+.composer-usage-open:focus-visible { outline: 2px solid #2c7567; outline-offset: 2px; }
 .composer-model-switch-lock { min-width: 0; margin: 0; padding: 0; border: 0; }
 .composer-meta {
   display: flex;
@@ -3977,8 +3967,6 @@ button.branch-pill:hover { border-color: #7fae9d; color: #1f6055; background: #e
   padding: 14px 20px 16px;
   scrollbar-color: #a7c3b5 transparent;
 }
-.usage-unavailable { min-height: 132px; align-content: center; }
-
 /* 半圆仪表横幅：上下文余量是首屏判断。 */
 .usage-arc-banner {
   display: grid;

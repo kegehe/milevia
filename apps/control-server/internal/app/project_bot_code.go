@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -119,15 +120,26 @@ create table if not exists project_bot_adoptions (
 	if err != nil {
 		return err
 	}
-	return ensureColumn(ctx, s.db, "project_bot_checks", "durable", "integer")
+	for _, column := range []struct{ name, definition string }{
+		{"durable", "integer"},
+		{"cleanup_pending", "integer not null default 0"},
+		{"inherited", "integer"},
+		{"node_stdout_checked", "integer not null default 0"},
+		{"result_version", "integer"},
+		{"result_requirements", "integer"},
+		{"result_task_revision", "integer"},
+	} {
+		if err := ensureColumn(ctx, s.db, "project_bot_checks", column.name, column.definition); err != nil {
+			return err
+		}
+	}
+	_, err = s.db.ExecContext(ctx, `create index if not exists project_bot_checks_cleanup on project_bot_checks(cleanup_pending) where cleanup_pending=1`)
+	return err
 }
 
 func replaceProjectBotDependencies(ctx context.Context, tx *sql.Tx, assignment, task string, dependencies []string) error {
 	if dependencies == nil {
 		return nil
-	}
-	if len(dependencies) > projectBotTaskLimit {
-		return errors.New("任务依赖过多")
 	}
 	if _, err := tx.ExecContext(ctx, `delete from project_bot_dependencies where task_id=?`, task); err != nil {
 		return err
@@ -148,6 +160,22 @@ select exists(select 1 from ancestors where id=?)`, dependency, task).Scan(&cycl
 	}
 	return nil
 }
+
+func projectBotDependenciesUnchanged(ctx context.Context, tx *sql.Tx, task string, dependencies []string) (bool, error) {
+	if dependencies == nil {
+		return true, nil
+	}
+	requested, _ := json.Marshal(dependencies)
+	var same bool
+	err := tx.QueryRowContext(ctx, `with existing as (select precedent_id from project_bot_dependencies where task_id=?),
+requested as (select value from json_each(?))
+select not exists(select * from existing except select * from requested)
+and not exists(select * from requested except select * from existing)`, task, string(requested)).Scan(&same)
+	return same, err
+}
+
+const projectBotCancelledDependency = `exists(select 1 from project_bot_dependencies d
+join project_bot_tasks p on p.id=d.precedent_id where d.task_id=t.id and p.state='cancelled')`
 
 // Used with t as the task alias so admission, review and adoption share a gate.
 const projectBotDependenciesReady = `(` + projectBotBoardBindingCurrent + `
@@ -232,8 +260,11 @@ f.version=(select max(other.version) from project_bot_result_files other where o
 	}
 	rows.Close()
 	rows, err = tx.QueryContext(ctx, `select k.id,c.task_id,k.command,k.state,k.output,k.reviewer,k.generation,
-exists(select 1 from project_bot_adoptions a join project_bot_checks adopted on adopted.id=a.check_id where a.assignment_id=c.assignment_id and a.version=? and adopted.batch_id=k.batch_id and k.state='passed')
-from project_bot_checks k join project_bot_candidates c on k.candidate_id=c.id where c.assignment_id=? order by k.rowid desc limit 24`, a.Result, a.ID)
+k.state='passed' and (coalesce(k.result_version=? and k.result_requirements=? and k.result_task_revision=t.task_revision and `+projectBotResultCheckComplete+`,0)
+or exists(select 1 from project_bot_adoptions a join project_bot_checks adopted on adopted.id=a.check_id
+where a.assignment_id=c.assignment_id and a.version=? and adopted.batch_id=k.batch_id))
+from project_bot_checks k join project_bot_candidates c on c.id=k.candidate_id join project_bot_tasks t on t.id=c.task_id
+where c.assignment_id=? order by k.rowid desc limit 24`, a.Result, a.requirements, a.Result, a.ID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -364,14 +395,26 @@ func (b *projectBotBridge) updateCodeFile(ctx context.Context, name, expected, b
 	if deleted {
 		body = ""
 	}
+	parent, err := b.codeFile(ctx, projectBotCandidate{Parent: c.Parent}, name, false)
+	if err != nil {
+		return "", err
+	}
+	reverted := deleted == parent.Deleted && (deleted || parent.Executable == file.Executable && string(parent.Data) == body)
 	tx, err := b.server.db.BeginTx(ctx, nil)
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback()
 	a, err := loadProjectBotAssignment(ctx, tx, b.turn.Assignment.ProjectID, b.turn.Assignment.ID)
-	if err != nil || a.active != b.turn.ID || a.State != "open" || a.Result != c.Parent || a.requirements != c.Requirements {
+	if err != nil || b.turn.activeID(a) != b.turn.ID || a.State != "open" || a.Result != c.Parent || a.requirements != c.Requirements {
 		return "", errBotConflict
+	}
+	pending, err := projectBotHasPendingInstructions(ctx, tx, a)
+	if err != nil {
+		return "", err
+	}
+	if pending {
+		return "", errProjectBotPendingChat
 	}
 	var dependenciesReady bool
 	if err := tx.QueryRowContext(ctx, `select `+projectBotDependenciesReady+` from project_bot_tasks t
@@ -386,11 +429,16 @@ where t.id=? and t.assignment_id=? and t.state='running' and t.task_revision=?`,
 	if err := tx.QueryRowContext(ctx, `select count(*),coalesce(sum(length(contents)),0) from project_bot_candidate_files where candidate_id=? and path_key<>?`, c.ID, key).Scan(&count, &used); err != nil {
 		return "", err
 	}
-	if count >= projectBotFileCount || used+len(body) > projectBotChangeLimit {
+	if !reverted && (count >= projectBotFileCount || used+len(body) > projectBotChangeLimit) {
 		return "", errors.New("候选副本的变更量已达上限")
 	}
-	if _, err := tx.ExecContext(ctx, `insert into project_bot_candidate_files(candidate_id,path_key,path,contents,deleted,executable) values(?,?,?,?,?,?)
-on conflict(candidate_id,path_key) do update set contents=excluded.contents,deleted=excluded.deleted,executable=excluded.executable`, c.ID, key, name, []byte(body), deleted, file.Executable); err != nil {
+	if reverted {
+		_, err = tx.ExecContext(ctx, `delete from project_bot_candidate_files where candidate_id=? and path_key=?`, c.ID, key)
+	} else {
+		_, err = tx.ExecContext(ctx, `insert into project_bot_candidate_files(candidate_id,path_key,path,contents,deleted,executable) values(?,?,?,?,?,?)
+on conflict(candidate_id,path_key) do update set contents=excluded.contents,deleted=excluded.deleted,executable=excluded.executable`, c.ID, key, name, []byte(body), deleted, file.Executable)
+	}
+	if err != nil {
 		return "", err
 	}
 	if _, err := tx.ExecContext(ctx, `update project_bot_candidates set generation=generation+1 where id=?`, c.ID); err != nil {
@@ -403,6 +451,7 @@ on conflict(candidate_id,path_key) do update set contents=excluded.contents,dele
 		return "", err
 	}
 	file.Data, file.Deleted = []byte(body), deleted
+	b.verifiedProgress("file:" + key + ":" + file.hash())
 	return fmt.Sprintf("候选副本已更新 %s，SHA256=%s", path.Clean(name), file.hash()), nil
 }
 

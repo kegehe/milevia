@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"runtime"
@@ -15,19 +16,16 @@ import (
 	"github.com/google/uuid"
 )
 
-const (
-	projectBotTurnLimit        = 32
-	projectBotTurnTimeout      = 4 * time.Minute
-	projectBotCargoTurnTimeout = 12 * time.Minute
-)
+const projectBotTurnTimeout = 4 * time.Minute
 
 type projectBotRuntime struct {
-	wake         chan struct{}
-	done         chan struct{}
-	mu           sync.Mutex
-	work, chat   projectBotRunningTurn
-	activity     projectBotLiveActivity
-	chatActivity projectBotLiveActivity
+	wake             chan struct{}
+	done             chan struct{}
+	mu               sync.Mutex
+	work, peer, chat projectBotRunningTurn
+	activity         projectBotLiveActivity
+	peerActivity     projectBotLiveActivity
+	chatActivity     projectBotLiveActivity
 }
 
 type projectBotRunningTurn struct {
@@ -37,7 +35,7 @@ type projectBotRunningTurn struct {
 
 // The caller holds mu so a stop cannot race the process resume handshake.
 func (b *projectBotRuntime) cancelAssignment(id string) {
-	for _, running := range [...]projectBotRunningTurn{b.work, b.chat} {
+	for _, running := range [...]projectBotRunningTurn{b.work, b.peer, b.chat} {
 		if running.assignment == id && running.cancel != nil {
 			running.cancel()
 		}
@@ -47,49 +45,73 @@ func (b *projectBotRuntime) cancelAssignment(id string) {
 func (b *projectBotRuntime) cancelWork(id, taskID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.work.assignment == id && (taskID == "" || b.work.taskID == taskID) && b.work.cancel != nil {
-		b.work.cancel()
+	for _, w := range [...]projectBotRunningTurn{b.work, b.peer} {
+		if w.assignment == id && (taskID == "" || w.taskID == taskID) && w.cancel != nil {
+			w.cancel()
+		}
 	}
 }
 
 type projectBotTurn struct {
-	ID               string
-	TaskID           string
-	Container        string
-	AllowWork        bool
-	CodeTask         bool
-	CargoChecks      int
-	Epoch            int64
-	Requirements     int64
-	TaskRevision     int64
-	ChatThrough      int64
-	ChatIngress      int64
-	ReviewCheckAfter *int64
-	ReviewState      string
-	Assignment       projectBotAssignment
+	ExtraSlot                 bool
+	ID                        string
+	TaskID                    string
+	Container                 string
+	AllowWork                 bool
+	GoalReview                bool
+	GoalCheckAfter            int64
+	GoalProofCount            int
+	GoalConfirmedCount        int
+	CodeTask                  bool
+	CargoChecks               int
+	ReviewCheckTime           time.Duration
+	Epoch                     int64
+	Requirements              int64
+	TaskRevision              int64
+	ChatThrough               int64
+	ChatIngress               int64
+	ReviewCheckAfter          *int64
+	ReviewState               string
+	WakeupFailures            int
+	CancelledDependencyReview bool
+	Assignment                projectBotAssignment
 }
 
 func (t projectBotTurn) chat() bool { return t.ChatThrough != 0 }
 
-func (t projectBotTurn) timeout() time.Duration {
-	if t.CargoChecks > 0 {
-		return projectBotCargoTurnTimeout + time.Duration(t.CargoChecks-1)*projectBotCargoCheckTimeout
+func (t projectBotTurn) toolTimeout() time.Duration {
+	// An agent can choose Cargo even if the task did not require it. Reviewers
+	// can repeat the entire batch with the original tests restored.
+	chosenCheck := projectBotCargoCheckTimeout + projectBotCheckSettlementTimeout
+	switch {
+	case t.GoalReview:
+		return 2*chosenCheck + time.Minute
+	case t.ReviewCheckAfter != nil:
+		return 2*(chosenCheck+t.ReviewCheckTime) + time.Minute
+	case t.CodeTask:
+		return chosenCheck + time.Minute
+	default:
+		return projectBotTurnTimeout
 	}
-	return projectBotTurnTimeout
-}
-
-func (t projectBotTurn) activeColumn() string {
-	if t.chat() {
-		return "chat_active"
-	}
-	return "active"
 }
 
 func (t projectBotTurn) activeID(a projectBotAssignment) string {
 	if t.chat() {
 		return a.chatActive
 	}
+	if t.ID != "" && t.ID == a.peer {
+		return a.peer
+	}
 	return a.active
+}
+
+// Work leases can move from peer_active to active while a worker is still
+// running. Always authorize by ID, never by the original slot.
+func (t projectBotTurn) leaseSQL(alias string) string {
+	if t.chat() {
+		return "?=" + alias + "chat_active"
+	}
+	return "? in (" + alias + "active," + alias + "peer_active)"
 }
 
 func (s *Server) startProjectBot() {
@@ -111,18 +133,33 @@ func (s *Server) runProjectBot(b *projectBotRuntime, execute func(context.Contex
 	for s.runtimeCtx.Err() == nil {
 		turn, err := s.claimProjectBotTurn(s.runtimeCtx)
 		if err == nil && turn.ID != "" {
-			ctx, cancel := context.WithTimeout(s.runtimeCtx, turn.timeout())
+			ctx, endTurn := context.WithCancelCause(s.runtimeCtx)
+			cancel := func() { endTurn(context.Canceled) }
 			slot := &b.work
-			if turn.chat() {
+			if turn.ExtraSlot {
+				slot = &b.peer
+			} else if turn.chat() {
 				slot = &b.chat
 			}
 			b.mu.Lock()
 			*slot = projectBotRunningTurn{id: turn.ID, assignment: turn.Assignment.ID, taskID: turn.TaskID, cancel: cancel}
 			b.mu.Unlock()
+			if turn.TaskID != "" {
+				s.wakeProjectBot()
+			}
 			running.Go(func() {
 				waitHeartbeat := s.monitorProjectBotTurn(ctx, turn)
+				watchDone := make(chan struct{})
+				go func() {
+					defer close(watchDone)
+					s.watchProjectBotProgress(ctx, turn, endTurn)
+				}()
 				result, quiet, err := execute(ctx, turn)
+				if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
+					err = context.DeadlineExceeded
+				}
 				cancel()
+				<-watchDone
 				waitHeartbeat()
 				finishCtx, finishCancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer finishCancel()
@@ -160,13 +197,24 @@ func (s *Server) wakeProjectBot() {
 
 func (s *Server) claimProjectBotTurn(ctx context.Context) (projectBotTurn, error) {
 	var turn projectBotTurn
+	var peerFor string
 	chatAvailable, workAvailable := true, true
 	if b := s.projectBot; b != nil {
 		b.mu.Lock()
-		chatAvailable, workAvailable = b.chat.id == "", b.work.id == ""
+		chatAvailable, workAvailable = b.chat.id == "", b.work.id == "" && b.peer.id == ""
+		if !workAvailable && (b.work.id == "" || b.peer.id == "") {
+			other := b.work
+			if other.id == "" {
+				other = b.peer
+			}
+			if other.taskID != "" {
+				peerFor = other.id
+			}
+			turn.ExtraSlot = b.work.id != ""
+		}
 		b.mu.Unlock()
 	}
-	if !chatAvailable && !workAvailable {
+	if !chatAvailable && !workAvailable && peerFor == "" {
 		return turn, nil
 	}
 	s.projectLifecycleMu.Lock()
@@ -182,11 +230,26 @@ func (s *Server) claimProjectBotTurn(ctx context.Context) (projectBotTurn, error
  and exists(select 1 from project_bot_settings p where p.project_id=a.project_id and p.enabled=1)
 )
 select `+projectBotAssignmentFields+` from candidates a
-where (? and has_chat and a.state in ('open','paused','stopped'))
+where not exists(select 1 from project_bot_wakeups w where w.assignment_id=a.id
+ and w.lane=case when has_chat then 'chat' else 'work' end and w.ready_at>?)
+and ((? and has_chat and a.state in ('open','paused','stopped'))
 or (? and not has_chat and a.active='' and a.state='open'
 and not exists(select 1 from project_bot_candidates c join project_bot_checks k on k.candidate_id=c.id where c.assignment_id=a.id and k.state in ('running','unknown'))
-and (a.coord=1 or exists(select 1 from project_bot_tasks t where t.assignment_id=a.id and t.state in ('review','queued') and `+projectBotDependenciesReady+`)))
-order by has_chat desc,a.updated_at,a.id limit 1`, chatAvailable, workAvailable))
+and (a.coord=1 or (a.pending_goal_version=a.result_version and a.result_version>0
+ and exists(select 1 from project_bot_tasks where assignment_id=a.id and kind='code' and state='done')
+ and not exists(select 1 from project_bot_tasks where assignment_id=a.id and state not in ('done','cancelled'))
+ and not exists(select 1 from project_bot_questions where assignment_id=a.id and closed=0))
+ or exists(select 1 from project_bot_tasks t where t.assignment_id=a.id and
+        (t.state<>'review' or not exists(select 1 from project_bot_planner_faults f where f.assignment_id=a.id and f.question_id<>''))
+        and t.state in ('review','queued') and `+projectBotDependenciesReady+`)
+ or (not exists(select 1 from project_bot_planner_faults f where f.assignment_id=a.id and f.question_id<>'') and
+     exists(select 1 from project_bot_tasks t where t.assignment_id=a.id and t.state in ('queued','review') and `+projectBotCancelledDependency+`))))
+or (?<>'' and not has_chat and a.state='open' and a.active=? and a.peer_active='' and a.worker_followup=0 and a.coord=0 and a.work=0
+ and a.revision<>'' and exists(select 1 from project_bot_turns r join project_bot_tasks x on r.task_id=x.id
+ where r.id=a.active and x.assignment_id=a.id and x.state='running' and x.task_revision=r.task_revision and r.requirements=a.requirements and r.state in ('starting','running'))
+ and exists(select 1 from project_bot_tasks t where t.assignment_id=a.id and t.state='queued' and `+projectBotDependenciesReady+`)
+ and not exists(select 1 from project_bot_candidates c join project_bot_checks k on k.candidate_id=c.id where c.assignment_id=a.id and k.state='unknown'))
+) order by has_chat desc,a.updated_at,a.id limit 1`, time.Now().Unix(), chatAvailable, workAvailable, peerFor, peerFor))
 	if errors.Is(err, sql.ErrNoRows) {
 		return turn, nil
 	}
@@ -197,24 +260,7 @@ order by has_chat desc,a.updated_at,a.id limit 1`, chatAvailable, workAvailable)
 	if err := tx.QueryRowContext(ctx, `select coalesce(max(id),0) from (select id from project_bot_events where assignment_id=? and kind='chat' and id>? order by id limit 8)`, a.ID, a.chatCursor).Scan(&chatThrough); err != nil {
 		return turn, err
 	}
-	if chatThrough == 0 && a.turns >= projectBotTurnLimit {
-		if _, err := tx.ExecContext(ctx, `update project_bot_assignments set state='paused' where id=?`, a.ID); err != nil {
-			return turn, err
-		}
-		if err := appendProjectBotEvent(ctx, tx, a.ID, "status", "已达到本次运行的回合上限。你可以在这里告诉我继续。", ""); err != nil {
-			return turn, err
-		}
-		if err := touchProjectBot(ctx, tx, a.ID); err != nil {
-			return turn, err
-		}
-		if err := tx.Commit(); err != nil {
-			return turn, err
-		}
-		s.broadcastStateEvent(stEvProjectBot, a.ProjectID)
-		s.wakeProjectBot()
-		return turn, nil
-	}
-	turn = projectBotTurn{ID: uuid.NewString(), Assignment: a, Epoch: a.Version, AllowWork: a.work, Requirements: a.requirements}
+	turn = projectBotTurn{ExtraSlot: turn.ExtraSlot && chatThrough == 0, ID: uuid.NewString(), Assignment: a, Epoch: a.Version, AllowWork: a.work, Requirements: a.requirements}
 	turn.Container = supervisionJobPrefix + turn.ID
 	turn.ChatThrough = chatThrough
 	if chatThrough != 0 {
@@ -223,9 +269,44 @@ order by has_chat desc,a.updated_at,a.id limit 1`, chatAvailable, workAvailable)
 			return projectBotTurn{}, err
 		}
 	}
+	if err := tx.QueryRowContext(ctx, `select coalesce((select failures from project_bot_wakeups
+where assignment_id=? and lane=case when ? then 'chat' else 'work' end),0)`, a.ID, turn.chat()).Scan(&turn.WakeupFailures); err != nil {
+		return projectBotTurn{}, err
+	}
+	if chatThrough == 0 && a.active == "" && a.Code {
+		if err := integrateProjectBotReviews(ctx, tx, a); err != nil {
+			return projectBotTurn{}, err
+		}
+	}
+	// A user can queue a follow-up between the last adoption and the goal
+	// review. Let the queued worker run before validating the whole delivery.
+	var goalReview bool
+	if chatThrough == 0 && !a.coord && a.active == "" && a.requiresGoalReview() {
+		if err := tx.QueryRowContext(ctx, `select pending_goal_version=result_version from project_bot_assignments where id=?`, a.ID).Scan(&goalReview); err != nil {
+			return projectBotTurn{}, err
+		}
+		if goalReview {
+			goalReview, err = projectBotGoalReady(ctx, tx, a.ID)
+			if err != nil {
+				return projectBotTurn{}, err
+			}
+		}
+		if goalReview {
+			turn.AllowWork = true
+			turn.GoalReview = true
+			if err := tx.QueryRowContext(ctx, `select coalesce(max(rowid),0) from project_bot_checks`).Scan(&turn.GoalCheckAfter); err != nil {
+				return projectBotTurn{}, err
+			}
+			goals, err := loadProjectBotGoals(ctx, tx, a)
+			if err != nil {
+				return projectBotTurn{}, err
+			}
+			turn.GoalProofCount, turn.GoalConfirmedCount = projectBotGoalProgress(goals)
+		}
+	}
 	var review bool
-	if chatThrough == 0 && !a.coord {
-		if err := tx.QueryRowContext(ctx, `select exists(select 1 from project_bot_tasks t where t.assignment_id=? and t.state='review' and `+projectBotDependenciesReady+`)`, a.ID).Scan(&review); err != nil {
+	if chatThrough == 0 && !goalReview && a.active == "" && (!a.coord || a.work) {
+		if err := tx.QueryRowContext(ctx, `select exists(select 1 from project_bot_tasks t where t.assignment_id=? and t.state='review' and not exists(select 1 from project_bot_planner_faults f where f.assignment_id=t.assignment_id and f.question_id<>'') and `+projectBotDependenciesReady+`)`, a.ID).Scan(&review); err != nil {
 			return projectBotTurn{}, err
 		}
 		turn.AllowWork = turn.AllowWork || review
@@ -241,33 +322,44 @@ order by has_chat desc,a.updated_at,a.id limit 1`, chatAvailable, workAvailable)
 			}
 		}
 	}
-	if chatThrough == 0 && !a.coord && !review {
+	if chatThrough == 0 && !a.coord && !review && !goalReview {
 		var kind string
 		err = tx.QueryRowContext(ctx, `select t.id,t.kind,t.task_revision from project_bot_tasks t where t.assignment_id=? and t.state='queued' and `+projectBotDependenciesReady+` order by priority desc,t.rowid limit 1`, a.ID).Scan(&turn.TaskID, &kind, &turn.TaskRevision)
-		if err != nil {
+		if errors.Is(err, sql.ErrNoRows) && a.active == "" {
+			turn.AllowWork = true
+			turn.CancelledDependencyReview = true
+		} else if err != nil {
 			return projectBotTurn{}, err
 		}
+		turn.CodeTask = kind == "code"
+	}
+	if turn.TaskID != "" {
 		if _, err := tx.ExecContext(ctx, `update project_bot_tasks set state='running',attempts=attempts+1,report='' where id=?`, turn.TaskID); err != nil {
 			return projectBotTurn{}, err
 		}
 		if err := syncProjectBotBoardTasks(ctx, tx, a.ID); err != nil {
 			return projectBotTurn{}, err
 		}
-		if kind == "code" {
-			turn.CodeTask = true
+		if turn.CodeTask {
 			if _, err := prepareProjectBotCandidate(ctx, tx, a, turn.TaskID); err != nil {
 				return projectBotTurn{}, err
 			}
 		}
 	}
-	if chatThrough == 0 && a.Code {
-		turn.CargoChecks, err = projectBotWorkCargoChecks(ctx, tx, a.ID, turn.TaskID)
+	if turn.GoalReview {
+		// One result tool call can run Cargo on both the combined tree and the
+		// tree with original tests restored. The activity watchdog still tracks stalls.
+		turn.CargoChecks = 2
+	} else if chatThrough == 0 && a.Code {
+		turn.CargoChecks, turn.ReviewCheckTime, err = projectBotWorkChecks(ctx, tx, a.ID, turn.TaskID)
 		if err != nil {
 			return projectBotTurn{}, err
 		}
 	}
 	claim := `update project_bot_assignments set coord=0,work=0,active=?,turns=turns+1,version=version+1,updated_at=? where id=?`
-	if turn.chat() {
+	if !turn.chat() && a.active != "" {
+		claim = `update project_bot_assignments set peer_active=?,turns=turns+1,version=version+1,updated_at=? where id=?`
+	} else if turn.chat() {
 		claim = `update project_bot_assignments set chat_active=?,version=version+1,updated_at=? where id=?`
 	}
 	if _, err := tx.ExecContext(ctx, claim, turn.ID, time.Now().UTC(), a.ID); err != nil {
@@ -280,11 +372,11 @@ order by has_chat desc,a.updated_at,a.id limit 1`, chatAvailable, workAvailable)
 	return turn, tx.Commit()
 }
 
-func projectBotWorkCargoChecks(ctx context.Context, tx *sql.Tx, assignmentID, taskID string) (int, error) {
+func projectBotWorkChecks(ctx context.Context, tx *sql.Tx, assignmentID, taskID string) (int, time.Duration, error) {
 	rows, err := tx.QueryContext(ctx, `select t.id,t.cargo_test,t.instruction from project_bot_tasks t
 where t.assignment_id=? and t.kind='code' and (t.id=? or (?='' and t.state='review' and `+projectBotDependenciesReady+`))`, assignmentID, taskID, taskID)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer rows.Close()
 	var reviews []string
@@ -292,7 +384,7 @@ where t.assignment_id=? and t.kind='code' and (t.id=? or (?='' and t.state='revi
 	for rows.Next() {
 		var id, stored, instruction string
 		if err := rows.Scan(&id, &stored, &instruction); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		if requirement, _ := projectBotCargoRequirement(stored, instruction); requirement != "" {
 			required = append(required, requirement)
@@ -300,10 +392,10 @@ where t.assignment_id=? and t.kind='code' and (t.id=? or (?='' and t.state='revi
 		reviews = append(reviews, id)
 	}
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if taskID != "" || len(reviews) == 0 {
-		return len(required), nil
+		return len(required), 0, nil
 	}
 	rows.Close()
 	var excludedTask string
@@ -312,11 +404,13 @@ where t.assignment_id=? and t.kind='code' and (t.id=? or (?='' and t.state='revi
 	}
 	checks, err := projectBotPriorChecks(ctx, tx, assignmentID, excludedTask, nil)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	count := 0
+	var duration time.Duration
 	inherited := make(map[string]bool)
 	for _, check := range checks {
+		duration += projectBotCheckTimeout(check.Program) + projectBotCheckSettlementTimeout
 		if check.Program == "cargo" {
 			count++
 			if check.Directory == "" || check.Directory == "." {
@@ -329,10 +423,10 @@ where t.assignment_id=? and t.kind='code' and (t.id=? or (?='' and t.state='revi
 	// inherited checks. The same requirement can also satisfy both roles.
 	for _, requirement := range required {
 		if !inherited[requirement] {
-			return count + 1, nil
+			return count + 1, duration + projectBotCargoCheckTimeout + projectBotCheckSettlementTimeout, nil
 		}
 	}
-	return count, nil
+	return count, duration, nil
 }
 
 func (s *Server) registerProjectBotProcess(ctx context.Context, turn projectBotTurn, identity supervisionProcessIdentity, resume func() error) error {
@@ -354,7 +448,7 @@ func (s *Server) registerProjectBotProcess(ctx context.Context, turn projectBotT
 	}
 	result, err = s.db.ExecContext(ctx, `update project_bot_turns set state='running' where id=? and state='starting'
 and exists(select 1 from project_bot_assignments a join project_bot_settings p on p.project_id=a.project_id
-where a.id=? and ((? and a.chat_active=? and a.state in ('open','paused','stopped')) or (not ? and a.active=? and a.state='open')) and p.enabled=1
+where a.id=? and ((? and a.chat_active=? and a.state in ('open','paused','stopped')) or (not ? and ? in (a.active,a.peer_active) and a.state='open')) and p.enabled=1
 and (?='' or exists(select 1 from project_bot_tasks t where t.id=? and t.assignment_id=a.id and t.state='running' and t.task_revision=? and `+projectBotDependenciesReady+`)))`,
 		turn.ID, turn.Assignment.ID, turn.chat(), turn.ID, turn.chat(), turn.ID, turn.TaskID, turn.TaskID, turn.TaskRevision)
 	if err != nil {
@@ -383,7 +477,8 @@ func (s *Server) finishProjectBotTurn(ctx context.Context, turn projectBotTurn, 
 		return err
 	}
 	if quiet && !turn.chat() {
-		checkInProgress, err := projectBotHasUnconfirmedChecks(ctx, tx, a.ID)
+		var checkInProgress bool
+		err := tx.QueryRowContext(ctx, `select exists(select 1 from project_bot_candidates c join project_bot_checks k on k.candidate_id=c.id where c.assignment_id=? and (?='' or c.task_id=?) and k.state in ('running','unknown'))`, a.ID, turn.TaskID, turn.TaskID).Scan(&checkInProgress)
 		if err != nil {
 			return err
 		}
@@ -422,6 +517,16 @@ func (s *Server) finishProjectBotTurn(ctx context.Context, turn projectBotTurn, 
 		return errors.Join(err, errBotConflict)
 	}
 	if turn.chat() {
+		if quiet && a.State == "open" && turn.ChatThrough > a.chatCursor && turn.ChatIngress >= a.chatCursor {
+			waiting, err := projectBotServiceWait(ctx, tx, a, turn, runErr)
+			if err != nil {
+				return err
+			}
+			if waiting {
+				output = ""
+				failed = false
+			}
+		}
 		return finishProjectBotChat(ctx, tx, a, turn, output, quiet, failed, runErr)
 	}
 	stopRequested := a.State == "stopping" || a.State == "stop_uncertain"
@@ -443,36 +548,60 @@ func (s *Server) finishProjectBotTurn(ctx context.Context, turn projectBotTurn, 
 	}
 	state := a.State
 	coord, work := a.coord, a.work
-	if state == "uncertain" {
+	remaining := a.active
+	if turn.ID == a.active {
+		remaining = a.peer
+	}
+	if state == "uncertain" && remaining == "" {
 		state, coord, work = "paused", true, work || turn.AllowWork
 		if err := appendProjectBotEvent(ctx, tx, a.ID, "status", "已确认 Agent 退出，可以继续委托。", turn.TaskID); err != nil {
 			return err
 		}
 	}
-	if stopRequested && a.chatActive == "" {
+	if stopRequested && a.chatActive == "" && remaining == "" {
 		state = "stopped"
 	}
-	autoContinue := false
+	waiting := false
+	if a.State == "open" && a.requirements == turn.Requirements && !a.work && (remaining == "" || errors.Is(runErr, errProjectBotServiceBusy)) {
+		waiting, err = projectBotServiceWait(ctx, tx, a, turn, runErr)
+		if err != nil {
+			return err
+		}
+	}
+	autoContinue := waiting && turn.TaskID != ""
 	if turn.TaskID != "" && !stopRequested && a.State == "open" && a.requirements == turn.Requirements &&
-		(errors.Is(runErr, context.DeadlineExceeded) || errors.Is(runErr, errProjectBotServiceBusy)) {
-		result, err := tx.ExecContext(ctx, `update project_bot_tasks set auto_retry_revision=task_revision where id=? and assignment_id=? and state='running' and task_revision=? and auto_retry_revision<>task_revision`, turn.TaskID, a.ID, turn.TaskRevision)
+		errors.Is(runErr, context.DeadlineExceeded) {
+		autoContinue, err = projectBotResumeCheckpoint(ctx, tx, turn)
 		if err != nil {
 			return err
 		}
-		count, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		autoContinue = count == 1
 	}
 	if runErr != nil && (a.State == "open" || a.State == "paused") && turn.TaskID == "" && turn.ChatThrough == 0 {
-		if a.State == "open" && !errors.Is(runErr, errBotConflict) && !errors.Is(runErr, context.Canceled) {
-			state = "paused"
-		}
 		coord, work = true, work || turn.AllowWork
+		if !waiting && a.State == "open" && !errors.Is(runErr, errBotConflict) && !errors.Is(runErr, context.Canceled) && a.requirements == turn.Requirements && !a.work {
+			resume, err := diagnoseProjectBotPlanner(ctx, tx, a, runErr)
+			if err != nil {
+				return err
+			}
+			if !resume {
+				coord, work = false, false
+			}
+		}
 	}
+	if runErr == nil && turn.TaskID == "" && a.State == "open" && !turn.chat() {
+		if _, err := tx.ExecContext(ctx, "delete from project_bot_planner_faults where assignment_id=? and question_id=''", a.ID); err != nil {
+			return err
+		}
+	}
+	var pendingWorker bool
 	if turn.TaskID != "" {
-		if !autoContinue && (a.State == "open" || a.State == "paused") {
+		// A sibling finishing first must not set work: that flag invalidates
+		// in-flight reports when the user has changed instructions.
+		if err := tx.QueryRowContext(ctx, "select worker_followup from project_bot_assignments where id=?", a.ID).Scan(&pendingWorker); err != nil {
+			return err
+		}
+		pendingWorker = pendingWorker || !autoContinue
+		if remaining == "" && pendingWorker && (a.State == "open" || a.State == "paused") {
 			coord, work = true, true
 		}
 		next := "blocked"
@@ -520,18 +649,62 @@ where id=? and state in ('running','reported','pausing','cancelling')`, stopRequ
 			}
 		}
 	}
-	if state == "stopped" {
+	if state == "stopped" && remaining == "" {
 		if err := recordProjectBotStopConfirmed(ctx, tx, a.ID, turn.TaskID); err != nil {
 			return err
 		}
 	}
-	if autoContinue {
-		if err := appendProjectBotEvent(ctx, tx, a.ID, "status", "Worker 执行中断，已确认旧进程退出，将沿用现有进度和草稿自动继续一次。", turn.TaskID); err != nil {
+	if autoContinue && !waiting {
+		if err := appendProjectBotEvent(ctx, tx, a.ID, "status", "Worker 执行中断，已确认旧进程退出，将沿用现有进度和草稿自动接续，若没有新的通过证据，将交由协调者诊断。", turn.TaskID); err != nil {
 			return err
 		}
-	} else if failed && !stopRequested && state != "stopped" {
+	} else if failed && !waiting && !stopRequested && state != "stopped" {
 		if err := appendProjectBotEvent(ctx, tx, a.ID, "status", runErr.Error(), turn.TaskID); err != nil {
 			return err
+		}
+	}
+	// A fresh planning turn sees only the adopted combined version. A worker
+	// report or the adoption itself is not a goal-level decision.
+	if state == "open" && !stopRequested && turn.TaskID == "" && a.requiresGoalReview() && a.requirements == turn.Requirements && !a.work {
+		ready, err := projectBotGoalReady(ctx, tx, a.ID)
+		if err != nil {
+			return err
+		}
+		if ready && a.Result != turn.Assignment.Result {
+			output = fmt.Sprintf(projectBotGoalReviewNotice, a.Result)
+		} else if ready && turn.GoalReview && runErr == nil && !coord && !work {
+			original := a
+			original.chatCursor = turn.Assignment.chatCursor
+			newInstructions, err := projectBotHasPendingInstructions(ctx, tx, original)
+			if err != nil {
+				return err
+			}
+			if !newInstructions {
+				goals, err := loadProjectBotGoals(ctx, tx, a)
+				if err != nil {
+					return err
+				}
+				proofs, confirmed := projectBotGoalProgress(goals)
+				if len(goals) > 0 && confirmed == len(goals) {
+					// A check later in this same turn can invalidate an earlier signoff.
+					if _, err := tx.ExecContext(ctx, "update project_bot_assignments set pending_goal_version=0 where id=?", a.ID); err != nil {
+						return err
+					}
+				} else if confirmed < len(goals) {
+					output = ""
+					if proofs <= turn.GoalProofCount && confirmed <= turn.GoalConfirmedCount {
+						newFailure, err := projectBotHasNewResultFailure(ctx, tx, a, turn.GoalCheckAfter)
+						if err != nil {
+							return err
+						}
+						if !newFailure {
+							if err := askProjectBotFinalQuestion(ctx, tx, a, goals); err != nil {
+								return err
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 	if output != "" && runErr == nil && turn.TaskID == "" && !stopRequested && state != "stopped" {
@@ -545,12 +718,31 @@ where id=? and state in ('running','reported','pausing','cancelling')`, stopRequ
 			return err
 		}
 		if unchanged {
-			if err := pauseProjectBotUnchangedReviews(ctx, tx, a.ID, *turn.ReviewCheckAfter); err != nil {
+			if err := questionProjectBotUnchangedReviews(ctx, tx, a.ID, *turn.ReviewCheckAfter); err != nil {
 				return err
 			}
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `update project_bot_assignments set state=?,active='',coord=?,work=? where id=?`, state, coord, work, a.ID); err != nil {
+	if state == "open" && runErr == nil && turn.CancelledDependencyReview {
+		original := a
+		original.chatCursor = turn.Assignment.chatCursor
+		if newer, err := projectBotHasPendingInstructions(ctx, tx, original); err != nil {
+			return err
+		} else if !newer {
+			if err := askAboutProjectBotCancelledDependencies(ctx, tx, a.ID); err != nil {
+				return err
+			}
+		}
+	}
+	if state == "open" && runErr == nil && turn.TaskID == "" && turn.AllowWork && a.requirements == turn.Requirements && !a.work && !a.coord && a.chatActive == "" {
+		if err := askAboutProjectBotBlockers(ctx, tx, a.ID); err != nil {
+			return err
+		}
+		if err := syncProjectBotBoardTasks(ctx, tx, a.ID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `update project_bot_assignments set state=?,active=?,peer_active='',worker_followup=?,coord=?,work=? where id=?`, state, remaining, remaining != "" && pendingWorker && !stopRequested, coord, work, a.ID); err != nil {
 		return err
 	}
 	if err := touchProjectBot(ctx, tx, a.ID); err != nil {
@@ -585,38 +777,79 @@ func projectBotReviewUnchanged(ctx context.Context, tx *sql.Tx, a projectBotAssi
 	return err == nil && state == turn.ReviewState, err
 }
 
-func pauseProjectBotUnchangedReviews(ctx context.Context, tx *sql.Tx, assignmentID string, checkAfter int64) error {
-	var newEvidence bool
-	if err := tx.QueryRowContext(ctx, `select exists(
- select 1 from project_bot_checks k join project_bot_candidates c on c.id=k.candidate_id
+func projectBotHasNewReviewEvidence(ctx context.Context, tx *sql.Tx, assignmentID string, checkAfter int64) (bool, error) {
+	// Compare the normal and restored-test runs independently.
+	rows, err := tx.QueryContext(ctx, `select k.command,k.state,`+projectBotReviewOutputSQL("k")+`,coalesce(prior.state,''),coalesce(`+projectBotReviewOutputSQL("prior")+`,'')
+ from project_bot_checks k join project_bot_candidates c on c.id=k.candidate_id
  join project_bot_tasks t on t.id=c.task_id
+ left join project_bot_checks prior on prior.rowid=(
+   select p.rowid from project_bot_checks p
+   where p.candidate_id=k.candidate_id and p.generation=k.generation and p.reviewer=1
+   and `+projectBotSameCheckCommand("p.command", "k.command")+`
+   and (instr(p.output,?)=1)=(instr(k.output,?)=1)
+   and p.rowid<=? order by p.rowid desc limit 1)
  where c.assignment_id=? and t.state='review' and `+projectBotDependenciesReady+`
- and k.reviewer=1 and k.rowid>? and k.generation=c.generation and k.state in ('passed','failed','blocked')
- and coalesce((select prior.state<>k.state or (k.state<>'passed' and prior.output<>k.output) from project_bot_checks prior
- where prior.candidate_id=k.candidate_id and prior.generation=k.generation and prior.reviewer=1
- and prior.command=k.command and prior.rowid<=? order by prior.rowid desc limit 1),1)
- )`, assignmentID, checkAfter, checkAfter).Scan(&newEvidence); err != nil || newEvidence {
+ and k.reviewer=1 and k.rowid>? and k.generation=c.generation and k.state in ('passed','failed','blocked')`,
+		projectBotPreservedCheckNote, projectBotPreservedCheckNote, checkAfter, assignmentID, checkAfter)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var command, state, output, priorState, priorOutput string
+		if err := rows.Scan(&command, &state, &output, &priorState, &priorOutput); err != nil {
+			return false, err
+		}
+		if state != priorState || (state != "passed" && output != priorOutput &&
+			projectBotReviewDiagnostic(command, output) != projectBotReviewDiagnostic(command, priorOutput)) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func questionProjectBotUnchangedReviews(ctx context.Context, tx *sql.Tx, assignmentID string, checkAfter int64) error {
+	if newEvidence, err := projectBotHasNewReviewEvidence(ctx, tx, assignmentID, checkAfter); err != nil || newEvidence {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `update project_bot_tasks as t set state='paused_review'
- where assignment_id=? and state='review' and `+projectBotDependenciesReady+` returning id`, assignmentID)
+	rows, err := tx.QueryContext(ctx, `select t.id from project_bot_tasks t where assignment_id=? and state='review' and `+projectBotDependenciesReady, assignmentID)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	var paused []string
+	var ids []string
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
 			return err
 		}
-		paused = append(paused, id)
+		ids = append(ids, id)
 	}
-	if err := rows.Err(); err != nil {
+	rows.Close()
+	if err = rows.Err(); err != nil {
 		return err
 	}
-	for _, id := range paused {
-		if err := appendProjectBotEvent(ctx, tx, assignmentID, "status", "本轮没有推进复核，已暂停该任务的自动复核。草稿和检查已保留，可在对话中指定继续复核此任务。", id); err != nil {
+	for _, id := range ids {
+		// Do not confuse an unproductive review with a missing user decision.
+		// Re-open with a fresh context and a specific diagnosis request first.
+		result, err := tx.ExecContext(ctx, `insert into project_bot_diagnostics(task_id,candidate_id,generation,evidence)
+        select task_id,id,generation,? from project_bot_candidates where assignment_id=? and task_id=? order by rowid desc limit 1
+        on conflict(task_id) do update set candidate_id=excluded.candidate_id,generation=excluded.generation,evidence=excluded.evidence
+        where candidate_id<>excluded.candidate_id or generation<>excluded.generation`, checkAfter, assignmentID, id)
+		if err != nil {
+			return err
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if changed > 0 {
+			if err = appendProjectBotEvent(ctx, tx, assignmentID, "status", "复核没有产生新结论，已保留草稿，将独立检查失败原因和遗漏的验收场景。", id); err != nil {
+				return err
+			}
+			continue
+		}
+		if err = requestProjectBotDecision(ctx, tx, assignmentID, id, "复核未得到新的验证结论，已保留草稿和检查记录。请补充可复现的验收步骤或预期行为，我会据此继续核对。"); err != nil {
 			return err
 		}
 	}
@@ -638,6 +871,9 @@ func finishProjectBotChat(ctx context.Context, tx *sql.Tx, a projectBotAssignmen
 			}
 			chatNeedsRetry = !newer
 			retryMessage = "上一轮消息已保留。发一条新消息可继续处理。"
+			if errors.Is(runErr, errProjectBotClaudeSetup) {
+				retryMessage = "原任务仍保留。请确认本机 Claude Code 能正常打开并完成初始化，恢复后直接回复，Bot 会接着处理原消息。"
+			}
 			if newer {
 				retryMessage = "已收到新消息，将继续处理保留的消息。"
 			}
@@ -700,15 +936,15 @@ func finishProjectBotChat(ctx context.Context, tx *sql.Tx, a projectBotAssignmen
 }
 
 func (s *Server) recoverProjectBot(ctx context.Context) {
-	var work, chat projectBotRunningTurn
+	var work, peer, chat projectBotRunningTurn
 	if b := s.projectBot; b != nil {
 		b.mu.Lock()
-		work, chat = b.work, b.chat
+		work, peer, chat = b.work, b.peer, b.chat
 		b.mu.Unlock()
 	}
-	s.recoverProjectBotChecks(ctx, work.assignment)
+	s.recoverProjectBotChecks(ctx, work.assignment, peer.assignment)
 	rows, err := s.db.QueryContext(ctx, `select t.id,t.task_id,t.container,a.id,a.project_id,t.allow_work,t.epoch,t.requirements,t.chat_through,t.task_revision,coalesce((select kind='code' from project_bot_tasks where id=t.task_id),0)
-from project_bot_turns t join project_bot_assignments a on a.active=t.id or a.chat_active=t.id where t.id not in (?,?)`, work.id, chat.id)
+from project_bot_turns t join project_bot_assignments a on t.id in (a.active,a.peer_active,a.chat_active) where t.id not in (?,?,?)`, work.id, peer.id, chat.id)
 	if err != nil {
 		log.Printf("[project bot] recover turns: %v", err)
 		return
@@ -814,6 +1050,12 @@ func (s *Server) controlProjectBot(ctx context.Context, projectID, id, action st
 }
 
 func stopProjectBotTx(ctx context.Context, tx *sql.Tx, a projectBotAssignment, messageID int64) error {
+	if _, err := tx.ExecContext(ctx, "delete from project_bot_planner_faults where assignment_id=?", a.ID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "delete from project_bot_wakeups where assignment_id=?", a.ID); err != nil {
+		return err
+	}
 	state, message := "stopped", "已停止当前工作，保留已交付成果和草稿。"
 	var unconfirmedChecks bool
 	if a.active == "" {
@@ -826,7 +1068,7 @@ func stopProjectBotTx(ctx context.Context, tx *sql.Tx, a projectBotAssignment, m
 	if a.active != "" || a.chatActive != "" || unconfirmedChecks {
 		state, message = "stopping", "已请求停止，正在等待 Agent 退出。"
 		var exitUnknown bool
-		if err := tx.QueryRowContext(ctx, `select exists(select 1 from project_bot_turns where id in (?,?) and state='unknown')`, a.active, a.chatActive).Scan(&exitUnknown); err != nil {
+		if err := tx.QueryRowContext(ctx, `select exists(select 1 from project_bot_turns where id in (?,?,?) and state='unknown')`, a.active, a.peer, a.chatActive).Scan(&exitUnknown); err != nil {
 			return err
 		}
 		if exitUnknown || unconfirmedChecks || a.State == "uncertain" || a.State == "stop_uncertain" {
@@ -835,7 +1077,7 @@ func stopProjectBotTx(ctx context.Context, tx *sql.Tx, a projectBotAssignment, m
 	}
 	// Direct stops clear messages already received. A stop interpreted from chat
 	// must preserve any messages after the one that authorized it.
-	if _, err := tx.ExecContext(ctx, `update project_bot_assignments set state=?,paused_by_settings=0,coord=0,work=0,chat_needs_retry=0,
+	if _, err := tx.ExecContext(ctx, `update project_bot_assignments set state=?,paused_by_settings=0,worker_followup=0,pending_goal_version=0,coord=0,work=0,chat_needs_retry=0,
 chat_cursor=max(chat_cursor,coalesce(nullif(?,0),(select max(id) from project_bot_events where assignment_id=? and kind='chat'),0)) where id=?`, state, messageID, a.ID, a.ID); err != nil {
 		return err
 	}

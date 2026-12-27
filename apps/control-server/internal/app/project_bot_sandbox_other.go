@@ -14,6 +14,6 @@ func projectBotCargoPreflight(context.Context) error {
 	return errProjectBotPreflight
 }
 
-func runProjectBotSandboxedCheck(context.Context, string, string, string, projectBotCheckCommand) (string, bool, error) {
-	return "", true, errors.New("代码验证沙箱目前只支持 Windows")
+func runProjectBotSandboxedCheck(context.Context, string, string, string, projectBotCheckCommand) (string, string, bool, error) {
+	return "", "", true, errors.New("代码验证沙箱目前只支持 Windows")
 }

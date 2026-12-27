@@ -40,7 +40,7 @@ async function mockAPI(route) {
       activeRunId: null, hasMore: false, hasMoreMessages: false, nextCursor: "",
     };
   } else if (pathname.endsWith("/usage")) {
-    data = { context: { model: "" }, session: { taskCount: 0 } };
+    data = { conversationId: pathname.split("/").at(-2), available: true, context: { model: "" }, session: { taskCount: 0 } };
   } else if (pathname.endsWith("/commands")) {
     data = { commands: [], authoritative: false, customAllowed: true };
   } else if (pathname.endsWith("/plugins")) {
@@ -65,6 +65,83 @@ async function mockAPI(route) {
     return route.fulfill({ status: 404, json: { error: "未模拟的辅助接口" } });
   }
   await route.fulfill({ json: data });
+}
+
+async function verifyLiveContext(browser, base) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(15_000);
+  const summaryReady = Promise.withResolvers();
+  const detailReady = Promise.withResolvers();
+  const socketReady = Promise.withResolvers();
+  let usageConversationId = current.id;
+  let context = { runId: "r1", status: "running", contextInputTokens: 0, contextWindow: 100000, startedAt: createdAt };
+  try {
+    await page.routeWebSocket((url) => url.pathname === "/ws/conversations/current", (socket) => socketReady.resolve(socket));
+    await page.route("**/api/**", mockAPI);
+    await page.route((url) => url.pathname === "/api/conversations/current", (route) => route.fulfill({
+      json: { conversation: { ...current, status: "running" }, messages, events: [], activeRunId: "r1" },
+    }));
+    const isUsage = (url) => url.pathname === "/api/conversations/current/usage";
+    const isSummary = (url) => url.searchParams.get("summaryOnly") === "true";
+    await page.route(isUsage, async (route) => {
+      const summary = isSummary(new URL(route.request().url()));
+      await (summary ? summaryReady.promise : detailReady.promise);
+      await route.fulfill({ json: {
+        conversationId: usageConversationId, available: true, context, currentRun: context,
+        previousContext: context.contextInputTokens ? undefined : { contextInputTokens: 50000, contextWindow: 200000, recordedAt: createdAt },
+        session: summary ? { taskCount: 2 } : { taskCount: 2, inputTokens: 50000, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, estimatedCostUsd: 0 },
+      } });
+    });
+    const summaryStarted = page.waitForRequest((request) => {
+      const url = new URL(request.url());
+      return isUsage(url) && isSummary(url);
+    }, { timeout: 120_000 });
+    await Promise.all([
+      summaryStarted,
+      page.goto(base + "/projects/p/conversations/current", { waitUntil: "domcontentloaded", timeout: 120_000 }),
+    ]);
+    const readout = page.getByRole("link", { name: /^使用状态/ });
+    summaryReady.resolve();
+    await readout.getByText("50k / 200k（25%）", { exact: true }).waitFor();
+    await readout.getByText("上次上下文", { exact: true }).waitFor();
+    assert.equal(await readout.locator("time").getAttribute("datetime"), createdAt);
+    await page.setViewportSize({ width: 390, height: 844 });
+    assert.ok(await readout.isVisible());
+    assert.ok(await readout.evaluate((el) => el.getBoundingClientRect().right <= innerWidth));
+    await readout.click();
+    const dialog = page.getByRole("dialog", { name: "使用状态" });
+    await dialog.waitFor();
+    await dialog.getByText("最近一次读数", { exact: true }).waitFor();
+    await dialog.getByText("50k / 200k", { exact: true }).waitFor();
+    assert.equal(await dialog.getByText("会话累计 tokens").count(), 0);
+
+    detailReady.resolve();
+    await dialog.getByText("会话累计 tokens").waitFor();
+    context = { ...context, contextInputTokens: 71000 };
+    await Promise.all([
+      socketReady.promise.then((socket) => socket.send(JSON.stringify({
+        id: "usage-live", type: "usage.updated", conversationId: current.id, runId: context.runId, createdAt, payload: {},
+      }))),
+      dialog.getByText("71k / 100k", { exact: true }).waitFor(),
+    ]);
+    await page.locator(".composer-usage-open").getByText("71k / 100k（71%）", { exact: true }).waitFor();
+    assert.equal(await dialog.getByText("最近一次读数", { exact: true }).count(), 0);
+    usageConversationId = "other";
+    const socket = await socketReady.promise;
+    socket.send(JSON.stringify({ id: "usage-mismatch", type: "usage.updated", conversationId: current.id, runId: context.runId, createdAt, payload: {} }));
+    const retry = dialog.getByRole("button", { name: "重试" });
+    await retry.waitFor();
+    await dialog.getByText("71k / 100k", { exact: true }).waitFor();
+    usageConversationId = current.id;
+    context = { ...context, contextInputTokens: 82000 };
+    await retry.click();
+    await dialog.getByText("82k / 100k", { exact: true }).waitFor();
+    console.log("通过上下文用量回归，覆盖底栏常驻读数、窄屏、打开详情和实时更新");
+  } finally {
+    summaryReady.resolve();
+    detailReady.resolve();
+    await page.close();
+  }
 }
 
 async function verifyUnsavedFileNavigation(browser, base) {
@@ -448,6 +525,7 @@ try {
   await server.listen();
   const base = `http://127.0.0.1:${server.httpServer.address().port}`;
   browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined });
+  await verifyLiveContext(browser, base);
   await verifyUnsavedFileNavigation(browser, base);
   await verifyHistory(browser, base, { width: 1280, height: 720 });
   await verifyHistory(browser, base, { width: 800, height: 740 });

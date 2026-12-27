@@ -1,0 +1,19 @@
+.conversation-context-readout {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  color: #4c6b60;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.conversation-context-readout b {
+  color: #245d4a;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.conversation-context-readout[data-level="pending"] b { color: inherit; }
+.conversation-context-readout[data-level="warning"] b { color: #85671c; }
+.conversation-context-readout[data-level="danger"] b { color: #ad4835; }

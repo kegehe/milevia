@@ -13,10 +13,13 @@ import { applyProjectOrder, dismissMobileDragHint, persistMobileProjectOrder, re
 import { useCardDragReorder } from "../lib/use-card-drag";
 import { systemItemFromEvent, eventDiagnostic, cliOutputDiagnostic } from "../lib/timeline";
 import { NON_GIT_BRANCH } from "../lib/types";
-import type { Ask, ConversationCheckpoint, ConversationModels, SystemVariant, PermissionMode, AgentID, MessageAttachment } from "../lib/types";
+import type { Ask, ConversationCheckpoint, ConversationModels, ConversationUsageResponse, SystemVariant, PermissionMode, AgentID, MessageAttachment } from "../lib/types";
+import { conversationContextView } from "../lib/utils";
+import { coalesceRefresh } from "../lib/refresh-coalesce";
 import { MessageAttachmentPicker } from "../features/files/MessageAttachments";
 import { attachmentMessageBody, mergeMessageAttachments } from "../features/files/message-attachment-model";
 import { AgentLogo } from "../components/AgentLogo";
+import { ConversationContextReadout } from "../components/ConversationContextReadout";
 import { ExternalLink } from "../components/ExternalLink";
 import { MOBILE_AGENTS } from "../lib/mobile-agent-catalog";
 import { permissionCopy } from "../lib/agent-registry";
@@ -1224,7 +1227,8 @@ export default function MobileRemotePage() {
   // 发送时与草稿一起乐观清空、失败时一起还回来、换会话/换项目时一起清掉。
   const [quoteRef, setQuoteRef] = useState<MessageQuote | null>(null);
   const [scheduledSend, setScheduledSend] = useState<{ id: string; conversationId: string; draft: string; skillRefs: RemoteSkill[]; quote: MessageQuote | null; attachments: MessageAttachment[] } | null>(null);
-  const [menuModel, setMenuModel] = useState<{ conversationId: string; model: string } | null>(null);
+  const [contextUsage, setContextUsage] = useState<{ scope: string; usage: ConversationUsageResponse | null; failed: boolean } | null>(null);
+  const refreshContextUsage = useRef<((conversationId: string) => void) | null>(null);
   const [modelSheet, setModelSheet] = useState<ConversationModels | null | false>(false);
   const [permissionSheetOpen, setPermissionSheetOpen] = useState(false);
   const [confirmingFullControl, setConfirmingFullControl] = useState(false);
@@ -1821,6 +1825,10 @@ export default function MobileRemotePage() {
         agentMessageId?: string;
       };
       const conversationID = payload.conversationId;
+      if (event.type === "usage.updated") {
+        if (conversationID) refreshContextUsage.current?.(conversationID);
+        return true;
+      }
       const terminalStatus = terminalConversationStatus(event.type);
       const streamRunID = event.taskRunId || payload.runId;
       if (streamRunID && terminalStatus) {
@@ -1854,6 +1862,7 @@ export default function MobileRemotePage() {
       }
       if (terminalStatus && typeof payload.conversationId === "string") {
         const conversationId = payload.conversationId;
+        refreshContextUsage.current?.(conversationId);
         for (const [messageID, streaming] of streamingMessagesRef.current) {
           if (streaming.conversationId === conversationId) streamingMessagesRef.current.delete(messageID);
         }
@@ -1864,6 +1873,7 @@ export default function MobileRemotePage() {
           return next;
         });
       }
+      if (event.type === "run.started" && conversationID) refreshContextUsage.current?.(conversationID);
       if (event.type === "conversation.created" && typeof payload.conversationId === "string" && typeof payload.projectId === "string") {
         setSnapshot((current) => {
           if (!current) return current;
@@ -2667,6 +2677,51 @@ export default function MobileRemotePage() {
 
   const messageActionOpen = conversationTimeline.some((entry) => entry.kind === "message" && entry.message.id === messageActionId);
   const conversationProcessing = Boolean(conversation && (conversation.status === "running" || processingConversations[conversation.id]));
+  const usageConversationID = conversationPending ? "" : conversation?.id ?? "";
+  const usageScope = JSON.stringify([instanceID, deviceEpoch, project?.id, usageConversationID, conversation?.messagesVisibleAfter]);
+  const visibleUsage = contextUsage?.scope === usageScope ? contextUsage : null;
+  const usageOffline = instance?.status === "offline" || instance?.status === "machine_offline";
+  const contextView = conversationContextView(visibleUsage?.usage ?? null, conversationProcessing, usageOffline || Boolean(visibleUsage?.failed));
+  useEffect(() => {
+    if (!mobileApp || mobileView !== "conversation" || filesOpen || gitOpen || !documentVisible || !token || !instanceID || !usageConversationID || usageOffline) return;
+    const controller = new AbortController();
+    let needsRetry = false;
+    const refresh = coalesceRefresh(async () => {
+      if (controller.signal.aborted) return;
+      try {
+        const reply = await rpcTransport("conversation.usage", { summaryOnly: "true" }, 20_000, controller.signal);
+        const usage = reply.data as ConversationUsageResponse | undefined;
+        if (controller.signal.aborted) return;
+        if (!reply.ok || usage?.conversationId !== usageConversationID) {
+          throw new Error("会话用量读取失败");
+        }
+        needsRetry = false;
+        setContextUsage({ scope: usageScope, usage, failed: false });
+      } catch {
+        if (!controller.signal.aborted) {
+          needsRetry = true;
+          setContextUsage((previous) => ({ scope: usageScope, usage: previous?.scope === usageScope ? previous.usage : null, failed: true }));
+        }
+      }
+    });
+    refreshContextUsage.current = (id) => {
+      if (id === usageConversationID) void refresh();
+    };
+    void refresh();
+    const timer = window.setInterval(() => {
+      if (conversationProcessing || needsRetry) void refresh(false);
+    }, 15_000);
+    return () => {
+      controller.abort();
+      refreshContextUsage.current = null;
+      window.clearInterval(timer);
+    };
+  }, [mobileApp, mobileView, filesOpen, gitOpen, documentVisible, token, instanceID, usageConversationID, usageScope, usageOffline, conversationProcessing, rpcTransport]);
+  useEffect(() => {
+    // The periodic snapshot may be the first sign that a run finished while
+    // the event stream was disconnected, even if the conversation stayed idle here.
+    if (usageConversationID) refreshContextUsage.current?.(usageConversationID);
+  }, [usageConversationID, conversation?.lastActivityAt]);
   // 节点是电脑端在"run 成功结束"之后才生成的，所以除了换会话，还要在**这条会话不再在跑**
   // 的那一刻重读一次；否则刚跑完的那一轮永远不会出现在菜单里。
   useEffect(() => {
@@ -4511,20 +4566,6 @@ export default function MobileRemotePage() {
     setSnapshot((current) => current ? { ...current, projects: current.projects.map((item) => ({ ...item, conversations: item.conversations.map((entry) => entry.id !== conversationID ? entry : { ...entry, notices: (entry.notices || []).map(apply) }) })) } : current);
   }
 
-  useEffect(() => {
-    const conversationId = conversation?.id;
-    if (mobileView !== "conversation" || !headerMenuOpen || !conversationId || conversationPending || conversation.modelOverride) return;
-    let cancelled = false;
-    void rpcTransport("conversation.usage", {}, 20_000).then((reply) => {
-      if (cancelled || !reply.ok || !reply.data || typeof reply.data !== "object") return;
-      const usage = reply.data as { context?: { model?: string } };
-      setMenuModel({ conversationId, model: usage.context?.model || "" });
-    }).catch(() => {
-      // The model menu is still usable when the last run has no usage data.
-    });
-    return () => { cancelled = true; };
-  }, [mobileView, headerMenuOpen, conversation?.id, conversation?.modelOverride, conversationPending, rpcTransport]);
-
   async function openModelSheet() {
     if (!conversation || conversationPending || conversationProcessing) return;
     const request = modelRequestRef.current + 1;
@@ -5594,7 +5635,7 @@ export default function MobileRemotePage() {
         {/* 切换模型 / 执行权限 / 交接上下文都要有一条活会话可操作 —— 会话还没建时
             （会话视图的空态）这三行不渲染，只剩「优化建议」可用（它只吃 project）。 */}
         {conversation && <>
-          <button type="button" role="menuitem" disabled={conversationPending || conversationProcessing || sessionControlBusy === "model"} onClick={() => { setHeaderMenuOpen(false); void openModelSheet(); }}><HeaderMenuItemIcon kind="model" /><span>切换模型</span><span className="mobile-header-menu-aside"><small>{conversation.modelOverride || (menuModel?.conversationId === conversation.id && menuModel.model) || "未指定"}</small><HeaderMenuItemIcon kind="chevron" /></span></button>
+          <button type="button" role="menuitem" disabled={conversationPending || conversationProcessing || sessionControlBusy === "model"} onClick={() => { setHeaderMenuOpen(false); void openModelSheet(); }}><HeaderMenuItemIcon kind="model" /><span>切换模型</span><span className="mobile-header-menu-aside"><small>{conversation.modelOverride || visibleUsage?.usage?.context?.model || "未指定"}</small><HeaderMenuItemIcon kind="chevron" /></span></button>
           <button type="button" role="menuitem" disabled={conversationPending || conversationProcessing || sessionControlBusy === "permission"} onClick={() => { setHeaderMenuOpen(false); setConfirmingFullControl(false); setPermissionSheetOpen(true); }}><HeaderMenuItemIcon kind="shield" /><span>执行权限</span><span className="mobile-header-menu-aside"><small>{conversation.permissionMode ? permissionCopy[conversation.permissionMode as PermissionMode]?.title || "未指定" : "未指定"}</small><HeaderMenuItemIcon kind="chevron" /></span></button>
           {/* 交接上下文与旧药丸行同条件：只有 codex 会话出现（其它 CLI 没有这条能力）。 */}
           {conversation.agentId === "codex" && <button type="button" role="menuitem" disabled={conversationPending || conversationProcessing || handingOff || Boolean(conversation.isOrchestration)} onClick={() => { setHeaderMenuOpen(false); void startContextHandoff(); }}><HeaderMenuItemIcon kind="handoff" /><span>{handingOff ? "交接中…" : "交接上下文"}</span><span className="mobile-header-menu-aside"><small>接续到新会话</small></span></button>}
@@ -6071,7 +6112,9 @@ export default function MobileRemotePage() {
 <div className="mobile-tool-group"><h3>常用命令<span>{commandShortcuts.length}</span></h3>{commandShortcuts.length === 0 ? <p className="mobile-tool-empty">电脑端还没有添加常用命令。</p> : <div className="mobile-tool-chips">{commandShortcuts.map((item) => <button type="button" key={item.id} disabled={busy || !conversation || Boolean(shortcutBusy)} onClick={() => void applyShortcut(item)} title={item.template}>{shortcutBusy === item.id ? "处理中" : item.name}</button>)}</div>}</div>
 <div className="mobile-tool-group"><h3>技能<span>{projectSkills.length}</span></h3>{projectSkills.length === 0 ? <p className="mobile-tool-empty">电脑端未发现可用技能。</p> : <div className="mobile-tool-subgroups">{skillGroups.map((group) => <div className="mobile-tool-subgroup" key={group.source}><h4>{group.label}<span>{group.items.length}</span></h4><div className="mobile-tool-chips">{group.items.map((skill) => <button type="button" key={`${group.source}-${skill.name}`} disabled={busy || !conversation} onClick={() => fillSkill(skill)} title={skill.description}>{skill.name}</button>)}</div></div>)}</div>}</div>
 <div className="mobile-tool-group"><h3>输入</h3><div className="mobile-tool-chips"><button type="button" disabled={busy || !conversation} onClick={insertComposerLineBreak}>换行</button><button type="button" disabled={attachmentBusy || (!messageDraft && skillRefs.length === 0 && !quoteRef && messageAttachments.length === 0)} onClick={() => { setMessageDraft(""); setSkillRefs([]); setQuoteRef(null); updateMessageAttachments([]); setComposerToolsOpen(false); }}>清空草稿</button></div></div>
-</section>}<form className="mobile-composer" onSubmit={sendConversationMessage}>{messageAttachments.length > 0 && <div className="mobile-skill-refs" aria-label="已添加的附件">{messageAttachments.map((file) => <span className="mobile-skill-ref" key={file.path}>{file.path.split("/").pop()}<button type="button" aria-label={`移除附件 ${file.path}`} onClick={() => updateMessageAttachments(messageAttachments.filter((item) => item.path !== file.path))}>×</button></span>)}</div>}{skillRefs.length > 0 && <div className="mobile-skill-refs" role="group" aria-label="已引用的技能">{skillRefs.map((skill) => <span className="mobile-skill-ref" key={`${skill.source}-${skill.name}`}><span className="mobile-skill-ref-name" title={skill.description || skill.name}>{skill.name}</span><button type="button" className="mobile-skill-ref-remove" title={`移除技能 ${skill.name}`} aria-label={`移除技能 ${skill.name}`} disabled={busy} onClick={() => removeSkillRef(skill)}>×</button></span>)}</div>}
+</section>}<form className="mobile-composer" onSubmit={sendConversationMessage}>
+{conversation && <div className="mobile-composer-context" role="status"><ConversationContextReadout context={contextView} /></div>}
+{messageAttachments.length > 0 && <div className="mobile-skill-refs" aria-label="已添加的附件">{messageAttachments.map((file) => <span className="mobile-skill-ref" key={file.path}>{file.path.split("/").pop()}<button type="button" aria-label={`移除附件 ${file.path}`} onClick={() => updateMessageAttachments(messageAttachments.filter((item) => item.path !== file.path))}>×</button></span>)}</div>}{skillRefs.length > 0 && <div className="mobile-skill-refs" role="group" aria-label="已引用的技能">{skillRefs.map((skill) => <span className="mobile-skill-ref" key={`${skill.source}-${skill.name}`}><span className="mobile-skill-ref-name" title={skill.description || skill.name}>{skill.name}</span><button type="button" className="mobile-skill-ref-remove" title={`移除技能 ${skill.name}`} aria-label={`移除技能 ${skill.name}`} disabled={busy} onClick={() => removeSkillRef(skill)}>×</button></span>)}</div>}
 {/* 被引用的消息（消息操作面板里的「引用到输入框」）：与技能引用同一形态的一行胶囊 ——
     正文留给用户自己写、发送那一刻才展开成引用块。**只挂一条**（见 MessageQuote）。
     正文必须夹列宽 + 单行省略：这里回显的是别人写的内容，长度不可控

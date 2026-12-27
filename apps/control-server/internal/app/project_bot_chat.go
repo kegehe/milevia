@@ -85,6 +85,8 @@ func projectBotChatActionKey(action string, input projectBotChatAction) string {
 	switch action {
 	case "answer_question":
 		return action + ":" + input.QuestionID
+	case "ask":
+		return action + ":" + input.TaskID
 	case "control_work":
 		return action + ":" + input.TaskID + ":" + input.Control
 	default:
@@ -347,9 +349,9 @@ func projectBotChatControl(ctx context.Context, tx *sql.Tx, a projectBotAssignme
 	if taskID != "" {
 		var state string
 		var active, checking bool
-		if err := tx.QueryRowContext(ctx, `select t.state,exists(select 1 from project_bot_turns where id=? and task_id=t.id),
+		if err := tx.QueryRowContext(ctx, `select t.state,exists(select 1 from project_bot_turns where id in (?,?) and task_id=t.id),
 exists(select 1 from project_bot_candidates c join project_bot_checks k on k.candidate_id=c.id where c.task_id=t.id and k.state in ('running','unknown'))
-from project_bot_tasks t where t.assignment_id=? and t.id=?`, a.active, a.ID, taskID).Scan(&state, &active, &checking); err != nil {
+from project_bot_tasks t where t.assignment_id=? and t.id=?`, a.active, a.peer, a.ID, taskID).Scan(&state, &active, &checking); err != nil {
 			return "", err
 		}
 		var next, reply string
@@ -427,8 +429,15 @@ func shareProjectBotResults(ctx context.Context, tx *sql.Tx, a projectBotAssignm
 	if a.Result == 0 {
 		return "", errors.New("当前还没有通过复核并采纳的代码成果")
 	}
+	ready, err := projectBotDeliveryReady(ctx, tx, a)
+	if err != nil {
+		return "", err
+	}
 	reply := fmt.Sprintf("当前可交付第 %d 版成果。", a.Result)
-	_, err := tx.ExecContext(ctx, `insert into project_bot_events(assignment_id,kind,text,at,result_version) values(?,'artifact',?,?,?)`, a.ID, reply, time.Now().UTC(), a.Result)
+	if !ready {
+		reply = fmt.Sprintf("第 %d 版候选可下载，组合验收尚未完成。", a.Result)
+	}
+	_, err = tx.ExecContext(ctx, `insert into project_bot_events(assignment_id,kind,text,at,result_version) values(?,'artifact',?,?,?)`, a.ID, reply, time.Now().UTC(), a.Result)
 	return reply, err
 }
 

@@ -111,6 +111,7 @@ func (s *Server) remoteConversationOperations() map[string]remoteOperation {
 			Method:   http.MethodGet,
 			Scope:    relayScopeConversation,
 			Path:     "/usage",
+			Query:    true,
 			MaxBytes: 64 << 10,
 			Label:    "上下文用量",
 			Handle:   s.getConversationUsage,

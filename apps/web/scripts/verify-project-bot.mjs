@@ -32,8 +32,12 @@ try {
 
   let enabled = false;
   let assignment;
+  let goalReview;
+  let resultDeliverable;
+  let taskReopened = false;
   let freshConversation;
   let projectSource = "git";
+  let projectSourceError;
   let freshMessage = "已开启新对话。发来下一项任务时，Bot 会使用当前的 Git 提交或目录快照。";
   let acceptedMessage;
   let taskQuestion = true;
@@ -111,7 +115,7 @@ try {
       { id: "source-1", title: "修复计算", description: "修复桌面端计算", status: "todo" },
       ...(sameTitleTaskPresent ? [{ id: "source-2", title: "修复计算", description: "修复手机端计算", status: "todo" }] : []),
     ] : []);
-    if (pathname === bot) return send({ supported: true, enabled, rules, agentId: "claude-code", code: true, source: projectSource, homeId: freshConversation?.id ?? assignment?.id ?? "",
+    if (pathname === bot) return send({ supported: true, enabled, rules, agentId: "claude-code", code: true, source: projectSource, sourceError: projectSourceError, homeId: freshConversation?.id ?? assignment?.id ?? "",
       assignments: assignment ? [freshConversation, assignment, previousConversation].filter(Boolean) : [] });
     if (pathname === `${bot}/agents`) return send(agentOptions);
     if (pathname === `${bot}/settings`) {
@@ -130,9 +134,9 @@ try {
       return send(assignment);
     }
     if (pathname === item) return send({
-      assignment: staleStopAssignment ?? assignment, events: events.slice(-100), active: active || checkExitPending || !!chatActivity, workActive: active || checkExitPending, checkExitPending, activity, queued: active,
+      assignment: staleStopAssignment ?? assignment, goalReview, resultDeliverable, events: events.slice(-100), active: active || checkExitPending || !!chatActivity, workActive: active || checkExitPending, checkExitPending, activity, queued: active,
       chatActivity, usage, chatPending: !!chatActivity || chatQueued || needsRetry, chatActive: !!chatActivity, chatNeedsRetry: needsRetry,
-      tasks: [{ id: "t1", title: "修复计算", kind: "code", hasDraft: !taskQuestion, state: taskQuestion ? "waiting" : "done" }],
+      tasks: [{ id: "t1", title: "修复计算", kind: "code", hasDraft: !taskQuestion, state: taskQuestion ? "waiting" : taskReopened ? "queued" : "done" }],
       questions: taskQuestion ? [{ id: "q1", taskId: "t1", text: "期望值是什么？" }] : [],
       changes: taskQuestion ? [] : [{ path: "math.cjs", deleted: false }],
       checks: taskQuestion ? [] : [{ id: "check-1", taskId: "t1", command: '{"program":"node","args":["beta-check.cjs"]}', state: "passed", output: "beta passed", current: true, reviewer: true }],
@@ -198,13 +202,15 @@ try {
         return send(assignment);
       }
       add("chat", body.text);
-      if (body.text === "期望值是 7") {
+      if (body.text === "查一下进度") {
+        assignment = { ...assignment, version: assignment.version + 1 };
+      } else if (body.text === "期望值是 7") {
         taskQuestion = false;
         assignment = { ...assignment, version: assignment.version + 1, resultVersion: 1 };
         add("report", "计算已验证。", { taskId: "t1" });
         add("bot", markdown);
       } else if (body.text === "把补丁发我") {
-        add("artifact", "可打开交付成果", { resultVersion: 1 });
+        add("artifact", "第 1 版候选可下载，组合验收尚未完成。", { resultVersion: 1 });
         assignment = { ...assignment, resultVersion: 2 };
       } else if (body.text === "先暂停所有工作" || body.text === "继续手头的工作") {
         assignment = { ...assignment, state: body.text.startsWith("先暂停") ? "paused" : "open", version: assignment.version + 1 };
@@ -244,6 +250,14 @@ try {
   assert.equal(await page.locator("#workspace-tab-supervision").count(), 0);
   assert.equal(await page.locator("#workspace-tab-orchestration").count(), 0);
   await page.getByRole("button", { name: "开启试验" }).click();
+  const example = page.getByRole("button", { name: /试试.*登录失败/ });
+  const emptyComposer = page.getByRole("textbox", { name: "给 Bot 的消息" });
+  await example.press("Enter");
+  assert.equal(await emptyComposer.inputValue(), "先查登录失败，再修复并跑测试");
+  assert.ok(await emptyComposer.evaluate(node => document.activeElement === node));
+  assert.ok(await example.isDisabled());
+  assert.equal(assignment, undefined, "the example should populate a draft without submitting it");
+  await emptyComposer.fill("");
   await page.getByText("设置", { exact: true }).click();
   const agentPicker = page.getByLabel("执行 Agent", { exact: true });
   await agentPicker.locator('option[value="qoder"]').waitFor({ state: "attached" });
@@ -260,6 +274,16 @@ try {
   await saveRules;
   assert.equal(rules, "优先运行项目内的检查脚本");
   await page.keyboard.press("Escape");
+  const referenceTrigger = page.getByRole("button", { name: "引用任务", exact: true });
+  const referencePicker = page.getByRole("group", { name: "选择看板任务" });
+  await referenceTrigger.press("Enter");
+  await referencePicker.getByRole("checkbox").first().waitFor();
+  assert.ok(await referencePicker.evaluate(node => document.activeElement === node), "opening the picker did not move keyboard focus inside");
+  await page.keyboard.press("Tab");
+  assert.ok(await referencePicker.getByRole("checkbox").first().evaluate(node => document.activeElement === node));
+  await page.keyboard.press("Escape");
+  await referencePicker.waitFor({ state: "hidden" });
+  assert.ok(await referenceTrigger.evaluate(node => document.activeElement === node));
   await page.getByRole("button", { name: "引用任务" }).click();
   await page.getByRole("checkbox", { name: /修复计算.*修复手机端计算/ }).waitFor({ timeout: 3000 });
   await page.getByRole("checkbox", { name: /修复计算.*修复桌面端计算/ }).check();
@@ -291,7 +315,7 @@ try {
   const say = async text => {
     await composer.fill(text);
     await composer.press("Enter");
-    await page.getByText(text, { exact: true }).waitFor();
+    await page.getByLabel("Bot 对话", { exact: true }).getByText(text, { exact: true }).waitFor();
   };
   await say("期望值是 7");
   await page.getByRole("heading", { name: "检查通过" }).waitFor();
@@ -307,7 +331,7 @@ try {
   await say("把补丁发我");
   const artifact = page.getByRole("button", { name: "查看第 1 版成果" });
   await artifact.click();
-  const dialog = page.getByRole("dialog", { name: "第 1 版交付补丁" });
+  const dialog = page.getByRole("dialog", { name: "第 1 版补丁", exact: true });
   await dialog.locator("pre").waitFor();
   const download = page.waitForEvent("download");
   await page.getByRole("button", { name: "下载补丁" }).click();
@@ -335,7 +359,33 @@ try {
   await page.keyboard.press("Escape");
   await say("先暂停所有工作");
   await page.getByRole("status").filter({ hasText: "已暂停" }).waitFor();
+  goalReview = [{ taskId: "t1", instruction: "复核最终计算", checkIds: ["check-1"] }];
   await say("继续手头的工作");
+  await page.getByText("组合验收待核对", { exact: true }).waitFor();
+  assert.equal(await page.getByText("任务已完成", { exact: true }).count(), 0);
+  const workSummary = page.getByText("工作详情", { exact: true });
+  const workWasOpen = await workSummary.locator("..").getAttribute("open") !== null;
+  if (!workWasOpen) await workSummary.click();
+  await page.getByRole("button", { name: "查看候选补丁" }).waitFor();
+  resultDeliverable = false;
+  goalReview = undefined;
+  taskReopened = true;
+  assignment = { ...assignment, version: assignment.version + 1 };
+  stateSocket.send(JSON.stringify({ type: "project-bot", projectId: "p" }));
+  await page.getByRole("region", { name: "任务详情" }).getByText("待执行", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "查看候选补丁" }).click();
+  const reopenedDraft = page.getByRole("dialog", { name: "第 2 版候选补丁", exact: true });
+  await reopenedDraft.waitFor();
+  await page.keyboard.press("Escape");
+  await reopenedDraft.waitFor({ state: "hidden" });
+  if (!workWasOpen) await workSummary.click();
+  taskReopened = false;
+  resultDeliverable = true;
+  goalReview = [{ taskId: "t1", instruction: "复核最终计算", checkIds: ["check-1"], finding: "组合版本的计算结果是 7" }];
+  await say("查一下进度");
+  await page.getByText("组合验收通过", { exact: true }).waitFor();
+  goalReview = undefined;
+  await say("查一下进度");
   await page.getByText("任务已完成", { exact: true }).waitFor();
   await composer.fill("切换页面前的未发送文字");
   await page.goto(`${base}/projects/p/bots`);
@@ -414,6 +464,7 @@ try {
   await page.getByText("历史对话", { exact: true }).click();
   await page.getByRole("link", { name: previousConversation.title }).click();
   await page.getByRole("heading", { name: previousConversation.title }).waitFor();
+  assert.doesNotMatch(await composer.getAttribute("placeholder"), /开启新对话/);
   await page.getByRole("link", { name: "主对话" }).click();
   await page.waitForURL("**/projects/p/bots/a1");
   await artifact.waitFor();
@@ -448,6 +499,20 @@ try {
   await page.setViewportSize({ width: 390, height: 760 });
   await activityCard.getByRole("button", { name: "停止", exact: true }).waitFor();
   assert.ok(await activityCard.evaluate(node => node.scrollWidth <= node.clientWidth));
+  await page.setViewportSize({ width: 320, height: 400 });
+  await referenceTrigger.press("Enter");
+  await referencePicker.waitFor();
+  assert.ok(await page.locator(".project-bot").evaluate(node => getComputedStyle(node).overflowY === "auto" && node.scrollHeight > node.clientHeight),
+    "short windows must allow scrolling to controls below the conversation");
+  for (const control of [activityCard.getByRole("button", { name: "停止", exact: true }), page.getByRole("button", { name: "发送", exact: true })]) {
+    await control.scrollIntoViewIfNeeded();
+    assert.ok(await control.evaluate(node => {
+      const { x, y, width, height } = node.getBoundingClientRect();
+      return node.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+    }), "a control was clipped in the short window");
+  }
+  await page.keyboard.press("Escape");
+  await referencePicker.waitFor({ state: "hidden" });
   await page.setViewportSize(viewportBeforeActivity);
   activity = { ...activity, heartbeatAt: new Date(Date.now() - 30_000).toISOString() };
   stateSocket.send(JSON.stringify({ type: "project-bot", projectId: "p" }));
@@ -564,12 +629,36 @@ try {
   assignment = { ...assignment, state: "open", version: assignment.version + 1 };
   stateSocket.send(JSON.stringify({ type: "project-bot", projectId: "p" }));
   await activityCard.getByRole("button", { name: "停止", exact: true }).waitFor();
+  await referenceTrigger.click();
+  await referencePicker.getByRole("checkbox", { name: "修复计算" }).check();
+  projectSourceError = "暂时无法读取项目基线";
+  stateSocket.send(JSON.stringify({ type: "project-bot", projectId: "p" }));
+  await page.getByPlaceholder("发送「立即停止」结束当前执行").waitFor();
+  const messageAttemptsBeforeSourceError = uncertainSendIDs.length;
+  await composer.fill("检查消息回执");
+  assert.ok(await page.getByRole("button", { name: "发送", exact: true }).isDisabled());
+  await composer.press("Enter");
+  assert.equal(await composer.inputValue(), "检查消息回执");
+  projectSourceError = undefined;
+  stateSocket.send(JSON.stringify({ type: "project-bot", projectId: "p" }));
+  await page.getByRole("button", { name: "引用任务 (1)", exact: true }).waitFor();
+  assert.ok(await composer.evaluate(node => document.activeElement === node), "recovering task references took focus away from the draft");
+  assert.equal(await composer.inputValue(), "检查消息回执");
+  projectSourceError = "暂时无法读取项目基线";
+  stateSocket.send(JSON.stringify({ type: "project-bot", projectId: "p" }));
+  await page.getByPlaceholder("发送「立即停止」结束当前执行").waitFor();
   staleStopAssignment = assignment;
+  await composer.fill("\uFEFF立即停止");
+  assert.ok(await page.getByRole("button", { name: "发送", exact: true }).isDisabled());
+  await composer.fill("\u0085立刻停止！\u0085");
+  assert.ok(await page.getByRole("button", { name: "发送", exact: true }).isEnabled());
   await composer.fill("立即停止");
   await composer.press("Enter");
   await stoppingButton.waitFor({ timeout: 3000 });
   assert.equal(await stoppingButton.isDisabled(), true);
+  assert.equal(uncertainSendIDs.length, messageAttemptsBeforeSourceError);
   staleStopAssignment = undefined;
+  projectSourceError = undefined;
   active = false;
   activity = { ...activity, turnState: "interrupted", finishedAt: new Date().toISOString() };
   assignment = { ...assignment, state: "stopped", version: assignment.version + 1 };
@@ -623,7 +712,7 @@ try {
   await composer.press("Enter");
   await page.getByText("Bot 会创建目录快照，修改和测试在独立副本中进行。", { exact: true }).waitFor();
   await page.goto(new URL("/projects/p/bots/a1?resultVersion=1", page.url()).href);
-  await page.getByRole("dialog", { name: "第 1 版交付补丁" }).waitFor();
+  await page.getByRole("dialog", { name: "第 1 版补丁", exact: true }).waitFor();
 
   assignment = { ...assignment, state: "paused", version: assignment.version + 1 };
   await page.goto(new URL("/projects/p/bots/a1", page.url()).href);

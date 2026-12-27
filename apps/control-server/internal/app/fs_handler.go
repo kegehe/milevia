@@ -131,7 +131,14 @@ func (s *Server) resolveFSWorkspace(r *http.Request) (resolvedConversationWorksp
 	if err != nil {
 		return resolvedConversationWorkspace{}, err
 	}
-	if expected := r.URL.Query().Get("workspaceId"); expected != "" && expected != workspace.Workspace.ID {
+	query := r.URL.Query()
+	if expected := query.Get("workspaceId"); expected != "" && expected != workspace.Workspace.ID {
+		return resolvedConversationWorkspace{}, errFSWorkspaceChanged
+	}
+	if expected := query.Get("expectedRunner"); expected != "" && expected != workspace.Project.Runner {
+		return resolvedConversationWorkspace{}, errFSWorkspaceChanged
+	}
+	if expected := query.Get("expectedWorkspacePath"); expected != "" && expected != workspace.Workspace.Path {
 		return resolvedConversationWorkspace{}, errFSWorkspaceChanged
 	}
 	return workspace, nil

@@ -2,6 +2,7 @@
 // dev（debug）保留控制台子系统，便于在终端观察日志。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod desktop_assistant;
 mod project_download;
 
 use std::{
@@ -2548,6 +2549,7 @@ fn purge_webview_cache(local_data: &std::path::Path, version: &str) -> bool {
 }
 
 fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(window) = app.get_webview_window("main") {
@@ -2560,6 +2562,14 @@ fn main() {
             .build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    desktop_assistant::shortcut(app, shortcut, event.state());
+                })
+                .build(),
+        )
+        .manage(desktop_assistant::Assistant::default())
         .manage(project_download::Downloads::default())
         .invoke_handler(tauri::generate_handler![
             show_main_window,
@@ -2580,7 +2590,9 @@ fn main() {
             open_external,
             get_updater_status,
             check_for_update_now,
-            install_update
+            install_update,
+            desktop_assistant::open_desktop_assistant,
+            desktop_assistant::desktop_assistant
         ])
         .setup(|app| {
             // 必须排在所有 webview 创建之前：升级后首启的白屏正是上一版残留的
@@ -2641,6 +2653,7 @@ fn main() {
                 eprintln!("[tray-panel] 预建面板失败（首次点击时将重建）: {error}");
             }
             watch_sidecar(app.handle().clone());
+            desktop_assistant::register(app.handle());
             // 后台静默检查更新，结果供主窗 `get_updater_status` 查询。
             prime_update_check(&app.handle());
             Ok(())
@@ -2649,6 +2662,7 @@ fn main() {
         .expect("failed to build Milevia desktop host");
     app.run(|app_handle, event| {
         if let RunEvent::ExitRequested { .. } = event {
+            desktop_assistant::stop(app_handle);
             stop_agent(app_handle);
             stop_sidecar(app_handle);
         }

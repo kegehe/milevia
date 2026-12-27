@@ -165,16 +165,16 @@ var projectBotCodeAvailable = sync.OnceValue(func() bool {
 	if err := os.WriteFile(filepath.Join(work, "probe.cmd"), []byte(script), 0600); err != nil {
 		return false
 	}
-	output, quiet, err := runProjectBotSandboxedCheck(ctx, dir, work, supervisionJobPrefix+uuid.NewString(), projectBotCheckCommand{Program: "cmd", Args: []string{"/c", "probe.cmd"}})
+	stdout, stderr, quiet, err := runProjectBotSandboxedCheck(ctx, dir, work, supervisionJobPrefix+uuid.NewString(), projectBotCheckCommand{Program: "cmd", Args: []string{"/c", "probe.cmd"}})
 	inside, insideErr := os.ReadFile(filepath.Join(work, "inside.txt"))
 	_, outsideErr := os.Stat(filepath.Join(dir, "must-not-exist.txt"))
-	return quiet && err == nil && insideErr == nil && strings.Contains(string(inside), "candidate") && errors.Is(outsideErr, os.ErrNotExist) && !strings.Contains(output, "host-sentinel")
+	return quiet && err == nil && insideErr == nil && strings.Contains(string(inside), "candidate") && errors.Is(outsideErr, os.ErrNotExist) && !strings.Contains(stdout+"\n"+stderr, "host-sentinel")
 })
 
-func runProjectBotSandboxedCheck(ctx context.Context, root, work, container string, command projectBotCheckCommand) (string, bool, error) {
+func runProjectBotSandboxedCheck(ctx context.Context, root, work, container string, command projectBotCheckCommand) (stdoutText, stderrText string, exited bool, runErr error) {
 	sandbox, err := newProjectBotSandbox(strings.TrimPrefix(container, supervisionJobPrefix))
 	if err != nil {
-		return "", true, err
+		return "", "", true, err
 	}
 	quiet := true
 	defer func() {
@@ -189,49 +189,72 @@ func runProjectBotSandboxedCheck(ctx context.Context, root, work, container stri
 	runtimeDir, tempDir := filepath.Join(root, "runtime"), filepath.Join(root, "temp")
 	for _, dir := range []string{runtimeDir, tempDir} {
 		if err := os.Mkdir(dir, 0700); err != nil {
-			return "", true, err
+			return "", "", true, err
 		}
 	}
 	if err := sandbox.grant(work, true); err != nil {
-		return "", true, fmt.Errorf("无法隔离验证代码目录: %w", err)
+		return "", "", true, fmt.Errorf("无法隔离验证代码目录: %w", err)
 	}
 	if err := sandbox.grant(tempDir, true); err != nil {
-		return "", true, fmt.Errorf("无法隔离验证临时目录: %w", err)
+		return "", "", true, fmt.Errorf("无法隔离验证临时目录: %w", err)
 	}
 	// Windows redirects GetTempPath inside an AppContainer to its package
 	// directory under LOCALAPPDATA. Stage it inside the check's writable root.
 	appTemp := filepath.Join(tempDir, "Packages", windows.UTF16PtrToString(sandbox.id), "AC", "Temp")
 	if err := os.MkdirAll(appTemp, 0700); err != nil {
-		return "", true, fmt.Errorf("无法创建 AppContainer 临时目录: %w", err)
+		return "", "", true, fmt.Errorf("无法创建 AppContainer 临时目录: %w", err)
 	}
 	if err := sandbox.grant(runtimeDir, false); err != nil {
-		return "", true, fmt.Errorf("无法设置只读验证工具目录: %w", err)
+		return "", "", true, fmt.Errorf("无法设置只读验证工具目录: %w", err)
+	}
+	if command.Program == "go" {
+		if quiet, err := probeProjectBotGoNullDevice(ctx, sandbox, container, work); err != nil || !quiet {
+			return "", "", quiet, err
+		}
 	}
 	executable, args, env, err := botWindowsCheckRuntime(ctx, command, runtimeDir, tempDir)
 	if err != nil {
-		return "", true, err
+		return "", "", true, fmt.Errorf("准备 %s 验证运行时失败: %w", command.Program, err)
 	}
 	directory := work
 	if command.Directory != "" && command.Directory != "." {
 		directory = filepath.Join(work, filepath.FromSlash(command.Directory))
 	}
 	if info, err := os.Stat(directory); err != nil || !info.IsDir() {
-		return "", true, errors.New("候选副本中没有该验证目录")
+		return "", "", true, errors.New("候选副本中没有该验证目录")
 	}
 	cmd := exec.Command(executable, args...)
 	cmd.Dir, cmd.Env = directory, env
 	var stdout, stderr botBoundedCheckOutput
-	if command.Program == "cargo" {
-		// Cargo may print many test names before its final result.
-		stdout.keepTail = true
-		stderr.keepTail = true
-	}
+	// Preserve the summary even when a long run fills the head buffer.
+	stdout.keepTail = command.Program == "cargo" || projectBotUsesNodeTestSummary(command)
+	stderr.keepTail = command.Program == "cargo"
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	_, _, quiet, err = runContainedCommand(ctx, cmd, container, sandbox.start, func(_ supervisionProcessIdentity, resume func() error) error { return resume() })
 	if !quiet {
-		return "", false, err
+		return "", "", false, err
 	}
-	return strings.TrimSpace(stdout.String() + "\n" + stderr.String()), true, err
+	if ctx.Err() != nil && err != nil {
+		err = fmt.Errorf("%s 验证命令运行中断: %w", command.Program, ctx.Err())
+	}
+	return stdout.String(), stderr.String(), true, err
+}
+
+func probeProjectBotGoNullDevice(ctx context.Context, sandbox *projectBotSandbox, container, work string) (bool, error) {
+	probe, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	// Probe from the runner-owned directory before running any project code.
+	cmd := exec.Command(filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe"), "/d", "/c", "type nul")
+	cmd.Dir = work
+	cmd.Env = botWindowsCheckEnvironment(work, work)
+	_, _, quiet, err := runContainedCommand(probe, cmd, container, sandbox.start, func(_ supervisionProcessIdentity, resume func() error) error {
+		return resume()
+	})
+	var exit *supervisionExitError
+	if quiet && probe.Err() == nil && errors.As(err, &exit) {
+		return true, errors.New("当前 Windows 隔离环境无法打开 Go 编译器需要的 NUL 设备，测试尚未执行。")
+	}
+	return quiet, err
 }
 
 type botBoundedCheckOutput struct {
@@ -309,10 +332,10 @@ func botWindowsCheckRuntime(ctx context.Context, command projectBotCheckCommand,
 		if err != nil {
 			return "", nil, nil, errors.New("本机未安装 go.exe")
 		}
-		if err := copyProjectBotToolTree(ctx, filepath.Dir(filepath.Dir(source)), runtimeDir, projectBotGoRuntimeFile); err != nil {
+		if err := stageProjectBotGoRuntime(ctx, filepath.Dir(filepath.Dir(source)), runtimeDir); err != nil {
 			return "", nil, nil, err
 		}
-		return filepath.Join(runtimeDir, "bin", "go.exe"), args, append(env, "GOROOT="+runtimeDir), nil
+		return filepath.Join(runtimeDir, "bin", "go.exe"), args, append(env, "GOROOT="+runtimeDir, "GOFLAGS=-p=4"), nil
 	case "cargo":
 		return prepareBotWindowsCargo(ctx, runtimeDir, tempDir, args, env)
 	case "python":
@@ -356,18 +379,6 @@ func copyProjectBotToolFileWithin(source, target string, limit int64) error {
 	}
 	_, err = io.CopyN(output, input, info.Size())
 	return errors.Join(err, output.Close())
-}
-
-func projectBotGoRuntimeFile(relative string, entry fs.DirEntry) bool {
-	first, _, _ := strings.Cut(filepath.ToSlash(relative), "/")
-	switch first {
-	case "bin", "pkg", "lib", "go.env", "VERSION":
-		return true
-	case "src":
-		return entry.Name() != "testdata" && !strings.HasSuffix(entry.Name(), "_test.go")
-	default:
-		return false
-	}
 }
 
 func projectBotPythonRuntimeFile(relative string, entry fs.DirEntry) bool {
@@ -426,4 +437,75 @@ func copyProjectBotToolTreeWithin(ctx context.Context, source, destination strin
 		}
 		return copyProjectBotToolFile(name, target)
 	})
+}
+
+func stageProjectBotGoRuntime(ctx context.Context, source, destination string) error {
+	// Robocopy transfers the trusted installation's data in parallel without
+	// copying ACLs or traversing reparse points. The destination inherits its
+	// existing AppContainer read/execute rules.
+	executable := filepath.Join(os.Getenv("SystemRoot"), "System32", "robocopy.exe")
+	var stagedBytes int64
+	checkSize := func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if entry.IsDir() {
+			if entry.Name() == "testdata" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(entry.Name(), "_test.go") {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		stagedBytes += info.Size()
+		if !info.Mode().IsRegular() || info.Size() > 128<<20 || stagedBytes > 640<<20 {
+			return errors.New("Go 工具链包含不支持的文件或复制量超出限制")
+		}
+		return nil
+	}
+	copyTree := func(src, dst string, options ...string) error {
+		arguments := append([]string{src, dst, "/COPY:DX", "/DCOPY:D", "/XJ", "/R:0", "/W:0", "/MT:8", "/NFL", "/NDL", "/NJH", "/NJS", "/NP"}, options...)
+		cmd := exec.CommandContext(ctx, executable, arguments...)
+		cmd.Dir = destination
+		configureProcessGroup(cmd)
+		output, err := cmd.CombinedOutput()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var exit *exec.ExitError
+		if err == nil || errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return nil
+		}
+		return fmt.Errorf("复制 Go 工具链目录 %s: %w %s", filepath.Base(src), err, strings.TrimSpace(string(output)))
+	}
+	for _, name := range []string{"go.env", "VERSION"} {
+		if err := copyProjectBotToolFile(filepath.Join(source, name), filepath.Join(destination, name)); err != nil {
+			return err
+		}
+	}
+	for _, tree := range []string{"bin", "pkg", "lib", "src"} {
+		src := filepath.Join(source, tree)
+		info, err := os.Lstat(src)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("Go 工具链目录 %s 不存在或不是普通目录", tree)
+		}
+		if err := filepath.WalkDir(src, checkSize); err != nil {
+			return err
+		}
+		if err := copyTree(src, filepath.Join(destination, tree), "/E", "/XD", "testdata", "/XF", "*_test.go"); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -15,7 +15,8 @@ type Task = { id: string; title: string; state: string; hasDraft?: boolean };
 type Question = { id: string; taskId?: string; text: string };
 type Check = { id: string; taskId: string; command: string; state: string; output: string; reviewer: boolean; current: boolean };
 type Patch = { resultVersion: number; revision: string; patch: string; candidateId?: string; generation: number };
-type Detail = { assignment: Assignment; tasks: Task[]; questions: Question[]; events: BotEvent[]; activity?: BotActivity; chatActivity?: BotActivity; usage?: BotUsageSummary; active: boolean; workActive?: boolean; checkExitPending?: boolean; queued: boolean; chatPending: boolean; chatActive?: boolean; chatNeedsRetry?: boolean; changes?: Array<{ path: string; deleted: boolean }>; checks?: Check[] };
+type GoalReview = { taskId: string; instruction: string; checkIds: string[]; finding?: string };
+type Detail = { goalReview?: GoalReview[]; resultDeliverable?: boolean; parallelTasks?: number; assignment: Assignment; tasks: Task[]; questions: Question[]; events: BotEvent[]; activity?: BotActivity; chatActivity?: BotActivity; usage?: BotUsageSummary; active: boolean; workActive?: boolean; checkExitPending?: boolean; queued: boolean; chatPending: boolean; chatActive?: boolean; chatNeedsRetry?: boolean; serviceWaiting?: boolean; changes?: Array<{ path: string; deleted: boolean }>; checks?: Check[] };
 type EventsPage = { events: BotEvent[]; hasMore: boolean };
 type BoardTask = { id: string; title: string; description?: string; status: string };
 type BotMessageRequest = { id: string; path: string; text: string; taskIds: string[] };
@@ -52,6 +53,23 @@ function formatBotCheckCommand(value: string) {
 
 const PATCH_PREVIEW_LIMIT = 128 * 1024;
 const TASK_REFERENCE_LIMIT = 12;
+const EXAMPLE_MESSAGE = "先查登录失败，再修复并跑测试";
+// Match the whitespace and final punctuation accepted by projectBotInput.immediateCommand.
+const botStopCommand = /^\p{White_Space}*(?:立即停止|立刻停止|立刻停|立即停止当前工作|立刻停止当前工作)(?:\p{White_Space}*[。！!.]+)?\p{White_Space}*$/u;
+
+const botIconPaths = {
+  bot: "M12 7V4m-3 8h.01M15 12h.01m-5 4h4M8 7h8a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3v-6a3 3 0 0 1 3-3Z",
+  history: "M4 11a8 8 0 1 1 2 6m-2-6V5m0 6h6m2-3v4l3 2",
+  work: "M8 5h8m-9 2H6v13h12V7h-1m-7 4h4m-4 4h4",
+  settings: "M4 7h5m4 0h7M4 17h9m4 0h3M9 4v6m8 4v6",
+  reference: "M10 14l4-4m-6 6-1 1a3 3 0 0 1-4-4l4-4a3 3 0 0 1 4 0m2 6a3 3 0 0 0 4 0l4-4a3 3 0 0 0-4-4l-1 1",
+  send: "M12 19V5m-6 6 6-6 6 6",
+  down: "M12 5v14m-6-6 6 6 6-6",
+};
+
+function BotIcon({ name }: { name: keyof typeof botIconPaths }) {
+  return <svg className="project-bot-icon" viewBox="0 0 24 24" aria-hidden="true"><path d={botIconPaths[name]} /></svg>;
+}
 
 function readBotSessionValue(key: string): string {
   try {
@@ -152,6 +170,8 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
   const draftRequest = useRef(savedRequest);
   const stopRequest = useRef<BotMessageRequest | undefined>(undefined);
   const composeInput = useRef<HTMLTextAreaElement>(null);
+  const referenceTrigger = useRef<HTMLButtonElement>(null);
+  const referencePicker = useRef<HTMLFieldSetElement>(null);
   const scrollArea = useRef<HTMLDivElement>(null);
   const header = useRef<HTMLElement>(null);
   const preview = useRef<HTMLDialogElement>(null);
@@ -478,11 +498,11 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!draft.trim() || currentWrite.current || submittingMessage.current) return;
+    if (!canSubmit || currentWrite.current || submittingMessage.current) return;
     submittingMessage.current = true;
     setSendingMessage(true);
     try {
-      const references = list?.enabled ? taskIDs : [];
+      const references = canSend ? taskIDs : [];
       const result = await message(assignmentId ? `${assignmentURL}/messages` : `${base}/assignments`, draft, references, "draft");
       if (!result) {
         if (references.length) setBoardRetry(retry => retry + 1);
@@ -517,12 +537,27 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
   const sourceError = pinnedFolder ? "" : list?.sourceError;
   const canSend = list?.supported && list.enabled && !sourceError && (!assignmentId || !!detail);
   const canStop = list?.supported && active;
-  const composePlaceholder = canStop ? "输入新要求，或单独发送「立即停止」"
-    : detail?.questions.length ? "在这里继续对话或回答 Bot"
-      : "问 Bot，或单独发送「开启新对话」";
+  const canSubmit = canSend ? !!draft.trim() : !!canStop && botStopCommand.test(draft);
+  const isHistory = !!(assignmentId && list && list.homeId !== assignmentId);
+  const composePlaceholder = !canSend ? "发送「立即停止」结束当前执行"
+    : taskIDs.length ? "输入消息，已附带看板任务"
+    : canStop ? "单独发送「立即停止」可结束执行"
+    : detail?.questions.length ? "直接回答上面的问题，Bot 会接着做"
+    : isHistory ? "给 Bot 的消息" : "把想做的事告诉我";
+  useLayoutEffect(() => {
+    if (pickerOpen) referencePicker.current?.focus();
+  }, [pickerOpen]);
   const total = detail?.tasks.filter(task => task.state !== "cancelled").length ?? 0;
   const done = detail?.tasks.filter(task => task.state === "done").length ?? 0;
-  const completed = total > 0 && done === total;
+  const allDone = total > 0 && done === total;
+  const goals = detail?.goalReview ?? [];
+  const pendingVerification = detail?.resultDeliverable === false && !!detail.assignment.resultVersion ||
+    goals.some(goal => !goal.finding || !goal.checkIds.length);
+  const completed = allDone && !pendingVerification;
+  const candidateResult = !!detail?.assignment.resultVersion && (detail.resultDeliverable === false ||
+    (detail.resultDeliverable === undefined && goals.length > 0 && (!completed || !!detail.questions.length)));
+  const patchLabel = patch?.value.resultVersion !== detail?.assignment.resultVersion ? "补丁"
+    : candidateResult ? "候选补丁" : "交付补丁";
   const blocked = detail?.tasks.some(task => task.state === "blocked" || task.state === "waiting_dependency" || task.state === "board_changed");
   const stopping = state === "stopping" || state === "stop_uncertain";
   const uncertain = stopping || state === "uncertain";
@@ -544,18 +579,21 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
   let progress = "";
   if (uncertain) progress = stateLabels[state ?? ""];
   else if (stale) progress = "运行状态暂待确认";
+  else if (active && detail?.parallelTasks && !detail.chatActive) progress = "两项任务并行执行中";
   else if (active) progress = botActivityLabel(detail?.activity?.phase) ?? (detail?.chatActive ? "Bot 正在回复" : "Agent 正在执行");
   else if (sendingMessage) progress = "正在发送";
   else if (detail?.chatNeedsRetry && list?.enabled) progress = "上一轮未完成，消息已保留";
+  else if (detail?.serviceWaiting) progress = "服务暂忙，将自动接续";
   else if (queued) progress = "等待执行";
   else if (state === "stopped") progress = stateLabels.stopped;
   else if (awaitingReply) progress = "等你回答";
   else if (detail?.activity?.failed) progress = "执行失败";
   else if (detail?.activity?.turnState === "interrupted" && state === "open" && !completed && !blocked) progress = "执行中断";
   else if (state === "paused") progress = stateLabels.paused;
-  else if (completed) progress = "任务已完成";
+  else if (allDone && pendingVerification) progress = "组合验收待核对";
+  else if (completed) progress = goals.length ? "组合验收通过" : "任务已完成";
   else if (blocked) progress = detail?.assignment.resultVersion ? "部分完成" : "有任务阻塞";
-  const showActivity = !!progress && (active || sendingMessage || queued || awaitingReply || !!detail?.activity);
+  const showActivity = !!progress && (active || sendingMessage || queued || awaitingReply || !!detail?.activity || pendingVerification);
   const visibleActivity = detail?.checkExitPending || !active && (sendingMessage || queued) ? undefined : detail?.activity;
   const progressTone = progress === "执行失败" ? "error" : stale || uncertain || detail?.chatNeedsRetry ? "attention"
     : active ? detail?.activity?.phase ?? "working" : awaitingReply || blocked ? "attention" : completed ? "done" : "idle";
@@ -568,6 +606,7 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
   const pendingQuestions = new Set(detail?.questions.map(question => questionKey(question.taskId, question.text)));
   const questionEvents = new Map(events.filter(event => event.kind === "question").map(event => [questionKey(event.taskId, event.text), event.id]));
   const missingQuestions = detail?.questions.filter(question => !questionEvents.has(questionKey(question.taskId, question.text))) ?? [];
+  const hasMessages = events.length > 0 || missingQuestions.length > 0;
   const evidence = detail?.events.filter(event => event.kind === "evidence") ?? [];
   const patchText = patch?.value.patch ?? "";
   const missingTaskIDs = boardTasks ? taskIDs.filter(id => !boardTasks.some(task => task.id === id)) : [];
@@ -600,6 +639,7 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
 
   const hasWorkDetails = Boolean(detail && (detail.tasks.length || detail.assignment.resultVersion || detail.checks?.length || evidence.length || detail.usage));
   const enableBot = () => void write(`${base}/settings`, { enabled: true }, "PUT");
+  const title = isHistory && detail ? detail.assignment.title : "项目 Bot";
   function goToLatest() {
     prependAnchor.current = undefined;
     const timeline = scrollArea.current;
@@ -618,25 +658,30 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
           menu.querySelector("summary")?.focus();
         }
       }}>
-        <div className="project-bot-heading">
-          <h2>{assignmentId && list?.homeId !== assignmentId && detail ? detail.assignment.title : "项目 Bot"}</h2>
-          <span className="project-bot-progress" role="status" data-tone={progressTone} data-live={active && !stale && !uncertain || undefined}>{progress}</span>
-          {chatProgress && <span className="project-bot-progress project-bot-chat-progress" role="status" data-tone="replying">{chatProgress}</span>}
+        <div className="project-bot-identity">
+          <span className="project-bot-mark"><BotIcon name="bot" /></span>
+          <div className="project-bot-heading">
+            <h2 title={isHistory ? title : undefined}>{title}</h2>
+            <div className="project-bot-heading-status">
+              <span className="project-bot-progress" role="status" data-tone={progressTone} data-live={active && !stale && !uncertain || undefined}>{progress}</span>
+              <span className="project-bot-progress" role="status" data-tone="replying">{chatProgress}</span>
+            </div>
+          </div>
         </div>
         <div className="project-bot-controls">
-          {list?.supported && !list.enabled && events.length > 0 && <button className="primary" type="button" disabled={pending} onClick={enableBot}>开启试验</button>}
+          {list?.supported && !list.enabled && hasMessages && <button className="primary" type="button" disabled={pending} onClick={enableBot}>开启试验</button>}
           {list?.supported && list.enabled && detail && state === "paused" && !workActive && <button className="secondary" type="button" disabled={pending} onClick={() => {
             void write(`${assignmentURL}/control`, { action: "resume", version: detail.assignment.version });
           }}>继续工作</button>}
-          {assignmentId && list && list.homeId !== assignmentId && <Link className="project-bot-control" to={page}>主对话</Link>}
+          {isHistory && <Link className="project-bot-control" to={page}>主对话</Link>}
           {!!history.length && <details className="project-bot-menu" name="project-bot-panels">
-            <summary className="project-bot-control">历史对话</summary>
-            <div className="project-bot-menu-panel">
+            <summary className="project-bot-control"><BotIcon name="history" />历史对话</summary>
+            <div className="project-bot-menu-panel project-bot-history">
               {history.map(item => <Link className="project-bot-assignment" key={item.id} aria-current={assignmentId === item.id ? "page" : undefined} to={`${page}/${encodeURIComponent(item.id)}`}>{item.title}</Link>)}
             </div>
           </details>}
           {detail && hasWorkDetails && <details className="project-bot-menu" name="project-bot-panels">
-            <summary className="project-bot-control">工作详情</summary>
+            <summary className="project-bot-control"><BotIcon name="work" />工作详情</summary>
             <div className="project-bot-menu-panel project-bot-work">
               {detail.usage && <section aria-label="对话 Token 用量">
                 <h3>对话 Token 用量</h3>
@@ -645,14 +690,22 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
               </section>}
               {!!detail.tasks.length && <section aria-label="任务详情">
                 <h3>任务</h3>
-                <ul>{detail.tasks.map(task => <li key={task.id}><span>{task.title}</span><small>{stateLabels[task.state] ?? task.state}</small>
+                <ul>{detail.tasks.map(task => <li key={task.id}><span>{task.title}</span><small className="project-bot-task-state" data-state={task.state}>{stateLabels[task.state] ?? task.state}</small>
                   {task.hasDraft && <button className="secondary" type="button" disabled={!!patchBusy} onClick={() => void loadPatch(task.id)}>查看草稿</button>}
                 </li>)}</ul>
               </section>}
-              {!!detail.assignment.resultVersion && <section aria-label="交付成果">
+              {!!detail.assignment.resultVersion && <section aria-label={candidateResult ? "候选成果" : "交付成果"}>
                 <h3>第 {detail.assignment.resultVersion} 版成果</h3>
+                {!!goals.length && <details className="project-bot-check">
+                  <summary>{goals.filter(goal => !!goal.finding).length} / {goals.length} 项已核对组合结果</summary>
+                  {goals.map(goal => <div key={goal.taskId}>
+                    <strong>{taskTitles.get(goal.taskId) ?? "代码任务"}</strong>
+                    <p>{goal.instruction}</p>
+                    <p>{goal.finding || (goal.checkIds.length ? "等待核对用户场景" : "当前组合版本缺少通过的检查")}</p>
+                  </div>)}
+                </details>}
                 <ul>{detail.changes?.map(file => <li key={file.path}><code>{file.path}</code>{file.deleted && <small>删除</small>}</li>)}</ul>
-                <button className="secondary" type="button" disabled={!!patchBusy} onClick={() => void loadPatch(undefined, detail.assignment.resultVersion)}>查看交付补丁</button>
+                <button className="secondary" type="button" disabled={!!patchBusy} onClick={() => void loadPatch(undefined, detail.assignment.resultVersion)}>{candidateResult ? "查看候选补丁" : "查看交付补丁"}</button>
               </section>}
               {!!detail.checks?.length && <section aria-label="验证回执">
                 <h3>验证回执</h3>
@@ -664,7 +717,7 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
             </div>
           </details>}
           {list?.supported && <details className="project-bot-menu" name="project-bot-panels" onToggle={event => setSettingsOpen(event.currentTarget.open)}>
-            <summary className="project-bot-control">设置</summary>
+            <summary className="project-bot-control"><BotIcon name="settings" />设置</summary>
             <div className="project-bot-menu-panel">
               <form className="project-bot-rules" onSubmit={async event => {
                 event.preventDefault();
@@ -711,46 +764,62 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
           </details>}
         </div>
       </header>
-      {error && <p className="project-bot-error" role="alert">{error}</p>}
-      {historyError && <p className="project-bot-error" role="alert">{historyError}</p>}
-      <div className="project-bot-timeline" role="region" aria-label="Bot 对话" tabIndex={0} ref={scrollArea}
-        onScroll={event => {
-          const node = event.currentTarget;
-          const end = node.scrollHeight - node.clientHeight - node.scrollTop < 50;
-          followLatest.current = end;
-          setAtLatest(end);
-        }}>
-        {!events.length && <div className="project-bot-empty">
-          {(!list || (assignmentId && !detail)) && !error && <p role="status">加载 Bot…</p>}
-          {list && !list.supported && <p>当前 Bot 支持 Windows 本机项目。</p>}
-          {list?.supported && !list.enabled && <><p>开启后即可与项目 Bot 对话。</p><button className="primary" type="button" disabled={pending} onClick={enableBot}>开启试验</button></>}
-          {canSend && <p>可以直接说「先查登录失败，再修复并跑测试」。</p>}
-        </div>}
-        {sourceError && <p className="project-bot-notice" role="status">{sourceError}</p>}
-        {canSend && folderMode && <p className="project-bot-notice">{pinnedFolder
-          ? "本对话使用固定目录快照。可发送「检查目录变化」，或「从当前目录开启新对话」。"
-          : "Bot 会创建目录快照，修改和测试在独立副本中进行。"}</p>}
-        {canSend && !list?.code && <p className="project-bot-notice">可提问和调查代码。修改代码需要通过本机隔离检查。</p>}
-        {(detail?.events.filter(event => event.kind !== "evidence").length ?? 0) >= 100 && !olderEnd &&
-          <button className="secondary project-bot-older" type="button" disabled={olderBusy} onClick={() => void loadOlder()}>{olderBusy ? "正在读取…" : "读取较早消息"}</button>}
-        {events.map(event => {
-          const key = questionKey(event.taskId, event.text);
-          return <ProjectBotMessage key={event.id} event={event} taskTitle={event.taskId ? taskTitles.get(event.taskId) : undefined}
-            waiting={event.kind === "question" && questionEvents.get(key) === event.id && pendingQuestions.has(key)}
-            patchBusy={!!patchBusy} onArtifact={version => void loadPatch(undefined, version)} />;
-        })}
-        {missingQuestions.map(question => <article className="project-bot-message is-waiting" key={question.id}>
-          <header><strong>Bot</strong><span>待回复</span></header><p className="project-bot-text">{question.text}</p>
-        </article>)}
+      <div className="project-bot-feed">
+        <div className="project-bot-timeline" role="region" aria-label="Bot 对话" tabIndex={0} ref={scrollArea}
+          onScroll={event => {
+            const node = event.currentTarget;
+            const end = node.scrollHeight - node.clientHeight - node.scrollTop < 50;
+            followLatest.current = end;
+            setAtLatest(end);
+          }}>
+          {sourceError && <p className="project-bot-notice is-warning" role="status">{sourceError}</p>}
+          {canSend && folderMode && <p className="project-bot-notice">{pinnedFolder
+            ? "本对话使用固定目录快照。可发送「检查目录变化」，或「从当前目录开启新对话」。"
+            : "Bot 会创建目录快照，修改和测试在独立副本中进行。"}</p>}
+          {canSend && !list?.code && <p className="project-bot-notice">可提问和调查代码。修改代码需要通过本机隔离检查。</p>}
+          {!hasMessages && (!sourceError || !list?.enabled || syncFailed) && <div className="project-bot-empty">
+            {list && !list.supported ? <><h3>当前项目无法使用 Bot</h3><p>项目 Bot 支持 Windows 本机项目。</p></>
+            : list && !list.enabled ? <><h3>启用项目 Bot</h3><p>在对话中调查代码、引用看板任务，或安排 Bot 执行和验证。</p><button className="primary" type="button" disabled={pending} onClick={enableBot}>开启试验</button></>
+            : canSend ? <><h3>想让 Bot 帮你做什么？</h3><p>可以直接提问，或描述要执行的任务。</p>
+              <button className="secondary project-bot-example" type="button" disabled={pending || !!draft} onClick={() => {
+                setDraft(EXAMPLE_MESSAGE);
+                composeInput.current?.focus();
+              }}>试试「{EXAMPLE_MESSAGE}」</button>
+            </> : syncFailed ? <><h3>暂时无法读取对话</h3><button className="secondary" type="button" onClick={() => refreshBot.current()}>重试</button></>
+            : <p role="status">正在加载对话…</p>}
+          </div>}
+          {(detail?.events.filter(event => event.kind !== "evidence").length ?? 0) >= 100 && !olderEnd &&
+            <button className="secondary project-bot-older" type="button" disabled={olderBusy} onClick={() => void loadOlder()}>{olderBusy ? "正在读取…" : "读取较早消息"}</button>}
+          {events.map(event => {
+            const key = questionKey(event.taskId, event.text);
+            return <ProjectBotMessage key={event.id} event={event} taskTitle={event.taskId ? taskTitles.get(event.taskId) : undefined}
+              waiting={event.kind === "question" && questionEvents.get(key) === event.id && pendingQuestions.has(key)}
+              patchBusy={!!patchBusy} onArtifact={version => void loadPatch(undefined, version)} />;
+          })}
+          {missingQuestions.map(question => <article className="project-bot-message is-waiting" key={question.id}>
+            <header><strong>Bot</strong><span>待回复</span></header><p className="project-bot-text">{question.text}</p>
+          </article>)}
+        </div>
+        {!atLatest && <button className="secondary project-bot-latest" type="button" onClick={() => {
+          goToLatest();
+          scrollArea.current?.focus({ preventScroll: true });
+        }}><BotIcon name="down" />回到最新消息</button>}
       </div>
+      {(error || historyError) && <div className="project-bot-errors">
+        {error && <p className="project-bot-error" role="alert">{error}</p>}
+        {historyError && <p className="project-bot-error" role="alert">{historyError}</p>}
+      </div>}
       {showActivity && <ProjectBotActivity key={visibleActivity?.turnId ?? "pending"} activity={visibleActivity}
         label={active || queued || sendingMessage || awaitingReply ? progress : "本轮活动"}
         active={active && !uncertain} stopping={stopping} pendingStop={pending} stale={stale} staleMessage={staleMessage}
         taskTitles={taskTitles} completed={done} total={total} onStop={stopWork} />}
-      {!canSend && !canStop && !atLatest && <div className="project-bot-history-actions"><button className="secondary" type="button" onClick={goToLatest}>回到最新消息</button></div>}
-      {(canSend || canStop) && <form className="project-bot-compose" onSubmit={submit}>
-        {!atLatest && <button className="secondary project-bot-latest" type="button" onClick={goToLatest}>回到最新消息</button>}
-        {canSend && pickerOpen && <fieldset className="project-bot-reference-picker" id="project-bot-task-picker">
+      {(canSend || canStop) && <form className="project-bot-compose" onSubmit={submit} onKeyDown={event => {
+        if (!pickerOpen || !canSend || event.key !== "Escape" || event.nativeEvent.isComposing) return;
+        event.preventDefault();
+        setPickerOpen(false);
+        referenceTrigger.current?.focus();
+      }}>
+        {canSend && pickerOpen && <fieldset ref={referencePicker} tabIndex={-1} className="project-bot-reference-picker" id="project-bot-task-picker">
           <legend>选择看板任务</legend>
           {boardError && <div className="project-bot-picker-error">
             <span role="alert">{boardError}</span><button className="secondary" type="button" onClick={() => setBoardRetry(retry => retry + 1)}>重试</button>
@@ -768,26 +837,27 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
               <span>{item.title}{duplicateTitle && <small>{snippet && `${snippet} · `}任务编号 {item.id.slice(0, 8)}</small>}</span>
             </label>;
           })}
-          {!boardTasks && !boardError && "读取看板…"}
-          {boardTasks?.length === 0 && missingTaskIDs.length === 0 && "看板没有任务"}
+          {!boardTasks && !boardError && <p role="status">正在读取看板…</p>}
+          {boardTasks?.length === 0 && missingTaskIDs.length === 0 && <p>看板还没有任务。</p>}
         </fieldset>}
-        <textarea ref={composeInput} aria-label="给 Bot 的消息" placeholder={canSend ? composePlaceholder : "发送「立即停止」结束当前执行"} value={draft} maxLength={8000} disabled={!assignmentId && pending} onChange={event => setDraft(event.target.value)}
+        <textarea ref={composeInput} aria-label="给 Bot 的消息" placeholder={composePlaceholder} value={draft} maxLength={8000} disabled={!assignmentId && pending} onChange={event => setDraft(event.target.value)}
           onKeyDown={event => {
             if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
               event.preventDefault();
-              if (!pending) event.currentTarget.form?.requestSubmit();
+              if (canSubmit && !pending) event.currentTarget.form?.requestSubmit();
             }
           }} />
         <div className="project-bot-compose-actions">
-          {canSend && <button className="secondary" type="button" aria-expanded={pickerOpen} aria-controls={pickerOpen ? "project-bot-task-picker" : undefined} disabled={pending} onClick={() => setPickerOpen(open => !open)}>引用任务{taskIDs.length ? ` (${taskIDs.length})` : ""}</button>}
-          <button className="primary" type="submit" disabled={pending || sendingMessage || !draft.trim()}>{sendingMessage ? "正在发送…" : pending ? "请稍候…" : "发送"}</button>
+          {canSend && <button ref={referenceTrigger} className="secondary project-bot-reference" type="button" aria-expanded={pickerOpen} aria-controls={pickerOpen ? "project-bot-task-picker" : undefined} disabled={pending} onClick={() => setPickerOpen(open => !open)}><BotIcon name="reference" />引用任务{taskIDs.length ? ` (${taskIDs.length})` : ""}</button>}
+          <span className="project-bot-shortcuts"><kbd>Enter</kbd> 发送 <span aria-hidden="true">·</span> <kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
+          <button className="primary project-bot-send" type="submit" disabled={pending || sendingMessage || !canSubmit}>{sendingMessage ? "正在发送…" : pending ? "请稍候…" : "发送"}<BotIcon name="send" /></button>
         </div>
       </form>}
     </div>
     <dialog ref={preview} className="project-bot-dialog" aria-labelledby="project-bot-preview-title" onClose={closePreview}>
       <div className="project-bot-dialog-inner">
         <header>
-          <h3 id="project-bot-preview-title">{patch ? patch.source ? "候选草稿" : `第 ${patch.value.resultVersion} 版交付补丁` : "补丁预览"}</h3>
+          <h3 id="project-bot-preview-title">{patch ? patch.source ? "候选草稿" : `第 ${patch.value.resultVersion} 版${patchLabel}` : "补丁预览"}</h3>
           <button className="secondary" type="button" onClick={() => preview.current?.close()}>关闭预览</button>
         </header>
         {patchError && <p className="project-bot-error" role="alert">{patchError}</p>}

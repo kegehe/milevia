@@ -813,6 +813,7 @@ type runStartRecord struct {
 	Scheduled *ScheduledTaskRun
 	Handoff   *conversationHandoffRun
 	GitHub    *githubRunAdmission
+	Desktop   *desktopHandoffTarget
 }
 
 type conversationHandoffRun struct{ ID string }
@@ -1681,6 +1682,8 @@ func (s *Server) routes() http.Handler {
 	r.Post("/api/projects/{projectID}/workspace-operations/{operationID}/reconcile", s.reconcileWorkspaceGuardOperationHTTP)
 	r.Delete("/api/conversations/{conversationID}/workspaces/{workspaceID}", s.archiveConversationWorkspace)
 	r.Post("/api/conversations/{conversationID}/messages", s.sendMessage)
+	r.Get("/api/conversations/{conversationID}/desktop-handoff", s.getDesktopHandoffTarget)
+	r.Post("/api/conversations/{conversationID}/desktop-handoff", s.sendDesktopHandoff)
 	r.Post("/api/conversations/{conversationID}/shortcuts/{shortcutID}/preview", s.previewShortcut)
 	r.Post("/api/conversations/{conversationID}/shortcuts/{shortcutID}/run", s.runShortcut)
 	r.Get("/api/conversations/{conversationID}/shortcut-runs", s.listShortcutRuns)
@@ -6239,6 +6242,15 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	if err != nil {
 		return Message{}, "", nil, http.StatusConflict, err
 	}
+	if record != nil && record.Desktop != nil {
+		target := desktopHandoffTargetFor(conversation, workspace, projectRunner)
+		if target != *record.Desktop {
+			return Message{}, "", nil, http.StatusConflict, errDesktopHandoffTargetChanged
+		}
+		if conversation.Status != "idle" || s.finalizingRunIDForConversation(conversationID) != "" {
+			return Message{}, "", nil, http.StatusConflict, errDesktopHandoffBusy
+		}
+	}
 	if record != nil && record.Task != nil && record.Task.confirmedTarget != nil {
 		target := record.Task.confirmedTarget
 		if target.ConversationID != conversation.ID || target.AgentID != conversation.AgentID || target.Policy != conversation.executionPolicy() ||
@@ -6483,6 +6495,15 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	}
 	if !sameSettings {
 		return Message{}, "", nil, http.StatusConflict, errors.New("会话设置已变化，请刷新后重试")
+	}
+	if record != nil && record.Desktop != nil {
+		if currentStatus != "idle" || s.finalizingRunIDForConversation(conversationID) != "" {
+			return Message{}, "", nil, http.StatusConflict, errDesktopHandoffBusy
+		}
+		current, err := readDesktopHandoffTarget(ctx, tx, conversationID)
+		if err != nil || current != *record.Desktop {
+			return Message{}, "", nil, http.StatusConflict, errDesktopHandoffTargetChanged
+		}
 	}
 	if handingOff && (record == nil || record.Handoff == nil) {
 		return Message{}, "", nil, http.StatusConflict, errors.New("context handoff is in progress")

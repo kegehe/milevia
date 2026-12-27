@@ -114,13 +114,15 @@ export function ProjectBotActivity({ activity, label, active, stopping, pendingS
       </div>
       {onStop && <button className="secondary project-bot-activity-stop" type="button" disabled={pendingStop || stopping} onClick={onStop}>{stopping ? "正在停止…" : "停止"}</button>}
     </div>
-    {recent.length > 0 && <details className="project-bot-activity-recent">
-      <summary>最近动作</summary>
-      <ol>{recent.map((item, index) => <li key={`${item.at}/${index}`}>{item.label}{item.taskId && taskTitles.get(item.taskId) ? ` · ${taskTitles.get(item.taskId)}` : ""}</li>)}</ol>
-    </details>}
-    {usage && <details className="project-bot-activity-recent">
-      <summary>本轮 Token 用量</summary>
-      <ProjectBotTokenUsage usage={usage} />
-    </details>}
+    {(recent.length > 0 || usage) && <div className="project-bot-activity-details">
+      {recent.length > 0 && <details className="project-bot-activity-recent">
+        <summary>最近动作</summary>
+        <ol>{recent.map((item, index) => <li key={`${item.at}/${index}`}>{item.label}{item.taskId && taskTitles.get(item.taskId) ? ` · ${taskTitles.get(item.taskId)}` : ""}</li>)}</ol>
+      </details>}
+      {usage && <details className="project-bot-activity-recent">
+        <summary>本轮 Token 用量</summary>
+        <ProjectBotTokenUsage usage={usage} />
+      </details>}
+    </div>}
   </section>;
 }

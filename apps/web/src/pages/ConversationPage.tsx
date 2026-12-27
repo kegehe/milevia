@@ -3,7 +3,7 @@
 
 import { FormEvent, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useParams, useNavigate, useSearchParams, useOutletContext, useLocation } from "react-router-dom";
+import { Link, useParams, useNavigate, useSearchParams, useOutletContext, useLocation } from "react-router-dom";
 import type { ProjectLayoutOutletContext } from "../components/ProjectLayout";
 import "../markdown.css";
 import "../permission.css";
@@ -22,6 +22,7 @@ import { activeWorkspaceTitle, conversationWorkspaceLabel, workspaceDisplayLabel
 import { ConfirmDialog, type ConfirmDialogProps, type ConfirmImpactItem } from "../components/ConfirmDialog";
 import { AgentLogo } from "../components/AgentLogo";
 import { ConversationMessage } from "../components/ConversationMessage";
+import { ConversationContextReadout } from "../components/ConversationContextReadout";
 import { agentLogoKey, formatToolVersion } from "../lib/cli-tools-view";
 import { useProjectContext } from "../stores/useProjectStore";
 import { useUIPreferences, type AppPreferences } from "../stores/useUIPreferences";
@@ -46,7 +47,7 @@ import { caretTextBefore, hidePastePop, hidePastePopIfDetached, insertPasteCardA
 import { attachmentPillName, hideAttPop, syncAttachmentPills, attachmentPillPaths } from "../lib/attachment-pills";
 import {
   formatTime, formatHistoryTime, formatTokens, formatDuration,
-  formatCost, runDuration, contextLevel, contextStateText, requiredShortcutVariables,
+  formatCost, runDuration, usageInputWithoutCache, conversationContextView, requiredShortcutVariables,
   isNarrowConversationLayout, websocketAssistantMessageID, isTemporaryMessage,
   mergeConversationItems, mergeReloadMessages, agentStatusLabel,
 } from "../lib/utils";
@@ -826,25 +827,11 @@ function ComposerMcpTray({ projectID, agentID, runKey }: { projectID: string; ag
   );
 }
 
-// ── 上下文进度环：要有「窗口 + token 读数」两个可信值才画弧；读不到显示 "--" 并解释原因 ──
-// （不把"计算中/不可用"画成 0%。环色即档位：normal 绿 / warning 琥珀 / danger 红。）
-function ContextRing({ usage }: { usage: ConversationUsageResponse | null }) {
-  const context = usage?.context;
-  const tokens = context?.contextInputTokens;
-  const window_ = context?.contextWindow;
-  const percent = tokens && window_ ? Math.min(100, Math.round(tokens / window_ * 100)) : null;
-  const level = contextLevel(context);
-  const circumference = 2 * Math.PI * 9;
-  const dash = percent === null ? 0 : Math.max(percent <= 0 ? 0 : 0.5, percent) / 100 * circumference;
-  return (
-    <span className={`ctx-ring ctx-${level}`} role="img" aria-label={contextStateText(context)} title={contextStateText(context)}>
-      <svg viewBox="0 0 22 22" aria-hidden="true">
-        <circle className="ctx-ring-track" cx="11" cy="11" r="9" />
-        {percent !== null && <circle className="ctx-ring-fill" cx="11" cy="11" r="9" strokeDasharray={`${dash} ${circumference}`} />}
-      </svg>
-      <b aria-hidden="true">{percent === null ? "--" : `${percent}%`}</b>
-    </span>
-  );
+function ComposerContext({ usage, run, loadFailed, to }: { usage: ConversationUsageResponse | null; run: string; loadFailed: boolean; to: string }) {
+  const context = conversationContextView(usage, run, loadFailed);
+  return <Link className="composer-usage-open" to={to} aria-haspopup="dialog" aria-label={`使用状态 · ${context.label}`}>
+    <ConversationContextReadout context={context} />
+  </Link>;
 }
 
 // ── 分支胶囊：读当前工作区（会话级）的 git 摘要，分支/同步/未提交改动都是服务端算好的读数 ──
@@ -1221,12 +1208,12 @@ function UsageDialogIcon() {
 }
 
 // 方案 D（图表主角）的半圆仪表：上下文要有「窗口 + 读数」两个可信值才画弧，
-// 缺一边就是「计算中」，只留轨道和占位符，不把读不到画成 0%。
+// 缺少百分比时保留轨道和占位符。
 const USAGE_ARC_RADIUS = 88;
 const USAGE_ARC_LENGTH = Math.PI * USAGE_ARC_RADIUS;
-function UsageArcGauge({ percent, level, pendingText }: { percent: number | null; level: string; pendingText: string }) {
+function UsageArcGauge({ percent, level, label }: { percent: number | null; level: string; label: string }) {
   const clamped = percent === null ? null : Math.min(100, Math.max(0, percent));
-  return <div className={`usage-arc ${level}`} role="img" aria-label={clamped === null ? pendingText : `上下文已使用 ${clamped}%`}>
+  return <div className={`usage-arc ${level}`} role="img" aria-label={label}>
     <svg width="196" height="104" viewBox="0 0 208 116" aria-hidden="true">
       <path className="usage-arc-track" d="M 16 108 A 88 88 0 0 1 192 108" />
       {clamped !== null && <path className="usage-arc-fill" d="M 16 108 A 88 88 0 0 1 192 108" strokeDasharray={`${clamped / 100 * USAGE_ARC_LENGTH} ${USAGE_ARC_LENGTH}`} />}
@@ -1259,7 +1246,7 @@ function UsageDialogHeader({ close }: { close: () => void }) {
   return <header><div className="usage-dialog-heading"><span className="usage-dialog-mark"><UsageDialogIcon /></span><h2 id="usage-title">使用状态</h2></div><button type="button" className="usage-dialog-close" title="关闭" aria-label="关闭" onClick={close}><DialogCloseIcon /></button></header>;
 }
 
-function UsageDialog({ agentID, usage, close }: { agentID: AgentID; usage: ConversationUsageResponse | null; close: () => void }) {
+function UsageDialog({ agentID, usage, run, detailed, loadFailed, retry, close }: { agentID: AgentID; usage: ConversationUsageResponse | null; run: string; detailed: boolean; loadFailed: boolean; retry: () => void; close: () => void }) {
   const agentName = agentDisplayName(agentID);
   // 计时器仅在本组件挂载时（即弹窗打开时）运行，避免在对话页顶层每秒触发整页重渲染。
   const [now, setNow] = useState(Date.now());
@@ -1267,26 +1254,21 @@ function UsageDialog({ agentID, usage, close }: { agentID: AgentID; usage: Conve
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
-  if (usage && !usage.available) return <div className="backdrop" role="dialog" aria-modal="true" aria-labelledby="usage-title"><section className="modal usage-dialog"><UsageDialogHeader close={close} /><div className="usage-body usage-unavailable"><p className="usage-note">{usage.reason || "当前工具未提供可验证的使用统计。"}</p></div><footer><button className="secondary" onClick={close}>关闭</button></footer></section></div>;
   const task = usage?.currentRun ?? usage?.latestRun;
   // 与模型选择器同一条规矩：按模型聚合的用量可能是 null（Go 的 nil 切片），
   // 只对 usage 做可选链时这里同样会在 null 上读 .length 抛错。
   const modelUsage = modelList(usage);
   const active = Boolean(usage?.currentRun && usage.currentRun.status === "running");
   const hasTaskUsage = Boolean(task?.hasResult);
-  const session = usage?.session;
-  const context = usage?.context;
-  const contextWindow = context?.contextWindow ?? 0;
-  const contextTokens = context?.contextInputTokens ?? 0;
-  // 窗口与读数都齐了才承认这个百分比；缺一边是「计算中」，不能画成 0%。
-  const contextPercent = contextWindow > 0 && contextTokens > 0 ? Math.min(100, Math.round(contextTokens / contextWindow * 100)) : null;
-  const contextUsed = contextTokens && contextWindow ? `${formatTokens(contextTokens)} / ${formatTokens(contextWindow)}` : contextTokens ? `已用 ${formatTokens(contextTokens)}` : context?.available === false ? context.reason || "当前工具未提供上下文快照" : context?.hasResult ? "当前工具未提供上下文快照" : "等待上下文快照";
-  const contextRemain = contextWindow > 0 && contextTokens > 0 ? formatTokens(Math.max(0, contextWindow - contextTokens)) : null;
-  const sessionTokens = session ? session.inputTokens + session.outputTokens + session.cacheReadTokens + session.cacheCreationTokens : 0;
-  const taskTokenTotal = hasTaskUsage && task ? task.inputTokens + task.outputTokens + task.cacheReadTokens + task.cacheCreationTokens : 0;
+  const session = detailed ? usage?.session : undefined;
+  const context = conversationContextView(usage, run, loadFailed);
+  const contextRemain = context.percent !== null ? formatTokens(Math.max(0, context.window - context.tokens)) : null;
+  const sessionTokens = session ? usageInputWithoutCache(agentID, session) + session.outputTokens + session.cacheReadTokens + session.cacheCreationTokens : 0;
+  const taskInputTokens = hasTaskUsage && task ? usageInputWithoutCache(agentID, task) : 0;
+  const taskTokenTotal = hasTaskUsage && task ? taskInputTokens + task.outputTokens + task.cacheReadTokens + task.cacheCreationTokens : 0;
   const taskSegments = hasTaskUsage && task ? [
     { kind: "seg-cache-read", label: "缓存读取", value: task.cacheReadTokens },
-    { kind: "seg-input", label: "输入", value: task.inputTokens },
+    { kind: "seg-input", label: "输入", value: taskInputTokens },
     { kind: "seg-cache-create", label: "缓存创建", value: task.cacheCreationTokens },
     { kind: "seg-output", label: "输出", value: task.outputTokens },
   ] : [];
@@ -1307,18 +1289,21 @@ function UsageDialog({ agentID, usage, close }: { agentID: AgentID; usage: Conve
       : task.reason || `该任务未获得 ${agentName} 的最终统计数据。`;
   return <div className="backdrop" role="dialog" aria-modal="true" aria-labelledby="usage-title"><section className="modal usage-dialog"><UsageDialogHeader close={close} /><div className="usage-body">
     <section className="usage-arc-banner">
-      <UsageArcGauge percent={contextPercent} level={contextLevel(context)} pendingText={contextStateText(context)} />
+      <UsageArcGauge percent={context.percent} level={context.level} label={context.label} />
       <div className="usage-arc-meta">
-        <div className="usage-arc-row"><span>已用 / 窗口</span><b title={contextUsed}>{contextUsed}</b></div>
-        {contextRemain && <div className="usage-arc-row"><span>剩余可用</span><b>{contextRemain}</b></div>}
+        <div className="usage-arc-row"><span>已用 / 窗口</span><b title={context.used}>{context.used}</b></div>
+        {contextRemain && <div className="usage-arc-row"><span>{context.previous ? "上次剩余" : "剩余可用"}</span><b>{contextRemain}</b></div>}
         {session && <div className="usage-arc-row"><span>会话累计 tokens</span><b>{formatTokens(sessionTokens)}</b></div>}
         {session && <div className="usage-arc-row"><span>会话费用估算</span><b>{formatCost(session.estimatedCostUsd)}</b></div>}
-        {session && <div className="usage-arc-row"><span>任务次数</span><b>{session.taskCount}</b></div>}
+        {usage && <div className="usage-arc-row"><span>任务次数</span><b>{usage.session.taskCount}</b></div>}
       </div>
-      <span className={`context-state ${contextLevel(context)}`}>{contextStateText(context)}</span>
+      <span className={`context-state ${context.level}`}>{context.status}</span>
     </section>
+    {loadFailed ? <p className="usage-note" role="status">使用统计读取失败。<button type="button" className="secondary" onClick={retry}>重试</button></p>
+      : !detailed && <p className="usage-note" role="status">正在读取详细统计…</p>}
+    {usage?.available === false && <p className="usage-note">{usage.reason || "当前工具未提供可验证的使用统计。"}</p>}
     {task && <section className="usage-task-head"><h3>当前任务</h3><span className={`usage-run-badge ${badgeRunning ? "running" : task.status}`}>{badgeRunning && <i aria-hidden="true" />}{taskStatusText}</span>{task.model && <span className="usage-task-model" title={task.model}>{task.model}</span>}</section>}
-    <div className="usage-chart-cols">
+    {detailed && <div className="usage-chart-cols">
       <section className="usage-chart-card">
         <h4><UsageChartCardIcon kind="tokens" />本次 Token 构成{task && hasTaskUsage && taskTokenTotal > 0 && <span>共 {formatTokens(taskTokenTotal)} tokens · 费用 {formatCost(task.estimatedCostUsd)}</span>}</h4>
         {task && hasTaskUsage && taskTokenTotal > 0 ? <>
@@ -1334,7 +1319,7 @@ function UsageDialog({ agentID, usage, close }: { agentID: AgentID; usage: Conve
           <span className="usage-model-detail">{formatTokens(model.inputTokens)} 输入 · {formatTokens(model.outputTokens)} 输出</span>
         </div>)}</div>
       </section>}
-    </div>
+    </div>}
     {task && <div className="usage-metric-strip">
       <div className={`usage-metric${active ? " live" : ""}`}><UsageMetricIcon kind="duration" /><b>{formatDuration(runDuration(task, now))}</b><span>耗时</span></div>
       <div className="usage-metric"><UsageMetricIcon kind="ttft" /><b>{task.ttftMs > 0 ? formatDuration(task.ttftMs) : "等待响应"}</b><span>首个响应</span></div>
@@ -2069,7 +2054,6 @@ export default function ConversationPage() {
   const closeUsage = () => closeDialogParam("usage");
   const closeAgentExecution = () => closeDialogParam("execution");
   const closeAiConfig = () => closeDialogParam("config");
-  const openUsage = () => openDialogParam("usage");
   const openNewConversationParam = () => {
     suppressConversationRestoreRef.current = false;
     openDialogParam("new");
@@ -2380,7 +2364,7 @@ export default function ConversationPage() {
       // 这两样也是"回退之后该变了"的派生视图：↑ 的输入历史（服务端已按节点过滤）与
       // 上下文用量（否则环上还挂着被回退掉那一轮的 token）。
       setHistoryRefresh((version) => version + 1);
-      void refreshUsage().catch(() => undefined);
+      void refreshUsage();
       if (codeRestoreError) fail(codeRestoreError);
     } catch (cause) {
       if (conversationRef.current?.id === conversationID) {
@@ -2494,8 +2478,10 @@ export default function ConversationPage() {
   const [activatingConversation, setActivatingConversation] = useState("");
   const [deletingConversation, setDeletingConversation] = useState("");
   const [deleteAllConversationsBusy, setDeleteAllConversationsBusy] = useState(false);
-  const [usage, setUsage] = useState<ConversationUsageResponse | null>(null);
+  const [loadedUsage, setUsage] = useState<ConversationUsageResponse | null>(null);
+  const usage = loadedUsage && loadedUsage.conversationId === conversation?.id && (!urlConversationId || loadedUsage.conversationId === urlConversationId) ? loadedUsage : null;
   const [usageIsDetailed, setUsageIsDetailed] = useState(false);
+  const [usageLoadFailed, setUsageLoadFailed] = useState(false);
   const [shortcuts, setShortcuts] = useState<Shortcut[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [plugins, setPlugins] = useState<{name:string; version?:string; description?:string; status:string; enabled?:boolean; stateKnown?:boolean; managed?:boolean}[]>([]);
@@ -3317,19 +3303,24 @@ export default function ConversationPage() {
   const refreshUsage = useMemo(() => coalesceRefresh(async () => {
     const conversationID = conversation?.id;
     if (!conversationID || usageConversationID.current !== conversationID) return;
+    const visibility = historyVisibilityRef.current;
     const requestVersion = ++usageRequestVersion.current;
     const detailed = showUsageRef.current;
     let data: ConversationUsageResponse;
     try {
       const query = detailed ? "" : "?summaryOnly=true";
       data = await projectApi<ConversationUsageResponse>(`/api/conversations/${conversationID}/usage${query}`);
-    } catch (cause) {
-      if (requestVersion === usageRequestVersion.current && usageConversationID.current === conversationID) throw cause;
+      if (data?.conversationId !== conversationID) throw new Error("会话用量与当前会话不匹配");
+    } catch {
+      if (requestVersion === usageRequestVersion.current && usageConversationID.current === conversationID && historyVisibilityRef.current === visibility) {
+        setUsageLoadFailed(true);
+      }
       return;
     }
-    if (requestVersion === usageRequestVersion.current && usageConversationID.current === conversationID) {
+    if (requestVersion === usageRequestVersion.current && usageConversationID.current === conversationID && historyVisibilityRef.current === visibility) {
       setUsage(data);
       setUsageIsDetailed(detailed);
+      setUsageLoadFailed(false);
     }
   }), [conversation?.id, projectApi]);
 
@@ -3338,32 +3329,20 @@ export default function ConversationPage() {
     usageRequestVersion.current += 1;
     setUsage(null);
     setUsageIsDetailed(false);
+    setUsageLoadFailed(false);
     return () => {
       usageConversationID.current = null;
       usageRequestVersion.current += 1;
     };
   }, [conversation?.id]);
 
-  // WebSocket 事件是主要刷新路径；运行中再保留一个低频兜底，避免事件
-  // 丢失或 CLI 长时间不发事件时，底部上下文状态停在旧快照。
+  // 运行中用低频查询补上遗漏的事件，读取失败后也会重试。
   useEffect(() => {
-    if (!documentVisible || !run || !conversation?.id) return undefined;
-    let cancelled = false;
-    const tick = async () => {
-      if (cancelled) return;
-      try {
-        // 兜底轮询复用当前请求，不在事件补刷之外再排一次队。
-        await refreshUsage(false);
-      } catch {
-        // WebSocket 刷新路径负责报告错误；兜底轮询失败时静默等待下一次。
-      }
-    };
-    const timer = window.setInterval(() => { void tick(); }, 15_000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [conversation?.id, documentVisible, refreshUsage, run]);
+    if (!documentVisible || (!run && !usageLoadFailed) || !conversation?.id) return undefined;
+    // 兜底轮询复用当前请求。
+    const timer = window.setInterval(() => { void refreshUsage(false); }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [conversation?.id, documentVisible, refreshUsage, run, usageLoadFailed]);
 
   // 加载或创建对话
   useEffect(() => {
@@ -3539,6 +3518,7 @@ export default function ConversationPage() {
           if (data.messagesCutoff) {
             setMessages([]);
             setEvents([]);
+            setUsage(null);
             pagedBackRef.current = false;
           }
         }
@@ -3556,8 +3536,8 @@ export default function ConversationPage() {
           setHasMoreHistory(data.hasMore); setHasMoreMessageHistory(data.hasMoreMessages); setHistoryCursor(data.nextCursor || "");
         }
         const recoveredStart = data.activeRunId && data.activeRunId !== runAtRequest && !finishedRunIds.current.has(data.activeRunId);
-        if (conditional && hadHistory && (recoveredStart || recoveredFinish || visibilityChanged)) {
-          void refreshUsage().catch(() => undefined);
+        if (visibilityChanged || (conditional && hadHistory && (recoveredStart || recoveredFinish))) {
+          void refreshUsage();
           if (recoveredFinish || visibilityChanged) void refreshConversationCheckpoints(conversation.id);
         }
       }
@@ -3598,7 +3578,7 @@ export default function ConversationPage() {
         hasOpenedSocket = true;
         if (reconnecting) {
           void reload();
-          void refreshUsage().catch(() => undefined);
+          void refreshUsage();
           void refreshConversationCheckpoints(conversation.id);
           return;
         }
@@ -3674,7 +3654,7 @@ export default function ConversationPage() {
           }
         }
         if (event.type === "usage.updated" || event.type.startsWith("run.")) {
-          void refreshUsage().catch((cause) => fail(cause instanceof Error ? cause.message : "无法刷新用量统计"));
+          void refreshUsage();
         }
         if (event.type === "run.finalizing" && !finishedRunIds.current.has(event.runId)) {
           runSnapshotRequestVersion.current += 1; // Reject an idle HTTP response issued before this phase.
@@ -3846,11 +3826,8 @@ export default function ConversationPage() {
 
   // 刷新使用统计
   useEffect(() => {
-    if (!conversation) return undefined;
-    let cancelled = false;
-    void refreshUsage().catch((cause) => { if (!cancelled) fail(cause instanceof Error ? cause.message : "无法加载用量统计"); });
-    return () => { cancelled = true; };
-  }, [conversation?.id, fail, refreshUsage, showUsage]);
+    if (conversation?.id && documentVisible) void refreshUsage();
+  }, [conversation?.id, documentVisible, refreshUsage, showUsage]);
 
   // HTTP 轮询回退
   // 上一次的可见性，用来识别「由隐藏转为可见」那一跳：本效果在 setup 时不主动拉取
@@ -4335,7 +4312,7 @@ export default function ConversationPage() {
       // 新一轮开始：上一条停止失败/超时的提示已经过时，不能留在输入框上方。
       setStopNotice("");
       followAfterDispatch();
-      void refreshUsage().catch((cause) => fail(cause instanceof Error ? cause.message : "无法刷新用量统计"));
+      void refreshUsage();
       void refreshConversationHistory().catch((cause) => fail(cause instanceof Error ? cause.message : "无法刷新会话历史"));
       return true;
     } catch (cause) {
@@ -4584,7 +4561,7 @@ export default function ConversationPage() {
       setHistoryRefresh((version) => version + 1);
       setRun(finishedRunIds.current.has(data.runId) ? "" : data.runId);
       followAfterDispatch();
-      void refreshUsage().catch((cause) => fail(cause instanceof Error ? cause.message : "无法刷新用量统计"));
+      void refreshUsage();
       void refreshConversationHistory().catch((cause) => fail(cause instanceof Error ? cause.message : "无法刷新会话历史"));
     } catch (cause) { fail(cause instanceof Error ? cause.message : "无法运行快捷任务"); }
     finally { setShortcutBusy(""); }
@@ -5340,7 +5317,7 @@ export default function ConversationPage() {
     appendInputHistory(message.content);
     setHistoryRefresh((version) => version + 1);
     setRun(finishedRunIds.current.has(runID) ? "" : runID);
-    void refreshUsage().catch((cause) => fail(cause instanceof Error ? cause.message : "无法刷新用量统计"));
+    void refreshUsage();
     void refreshConversationHistory().catch((cause) => fail(cause instanceof Error ? cause.message : "无法刷新会话历史"));
   };
 
@@ -5706,13 +5683,12 @@ export default function ConversationPage() {
           {attNotice && <div className="composer-att-note" role="status"><span>{attNotice}</span><button type="button" title="关闭" aria-label="关闭附件提示" onClick={() => setAttNotice("")}>×</button></div>}
           <div className="composer-dock">
             <ComposerMcpTray projectID={project.id} agentID={conversation?.agentId || "claude-code"} runKey={run} />
-            <ContextRing usage={usage} />
+            {conversation?.id && <ComposerContext usage={usage} run={run} loadFailed={usageLoadFailed} to={dialogParamURL(location, "usage", "true") ?? `${location.pathname}${location.search}`} />}
             <span className="composer-dock-push" aria-hidden="true"></span>
             {conversation?.id ? <ComposerModelPicker key={conversation.id} conversationID={conversation.id} agentID={conversation?.agentId || "claude-code"} selected={conversation?.modelOverride || ""} displayed={displayedModel} disabled={readOnlyConversation || Boolean(run) || stopping || changingModel} runActive={Boolean(run)} busy={changingModel} onSelect={selectConversationModel} onFail={fail} /> : <span className="composer-usage-model" title={displayedModel}>{displayedModel}</span>}
             <button className="composer-icon-btn danger composer-clear" type="button" title="清空内容并新建对话" aria-label="清空内容并新建对话" disabled={readOnlyConversation || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={clearConversationContext}><ComposerActionIcon action="clear" /></button>
             <button className="composer-icon-btn composer-continue" type="button" title="继续任务" aria-label="继续任务" disabled={readOnlyConversation || savingCheckpoint || sending || clearing || stopping || handingOff} onClick={() => void sendContent("继续", false)}><ComposerActionIcon action="continue" /></button>
             {run && <button className="secondary composer-action composer-stop" type="button" disabled={readOnlyConversation || savingCheckpoint} onClick={() => void stopRun()}>{savingCheckpoint ? "保存快照中" : stopping ? "再次停止" : "停止"}</button>}
-            <button className="composer-icon-btn composer-usage-open" type="button" title={!run && !usage ? "用量将在工具就绪后显示" : "使用状态"} aria-label="使用状态" disabled={!run && !usage} onClick={openUsage}><svg className="composer-action-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V10M10 19V5M15 19v-7M20 19V8" /><path d="M3.5 19.5h17" /></svg></button>
             <span className="composer-send-wrap"><button className="primary composer-action composer-send" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || savingCheckpoint || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff}><ComposerActionIcon action="send" /><span>{sending ? "发送中" : "发送"}</span></button><button className={`composer-send-more${showSendMenu ? " open" : ""}`} type="button" title="发送方式" aria-label="发送方式" aria-haspopup="menu" aria-expanded={showSendMenu} disabled={readOnlyConversation || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={() => setShowSendMenu((value) => !value)}><svg className="composer-send-more-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9.5 12 15.5 18 9.5" /></svg></button>{showSendMenu && <span className="send-menu" role="menu"><button className="send-menu-item" type="button" role="menuitem" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || savingCheckpoint || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={(evt) => { setShowSendMenu(false); evt.currentTarget.form?.requestSubmit(); }}><ComposerActionIcon action="send" /><span><b>立即发送</b><small>{canSteer ? "交给 " + activeAgentName + "；运行中会插入当前任务，模型在下一个工具结果后看到" : "交给 " + activeAgentName + "；当前会话不支持中途插入，会排在本轮之后"}</small></span></button><button className="send-menu-item" type="button" role="menuitem" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || pendingSendContent !== null || attachmentBusy || workspaceBusy || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={() => void scheduleSend()}><ComposerActionIcon action="schedule" /><span><b>预约发送</b><small>等当前任务（含子代理）全部结束后，作为新的一轮发送</small></span></button></span>}</span>
           </div>
         </div>
@@ -5732,7 +5708,7 @@ export default function ConversationPage() {
     {showWorkspaceManager && <WorkspaceManagerDialog items={conversationWorkspaces} capabilities={workspaceCapabilities} busy={workspaceBusy || attachmentBusy || pendingSendContent !== null || Boolean(run) || clearing || stopping || handingOff || readOnlyConversation} onActivate={activateWorkspace} onRemove={removeWorkspace} onClose={() => setShowWorkspaceManager(false)} />}
     {showFullControlConfirmation && <FullControlConfirmationDialog close={() => setShowFullControlConfirmation(false)} confirm={confirmFullControl} changing={changingPermission} agentID={conversation?.agentId || ""} />}
     {showAgentExecution && agentExecutions.find((execution) => execution.runId === showAgentExecution) && <AgentExecutionDialog execution={agentExecutions.find((execution) => execution.runId === showAgentExecution)!} close={closeAgentExecution} />}
-    {showUsage && <UsageDialog agentID={conversation?.agentId || "claude-code"} usage={usageIsDetailed ? usage : null} close={closeUsage} />}
+    {showUsage && conversation && <UsageDialog agentID={conversation.agentId || "claude-code"} usage={usage} run={run} detailed={usageIsDetailed} loadFailed={usageLoadFailed} retry={() => void refreshUsage()} close={closeUsage} />}
     {showAiConfig && <ProjectAiConfigDialog projectId={project.id} runnerID={project.runner} close={closeAiConfig} />}
     {shortcutEditor && <ShortcutEditor projectID={project.id} state={shortcutEditor} close={() => setShortcutEditor(null)} refresh={refreshShortcuts} fail={fail} agentID={conversation?.agentId || "claude-code"} catalog={commandCatalog} catalogLoading={commandCatalogLoading} refreshCatalog={refreshCommandCatalog} />}
     {shortcutVariables && <ShortcutVariablesDialog state={shortcutVariables} close={() => setShortcutVariables(null)} run={(variables) => { setShortcutVariables(null); void runShortcut(shortcutVariables.shortcut, variables, true); }} />}

@@ -248,10 +248,7 @@ func (s *terminalSignalSink) Event(eventType string, payload json.RawMessage) {
 	}
 }
 
-// 与 claudeResultErrorSink 同理：readOutput / readClaudeJSONLines 会对 sink 做可选接口
-// 断言（assistantMessageIDSetter / assistantDeltaSink），包装层必须显式转发，否则
-// "增量输出 / 采纳 assistant message id"会被静默吞掉。本地、WSL、SSH 三条一次性
-// Claude 路径都把本类型交给了 reader。内层 sink 没实现对应能力时静默跳过。
+// 转发本地、WSL 和 SSH 一次性 Claude 路径使用的流式消息和用量更新。
 func (s *terminalSignalSink) SetAssistantMessageID(messageID string) {
 	if setter, ok := s.AgentRunSink.(assistantMessageIDSetter); ok {
 		setter.SetAssistantMessageID(messageID)
@@ -261,6 +258,12 @@ func (s *terminalSignalSink) SetAssistantMessageID(messageID string) {
 func (s *terminalSignalSink) AssistantDelta(delta string) {
 	if target, ok := s.AgentRunSink.(assistantDeltaSink); ok {
 		target.AssistantDelta(delta)
+	}
+}
+
+func (s *terminalSignalSink) recordAssistantContext(model string, usage claudeResultTokenUsage) {
+	if target, ok := s.AgentRunSink.(assistantContextSink); ok {
+		target.recordAssistantContext(model, usage)
 	}
 }
 

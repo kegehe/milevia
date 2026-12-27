@@ -41,11 +41,12 @@ async function verifyMobileConversation(browser, base) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, permissions: ["clipboard-read", "clipboard-write"] });
   const page = await context.newPage();
   const errors = [], sent = [];
-  let snapshotRequests = 0, releaseFailure, releaseSnapshot;
+  let snapshotRequests = 0, snapshotRevision = 1, releaseFailure, releaseSnapshot;
   let holdSnapshotRefresh = false;
   let rewindRequestId = "", rewindMode = "", rewindStarts = 0, rewindPolls = 0;
   let finishRewind = false, rejectRewind = false, workspaceRemoved = false;
   let codePathConflict = false, expectConversationOnly = false;
+  let usageTokens = 0;
   const failureGate = new Promise(resolve => { releaseFailure = resolve; });
   const snapshotGate = new Promise(resolve => { releaseSnapshot = resolve; });
   const files = [{ path: "docs/existing.txt", mediaType: "text/plain", size: 7 }];
@@ -89,7 +90,7 @@ async function verifyMobileConversation(browser, base) {
     else if (p.endsWith("/snapshot")) {
       snapshotRequests++;
       if (holdSnapshotRefresh) await snapshotGate;
-      data = { snapshotRevision: 1, observedAt: createdAt, projects: [project] };
+      data = { snapshotRevision, observedAt: createdAt, projects: [project] };
     } else if (p.endsWith("/commands")) {
       sent.push(request.postDataJSON()); data = { commandId: "failed-message", status: "queued" };
     } else if (p === "/v1/commands/failed-message") {
@@ -106,7 +107,16 @@ async function verifyMobileConversation(browser, base) {
       }
       if (body.op === "conversation.history") value = { conversation, messages, events: [], activeRunId: null, hasMore: false, hasMoreMessages: false, nextCursor: "" };
       else if (body.op === "conversation.list") value = { items: [conversation], nextCursor: "" };
-      else if (body.op === "conversation.usage") value = { context: { model: "" }, session: { taskCount: 0 } };
+      else if (body.op === "conversation.usage") {
+        assert.equal(body.params.summaryOnly, "true");
+        value = {
+          conversationId: body.conversationId,
+          available: true,
+          context: { runId: "kept-run", model: "", status: "completed", contextInputTokens: usageTokens, contextWindow: 100000 },
+          previousContext: usageTokens ? undefined : { contextInputTokens: 50000, contextWindow: 200000, recordedAt: createdAt },
+          session: { taskCount: 1 },
+        };
+      }
       else if (body.op === "conversation.checkpoints") value = { checkpoints: [checkpoint] };
       else if (body.op === "conversation.rewind.start") {
         assert.equal(body.params.checkpointId, checkpoint.id);
@@ -145,6 +155,19 @@ async function verifyMobileConversation(browser, base) {
     await page.goto(`${base}/mobile`);
     await page.locator(".mobile-project-choice").filter({ hasText: project.name }).click();
     await page.locator(".mobile-message.user").first().waitFor();
+    const readout = page.locator(".mobile-composer-context");
+    await readout.getByText("50k / 200k（25%）", { exact: true }).waitFor();
+    await page.waitForFunction(() => typeof window.sendFixtureEvents === "function");
+    usageTokens = 71000;
+    await page.evaluate(() => window.sendFixtureEvents([{
+      eventId: "usage-terminal", type: "run.completed", taskRunId: "kept-run",
+      createdAt: new Date().toISOString(), payload: { conversationId: "c1" },
+    }]));
+    await readout.getByText("71k / 100k（71%）", { exact: true }).waitFor();
+    usageTokens = 81000;
+    snapshotRevision++;
+    conversation.lastActivityAt = new Date(Date.parse(createdAt) + 1_000).toISOString();
+    await readout.getByText("81k / 100k（81%）", { exact: true }).waitFor();
     const first = page.locator(".mobile-message.user").first();
     await first.locator(".mobile-message-more").click();
     await first.getByRole("button", { name: "复制这条消息", exact: true }).click();

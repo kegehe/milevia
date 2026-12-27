@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import type { ReactNode } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
 import { api } from "../lib/api";
 import { downloadFailureReason, downloadPhase, type UpdaterStatus } from "../features/updater/update-view";
 import type { RecentConversation } from "../lib/types";
@@ -721,6 +722,9 @@ export function TrayPanel() {
           重启应用
         </button>
 
+        <button type="button" className="tray-panel-item" onClick={() => {
+          void invoke("open_desktop_assistant").catch((cause: unknown) => setMessage(String(cause)));
+        }}>桌面助手</button>
         <button
           type="button"
           className="tray-panel-item tray-panel-item-danger"
