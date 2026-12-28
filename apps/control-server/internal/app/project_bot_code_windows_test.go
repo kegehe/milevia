@@ -187,8 +187,8 @@ func TestProjectBotCodeHandoffVerificationAndExport(t *testing.T) {
 		t.Fatal("nested project could read its enclosing repository")
 	}
 	s := projectBotTestServer(t, root)
-	// This scenario starts several Windows sandboxes and verifies both
-	// an intentional failure and the final regression batch.
+	// This scenario repeatedly creates Windows sandboxes and runs Node while
+	// verifying an intentional failure and the final regression batch.
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	if _, err := s.db.Exec(`insert into project_bot_settings(project_id,enabled) values('bot-project',1)`); err != nil {

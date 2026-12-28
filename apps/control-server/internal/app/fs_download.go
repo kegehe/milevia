@@ -83,6 +83,12 @@ func (s *Server) openDownloadSource(r *http.Request) (downloadSource, error) {
 	}
 	switch source := source.(type) {
 	case *LocalFilesystem:
+		// os.OpenRoot 会直接向 Windows 文件系统下发 UNC 访问。WSL 未安装时，
+		// 这会绕过 LocalFilesystem 各方法的 ensureHostAccessible，触发 9P
+		// 重定向器拉起 wsl.exe 安装存根并弹出交互式安装提示。
+		if err := source.ensureHostAccessible(); err != nil {
+			return downloadSource{}, err
+		}
 		root, err := os.OpenRoot(source.projectPath)
 		return downloadSource{root: root}, err
 	case *SFTPFilesystem:

@@ -31,7 +31,7 @@ test("对话页次要操作收成图标方钮，文字留给窄屏菜单与读�
   assert.match(conversationPage, /<PlusIcon \/><span>新会话<\/span>/);
   assert.doesNotMatch(conversationPage, /<NewConversationIcon \/>/);
   // 工作区紧凑芯片带文件夹图标，选项显示项目主目录 / worktree 分支名。
-  assert.match(conversationPage, /<label className="conversation-workspace-picker"[^>]*><WorkspaceFolderIcon \/><span>工作区<\/span><select/);
+  assert.match(conversationPage, /<label className="conversation-workspace-picker"[^>]*><WorkspaceFolderIcon \/><span>工作区<\/span><CustomSelect/);
   assert.match(conversationPage, /workspaceDisplayLabel\(item\)/);
 });
 
@@ -44,7 +44,7 @@ test("conversation.css 承载 34px 档与图标方钮判据", () => {
   assert.match(conversationStyles, /\.head-actions-menu \.conversation-head-action\.icon-action \{ width: auto; min-width: 0; justify-content: flex-start; \}/);
   // 工作区芯片降到 34px 档，select 高度随行收窄。
   assert.match(conversationStyles, /\.project-head \.conversation-workspace-picker \{ position: relative; min-height: 34px;[^}]*padding: 3px 6px 3px 9px;/s);
-  assert.match(conversationStyles, /\.project-head \.conversation-workspace-picker select \{ min-width: 150px; max-width: 240px; height: 26px;/);
+  assert.match(conversationStyles, /\.project-head \.conversation-workspace-picker \.custom-select-trigger \{ min-width: 150px; max-width: 240px; height: 26px;/);
 });
 
 test("总览页与对话页共用同一套 34px 图标化规范", () => {

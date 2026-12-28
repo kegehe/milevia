@@ -1,4 +1,4 @@
-// 真实浏览器验证「提交并推送」：分裂按钮、下拉菜单、两段串联的写操作与失败语义。
+// 真实浏览器验证「提交并推送」和 GitHub Actions 分页。
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
@@ -8,6 +8,7 @@ const entry = `
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { GitWorkbench } from "/src/features/git/GitWorkbench.tsx";
+import { GitHubCIPanel } from "/src/features/git/GitHubCIPanel.tsx";
 import "/src/style.css";
 import "/src/git.css";
 const request = async (path, init) => {
@@ -18,6 +19,9 @@ const request = async (path, init) => {
 };
 function Harness() {
   const [workspace] = React.useState({ projectID: "p", conversationId: "first" });
+  if (new URLSearchParams(location.search).has("actions")) {
+    return <GitHubCIPanel projectID={workspace.projectID} request={request} />;
+  }
   return <GitWorkbench {...workspace} active
     mobile={new URLSearchParams(location.search).has("mobile")} request={request}
     fail={(message) => { document.getElementById("errors").textContent = message; }} />;
@@ -232,6 +236,46 @@ async function verify({ mobile = false, pushFailure = false, commitFailure = fal
   }
 }
 
+async function verifyActionsRetry() {
+  const page = await browser.newPage();
+  const duplicateKeys = [];
+  const requestedPages = [];
+  page.on("console", (message) => {
+    if (message.text().includes("same key")) duplicateKeys.push(message.text());
+  });
+  await page.route("**/api/projects/p/github/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/remotes")) return route.fulfill({ json: { remotes: [{ name: "origin", repo: "acme/example" }] } });
+    if (url.pathname.endsWith("/pulls")) return route.fulfill({ json: { pulls: [], hasMore: false } });
+    const pageNumber = Number(url.searchParams.get("page"));
+    requestedPages.push(pageNumber);
+    if (pageNumber === 2 && requestedPages.length === 2) {
+      return route.fulfill({ status: 502, json: { error: "读取第 2 页失败" } });
+    }
+    return route.fulfill({ json: {
+      runs: [{ id: pageNumber, name: `Workflow ${pageNumber}`, status: "completed", conclusion: "success", event: "push", runNumber: pageNumber, runAttempt: 1 }],
+      hasMore: pageNumber === 1,
+    } });
+  });
+  try {
+    await page.goto(`${base}/__git-commit-push-test?actions=1`);
+    const firstRun = page.getByText("Workflow 1", { exact: true });
+    await firstRun.waitFor();
+    await page.getByRole("button", { name: "加载更多 Actions" }).click();
+    const alert = page.getByRole("alert").filter({ hasText: "读取第 2 页失败" });
+    await alert.waitFor();
+    assert.ok(await firstRun.isVisible());
+    await alert.getByRole("button", { name: "重试 Actions" }).click();
+    await page.getByText("Workflow 2", { exact: true }).waitFor();
+    assert.ok(await firstRun.isVisible());
+    assert.deepEqual(requestedPages, [1, 2, 2]);
+    assert.deepEqual(duplicateKeys, []);
+    console.log("PASS: Actions keeps loaded runs and retries the failed page");
+  } finally {
+    await page.close();
+  }
+}
+
 try {
   browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined });
   await verify();
@@ -243,6 +287,7 @@ try {
   await verify({ detached: true });
   await verify({ noUpstream: true });
   console.log("PASS: first push establishes the upstream");
+  await verifyActionsRetry();
 } finally {
   await browser?.close();
   await server.close();

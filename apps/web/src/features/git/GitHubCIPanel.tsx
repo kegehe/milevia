@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { ExternalLink } from "../../components/ExternalLink";
 import type { APIError } from "../../lib/api";
 import { isDesktop, openExternal } from "../../lib/runtime";
+import CustomSelect from "../../components/CustomSelect";
 
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
 type Remote = { name: string; repo: string };
@@ -14,6 +15,20 @@ type Pull = {
   base: { ref: string };
 };
 type Check = { id: string; name: string; status: string; conclusion?: string; app?: string; url?: string };
+type WorkflowRun = {
+  id: number;
+  name: string;
+  displayTitle?: string;
+  event: string;
+  status: string;
+  conclusion?: string;
+  headBranch?: string;
+  headSHA?: string;
+  htmlURL?: string;
+  createdAt?: string;
+  runNumber: number;
+  runAttempt: number;
+};
 type Target = { conversationId: string; title: string; branch: string; head: string; dirty: boolean; blocked: string };
 type Preview = {
   check: Check;
@@ -98,16 +113,121 @@ export function GitHubCIPanel({ projectID, conversationId, localBranch, request 
   return <section id="git-view-github" className="github-ci" role="tabpanel" aria-labelledby="git-tab-github">
     <div className="github-ci-toolbar github-ci-repository">
       {remotes && remotes.length > 1 ? <label><span>GitHub 仓库</span>
-        <select value={remoteName} onChange={(event) => setRemoteName(event.target.value)}>
-          {remotes.map((item) => <option key={item.name} value={item.name}>{item.name} · {item.repo}</option>)}
-        </select>
+        <CustomSelect value={remoteName} onChange={value => setRemoteName(value)} options={remotes.map((item) => ({ value: item.name, label: (item.name) + ("· ") + (item.repo) }))} />
       </label> : <strong>{remote?.repo || "GitHub"}</strong>}
       <button type="button" className="secondary" onClick={refresh} disabled={!remotes && !remoteError}>刷新仓库</button>
     </div>
     {remoteError ? <p className="github-ci-note" role="alert">{remoteError.message}</p>
       : !remotes ? <p className="github-ci-note" role="status">正在识别 GitHub 仓库…</p>
       : !remote ? <p className="github-ci-note">当前项目没有 GitHub 远端。添加 github.com 的远端后刷新。</p>
-      : <GitHubPulls key={`${remote.name}:${remote.repo}`} request={request} apiRoot={apiRoot} projectID={projectID} remote={remote} localBranch={localBranch} conversationId={conversationId} />}
+      : <>
+        <GitHubActions key={`actions:${apiRoot}:${remote.name}:${remote.repo}`} request={request} apiRoot={apiRoot} remote={remote} />
+        <GitHubPulls key={`pulls:${apiRoot}:${remote.name}:${remote.repo}`} request={request} apiRoot={apiRoot} projectID={projectID} remote={remote} localBranch={localBranch} conversationId={conversationId} />
+      </>}
+  </section>;
+}
+
+function actionRunLabel(run: WorkflowRun) {
+  if (run.status !== "completed") return run.status === "in_progress" ? "进行中" : run.status === "queued" ? "排队中" : "等待中";
+  switch (run.conclusion) {
+    case "success": return "成功";
+    case "failure": return "失败";
+    case "cancelled": return "已取消";
+    case "skipped": return "已跳过";
+    case "timed_out": return "超时";
+    case "neutral": return "中性";
+    default: return run.conclusion || "已完成";
+  }
+}
+
+function actionRunTone(run: WorkflowRun) {
+  if (run.status !== "completed") return "pending";
+  if (run.conclusion === "success") return "success";
+  if (["failure", "timed_out"].includes(run.conclusion || "")) return "failed";
+  return "neutral";
+}
+
+function actionRunEventLabel(event: string) {
+  switch (event) {
+    case "push": return "推送";
+    case "pull_request": return "PR";
+    case "workflow_dispatch": return "手动运行";
+    case "schedule": return "定时运行";
+    default: return event || "其他触发";
+  }
+}
+
+function formatActionRunTime(value?: string) {
+  if (!value) return "时间未知";
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return "时间未知";
+  return new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" }).format(timestamp);
+}
+
+function GitHubActions({ request, apiRoot, remote }: { request: Request; apiRoot: string; remote: Remote }) {
+  const [runs, setRuns] = useState<WorkflowRun[] | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [page, setPage] = useState(1);
+  const [error, setError] = useState<APIError | null>(null);
+  const [revision, setRevision] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const repoQuery = new URLSearchParams({ remote: remote.name, repo: remote.repo }).toString();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+    void request<{ runs: WorkflowRun[]; hasMore: boolean }>(`${apiRoot}/actions/runs?${repoQuery}&page=${page}`, { signal: controller.signal }).then((response) => {
+      if (controller.signal.aborted) return;
+      setRuns((previous) => {
+        if (page === 1) return response.runs;
+        const existing = new Set((previous || []).map((run) => run.id));
+        return [...(previous || []), ...response.runs.filter((run) => !existing.has(run.id))];
+      });
+      setHasMore(response.hasMore);
+      setLoading(false);
+    }).catch((cause: unknown) => {
+      if (!controller.signal.aborted) {
+        setError(asError(cause));
+        setLoading(false);
+      }
+    });
+    return () => controller.abort();
+  }, [apiRoot, page, repoQuery, request, revision]);
+
+  function refresh() {
+    setRuns(null);
+    setHasMore(false);
+    setError(null);
+    setLoading(true);
+    setPage(1);
+    setRevision((value) => value + 1);
+  }
+
+  return <section className="github-ci-actions-panel" aria-labelledby="github-ci-actions-heading">
+    <header className="github-ci-toolbar">
+      <div><h2 id="github-ci-actions-heading">最近的 GitHub Actions</h2><small>{remote.repo} · 包含 push、PR 和手动运行</small></div>
+      <button type="button" className="secondary" onClick={refresh} disabled={loading && !runs}>刷新 Actions</button>
+    </header>
+    {runs?.length ? <ul className="github-ci-action-list">{runs.map((run) => <li key={run.id}>
+          <div className="github-ci-action-main">
+            <span className={`github-ci-action-status ${actionRunTone(run)}`}>{actionRunLabel(run)}</span>
+            <strong title={run.displayTitle || run.name}>{run.name || run.displayTitle || "GitHub Actions"}</strong>
+            <small>{actionRunEventLabel(run.event)} · {run.headBranch || "分离 HEAD"} · #{run.runNumber} · {formatActionRunTime(run.createdAt)}</small>
+          </div>
+          {run.htmlURL ? <ExternalLink href={run.htmlURL} rel="noopener noreferrer">查看运行</ExternalLink> : null}
+        </li>)}</ul> : null}
+    {error ? <p className="github-ci-note" role="alert">{error.message} <button className="secondary" type="button" onClick={() => {
+      setLoading(true);
+      setError(null);
+      setRevision((value) => value + 1);
+    }}>重试 Actions</button></p>
+      : runs === null ? <p className="github-ci-note" role="status">正在读取 Actions 运行记录…</p>
+      : runs.length === 0 ? <p className="github-ci-note">这个仓库还没有可显示的 Actions 运行记录。</p>
+      : hasMore && <button className="secondary github-ci-load" type="button" disabled={loading} onClick={() => {
+        setLoading(true);
+        setPage((value) => value + 1);
+      }}>{loading ? "加载中…" : "加载更多 Actions"}</button>}
   </section>;
 }
 

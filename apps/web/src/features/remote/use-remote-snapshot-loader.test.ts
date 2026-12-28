@@ -11,7 +11,7 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function setup(request: (path: string) => Promise<Snapshot>, cache: string | null = null, writeCache = () => undefined) {
+function setup(request: (path: string) => Promise<Snapshot>, cache: string | null = null, writeCache: (target: string, value: Snapshot) => void = () => undefined) {
   const revision = { current: -1 };
   const generation = { current: 0 };
   const paths: string[] = [];
@@ -80,6 +80,17 @@ test("remote snapshot loader sends force refresh through the request path", asyn
   const state = setup(async () => ({ snapshotRevision: 1, projects: [] }));
   await state.loader({ force: true });
   assert.deepEqual(state.paths, ["/snapshots/instance-a?revision=-1&force=true"]);
+});
+
+test("offline restore merges the server snapshot exactly once", async () => {
+  const source = { snapshotRevision: 3, projects: ["server"] };
+  let cache = "";
+  const online = setup(async () => source, null, (_, value) => { cache = JSON.stringify(value); });
+  const loaded = await online.loader();
+  const offline = setup(async () => { throw new Error("offline"); }, cache);
+  const restored = await offline.loader({ cacheOnly: true });
+  assert.deepEqual(restored.snapshot, loaded.snapshot);
+  assert.deepEqual(JSON.parse(cache), source);
 });
 
 test("remote snapshot loader merges realtime state into cached fallback", async () => {

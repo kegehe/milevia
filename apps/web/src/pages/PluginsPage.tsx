@@ -8,6 +8,7 @@
 //  2. **状态未知 ≠ 已禁用** —— 磁盘兜底扫描来的记录 stateKnown=false，只显示"状态未知"。
 //  3. **marketplace 待执行命令必须由用户确认** —— 服务端回 needsConfirmation 时，把命令和
 //     sha256 原样展示，用户点「确认执行」后才带 acceptCommandSha256 重试；绝不自动 -y。
+import CustomSelect from "../components/CustomSelect";
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
@@ -845,23 +846,13 @@ export default function PluginsPage() {
                         placeholder="owner/repo、Git URL 或本地路径"
                         aria-label="市场来源"
                       />
-                      <select value={marketScope} onChange={(event) => setMarketScope(event.target.value as Scope)} aria-label="市场范围">
-                        {supportedScopes.map((scope) => (
-                          <option key={scope} value={scope}>{scopeOptionLabel(scope)}</option>
-                        ))}
-                      </select>
+                      <CustomSelect value={marketScope} onChange={value => setMarketScope(value as Scope)} aria-label="市场范围" options={supportedScopes.map((scope) => ({ value: scope, label: scopeOptionLabel(scope) }))} />
                       {marketScope !== "user" && (
-                        <select
+                        <CustomSelect
                           value={selectedMarketProject}
-                          onChange={(event) => setMarketProject(event.target.value)}
+                          onChange={value => setMarketProject(value)}
                           aria-label="选择项目"
-                          disabled={!projectChoices.length}
-                        >
-                          <option value="">{projectPlaceholder}</option>
-                          {projectChoices.map((project) => (
-                            <option key={project.id} value={project.id}>{project.name}</option>
-                          ))}
-                        </select>
+                          disabled={!projectChoices.length} options={[{ value: "", label: projectPlaceholder }, ...projectChoices.map((project) => ({ value: project.id, label: project.name }))]} />
                       )}
                       <button className="primary" type="button" disabled={busyOrLoading || !marketSource.trim() || marketProjectMissing} onClick={() => void addMarketplace()}>
                         添加市场
@@ -945,17 +936,10 @@ export default function PluginsPage() {
                 )}
                 <label className="plugins-field">
                   <span>选择插件</span>
-                  <select disabled={installRunning} value={installTarget.id} onChange={(event) => {
-                    const picked = available?.find((item) => item.id === event.target.value);
+                  <CustomSelect disabled={installRunning} value={installTarget.id} onChange={value => {
+                    const picked = available?.find((item) => item.id === value);
                     setInstallTarget(picked || { id: "", name: "", installed: false });
-                  }}>
-                    <option value="">从市场选择</option>
-                    {(available || []).filter((item) => !item.installed).map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.name}{item.version ? ` · ${item.version}` : ""}{marketplaceName(item) ? ` @ ${marketplaceName(item)}` : ""}
-                      </option>
-                    ))}
-                  </select>
+                  }} options={[{ value: "", label: "从市场选择" }, ...(available || []).filter((item) => !item.installed).map((item) => ({ value: item.id, label: (item.name) + (item.version ? ` · ${item.version}` : "") + (marketplaceName(item) ? ` @ ${marketplaceName(item)}` : "") }))]} />
                 </label>
                 {installTarget.id && (
                   <p className="plugins-components">
@@ -965,25 +949,15 @@ export default function PluginsPage() {
                 <div className="plugins-modal-row">
                   <label className="plugins-field">
                     <span>范围</span>
-                    <select disabled={installRunning} value={installScope} onChange={(event) => setInstallScope(event.target.value as Scope)}>
-                      {supportedScopes.map((scope) => (
-                        <option key={scope} value={scope}>{scopeOptionLabel(scope, true)}</option>
-                      ))}
-                    </select>
+                    <CustomSelect disabled={installRunning} value={installScope} onChange={value => setInstallScope(value as Scope)} options={supportedScopes.map((scope) => ({ value: scope, label: scopeOptionLabel(scope, true) }))} />
                   </label>
                   {installScope !== "user" && (
                     <label className="plugins-field">
                       <span>项目</span>
-                      <select
+                      <CustomSelect
                         value={selectedInstallProject}
-                        onChange={(event) => setInstallProject(event.target.value)}
-                        disabled={installRunning || !projectChoices.length}
-                      >
-                        <option value="">{projectPlaceholder}</option>
-                        {projectChoices.map((project) => (
-                          <option key={project.id} value={project.id}>{project.name}</option>
-                        ))}
-                      </select>
+                        onChange={value => setInstallProject(value)}
+                        disabled={installRunning || !projectChoices.length} options={[{ value: "", label: projectPlaceholder }, ...projectChoices.map((project) => ({ value: project.id, label: project.name }))]} />
                     </label>
                   )}
                 </div>

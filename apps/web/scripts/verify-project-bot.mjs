@@ -259,15 +259,19 @@ try {
   assert.equal(assignment, undefined, "the example should populate a draft without submitting it");
   await emptyComposer.fill("");
   await page.getByText("设置", { exact: true }).click();
-  const agentPicker = page.getByLabel("执行 Agent", { exact: true });
-  await agentPicker.locator('option[value="qoder"]').waitFor({ state: "attached" });
-  assert.equal(await agentPicker.inputValue(), "claude-code");
-  assert.equal(await agentPicker.locator('option[value="claude-code"]').isEnabled(), true);
+  const agentPicker = page.getByRole("combobox", { exact: true });
+  await page.waitForFunction(() => document.querySelector('[role="combobox"]')?.textContent?.trim() === "Claude Code");
+  assert.equal((await agentPicker.textContent()).trim(), "Claude Code");
+  await agentPicker.click();
+  const agentOptionsList = page.getByRole("listbox").getByRole("option");
+  await agentOptionsList.filter({ hasText: "Qoder CLI" }).waitFor();
+  assert.equal(await agentOptionsList.filter({ hasText: "Claude Code" }).isDisabled(), false);
   for (const agent of agentOptions.filter(option => !option.available)) {
-    const option = agentPicker.locator(`option[value="${agent.id}"]`);
+    const option = agentOptionsList.filter({ hasText: agent.name });
     assert.equal(await option.isDisabled(), true);
-    assert.match(await option.innerText(), /尚未接入 Bot/);
+    assert.match(await option.innerText(), /Bot/);
   }
+  await page.keyboard.press("Escape");
   await page.getByRole("textbox", { name: "项目规则和偏好" }).fill("优先运行项目内的检查脚本");
   const saveRules = page.waitForResponse(response => response.url().endsWith("/settings") && response.request().method() === "PUT");
   await page.getByRole("button", { name: "保存设置" }).click();

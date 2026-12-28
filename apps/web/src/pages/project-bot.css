@@ -234,8 +234,22 @@
   font-size: 12px;
 }
 .project-bot-rules, .project-bot-rules label { display: grid; gap: 8px; min-width: 0; }
-.project-bot-rules label { color: var(--bot-ink); font-size: 13px; font-weight: 700; }
-.project-bot-rules :is(select, textarea) {
+.project-bot-rules label, .project-bot-agent-label { color: var(--bot-ink); font-size: 13px; font-weight: 700; }
+.project-bot-rules .custom-select-trigger {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 38px;
+  padding: 8px 10px;
+  border: 1px solid var(--bot-border);
+  border-radius: 8px;
+  background: var(--bot-surface);
+  color: var(--bot-text);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.project-bot-rules textarea {
   width: 100%;
   min-width: 0;
   max-width: 100%;
@@ -248,9 +262,8 @@
   font-size: 14px;
   font-weight: 400;
   line-height: 1.5;
+  resize: vertical;
 }
-.project-bot-rules select { min-height: 38px; }
-.project-bot-rules textarea { resize: vertical; }
 .project-bot-agent-note { margin: 0 0 5px; color: var(--bot-muted); font-size: 12px; line-height: 1.6; }
 .project-bot-settings-actions {
   display: flex;

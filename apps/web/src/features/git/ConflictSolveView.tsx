@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import CustomSelect from "../../components/CustomSelect";
 
 import type { GitConflictContent } from "./git-model";
 import { countConflictMarkers, parseConflictBlocks, preserveLineEndings, resolveConflictBlock, type ConflictChoice } from "./conflict-blocks";
@@ -32,10 +33,10 @@ interface ConflictSolveViewProps {
   theirsLabel: string;
   busy: boolean;
   /**
-   * 手机端形态：AI 模型那一项用胶囊代替原生 `<select>`。
+   * 手机端形态：AI 模型那一项用胶囊代替原生 `custom dropdown`。
    *
-   * 原生 `<select>` 的弹层由系统绘制、样式一行都管不到 —— 这条在本项目是手机端的硬规则
-   * （操作记录的筛选栏就是为此从 `<select>` 换成胶囊的）。这里的模型选项
+   * 原生 `custom dropdown` 的弹层由系统绘制、样式一行都管不到 —— 这条在本项目是手机端的硬规则
+   * （操作记录的筛选栏就是为此从 `custom dropdown` 换成胶囊的）。这里的模型选项
    * 用胶囊展示，与旁边那排按钮保持一致。
    */
   mobile?: boolean;
@@ -201,7 +202,7 @@ export function ConflictSolveView({ projectID, conversationId, path, conflictPat
           </div>
           <button type="button" className="secondary" disabled={busy || !suggestAgent || suggestStarting || suggestion?.status === "running"} onClick={() => void startSuggestion()}>{suggestStarting ? "启动中…" : suggestion?.status === "running" ? "AI 生成中…" : "AI 生成建议"}</button>
         </div>
-        : <label className="git-conflict-ai-launch"><select value={suggestAgent} disabled={busy || !suggestAgent || suggestStarting || suggestion?.status === "running"} onChange={(event) => setSuggestAgent(event.target.value)} aria-label="AI 模型">{agentOptions.map((option) => <option key={option.id} value={option.id}>{option.name}</option>)}{agentOptions.length === 0 ? <option value="">暂无可用工具</option> : null}</select><button type="button" className="secondary" disabled={busy || !suggestAgent || suggestStarting || suggestion?.status === "running"} onClick={() => void startSuggestion()}>{suggestStarting ? "启动中…" : suggestion?.status === "running" ? "AI 生成中…" : "AI 生成建议"}</button></label>) : null}
+        : <label className="git-conflict-ai-launch"><CustomSelect value={suggestAgent} disabled={busy || !suggestAgent || suggestStarting || suggestion?.status === "running"} onChange={value => setSuggestAgent(value)} aria-label="AI 模型" options={[...agentOptions.map((option) => ({ value: option.id, label: option.name })), ...(agentOptions.length === 0 ? [{ value: "", label: "暂无可用工具" }] : [])]} /><button type="button" className="secondary" disabled={busy || !suggestAgent || suggestStarting || suggestion?.status === "running"} onClick={() => void startSuggestion()}>{suggestStarting ? "启动中…" : suggestion?.status === "running" ? "AI 生成中…" : "AI 生成建议"}</button></label>) : null}
       {canMarkResolved ? <button type="button" className="primary" onClick={() => workingText !== null && onResolve(path, "working", workingText)}>标记为已解决</button> : null}
     </div>
 

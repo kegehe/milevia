@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { type LogEntry, type RunCommand, type RunConfig, type RunStatusResponse, createRunCommand, isRunnableCommand, renameEnvironmentVariable, runCommandLabel, runLogPresentation, runLogText, selectedRunCommand, statusLabels, withRunCommands } from "./run-model";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type RunLogPresentation, type LogEntry, type RunCommand, type RunConfig, type RunStatusResponse, createRunCommand, isRunnableCommand, renameEnvironmentVariable, runCommandLabel, createLogClassifier, classifyRunLogs, type StackContext, logStyles, runLogIdentity, type LogFilter, runLogText, selectedRunCommand, statusLabels, withRunCommands } from "./run-model";
 import { type AnsiSegment, toAnsiSegments } from "./ansi";
 import { toast } from "sonner";
 import { linkifyText } from "./linkify";
 import { createWebSocket } from "../../lib/runtime";
 import { ExternalLink } from "../../components/ExternalLink";
+import CustomSelect from "../../components/CustomSelect";
 
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
 
@@ -12,13 +13,8 @@ const MAX_LOG_ENTRIES = 2_000;
 const LOG_BOTTOM_THRESHOLD = 64;
 const RECONNECT_MAX_DELAY = 10_000;
 
-/** 日志流过滤：全部 / 普通输出 / 错误行（按 runLogPresentation 的错误判定，而不是裸 stream ——
- *  构建工具把大量无害进度信息写进 stderr，按 stream 过滤会把它们误标成错误）。 */
-type LogFilter = "all" | "output" | "error";
+const logFilters = Object.keys(logStyles) as (keyof typeof logStyles)[];
 
-function isEntryError(entry: LogEntry): boolean {
-	return runLogPresentation(entry).tone === "is-error";
-}
 /** 空白启动配置。用函数而不是共享常量，避免多个面板实例共用同一个可变对象。 */
 function emptyRunConfig(): RunConfig {
 	return { workDir: "", command: "", envVars: {}, executionTarget: "auto", commands: [], selectedCommandId: "" };
@@ -30,7 +26,10 @@ function normalizeRunConfig(config: RunConfig): RunConfig {
 	return { ...emptyRunConfig(), ...config, envVars: config.envVars || {}, commands };
 }
 
-function mergeLogs(previous: LogEntry[], entries: LogEntry[]): LogEntry[] {
+type LogWindow = { logs: LogEntry[]; context?: StackContext };
+
+function mergeLogs(window: LogWindow, entries: LogEntry[]): LogWindow {
+	const previous = window.logs;
 	let merged = previous;
 	for (const entry of entries) {
 		const index = entry.id > 0 ? merged.findIndex((item) => item.id === entry.id) : -1;
@@ -44,8 +43,14 @@ function mergeLogs(previous: LogEntry[], entries: LogEntry[]): LogEntry[] {
 		if (merged === previous) merged = [...previous];
 		merged.push(entry);
 	}
-	if (merged === previous) return previous;
-	return merged.sort((a, b) => a.id - b.id).slice(-MAX_LOG_ENTRIES);
+	if (merged === previous) return window;
+	merged.sort((a, b) => a.id - b.id);
+	if (merged.length <= MAX_LOG_ENTRIES) return { ...window, logs: merged };
+	const evicted = merged.slice(0, -MAX_LOG_ENTRIES);
+	const { stacks } = classifyRunLogs(evicted, window.context);
+	// 限制来源数量，避免动态前缀长期累积。无需保留被移除的原文。
+	while (stacks.size > MAX_LOG_ENTRIES) stacks.delete(stacks.keys().next().value!);
+	return { logs: merged.slice(-MAX_LOG_ENTRIES), context: stacks };
 }
 
 function environmentValidationError(envVars: Record<string, string>): string | null {
@@ -137,6 +142,21 @@ function EnvironmentVarsEditor({ envVars, onChange, addLabel = "添加环境变�
 	</div>;
 }
 
+// 未变化的行复用已有渲染结果，避免每次接收日志或计时刷新都重新解析 ANSI 和链接。
+const RunLogLine = memo(function RunLogLine({ entry, presentation, continuation, selected }: {
+	entry: LogEntry;
+	presentation: RunLogPresentation;
+	continuation: boolean;
+	selected: boolean;
+}) {
+	const classes = ["run-log-line", presentation.tone, continuation && "is-frame", selected && "is-current-error"];
+	return <div className={classes.filter(Boolean).join(" ")}>
+		<time>{new Date(entry.timestamp).toLocaleTimeString()}</time>
+		<span className="run-log-stream" aria-label={presentation.label}>{presentation.label}</span>
+		<pre>{toAnsiSegments(runLogText(entry)).map((segment, index) => <LogSegment key={index} segment={segment} />)}</pre>
+	</div>;
+});
+
 /** 渲染单条日志中的一个文本片段：把其中的 http/https 地址渲染成可点击链接。
  *  保持 ANSI 颜色类在链接上，未着色的链接继承行文字颜色。
  *
@@ -159,10 +179,11 @@ function LogSegment({ segment }: { segment: AnsiSegment }) {
 export function ProjectRunPanel({ projectID, conversationId, request, fail, active, isRemote = false, wslProject = false }: { projectID: string; conversationId?: string; request: Request; fail: (message: string) => void; active: boolean; isRemote?: boolean; wslProject?: boolean }) {
 	const [config, setConfig] = useState<RunConfig>(emptyRunConfig);
 	const [status, setStatus] = useState<RunStatusResponse | null>(null);
-	const [logs, setLogs] = useState<LogEntry[]>([]);
+	const [{ logs, context }, setLogWindow] = useState<LogWindow>({ logs: [] });
 	const [hasNewLogs, setHasNewLogs] = useState(false);
 	const [busy, setBusy] = useState("");
 	// 日志流过滤与配置展开态：都是本面板的浏览偏好，切换项目/会话时一并复位。
+	const [currentError, setCurrentError] = useState<ReturnType<typeof runLogIdentity> | null>(null);
 	const [logFilter, setLogFilter] = useState<LogFilter>("all");
 	const [configExpanded, setConfigExpanded] = useState(false);
 	// 是否有未保存的改动。与 configDirtyRef 同源，但需要触发重渲染来标注「保存」按钮。
@@ -193,7 +214,7 @@ export function ProjectRunPanel({ projectID, conversationId, request, fail, acti
 	const isWindowsTarget = resolvedTarget === "windows";
 	const mergeIncomingLogs = useCallback((entries: LogEntry[]) => {
 		const visibleEntries = entries.filter((entry) => entry.id <= 0 || entry.id > clearedThroughLogIDRef.current);
-		setLogs((prev) => mergeLogs(prev, visibleEntries));
+		setLogWindow((prev) => mergeLogs(prev, visibleEntries));
 	}, []);
 
 	const loadConfig = useCallback(async () => {
@@ -239,9 +260,10 @@ export function ProjectRunPanel({ projectID, conversationId, request, fail, acti
 		setConfigDirty(false);
 		reconnectAttemptRef.current = 0;
 		setStatus(null);
-		setLogs([]);
+		setLogWindow({ logs: [] });
 		setHasNewLogs(false);
 		setBusy("");
+		setCurrentError(null);
 		setLogFilter("all");
 		setConfigExpanded(false);
 	}, [projectID, conversationId]);
@@ -297,30 +319,57 @@ export function ProjectRunPanel({ projectID, conversationId, request, fail, acti
 
 	// 过滤是纯展示层的裁剪：mergeLogs / clearedThroughLogIDRef 仍以全量 logs 为准，
 	// 切换过滤不会漏掉或误清任何一条服务端日志。
-	const errorCount = useMemo(() => logs.reduce((count, entry) => count + (isEntryError(entry) ? 1 : 0), 0), [logs]);
-	const visibleLogs = useMemo(() => (logFilter === "all" ? logs : logs.filter((entry) => isEntryError(entry) === (logFilter === "error"))), [logs, logFilter]);
-	// 自动滚动 effect 的依赖用「可见内容的签名」而不是 visibleLogs 数组引用：过滤状态下
-	// 任何一条被滤掉的日志到达都会生成新数组，若按引用比较，「跳到最新」会为一条根本
-	// 不在当前视图里的日志亮起。
-	const visibleSignature = `${visibleLogs.length}:${visibleLogs.length ? visibleLogs[visibleLogs.length - 1].id : ""}`;
+	const classifyLogs = useMemo(createLogClassifier, []);
+	const { rows, errors, warnings } = useMemo(() => classifyLogs(logs, context), [logs, context, classifyLogs]);
+	const errorIndex = currentError === null ? -1 : errors.findIndex(entry => runLogIdentity(entry) === currentError);
+	const selectedError = errors[errorIndex];
+	const visibleLogs = useMemo(() => logFilter === "all" ? rows :
+		rows.filter(row => row.presentation === logStyles[logFilter]), [rows, logFilter]);
+	const jumpToError = (direction: -1 | 1) => {
+		if (!errors.length) return;
+		if (logFilter !== "error" && logFilter !== "all") setLogFilter("all");
+		const start = errorIndex < 0 && direction < 0 ? 0 : errorIndex;
+		setCurrentError(runLogIdentity(errors[(start + direction + errors.length) % errors.length]));
+		setJumpVersion(version => version + 1);
+	};
+	const [jumpVersion, setJumpVersion] = useState(0);
+	// 缓冲区满时，隐藏的新行也会挤掉可见的旧行。只跟踪可见末行，不能按行数提示有新日志。
+	const visibleSignature = visibleLogs.length ? runLogIdentity(visibleLogs[visibleLogs.length - 1].entry) : null;
 	// 切换过滤是一次「换一个视图」：贴底游标复位，自动滚到新视图底部，而不是把上一个
 	// 视图的「向上滚过」状态带过来凭空点亮「跳到最新」。
 	const applyLogFilter = useCallback((filter: LogFilter) => {
+		if (filter === logFilter) return;
 		logNearBottomRef.current = true;
 		setHasNewLogs(false);
+		setCurrentError(null);
 		setLogFilter(filter);
-	}, []);
+	}, [logFilter]);
 
 	useEffect(() => {
 		const terminal = logTerminalRef.current;
 		if (!terminal) return;
+		if (visibleSignature === null) {
+			logNearBottomRef.current = true;
+			setHasNewLogs(false);
+			return;
+		}
 		if (logNearBottomRef.current) {
 			terminal.scrollTo({ top: terminal.scrollHeight, behavior: "auto" });
 			setHasNewLogs(false);
 		} else {
 			setHasNewLogs(true);
 		}
-	}, [visibleSignature]);
+	}, [visibleSignature, logFilter]);
+
+	useEffect(() => {
+		if (!jumpVersion) return;
+		const terminal = logTerminalRef.current;
+		const target = terminal?.querySelector<HTMLElement>(".is-current-error");
+		if (!terminal || !target) return;
+		terminal.scrollTop += target.getBoundingClientRect().top - terminal.getBoundingClientRect().top - terminal.clientHeight / 3;
+		logNearBottomRef.current = terminal.scrollHeight - terminal.scrollTop - terminal.clientHeight <= LOG_BOTTOM_THRESHOLD;
+		setHasNewLogs(false);
+	}, [jumpVersion]);
 
 	useEffect(() => {
 		if (status?.status !== "running" || !status.startedAt) return;
@@ -458,11 +507,12 @@ export function ProjectRunPanel({ projectID, conversationId, request, fail, acti
 			// advance, otherwise a failed request would leave the UI empty while
 			// the server still retains the logs (and loadStatus would filter them).
 			// id <= 0 的条目没有服务端 id（服务端清除动作管不到它们），保留。
-			setLogs((prev) => prev.filter((entry) => entry.id <= 0 || entry.id > maxClearedId));
+			setLogWindow(prev => ({ logs: prev.logs.filter(entry => entry.id <= 0 || entry.id > maxClearedId) }));
 			clearedThroughLogIDRef.current = Math.max(clearedThroughLogIDRef.current, maxClearedId);
 			// 视图即将清空：贴底游标复位，别让「跳到最新」浮钮停在一个空终端上。
 			logNearBottomRef.current = true;
 			setHasNewLogs(false);
+			setCurrentError(null);
 			setStatus(next);
 		} catch (cause) {
 			if (workspaceGeneration === workspaceGenerationRef.current) {
@@ -496,28 +546,28 @@ export function ProjectRunPanel({ projectID, conversationId, request, fail, acti
 			<div className="run-body">
 				<section className="run-log-section">
 					<header>
-						<div className="run-section-heading"><span className="run-section-mark"><TerminalIcon /></span><div><h3>运行日志</h3><small>{logs.length ? `${logs.length} 条输出${errorCount ? ` · ${errorCount} 条错误` : ""}` : "等待服务输出"}</small></div></div>
+						<div className="run-section-heading"><span className="run-section-mark"><TerminalIcon /></span><div><h3>运行日志</h3><small>{logs.length ? logs.length + " 行 · " + warnings + " 条警告 · " + errors.length + " 条错误" : "等待服务输出"}</small></div></div>
 						<div className="run-log-tools">
-							<div className="run-log-filters" role="group" aria-label="按严重程度过滤日志">
-								<button type="button" className={logFilter === "all" ? "selected" : ""} aria-pressed={logFilter === "all"} onClick={() => applyLogFilter("all")}>全部</button>
-								<button type="button" className={logFilter === "output" ? "selected" : ""} aria-pressed={logFilter === "output"} onClick={() => applyLogFilter("output")}>输出</button>
-								<button type="button" className={logFilter === "error" ? "selected" : ""} aria-pressed={logFilter === "error"} onClick={() => applyLogFilter("error")}>{`错误${errorCount ? ` ${errorCount}` : ""}`}</button>
+							<div className="run-error-nav" role="group" aria-label="错误定位">
+								<button type="button" disabled={!errors.length} title="上一条错误" aria-label="上一条错误" onClick={() => jumpToError(-1)}><DownIcon /></button>
+								<span aria-live="polite">{errorIndex + 1} / {errors.length}</span>
+								<button type="button" disabled={!errors.length} title="下一条错误" aria-label="下一条错误" onClick={() => jumpToError(1)}><DownIcon /></button>
 							</div>
 							<button type="button" className="run-log-clear" title="清除当前日志" aria-label="清除当前日志" disabled={logs.length === 0 || busy !== ""} onClick={() => void handleClearLogs()}><ClearIcon /><span>清除日志</span></button>
 						</div>
 					</header>
+					<div className="run-log-filters" role="group" aria-label="按类型筛选日志">
+						<button type="button" className={logFilter === "all" ? "selected" : ""} aria-pressed={logFilter === "all"} onClick={() => applyLogFilter("all")}>全部</button>
+						{logFilters.map(key => <button key={key} type="button" className={logFilter === key ? "selected" : ""} aria-pressed={logFilter === key} onClick={() => applyLogFilter(key)}>{logStyles[key].label}</button>)}
+					</div>
 					<div className="run-log-terminal-wrap">
 						<div ref={logTerminalRef} className="run-log-terminal" onScroll={handleLogScroll}>
 						{logs.length === 0 ? <div className="run-log-empty">尚未有日志输出。配置并启动命令后，日志将显示在此处。</div>
 							: visibleLogs.length === 0 ? <div className="run-log-empty">当前过滤下没有日志行，切回「全部」可查看完整输出。</div>
-							: visibleLogs.map((entry, i) => {
-							const presentation = runLogPresentation(entry);
-							return <div key={entry.id || `${entry.timestamp}-${i}`} className={`run-log-line ${entry.stream} ${presentation.tone}`}>
-								<time>{new Date(entry.timestamp).toLocaleTimeString()}</time>
-									<span className="run-log-stream" aria-label={presentation.label}>{presentation.label}</span>
-								<pre>{toAnsiSegments(runLogText(entry)).map((segment, index) => <LogSegment key={index} segment={segment} />)}</pre>
-							</div>;
-						})}
+							: visibleLogs.map(({ entry, presentation, continuation }, i) => (
+								<RunLogLine key={entry.id || [entry.timestamp, i].join("-")} entry={entry}
+									presentation={presentation} continuation={continuation} selected={entry === selectedError} />
+							))}
 						</div>
 						{hasNewLogs && <button type="button" className="run-log-jump" title="跳转到最新日志" aria-label="跳转到最新日志" onClick={jumpToLatestLogs}><DownIcon /></button>}
 					</div>
@@ -560,11 +610,7 @@ export function ProjectRunPanel({ projectID, conversationId, request, fail, acti
 						<header className="run-sidebar-heading"><div><h3>命令与环境</h3></div><button type="button" className={`run-save-config${configDirty ? " is-dirty" : ""}`} title={configDirty ? "有未保存的改动；启动、重启时会自动保存" : "保存启动配置"} disabled={busy === "save"} onClick={saveConfig}>{busy === "save" ? "保存中" : configDirty ? "保存 •" : "保存"}</button></header>
 						<div className="run-config-row">
 							<label htmlFor="run-execution-target">运行环境</label>
-							<select id="run-execution-target" value={isRemote ? "auto" : wslProject ? "wsl" : (config.executionTarget || "auto")} onChange={(e) => updateConfig({ ...config, executionTarget: e.target.value as RunConfig["executionTarget"] })} disabled={isRemote || wslProject}>
-								<option value="auto">{isRemote ? "远程" : "自动"}</option>
-								{!isRemote && !wslProject && <option value="windows">Windows</option>}
-								{!isRemote && <option value="wsl">{wslProject ? "WSL（项目位于 WSL 内）" : "WSL"}</option>}
-							</select>
+							<CustomSelect id="run-execution-target" value={isRemote ? "auto" : wslProject ? "wsl" : (config.executionTarget || "auto")} onChange={value => updateConfig({ ...config, executionTarget: value as RunConfig["executionTarget"] })} disabled={isRemote || wslProject} options={[{ value: "auto", label: isRemote ? "远程" : "自动" }, ...(!isRemote && !wslProject ? [{ value: "windows", label: "Windows" }] : []), ...(!isRemote ? [{ value: "wsl", label: wslProject ? "WSL（项目位于 WSL 内）" : "WSL" }] : [])]} />
 						</div>
 						<div className="run-config-row">
 							<label>工作目录</label>

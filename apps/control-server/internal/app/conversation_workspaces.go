@@ -400,7 +400,7 @@ func (plan worktreeRemoval) remove(ctx context.Context, git workspaceGitRunner, 
 	return nil
 }
 
-// 历史删除没有获得删除本地文件的确认。保留工作区记录，供用户先在管理面板移除。
+// Keep the canonical workspace record while another conversation references its path.
 func (s *Server) checkHistoryWorkspace(ctx context.Context, conversationID string) error {
 	rows, err := s.db.QueryContext(ctx, `select c.project_id,p.path,w.path,w.generation,w.state from conversation_workspaces w
 		join conversations c on c.id=w.conversation_id join projects p on p.id=c.project_id
@@ -603,8 +603,12 @@ func (s *Server) createConversationWorktree(w http.ResponseWriter, r *http.Reque
 	}
 	defer releaseTarget()
 
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err == nil {
-		_, err = runner.runGit(r.Context(), repo, "worktree", "add", "-b", branch, path, baseRevision)
+	gitPath := path
+	if project.Runner == "wsl-local" && isWSLUncPath(project.Path) {
+		gitPath, _ = uncToWslPath(path, "")
+	}
+	if err = os.MkdirAll(filepath.Dir(path), 0700); err == nil {
+		_, err = runner.runGit(r.Context(), repo, "worktree", "add", "-b", branch, gitPath, baseRevision)
 	}
 	if err != nil {
 		_, _ = s.db.ExecContext(r.Context(), `update conversation_workspaces set state='failed' where id=? and state='provisioning'`, workspace.ID)
@@ -621,7 +625,7 @@ func (s *Server) createConversationWorktree(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if !exists {
-		_, _ = runner.runGit(r.Context(), repo, "worktree", "remove", "--force", path)
+		_, _ = runner.runGit(r.Context(), repo, "worktree", "remove", "--force", gitPath)
 		_, _ = runner.runGit(r.Context(), repo, "branch", "-D", branch)
 		_, _ = s.db.ExecContext(r.Context(), `delete from conversation_workspaces where id=? and state='provisioning'`, workspace.ID)
 		writeError(w, http.StatusConflict, errors.New("conversation was deleted while creating its workspace"))

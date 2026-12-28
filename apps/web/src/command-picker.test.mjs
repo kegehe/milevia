@@ -12,9 +12,10 @@ import test from "node:test";
 //   1. 目录来自控制服务（CLI 的 init 事件），前端不自己编造命令表；
 //   2. 打开项目不带探针（probe=0），只有用户点「刷新」才 refresh=1；
 //   3. "当前 CLI 未提供" 只在目录权威时显示——静态候选下没找到不代表失效；
-//   4. Codex 会话不提供斜杠命令入口（codex exec 不解析斜杠），但保留自定义 shell 命令；
+//   4. Codex 会话不提供通用斜杠命令入口（codex exec 不解析斜杠），但 /review 与 /code-review
+//      会调用原生审查，且保留自定义 shell 命令；
 //   5. 输入框里手敲的未知斜杠命令只提示、不阻断（目录有 TTL，硬拦会误伤刚建的命令），
-//      而 Codex 的斜杠命令是确定无解的组合，直接拦下。
+//      而 Codex 未映射的斜杠命令会直接拦下。
 //
 // 换行先归一化成 LF（仓库 core.autocrlf=true，工作区是 CRLF，带 \r 的锚点会静默失配）。
 const normalize = (text) => text.replace(/\r\n/g, "\n");
@@ -53,12 +54,14 @@ test("a stale command is only flagged when the catalog is authoritative", () => 
   assert.match(availability, /if \(!commandName\) return "ok";/);
 });
 
-test("codex conversations do not offer slash commands", () => {
-  // 编辑器里 CLI 命令那一档对 Codex 禁用，并说明原因。
+test("codex conversations map native reviews and block other slash commands", () => {
+  // 编辑器里 CLI 命令那一档对 Codex 禁用，并提供原生 review 说明。
   assert.match(conversationPage, /const supportsCLICommands = agentSupportsSlashCommands\(agentID\);/);
   assert.match(conversationPage, /disabled=\{!supportsCLICommands\} onClick=\{\(\) => setMode\("cli"\)\}/);
-  // 发送路径上再拦一层：任何调用方都不该把 `/xxx` 当普通提示词发给 Codex。
-  assert.match(conversationPage, /const slashName = slashCommandName\(draft\);\n    if \(slashName && !agentSupportsSlashCommands\(conversation\.agentId\)\) \{/);
+  assert.match(conversationPage, /codex review --uncommitted/);
+  assert.match(conversationPage, /const codexReview = conversation\.agentId === "codex" && isCodexReviewCommand\(draft\);/);
+  // 发送路径上拒绝未映射的斜杠命令，保留 /review 与 /code-review。
+  assert.match(conversationPage, /const slashName = slashCommandName\(draft\);\n    if \(slashName && !agentSupportsSlashCommands\(conversation\.agentId\) && !codexReview\) \{/);
 });
 
 test("typing an unknown slash command warns instead of blocking", () => {

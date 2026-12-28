@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kegehe/milevia/apps/control-server/internal/targetexec"
@@ -860,24 +861,27 @@ func TestClaudeSessionUserReplayDoesNotExtendInitialResponseTimeout(t *testing.T
 }
 
 func TestClaudeSessionModelContinuationRestoresLongTimeout(t *testing.T) {
-	session := newClaudeSessionForPhaseTimerTest(200*time.Millisecond, 20*time.Millisecond, 75*time.Millisecond)
-	sink := &claudeTurnTestSink{}
-	turn := &claudeSessionTurn{sink: sink}
-	startTimerTestTurn(session, turn)
+	synctest.Test(t, func(t *testing.T) {
+		session := newClaudeSessionForPhaseTimerTest(200*time.Millisecond, 20*time.Millisecond, 75*time.Millisecond)
+		sink := &claudeTurnTestSink{}
+		turn := &claudeSessionTurn{sink: sink}
+		startTimerTestTurn(session, turn)
 
-	session.noteStreamEvent("assistant", json.RawMessage(`[{"type":"tool_use","name":"Read"}]`))
-	session.noteStreamEvent("user", json.RawMessage(`[{"type":"tool_result"}]`))
-	time.Sleep(10 * time.Millisecond)
-	session.noteStreamEvent("assistant", json.RawMessage(`[{"type":"text","text":"继续处理"}]`))
-	time.Sleep(45 * time.Millisecond)
-	if errs := sink.errors(); len(errs) != 0 {
-		t.Fatalf("model continuation did not restore the long timeout: %v", errs)
-	}
-	errs := waitForTurnErrors(t, sink, 1)
-	var stall *claudeTurnStallError
-	if len(errs) != 1 || !errors.As(errs[0], &stall) || stall.phase != claudeTurnWaitingForActivity {
-		t.Fatalf("turn errors=%v", errs)
-	}
+		session.noteStreamEvent("assistant", json.RawMessage(`[{"type":"tool_use","name":"Read"}]`))
+		session.noteStreamEvent("user", json.RawMessage(`[{"type":"tool_result"}]`))
+		time.Sleep(10 * time.Millisecond)
+		session.noteStreamEvent("assistant", json.RawMessage(`[{"type":"text","text":"继续处理"}]`))
+		time.Sleep(45 * time.Millisecond)
+		synctest.Wait()
+		if errs := sink.errors(); len(errs) != 0 {
+			t.Fatalf("model continuation did not restore the long timeout: %v", errs)
+		}
+		errs := waitForTurnErrors(t, sink, 1)
+		var stall *claudeTurnStallError
+		if len(errs) != 1 || !errors.As(errs[0], &stall) || stall.phase != claudeTurnWaitingForActivity {
+			t.Fatalf("turn errors=%v", errs)
+		}
+	})
 }
 
 func TestClaudeSessionToolExecutionKeepsLongTimeout(t *testing.T) {

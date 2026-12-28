@@ -166,7 +166,7 @@ func buildWSLProjectRunShell(workDir string, envVars map[string]string, command 
 // newWSLProjectRunCommand 构造启动命令。脚本整体经 wslEncodeArg 编码成单个 token，
 // 避免 wsl.exe 把 `--` 后的参数交给默认 shell 时按空格重新切分（见 wslEncodeArg）。
 func newWSLProjectRunCommand(ctx context.Context, distro, workDir, command string, envVars map[string]string, pidfile string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "wsl.exe", "-d", distro, "--", "sh", "-c", wslEncodeArg(wslProjectRunScript(workDir, command, envVars, pidfile)))
+	cmd := wslCommand(ctx, "-d", distro, "--", "sh", "-c", wslEncodeArg(wslProjectRunScript(workDir, command, envVars, pidfile)))
 	cmd.Env = os.Environ()
 	configureProcessGroup(cmd)
 	return cmd
@@ -186,7 +186,7 @@ func wslProjectRunScript(workDir, command string, envVars map[string]string, pid
 // newWSLControlCommand 构造"控制用"的短命令（停止时杀进程组等）。与启动命令一样要
 // configureProcessGroup——否则每次停止都会在桌面上闪一个控制台窗口。
 func newWSLControlCommand(ctx context.Context, distro, script string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "wsl.exe", "-d", distro, "--", "sh", "-c", wslEncodeArg(script))
+	cmd := wslCommand(ctx, "-d", distro, "--", "sh", "-c", wslEncodeArg(script))
 	cmd.Env = os.Environ()
 	configureProcessGroup(cmd)
 	return cmd

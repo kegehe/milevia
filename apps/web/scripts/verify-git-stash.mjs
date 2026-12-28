@@ -170,7 +170,8 @@ async function verify({ mobile = false, listFailure = false, restoreConflict = f
     }
     await dialog.getByRole("textbox", { name: "说明（可选）" }).fill("切换前保存");
     if (storageOptions) {
-      await dialog.getByRole("combobox", { name: "保存范围" }).selectOption("tracked");
+      await dialog.getByRole("combobox", { exact: true }).click();
+      await dialog.getByRole("listbox").getByRole("option").nth(1).click();
       await dialog.getByRole("checkbox", { name: "保留暂存区 (--keep-index)", exact: true }).check();
       await dialog.getByRole("checkbox", { name: "仅收起指定文件", exact: true }).check();
       await dialog.getByRole("checkbox", { name: "tracked.txt", exact: true }).check();

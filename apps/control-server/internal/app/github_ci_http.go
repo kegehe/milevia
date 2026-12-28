@@ -123,6 +123,28 @@ func (s *Server) githubProjectPulls(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"pulls": pulls, "hasMore": len(pulls) == 30})
 }
 
+func (s *Server) githubProjectActionsRuns(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	remote, ok := s.githubRemoteForRequest(w, r)
+	if !ok {
+		return
+	}
+	page := 1
+	if raw := r.URL.Query().Get("page"); raw != "" {
+		page, _ = strconv.Atoi(raw)
+		if page < 1 || page > 1000 {
+			writeError(w, http.StatusBadRequest, errors.New("无效的 Actions 页码"))
+			return
+		}
+	}
+	runs, err := readGitHubActionsRuns(r.Context(), remote.Repo, page)
+	if err != nil {
+		writeGitHubError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": runs, "hasMore": len(runs) == 20})
+}
+
 func githubPullIdentity(r *http.Request) (int, string, error) {
 	number, err := strconv.ParseInt(chi.URLParam(r, "number"), 10, 32)
 	head := r.URL.Query().Get("head")

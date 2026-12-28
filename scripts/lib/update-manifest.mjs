@@ -22,6 +22,12 @@ import { hostname } from "node:os";
 import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
+import {
+  GITHUB_RELEASE_MINIMUM_AGE_MS,
+  GITHUB_RELEASE_VERSIONS_TO_KEEP,
+  pruneLocalReleaseArtifacts,
+  planGithubReleaseAssetPrune,
+} from "./release-cleanup.mjs";
 
 export const windowsPlatform = "windows-x86_64";
 const windowsInstallerTargets = [`${windowsPlatform}-nsis`, `${windowsPlatform}-msi`];
@@ -497,6 +503,17 @@ async function publishFallbackManifest({ repoRoot, downloadBase, manifest, key, 
       }
       if (await replaceDraft(path, lockPath, baseline, fallback)) {
         console.log(`已生成 Pages 备用清单：${path}`);
+        try {
+          await pruneGithubReleaseAssets({
+            repoRoot,
+            repo: source.repo,
+            downloadBase,
+            source,
+            fallback,
+          });
+        } catch (error) {
+          console.warn(`〔警告〕GitHub 历史安装包清理失败，发布不受影响：${error.message}`);
+        }
         return;
       }
     }
@@ -547,6 +564,58 @@ async function publishGithubRelease({ repoRoot, repo, tag, title, notes, file, f
   }
   console.log(`${uploadError ? "复用" : "已上传到"} GitHub Release ${tag}：${basename(file)}`);
   return true;
+}
+
+async function pruneGithubReleaseAssets({ repoRoot, repo, downloadBase, source, fallback }) {
+  const [latest, pages] = await Promise.all([
+    readRemoteManifest(downloadBase),
+    fetchManifest(source.pages, { allowMissing: true }),
+  ]);
+  const workspace = readManifest([join(repoRoot, "latest.json")])?.manifest;
+  const protectedUrls = [latest.manifest, pages?.manifest, fallback, workspace]
+    .filter(Boolean)
+    .flatMap(manifestDownloads);
+  const response = execFileSync(
+    "gh",
+    ["api", "--paginate", "--slurp", `repos/${repo}/releases?per_page=100`],
+    { cwd: repoRoot, encoding: "utf8" },
+  );
+  const releasePages = JSON.parse(response);
+  if (!Array.isArray(releasePages)) throw new Error("GitHub Releases 列表响应格式无效");
+  const releases = releasePages.flat();
+  const candidates = planGithubReleaseAssetPrune(releases, {
+    repo,
+    protectedUrls,
+    keepVersions: GITHUB_RELEASE_VERSIONS_TO_KEEP,
+    minimumAgeMs: GITHUB_RELEASE_MINIMUM_AGE_MS,
+  });
+  let removed = 0;
+  const failed = [];
+  for (const candidate of candidates) {
+    let deleted = false;
+    for (let attempt = 0; attempt < 3 && !deleted; attempt++) {
+      try {
+        execFileSync(
+          "gh",
+          ["api", "--method", "DELETE", `repos/${repo}/releases/assets/${candidate.id}`],
+          { cwd: repoRoot, stdio: "ignore" },
+        );
+        deleted = true;
+      } catch (error) {
+        if (attempt < 2) await delay(1000 * (attempt + 1));
+        else failed.push(`${candidate.tagName}/${candidate.name}: ${error.message}`);
+      }
+    }
+    if (deleted) removed++;
+  }
+  console.log(
+    removed > 0
+      ? `GitHub 历史安装包清理完成，删除 ${removed} 个过期资产。`
+      : "GitHub 历史安装包检查完成，没有可清理的过期资产。",
+  );
+  for (const failure of failed) {
+    console.warn(`〔警告〕GitHub 旧资产清理重试后仍失败：${failure}`);
+  }
 }
 
 function sha256(content) {
@@ -725,6 +794,18 @@ export async function publishRelease({ repoRoot, downloadBase, target, baseline,
     await publishFallbackManifest({
       repoRoot, downloadBase, manifest: published, key, title, notes, file: stagedFile, fileDigest,
     });
+    try {
+      const removed = pruneLocalReleaseArtifacts({
+        repoRoot,
+        platform: key,
+        protectedNames: manifestDownloads(published).map(diskFileNameOf),
+      });
+      if (removed.length > 0) {
+        console.log(`本机历史安装包清理完成，删除 ${removed.length} 个过期文件。`);
+      }
+    } catch (error) {
+      console.warn(`〔警告〕本机历史安装包清理失败，发布不受影响：${error.message}`);
+    }
   } finally {
     try {
       rmSync(manifestPath, { force: true });

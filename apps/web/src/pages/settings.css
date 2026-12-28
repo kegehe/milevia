@@ -141,7 +141,7 @@
 .settings-toggle input:focus-visible + span {  outline: 2px solid #2b7b68; outline-offset: 3px;  }
 .settings-toggle input:disabled + span { opacity: .5; cursor: not-allowed; }
 
-.settings-card select, .settings-time-control input {
+.settings-card .custom-select-trigger, .settings-time-control input {
   min-height: 36px;
   border: 1px solid #bfd6ca;
   border-radius: 8px;
@@ -152,26 +152,18 @@
   transition: border-color .14s ease, background .14s ease, box-shadow .14s ease;
 }
 
-.settings-card select {
+.settings-card .custom-select-trigger {
   /* 隐藏原生箭头，改用自定义 SVG chevron */
   min-width: 150px;
-  appearance: none;
-  -webkit-appearance: none;
   padding-right: 30px;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%2368766f' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 11px center;
   cursor: pointer;
 }
 
-.settings-card select:hover:not(:disabled) { border-color: #8eb9a7; }
-.settings-card select:focus, .settings-time-control input:focus { border-color: #479788; box-shadow: 0 0 0 3px #c9eadf; outline: none; }
-.settings-card select:focus-visible, .settings-time-control input:focus-visible { outline: none; }
-.settings-card select:disabled, .settings-time-control input:disabled { cursor: not-allowed; color: #93a69d; border-color: #d8e6de; background-color: #f3f8f4; }
-.settings-card select:disabled { background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23adbdb4' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+.settings-card .custom-select-trigger:hover:not(:disabled) { border-color: #8eb9a7; }
+.settings-card .custom-select-trigger:focus, .settings-time-control input:focus { border-color: #479788; box-shadow: 0 0 0 3px #c9eadf; outline: none; }
+.settings-card .custom-select-trigger:focus-visible, .settings-time-control input:focus-visible { outline: none; }
+.settings-card .custom-select-trigger:disabled, .settings-time-control input:disabled { cursor: not-allowed; color: #93a69d; border-color: #d8e6de; background-color: #f3f8f4; }
 /* 下拉选项面板：跟随主题的浅色卡片 */
-.settings-card select option { color: #254b40; background: #fff; }
-.settings-card select option:checked { background-color: #e6f4ed; }
 .settings-card-side > .secondary, .settings-card-side > .primary { min-height: 36px; padding: 7px 13px; font-size: 12.5px; }
 
 .font-size-control, .settings-time-control { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 7px; }
@@ -204,6 +196,6 @@
   .settings-card { flex-direction: column; align-items: stretch; gap: 12px; padding: 15px 16px; }
   .settings-card-side { justify-content: flex-start; }
   .settings-card-side > .font-size-control, .settings-card-side > .settings-time-control { justify-content: flex-start; }
-  .settings-card select { width: 100%; }
+  .settings-card .custom-select-trigger { width: 100%; }
   .settings-confirm-dialog > header, .settings-confirm-dialog > footer { padding: 14px; }
 }

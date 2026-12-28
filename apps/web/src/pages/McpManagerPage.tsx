@@ -4,6 +4,7 @@
 // 从上到下「我的服务 → 服务目录 → 高级设置（默认收起）」，与 Cli 管理页同一套骨架。
 // 页面名与首页入口的 `title` / `<span>` 写同一个字符串「MCP连接」—— 改名时三处一起动。
 // 连接向导 / 手动配置 / 导入 / 审计等子流程仍以模态弹层呈现（`ssh-form-backdrop`）。
+import CustomSelect from "../components/CustomSelect";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -1535,7 +1536,7 @@ export default function McpManagerPage() {
               <button className="secondary" type="button" onClick={() => { setAuditOpen(true); setAuditFilter(""); void loadAudit(""); }}>调用审计</button>
             </div>
             <div className="ssh-form-section"><header><h3>项目视图</h3></header>
-            <label className="ssh-field">选择项目<select value={viewProjectId} onChange={(event) => void loadProjectView(event.target.value)}><option value="">未选择</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+            <label className="ssh-field">选择项目<CustomSelect value={viewProjectId} onChange={value => void loadProjectView(value)} options={[{ value: "", label: "未选择" }, ...projects.map((project) => ({ value: project.id, label: project.name }))]} /></label>
             {viewLoading && <p className="ssh-form-notice"><span className="ssh-loading-indicator"></span>正在读取项目 MCP 视图…</p>}
             {projectView && !viewLoading && <div className="ssh-preflight valid"><header><span><McpIcon /></span><div><h4>{`环境：${projectView.environment}`}</h4><p>{projectView.strictMode ? "已启用严格模式（默认）" : "未启用严格模式"}</p></div></header>
               <div className="ssh-preflight-checks">{projectView.effective.length === 0 ? <span>该项目暂无生效的 MCP server</span> : projectView.effective.map((entry) => <span key={entry.id}>{entry.displayName || entry.name} <b>{entry.origin === "project" ? "项目" : "全局"}</b></span>)}</div>
@@ -1670,7 +1671,7 @@ export default function McpManagerPage() {
             {presetMeta.docsUrl && <p className="ssh-form-notice">参考文档：{presetMeta.docsUrl}</p>}
           </section> : null}
           <section className="ssh-form-section"><header><h3>传输方式</h3></header>
-            <label className="ssh-field">类型<select value={form.transport} onChange={(event) => setField("transport", event.target.value as MCPTransport)}><option value="stdio">stdio（本地进程）</option><option value="http">http（Streamable HTTP）</option><option value="sse">sse（兼容旧版）</option></select></label>
+            <label className="ssh-field">类型<CustomSelect value={form.transport} onChange={value => setField("transport", value as MCPTransport)} options={[{ value: "stdio", label: "stdio（本地进程）" }, { value: "http", label: "http（Streamable HTTP）" }, { value: "sse", label: "sse（兼容旧版）" }]} /></label>
             {form.transport === "stdio" ? <div className="ssh-fields">
               <label className="ssh-field">启动命令<input type="text" value={form.command} onChange={(event) => setField("command", event.target.value)} placeholder="npx" /></label>
               <label className="ssh-field ssh-field-wide">参数（每行一个）<textarea rows={3} value={form.argsText} onChange={(event) => setField("argsText", event.target.value)} placeholder={"-y\n@modelcontextprotocol/server-filesystem\n${PROJECT_DIR}"} /></label>
@@ -1701,15 +1702,15 @@ export default function McpManagerPage() {
           </section>
           <section className="ssh-form-section"><header><h3>适用范围</h3><p>已连接的服务会注入到所有 CLI，包括以后新增的工具。这里只选择环境。</p></header>
             <div className="ssh-fields">
-              <label className="ssh-field">作用域<select value={form.scope} onChange={(event) => setField("scope", event.target.value as MCPScope)}><option value="global">全局（所有项目）</option><option value="project">仅指定项目</option></select></label>
-              {form.scope === "project" && <label className="ssh-field">项目<select value={form.projectId} onChange={(event) => setField("projectId", event.target.value)}><option value="">请选择项目</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>}
+              <label className="ssh-field">作用域<CustomSelect value={form.scope} onChange={value => setField("scope", value as MCPScope)} options={[{ value: "global", label: "全局（所有项目）" }, { value: "project", label: "仅指定项目" }]} /></label>
+              {form.scope === "project" && <label className="ssh-field">项目<CustomSelect value={form.projectId} onChange={value => setField("projectId", value)} options={[{ value: "", label: "请选择项目" }, ...projects.map((project) => ({ value: project.id, label: project.name }))]} /></label>}
             </div>
             <div className="ssh-auth-method">{ENVIRONMENT_OPTIONS.map((option) => <label key={option.id} className={form.environments.includes(option.id) ? "active" : ""}><input type="checkbox" checked={form.environments.includes(option.id)} onChange={() => toggleIn("environments", option.id)} />{option.label}</label>)}</div>
             {form.environments.length === 0 && <p className="ssh-form-notice">至少选择一个适用环境，否则无法保存（当前保存按钮已置灰）。</p>}
           </section>
           <section className="ssh-form-section"><header><h3>按环境预览</h3></header>
             <div className="ssh-fields">
-              <label className="ssh-field">预览环境<select value={previewEnvironment} onChange={(event) => { invalidateProbes(); setPreviewEnvironment(event.target.value); setPreviewResult(null); setRuntimeResult(null); setDraftTestResult(null); }}>{ENVIRONMENT_OPTIONS.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}</select></label>
+              <label className="ssh-field">预览环境<CustomSelect value={previewEnvironment} onChange={value => { invalidateProbes(); setPreviewEnvironment(value); setPreviewResult(null); setRuntimeResult(null); setDraftTestResult(null); }} options={ENVIRONMENT_OPTIONS.map((option) => ({ value: option.id, label: option.label }))} /></label>
             </div>
             <div className="ssh-preflight-checks">
               <button className="secondary" type="button" disabled={previewLoading} onClick={() => void runPreview()}>{previewLoading ? "解析中…" : "解析占位符"}</button><button className="secondary" type="button" disabled={draftTestRunning || !canSubmit} onClick={() => void runDraftTest()}>{draftTestRunning ? "测试中…" : "测试草稿"}</button>
@@ -1747,7 +1748,7 @@ export default function McpManagerPage() {
         <header><div className="ssh-dialog-heading"><span className="ssh-dialog-mark"><McpIcon /></span><div><h2 id="mcp-test-title">测试连接</h2><p>{testTarget.displayName || testTarget.name} · {testTarget.transport}</p></div></div><button className="ssh-dialog-close" type="button" title="关闭" aria-label="关闭" disabled={testRunning} onClick={() => { setTestTarget(null); setTestResult(null); }}><CloseIcon /></button></header>
         <div className="ssh-form-body">
           <section className="ssh-form-section"><header><h3>目标环境</h3></header>
-            <label className="ssh-field">环境<select value={testEnvironment} onChange={(event) => { testProbeRef.current += 1; setTestEnvironment(event.target.value); setTestResult(null); }}>{ENVIRONMENT_OPTIONS.map((option) => <option key={option.id} value={option.id}>{option.label}</option>)}</select></label>
+            <label className="ssh-field">环境<CustomSelect value={testEnvironment} onChange={value => { testProbeRef.current += 1; setTestEnvironment(value); setTestResult(null); }} options={ENVIRONMENT_OPTIONS.map((option) => ({ value: option.id, label: option.label }))} /></label>
             {!testTarget.environments.includes(testEnvironment) && <p className="ssh-form-notice">该 server 未声明适用于此环境，实跑会按当前选择执行。</p>}
             <div className="ssh-preflight-checks"><button className="primary" type="button" disabled={testRunning} onClick={() => void runTest()}>{testRunning ? "测试中…" : "开始测试"}</button></div>
           </section>
@@ -1798,7 +1799,7 @@ export default function McpManagerPage() {
         <header><div className="ssh-dialog-heading"><span className="ssh-dialog-mark"><McpIcon /></span><div><h2 id="mcp-import-title">从现有配置导入</h2></div></div><button className="ssh-dialog-close" type="button" title="关闭" aria-label="关闭" disabled={importRunning} onClick={() => { setImportOpen(false); setImportPreview(null); }}><CloseIcon /></button></header>
         <div className="ssh-form-body">
           <section className="ssh-form-section"><header><h3>来源</h3><p>选择项目可一并读取该项目专属的 Claude 配置与 .mcp.json。</p></header>
-            <label className="ssh-field">项目（可选）<select value={importProjectId} onChange={(event) => void loadImportPreview(event.target.value)}><option value="">不指定</option>{projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}</select></label>
+            <label className="ssh-field">项目（可选）<CustomSelect value={importProjectId} onChange={value => void loadImportPreview(value)} options={[{ value: "", label: "不指定" }, ...projects.map((project) => ({ value: project.id, label: project.name }))]} /></label>
             {importLoading && <p className="ssh-form-notice"><span className="ssh-loading-indicator"></span>正在读取…</p>}
             {importPreview && <div className="ssh-preflight-checks">{importPreview.sources.map((source) => <span key={source.kind + source.path}>{source.label}：{source.present ? "已找到" : source.note || "未找到"}</span>)}</div>}
           </section>
@@ -1850,7 +1851,7 @@ export default function McpManagerPage() {
         <header><div className="ssh-dialog-heading"><span className="ssh-dialog-mark"><McpIcon /></span><div><h2 id="mcp-audit-title">调用审计</h2></div></div><button className="ssh-dialog-close" type="button" title="关闭" aria-label="关闭" disabled={auditClearing} onClick={() => setAuditOpen(false)}><CloseIcon /></button></header>
         <div className="ssh-form-body">
           <section className="ssh-form-section"><header><h3>筛选</h3></header>
-            <label className="ssh-field">server<select value={auditFilter} onChange={(event) => { setAuditFilter(event.target.value); void loadAudit(event.target.value); }}><option value="">全部</option>{servers.map((server) => <option key={server.id} value={server.name}>{server.displayName || server.name}</option>)}</select></label>
+            <label className="ssh-field">server<CustomSelect value={auditFilter} onChange={value => { setAuditFilter(value); void loadAudit(value); }} options={[{ value: "", label: "全部" }, ...servers.map((server) => ({ value: server.name, label: server.displayName || server.name }))]} /></label>
             <div className="ssh-preflight-checks"><button className="secondary" type="button" disabled={auditLoading} onClick={() => void loadAudit(auditFilter)}>{auditLoading ? "读取中…" : "刷新"}</button><button className="secondary" type="button" disabled={auditClearing || auditEntries.length === 0} onClick={() => void clearAudit()}>{auditClearing ? "清空中…" : "清空记录"}</button></div>
           </section>
           {!auditLoading && auditEntries.length === 0 && <section className="ssh-form-section"><p className="ssh-form-notice">暂无调用记录。AI 调用 MCP 工具后会在此出现。</p></section>}

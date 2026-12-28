@@ -6,6 +6,7 @@ import { useLiveStateEvents } from "../components/LiveEventsProvider";
 import { botActivityLabel, ProjectBotActivity, ProjectBotTokenUsage, useBotHeartbeatStale, type BotActivity, type BotUsageSummary } from "./ProjectBotActivity";
 import { ProjectBotMessage, type BotEvent } from "./ProjectBotMessage";
 import "./project-bot.css";
+import CustomSelect from "../components/CustomSelect";
 
 type Assignment = { id: string; title: string; state: string; version: number; revision?: string; code: boolean; resultVersion: number; agentId?: string };
 type BotSettings = { enabled: boolean; rules: string; agentId: string };
@@ -732,13 +733,9 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
                   setAgentDraft(undefined);
                 }
               }}>
-                <label htmlFor="project-bot-agent">执行 Agent</label>
-                <select id="project-bot-agent" aria-describedby="project-bot-agent-note" value={selectedAgent} disabled={pending || !agentOptions} onChange={event => setAgentDraft(event.target.value)}>
-                  {!selectedAgentOption && <option value={selectedAgent}>{agentOptions ? "当前选项不可用" : agentOptionsError ? "读取失败" : "正在检查…"}</option>}
-                  {agentOptions?.map(option => <option key={option.id} value={option.id} disabled={!option.available}>
-                    {option.name}{option.available ? "" : `（${option.reason || "不可用"}）`}
-                  </option>)}
-                </select>
+                <span className="project-bot-agent-label" id="project-bot-agent-label">执行 Agent</span>
+                <CustomSelect id="project-bot-agent" aria-label="执行 Agent" aria-describedby="project-bot-agent-note" value={selectedAgent} disabled={pending || !agentOptions} onChange={value => setAgentDraft(value)} options={[...(!selectedAgentOption ? [{ value: selectedAgent, label: agentOptions ? "当前选项不可用" : agentOptionsError ? "读取失败" : "正在检查…" }] : []), ...(agentOptions?.map(option => ({ value: option.id, label: (option.name) + (option.available ? "" : `（${option.reason || "不可用"}）`), disabled: !option.available })) ?? [])]} />
+
                 <p className="project-bot-agent-note" id="project-bot-agent-note">从新对话生效，额度沿用所选 Agent 的本机配置。
                   {conversationAgent && conversationAgent.id !== selectedAgent && `当前对话使用 ${conversationAgent.name}。`}
                   {selectedAgentOption?.reason && ` ${selectedAgentOption.reason}。`}

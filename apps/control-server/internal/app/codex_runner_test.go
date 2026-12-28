@@ -37,6 +37,15 @@ func writeCodexStdinFixture(t *testing.T) string {
 	return path
 }
 
+func writeCodexReviewFixture(t *testing.T) (string, string) {
+	t.Helper()
+	path := writeCodexStdinFixture(t)
+	capturePath := filepath.Join(t.TempDir(), "codex-review.json")
+	t.Setenv("MILEVIA_CODEX_REVIEW_HELPER", "1")
+	t.Setenv("MILEVIA_CODEX_REVIEW_CAPTURE", capturePath)
+	return path, capturePath
+}
+
 func TestCodexStdinHelperProcess(t *testing.T) {
 	if os.Getenv("MILEVIA_CODEX_STDIN_HELPER") != "1" {
 		return
@@ -64,6 +73,13 @@ func TestCodexStdinHelperProcess(t *testing.T) {
 		Args   []string `json:"args"`
 		Prompt string   `json:"prompt"`
 	}{args, string(prompt)})
+	if os.Getenv("MILEVIA_CODEX_REVIEW_HELPER") == "1" {
+		if err := os.WriteFile(os.Getenv("MILEVIA_CODEX_REVIEW_CAPTURE"), captured, 0o600); err != nil {
+			os.Exit(2)
+		}
+		_, _ = io.WriteString(os.Stdout, "Codex review fixture\n")
+		os.Exit(0)
+	}
 	event, _ := json.Marshal(map[string]any{
 		"type": "item.completed",
 		"item": map[string]string{"type": "agent_message", "text": string(captured)},
@@ -810,7 +826,7 @@ func TestTruncateUTF8PreservesCharBoundary(t *testing.T) {
 
 func TestCodexManagedProviderUsesIsolatedConfig(t *testing.T) {
 	runner := &codexCLIRunner{config: Config{DataDir: t.TempDir()}}
-	args, environment, cleanup, err := runner.profileLaunch(context.Background(), &AgentRuntimeProfile{RevisionID: "revision-1", AgentID: "codex", AuthMode: "api_key", Secret: "sk-test", BaseURL: "https://gateway.example.test/v1"})
+	args, environment, cleanup, err := runner.profileLaunchWithSkills(context.Background(), &AgentRuntimeProfile{RevisionID: "revision-1", AgentID: "codex", AuthMode: "api_key", Secret: "sk-test", BaseURL: "https://gateway.example.test/v1"}, t.TempDir())
 	if err != nil {
 		t.Fatalf("profile launch: %v", err)
 	}
@@ -841,7 +857,7 @@ func TestCodexManagedProviderUsesIsolatedConfig(t *testing.T) {
 
 func TestCodexManagedOfficialAPIKeyUsesIsolatedConfig(t *testing.T) {
 	runner := &codexCLIRunner{config: Config{DataDir: t.TempDir()}}
-	args, environment, cleanup, err := runner.profileLaunch(context.Background(), &AgentRuntimeProfile{RevisionID: "revision-1", AgentID: "codex", AuthMode: "api_key", Secret: "sk-test"})
+	args, environment, cleanup, err := runner.profileLaunchWithSkills(context.Background(), &AgentRuntimeProfile{RevisionID: "revision-1", AgentID: "codex", AuthMode: "api_key", Secret: "sk-test"}, t.TempDir())
 	if err != nil {
 		t.Fatalf("profile launch: %v", err)
 	}
@@ -870,12 +886,13 @@ func TestCodexManagedOfficialAPIKeyUsesIsolatedConfig(t *testing.T) {
 func TestCodexManagedProfileReusesHomeForSameRevision(t *testing.T) {
 	runner := &codexCLIRunner{config: Config{DataDir: t.TempDir()}}
 	profile := &AgentRuntimeProfile{RevisionID: "revision-1", AgentID: "codex", AuthMode: "api_key", Secret: "sk-test"}
-	_, first, firstCleanup, err := runner.profileLaunch(context.Background(), profile)
+	skills := t.TempDir()
+	_, first, firstCleanup, err := runner.profileLaunchWithSkills(context.Background(), profile, skills)
 	if err != nil {
 		t.Fatalf("first profile launch: %v", err)
 	}
 	defer firstCleanup()
-	_, second, secondCleanup, err := runner.profileLaunch(context.Background(), profile)
+	_, second, secondCleanup, err := runner.profileLaunchWithSkills(context.Background(), profile, skills)
 	if err != nil {
 		t.Fatalf("second profile launch: %v", err)
 	}

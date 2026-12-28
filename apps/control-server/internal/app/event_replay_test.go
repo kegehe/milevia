@@ -139,6 +139,8 @@ func TestReplayPredicatesKeepWhatTheClientRenders(t *testing.T) {
 		{"工具确认", "approval.pending", `{"approvalId":"a","toolInput":{}}`, true, true},
 		// 普通 stderr 只保留在会话历史，可操作的 Codex 提示也进入手机快照。
 		{"CLI 输出", "stderr", `{"message":"boom"}`, true, false},
+		{"补丁匹配失败首行", "stderr", `{"message":"2026-12-27T03:12:03Z ERROR codex_core::tools::router: error=apply_patch verification failed: Failed to find expected lines in page.spec.tsx:"}`, true, true},
+		{"补丁源码上下文", "stderr", `{"message":"await userEvent.click(button);"}`, true, false},
 		{"Codex 人工审批", "stderr", `{"message":"WARNING: This thread is configured to ask a human for approval. More details."}`, true, true},
 		{"Notion 启动", "stderr", `{"message":"WARN codex_mcp_startup: MCP server unavailable server_name=\"notion\" reason=\"startup still pending; omitted from this turn\""}`, true, true},
 		{"Notion 授权", "stderr", `{"message":"ERROR rmcp::transport::worker: when AuthRequired(AuthRequiredError { resource_metadata=https://mcp.notion.com/.well-known/oauth-protected-resource/mcp })"}`, true, true},

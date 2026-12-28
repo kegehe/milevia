@@ -2,6 +2,7 @@ import { FormEvent, MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo
 import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
+import CustomSelect from "../../components/CustomSelect";
 
 import { anchorForSlot, botManagesTask, canOfferDispatch, canOfferReview, canRedispatch, filterQueueTasks, isSameSlot, positionForMove, priorityLabels, Priority, Request, sortQueueTasks, statusLabels, taskDisplayStatus, taskDisplayStatusClass, taskRunStatusLabel, taskRunStatusTone, Task, TaskDetail, TaskFilter, TaskRun, taskDisplayTitle, taskQueueNote } from "./task-model";
 import { ConfirmDialog } from "../../components/ConfirmDialog";
@@ -1036,7 +1037,7 @@ function InlineTaskDetail({ detail, loading, busy, initialEditing = false, onEdi
     {detail.reviewNote && <p className="task-inline-description">本轮修改意见「{detail.reviewNote}」</p>}
     {editing ? <form className="task-inline-edit-form" onSubmit={(event) => { event.preventDefault(); void saveEdit(); }}>
       <label className="task-inline-edit-field"><span>任务说明</span><textarea required maxLength={12000} value={editDescription} disabled={editBusy} onChange={(event) => setEditDescription(event.target.value)} placeholder="说明背景、范围、限制和需要完成的实现。" /></label>
-      <label className="task-inline-edit-field task-inline-edit-priority"><span>优先级</span><select value={editPriority} disabled={editBusy} onChange={(event) => setEditPriority(event.target.value as Priority)}>{Object.entries(priorityLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+      <label className="task-inline-edit-field task-inline-edit-priority"><span>优先级</span><CustomSelect value={editPriority} disabled={editBusy} onChange={value => setEditPriority(value as Priority)} options={Object.entries(priorityLabels).map(([value, label]) => ({ value: value, label: label }))} /></label>
       {saveError && <p className="task-inline-edit-error" role="alert">{saveError}</p>}
       <div className="task-inline-edit-actions" ref={editActionsRef}>
         <button type="button" className="secondary" disabled={editBusy} onClick={cancelEdit}>取消</button>

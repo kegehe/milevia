@@ -1,6 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mergeSnapshotNotices } from "./snapshot-notice-merge";
+import { mergeSnapshotNotices, mergeStderrEvents } from "./snapshot-notice-merge";
+
+test("out-of-order stderr keeps Go timestamp precision within one millisecond", () => {
+  const header = { id: "h", message: "patch", createdAt: "2026-12-27T03:12:03.5161Z" };
+  const source = { id: "s", message: "await run();", createdAt: "2026-12-27T03:12:03.516100001Z" };
+  assert.deepEqual(mergeStderrEvents([source], [header]), [header, source]);
+  assert.deepEqual(mergeStderrEvents([], [source, header]), [header, source]);
+});
+
+test("stderr replay keeps identical source lines from different attempts and restores order", () => {
+  const first = { id: "1", message: "await run();", createdAt: "2026-12-27T03:12:03Z" };
+  const retry = { ...first, id: "2", createdAt: "2026-12-27T03:12:24Z" };
+  const shortened = { ...first, message: "await" };
+  assert.deepEqual(mergeStderrEvents([retry, shortened], [first, retry]), [first, retry]);
+  assert.deepEqual(mergeStderrEvents([first], [shortened]), [first]);
+});
 
 type Notice = { id: string; merge?: "append" | "replace"; stderrLines?: string[] };
 type Snapshot = { projects: Array<{ conversations: Array<{ id: string; notices?: Notice[] }> }> };
@@ -51,4 +66,17 @@ test("快照截断过的长行仍算已确认，不会让 pending 永远清不�
   const merged = mergeSnapshotNotices(snapshot, pending, parse, combine);
   assert.equal(pending.has("c1"), false);
   assert.deepEqual(merged.projects[0].conversations[0].notices?.[0].stderrLines, [truncated]);
+});
+
+test("a snapshot with one of two identical stderr events leaves the other pending", () => {
+  const first = { id: "1", message: "same", createdAt: "2026-12-27T03:12:03Z" };
+  const retry = { ...first, id: "2" };
+  const saved = { id: "stderr:r", merge: "append" as const, stderrLines: ["same"], stderrEvents: [first] };
+  const local = { ...saved, stderrLines: ["same", "same"], stderrEvents: [first, retry] };
+  const pending = new Map([["c", [local]]]);
+  for (const notice of [saved, local]) {
+    const snapshot = { projects: [{ conversations: [{ id: "c", notices: [notice] }] }] };
+    mergeSnapshotNotices(snapshot, pending, () => [notice], (server) => server);
+    assert.equal(pending.has("c"), notice === saved);
+  }
 });

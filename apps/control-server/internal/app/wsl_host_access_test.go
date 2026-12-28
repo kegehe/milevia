@@ -26,19 +26,34 @@ func TestWSLUncHostAccessBlockedWithoutWSL(t *testing.T) {
 	if err := guardWSLUncHostAccess(root); !errors.Is(err, errWSLUncHostAccess) {
 		t.Fatalf("guardWSLUncHostAccess = %v; want %v", err, errWSLUncHostAccess)
 	}
+	// allowedPathForRunner 是多个目录选择与项目校验接口的公共入口。它必须在
+	// 字符串范围校验后、调用方下发 os.Stat/os.ReadDir 之前继续保留同一门禁。
+	server := &Server{runnerRegistry: newRunnerRegistry()}
+	server.runnerRegistry.register("wsl-local", nil, RunnerMeta{
+		ID: "wsl-local", Environment: "wsl", Roots: []RootEntry{{Path: `\\wsl$\Ubuntu\home\user`}},
+	})
+	if _, err := server.allowedPathForRunner(root, "wsl-local"); !errors.Is(err, errWSLUncHostAccess) {
+		t.Fatalf("allowedPathForRunner = %v; want %v", err, errWSLUncHostAccess)
+	}
 	local := t.TempDir()
 	roots := filterHostAccessibleSkillRoots([]skillScanRoot{{absPath: root}, {absPath: local}})
 	if len(roots) != 1 || roots[0].absPath != local {
 		t.Fatalf("filterHostAccessibleSkillRoots = %+v; want only %q", roots, local)
 	}
 	for _, extended := range []string{
+		`\\wsl$`,
+		`//WSL.LOCALHOST`,
 		`\\?\UNC\wsl$\Ubuntu\home\user\project`,
 		`\\?\UNC\wsl.localhost\Ubuntu\home\user\project`,
 		`\\?\UNC\wsl$`,
 		`\\?\UNC\WSL.LOCALHOST`,
+		`\\.\UNC\wsl$\Ubuntu\home\user\project`,
 	} {
 		if err := guardWSLUncHostAccess(extended); !errors.Is(err, errWSLUncHostAccess) {
 			t.Errorf("guardWSLUncHostAccess(%q) = %v; want %v", extended, err, errWSLUncHostAccess)
+		}
+		if _, err := server.allowedPathForRunner(extended, "wsl-local"); !errors.Is(err, errWSLUncHostAccess) {
+			t.Errorf("allowedPathForRunner(%q) = %v; want %v", extended, err, errWSLUncHostAccess)
 		}
 	}
 	// 普通扩展 UNC 不是 WSL，不能被误拦。
@@ -47,6 +62,12 @@ func TestWSLUncHostAccessBlockedWithoutWSL(t *testing.T) {
 	}
 	if _, err := canonicalWorkspacePath(root + `\sub`); !errors.Is(err, errWSLUncHostAccess) {
 		t.Fatalf("canonicalWorkspacePath = %v; want %v", err, errWSLUncHostAccess)
+	}
+	for _, source := range []string{"mcp-json", "codex-project"} {
+		candidate := mcpImportCandidate{Source: source, SourcePath: root + `\.mcp.json`}
+		if _, _, err := server.lookupImportValues(context.Background(), candidate); !errors.Is(err, errWSLUncHostAccess) {
+			t.Errorf("lookupImportValues(%q) = %v; want %v", source, err, errWSLUncHostAccess)
+		}
 	}
 
 	fs := &LocalFilesystem{projectPath: root}

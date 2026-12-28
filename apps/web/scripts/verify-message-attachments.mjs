@@ -508,7 +508,8 @@ async function verifyConversationPage(browser, base) {
     await pasteFiles(page, [{ name: "uploaded.txt", mimeType: "text/plain", buffer: Buffer.from("fixture") }]);
     await page.getByRole("button", { name: /移除附件 .*uploaded.txt/ }).waitFor();
     // ④ 工作区切换 → 附件按工作区隔离，胶囊随之隐藏。
-    await page.getByRole("combobox", { name: "会话工作区", exact: true }).selectOption("workspace-2");
+    await page.getByRole("combobox", { exact: true }).click();
+    await page.getByRole("listbox").getByRole("option").nth(2).click();
     await page.getByRole("button", { name: /移除附件 .*uploaded.txt/ }).waitFor({ state: "hidden" });
     assert.equal(sent.length, 0, "切换工作区不能自动发送旧附件");
     // ⑤ 重新粘贴文件（文本 + 图片）+ 粘贴工作区路径（从文件树复制的那种）→ 三颗胶囊。
@@ -582,13 +583,13 @@ async function verifyConversationPage(browser, base) {
     await page.getByRole("button", { name: "移除附件 docs/existing.txt", exact: true }).waitFor();
     await page.getByRole("button", { name: "移除附件 docs/new-draft.txt", exact: true }).click();
     await page.locator(".composer-model-trigger").click();
-    const effortSelect = page.locator(".model-menu-effort select");
+    const effortSelect = page.locator(".model-menu-effort .custom-select-trigger");
     await effortSelect.waitFor();
-    assert.equal(await effortSelect.inputValue(), "Deep", "自定义推理强度不能显示成默认值");
+     assert.ok((await effortSelect.textContent()).includes("Deep"), "custom effort remains visible");
     await page.locator("#composer-custom-variant").fill("Deeper");
     await page.locator("#composer-custom-variant").locator("..").getByRole("button", { name: "使用", exact: true }).click();
     assert.equal(await effortSelect.isDisabled(), true, "推理强度切换请求期间必须禁用重复操作");
-    await page.waitForFunction(() => document.querySelector(".model-menu-effort select")?.value === "Deeper");
+     await page.waitForFunction(() => document.querySelector(".model-menu-effort .custom-select-trigger")?.textContent?.includes("Deeper"));
     assert.deepEqual(reasoningRequests, ["Deeper"]);
     await page.getByRole("button", { name: "关闭", exact: true }).click();
     // 保留正文直接发送（fill("") 的 Ctrl+A+Delete 语义会连引用一起清掉，是胶囊方案的预期行为）：

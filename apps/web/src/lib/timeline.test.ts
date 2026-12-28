@@ -1,10 +1,138 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildTimeline, eventDiagnostic } from "./timeline.ts";
+import { buildTimeline, cliOutputDiagnostic, eventDiagnostic } from "./timeline.ts";
 import type { Event, TimelineItem } from "./types.ts";
 
 const at = "2026-07-30T11:29:00.000Z";
+
+const mismatch = (time: string, path = "D:\\aurum\\(dashboard)\\library\\page.spec.tsx") =>
+  `2026-12-27T${time}Z ERROR codex_core::tools::router: error=apply_patch verification failed: Failed to find expected lines in ${path}:`;
+
+test("patch retries fold source excerpts without asserting recovery or hiding terminal failure", () => {
+  const lines = [
+    mismatch("03:12:03.516122"),
+    "await userEvent.click(screen.getByRole('button', { name: '鏌ョ湅 Asset 0 璇︽儏' }));",
+    "await waitFor(() => expect(vi.mocked(getAsset)).toHaveBeenCalledWith('a0'));",
+    "expect(await screen.findByText('鐢熸垚灏侀潰')).toBeInTheDocument();",
+    mismatch("03:12:24.682370"),
+    "await userEvent.click(screen.getByRole('button', { name: '?? Asset 0 ???' }));",
+    "expect(await screen.findByText('??????')).toBeInTheDocument();",
+  ];
+  const timeline = buildTimeline([], [
+    ...lines.map((message, i) => event(String(i), "stderr", { message })),
+    event("end", "run.failed", { error: "Codex 运行失败：exit status 1" }),
+  ]);
+  const [notice] = timeline.filter((item) => item.kind === "system");
+  assert.equal(notice.system.detail, "library/page.spec.tsx 未找到补丁要匹配的原文（2 次）。");
+  assert.equal(notice.system.rawOutput, lines.join("\n"));
+  assert.deepEqual(timeline.filter((item) => item.kind === "error").map((item) => item.detail), ["Codex 运行失败：exit status 1"]);
+  assert.deepEqual(cliOutputDiagnostic([lines.join("\r\n")]), cliOutputDiagnostic(lines));
+});
+
+test("patch classification is independent of how lines are grouped into events", () => {
+  const lines = [
+    mismatch("03:12:03"), "await click();", "expect(x);",
+    mismatch("03:12:24"), "await click();", "expect(x);",
+  ];
+  const expected = cliOutputDiagnostic(lines);
+  assert.equal(expected?.noticeOnly, true);
+  assert.equal(expected?.rawOutput, lines.join("\n"));
+  // 每个相邻行之间都可能是消息边界，也可能只是换行。
+  for (let mask = 0; mask < 2 ** (lines.length - 1); mask++) {
+    const chunks = [lines[0]];
+    for (let i = 1; i < lines.length; i++) {
+      if (mask & (1 << (i - 1))) chunks.push(lines[i]);
+      else chunks[chunks.length - 1] += "\r\n" + lines[i];
+    }
+    assert.deepEqual(cliOutputDiagnostic(chunks), expected, String(mask));
+  }
+});
+
+test("mixed stderr preserves ordinary paragraphs and does not swallow errors after notices", () => {
+  const header = mismatch("03:12:03");
+  const warning = "WARNING: This thread is configured to ask a human for approval.";
+  const failure = "build failure\n  line one\n\n    line two";
+  const output = cliOutputDiagnostic([header, "await run();\n" + warning + "\n" + failure]);
+  assert.equal(output?.noticeOnly, false);
+  assert.ok(output?.detail.includes(failure));
+  assert.equal(output?.rawOutput, [header, "await run();", warning].join("\n"));
+  assert.equal(cliOutputDiagnostic([warning + "\nauthentication failed"])?.noticeOnly, false);
+});
+
+test("snapshot truncation preserves patch severity without guessing the missing file name", () => {
+  const full = mismatch("03:12:03", "D:/" + "dir&/".repeat(550) + "file.ts");
+  const partial = full.slice(0, 1000);
+  for (const line of [partial, partial + "... [TRUNCATED]"]) {
+    const result = cliOutputDiagnostic([line]);
+    assert.equal(result?.noticeOnly, true);
+    assert.equal(result?.rawOutput, line);
+    assert.equal(result?.detail, "未找到补丁要匹配的原文，文件路径不完整。");
+  }
+  const mixed = cliOutputDiagnostic([partial, "await run();", "authentication failed"]);
+  assert.equal(mixed?.noticeOnly, false);
+  assert.match(mixed!.detail, /authentication failed/);
+  assert.doesNotMatch(mixed!.detail, /dir&|await run/);
+});
+
+test("truncated Codex source stays folded only inside a patch excerpt", () => {
+  const header = mismatch("03:12:03");
+  const source = "await userEvent.click('" + "封面".repeat(680) + "... [TRUNCATED]";
+  const failure = "ERROR failed to connect... [TRUNCATED]";
+  const output = cliOutputDiagnostic([header, source, failure]);
+  assert.equal(output?.rawOutput, [header, source].join("\n"));
+  assert.ok(output?.detail.includes(failure));
+  assert.doesNotMatch(output!.detail, /封面/);
+  assert.equal(cliOutputDiagnostic([source])?.noticeOnly, false);
+});
+
+test("independent diagnostics immediately after a patch stay visible", () => {
+  for (const line of [
+    "[ERROR] Authentication failed", '{"error":"request failed"}', "(node:321) UnhandledPromiseRejectionWarning",
+    "status=403", "error=quota exceeded", "main.go:42: panic: failed", "import failed: cannot find module",
+    "return code 1", "<ERROR> request failed", "<ERROR>", "//server/share: access denied",
+  ]) {
+    const header = mismatch("03:12:03");
+    const output = cliOutputDiagnostic([header, line]);
+    assert.equal(output?.noticeOnly, false, line);
+    assert.equal(output?.rawOutput, header);
+    assert.ok(output?.detail.includes("工具输出异常"));
+  }
+});
+
+test("a panic cannot hide a separate authentication failure or expose stack details", () => {
+  const output = cliOutputDiagnostic([mismatch("03:12:03"), "authentication failed", "panic: private", "private.go:42"]);
+  assert.equal(output?.noticeOnly, false);
+  assert.match(output!.detail, /身份验证失败/);
+  assert.doesNotMatch(output!.detail, /private|panic/);
+  assert.doesNotMatch(output!.rawOutput ?? "", /private|panic/);
+});
+
+test("patch labels disambiguate equal suffixes and keep retry counts per file", () => {
+  const first = "D:/first/app/page.tsx";
+  const second = "D:/second/app/page.tsx";
+  const output = cliOutputDiagnostic([mismatch("03:12:03", first), mismatch("03:12:04", second), mismatch("03:12:05", first)]);
+  assert.deepEqual(output?.detail.split("\n"), [
+    first + " 未找到补丁要匹配的原文（2 次）。",
+    second + " 未找到补丁要匹配的原文。",
+  ]);
+});
+
+test("unrelated multiline stderr retains indentation and blank lines", () => {
+  const message = "build failure\n  first line\n\n    second line";
+  assert.equal(cliOutputDiagnostic([message])?.detail, "工具输出异常：" + message);
+});
+
+test("patch notices stay separate by path and stop at unrelated stderr", () => {
+  const headers = [mismatch("03:12:03"), mismatch("03:12:24", "/repo/other/page.spec.tsx")];
+  const output = cliOutputDiagnostic([...headers, "const x = 1;", "authentication failed", "await next()"]);
+  assert.equal(output?.noticeOnly, false);
+  assert.match(output!.detail, /library\/page.*\nother\/page/);
+  assert.match(output!.detail, /authentication failed\nawait next/);
+  assert.doesNotMatch(output!.detail, /。：|const x/);
+  assert.equal(cliOutputDiagnostic(["await next()"])?.noticeOnly, false);
+  assert.equal(cliOutputDiagnostic([...headers, "panic: internal diagnostic"])?.noticeOnly, false);
+});
 
 function event(id: string, type: string, payload: unknown): Event {
   return { id, type, payload, runId: "run-1", createdAt: at };

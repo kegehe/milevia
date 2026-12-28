@@ -103,28 +103,146 @@ export interface LogEntry {
 	text: string;
 }
 
-export interface RunLogPresentation {
-	label: '输出' | '错误输出' | '系统' | '警告' | '错误';
-	tone: '' | 'system' | 'is-info' | 'is-warning' | 'is-error';
+export const logStyles = {
+	system: { label: '系统', tone: 'system' },
+	command: { label: '命令', tone: 'is-command' },
+	info: { label: '输出', tone: 'is-info' },
+	success: { label: '成功', tone: 'is-success' },
+	warning: { label: '警告', tone: 'is-warning' },
+	error: { label: '错误', tone: 'is-error' },
+} as const;
+
+export type RunLogPresentation = typeof logStyles[keyof typeof logStyles];
+
+// 仅在分类副本中清理颜色与时间前缀，保留原文供渲染、复制。
+const ansiSequence = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const timestampPrefix = /^\[?(?:\d{4}-\d\d-\d\d[T ])?\d{1,2}:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:\d\d)?\]?[ \t]?/i;
+const errorHeader = /^(?:(?:error|fatal|panic|exception|traceback|failed)(?=$|[\s:：\[!])|err!|err_pnpm_|elifecycle\b|错误[：:]|失败[：:]|(?:构建|编译|启动(?:服务)?)失败)/i;
+const diagnosticError = /(?:^|\s)(?:error\s+TS\d+:|error\[E\d+\]|[\w.]+(?:Error|Exception):|command not found\b|cannot find module\b|no such file or directory\b|permission denied\b|failed to\b|build failed\b|internal server error\b|command failed\b)|:\s*not found\s*$/i;
+const warningHeader = /^(?:(?:warn(?:ing)?|deprecated)(?=$|[\s:：\[!])|(?:\([^)]+\)\s*)?(?:\[\w+\]\s*)?\w*Warning:|警告[：:])/i;
+const successMessage = /^(?:(?:found\s+)?0 errors?[.!]?(?:\s+watching for file changes\.?)?$|(?:build|compiled|built|compilation) (?:successful(?:ly)?|succeeded|completed successfully)\b)|(?:^|\s)完成[（(][\d.]+s[）)]$/i;
+
+const toolPrefix = /^[ \t]*\[(?!(?:error|warn(?:ing)?|fatal|Nest|PARSE_ERROR)\])([^\]\r\n]+)\][ \t]?/i;
+const nestPrefix = /^[ \t]*\[Nest\]\s+\d+\s+-\s+[^\r\n]{1,80}?\s+(?=(?:ERROR|WARN|FATAL|LOG|DEBUG|VERBOSE)\s)/;
+const transformFailure = /^Transform failed with [1-9]\d* errors?:/i;
+const parseDiagnostic = /^\[PARSE_ERROR\]/;
+const processExit = /^(?:(?:process|command|child process) )?exit code:?\s+(-?\d+)\b|(?:^|\s)exited with code:?\s+(-?\d+)[.!]?$/i;
+const compilerDiagnostic = /(?:\(\d+(?:,\d+)?\)|:\d+(?::\d+)?):\s*(?:fatal )?(error|warning)(?: [A-Z]+\d+)?:/i;
+
+// 保留缩进，用于判断 Python 源码行。堆栈和首行使用相同的前缀规则。
+function parseLog(entry: Pick<LogEntry, 'stream' | 'text'>) {
+	if (entry.stream === 'system') return { source: 'system', raw: '', presentation: logStyles.system };
+	let raw = entry.text.replace(ansiSequence, '').replace(timestampPrefix, '');
+	let source: string = entry.stream;
+	// concurrently 会将多个服务复用到同一管道。保留第一层服务名，避免串联不同服务的异常。
+	for (let depth = 0; depth < 8; depth++) {
+		const prefix = toolPrefix.exec(raw);
+		if (!prefix) break;
+		if (depth === 0) source += ':' + prefix[1];
+		raw = raw.slice(prefix[0].length).replace(timestampPrefix, '');
+	}
+	raw = raw.replace(nestPrefix, '');
+	return { source, raw, presentation: classifyMessage(raw.trim()) };
 }
 
-const errorLogPattern = /(?:^|\s)(?:error|failed|fatal|panic|exception|traceback)\b|\bERR!|[A-Za-z]+Error(?::|\b)|\b(?:not found|permission denied|exit code \d+|command not found|cannot find|no such file or directory)\b/i;
-const warningLogPattern = /(?:^|\s)(?:warn|warning)\b/i;
-// 构建工具把大量成功/进度信息也写到 stderr（如 cargo 的 Running/Finished/Compiling、
-// `Info Watching ...`）。这些行无害，不能落入“错误输出”，须归为普通“输出”。
-// 注意：`warning: ... generated N warnings` 这类汇总行以 warning 开头，已由
-// warningLogPattern 先接住归为“警告”，无需在此处理。
-const infoLogPattern = /(?:^|\s)(?:info|running|finished|compiling)\b/i;
-
 export function runLogPresentation(entry: Pick<LogEntry, 'stream' | 'text'>): RunLogPresentation {
-	if (entry.stream === 'system') return { label: '系统', tone: 'system' };
-	if (entry.stream === 'stdout') return { label: '输出', tone: '' };
-	if (errorLogPattern.test(entry.text)) return { label: '错误', tone: 'is-error' };
-	if (warningLogPattern.test(entry.text)) return { label: '警告', tone: 'is-warning' };
-	// stderr 里的无害信息/进度行归为普通“输出”，避免构建成功的工具被标成错误。
-	// 用独立 tone 让该行在 stderr 上仍显示正常（绿）徽标，而非默认的棕褐色错误徽标。
-	if (infoLogPattern.test(entry.text)) return { label: '输出', tone: 'is-info' };
-	return { label: '错误输出', tone: '' };
+	return parseLog(entry).presentation;
+}
+
+function classifyMessage(line: string): RunLogPresentation {
+	const message = line.replace(/^npm\s+/i, '');
+	if (/^\$\s+\S/.test(message)) return logStyles.command;
+	if (transformFailure.test(message) || parseDiagnostic.test(message)) return logStyles.error;
+	if (errorHeader.test(message) || /^\[(?:error|fatal)\]/i.test(message)) return logStyles.error;
+	if (warningHeader.test(message) || /^\[warn(?:ing)?\]/i.test(message)) return logStyles.warning;
+	// 汇总行中错误优先于警告，兼容两种排列顺序。
+	const summary = /^(?:found\s+)?(\d+) (errors?|warnings?)[,，]\s*(\d+) (errors?|warnings?)[.!]?$/i.exec(message);
+	if (summary) {
+		const errorsFirst = /^error/i.test(summary[2]);
+		if (Number(summary[errorsFirst ? 1 : 3])) return logStyles.error;
+		return Number(summary[errorsFirst ? 3 : 1]) ? logStyles.warning : logStyles.success;
+	}
+	const diagnostic = compilerDiagnostic.exec(message);
+	if (diagnostic) return diagnostic[1].toLowerCase() === 'warning' ? logStyles.warning : logStyles.error;
+	if (diagnosticError.test(message)) return logStyles.error;
+	if (/^(?:port\s+)?\d+ is (?:still )?occupied by\s+/i.test(message)) return logStyles.error;
+	const exit = processExit.exec(message);
+	if (exit) return Number(exit[1] ?? exit[2]) === 0 ? logStyles.success : logStyles.error;
+	if (/^(?:found\s+)?[1-9]\d* errors?\b/i.test(message)) return logStyles.error;
+	if (/^[1-9]\d* warnings?\b/i.test(message)) return logStyles.warning;
+	if (/^(?:build|compiled|built|compilation)\b/i.test(message)) {
+		if (/\b[1-9]\d* errors?\b/i.test(message)) return logStyles.error;
+		if (/\bwith (?:[1-9]\d* )?warnings?\b/i.test(message)) return logStyles.warning;
+	}
+	return successMessage.test(message) ? logStyles.success : logStyles.info;
+}
+
+export type LogFilter = 'all' | keyof typeof logStyles;
+
+const stackFrame = /^(?:at\s+(?=\S)(?:.*(?:\(|:\d+|\.java|<anonymous>|native\b))|Caused by:|Suppressed:|\.\.\. \d+ more|File ".+", line \d+|--- End of .*stack trace)/;
+const pythonException = /^[\w.]*(?:Error|Exception|Interrupt|Exit)(?::|$)/;
+
+export type StackContext = ReadonlyMap<string, "python" | "frames" | "transform">;
+
+// mergeLogs 更新行时替换对象，淘汰行后弱引用可回收。只缓存单行解析，堆栈关系随窗口重算。
+export function createLogClassifier() {
+	const cache = new WeakMap<LogEntry, ReturnType<typeof parseLog>>();
+	return (logs: LogEntry[], context?: StackContext) => classifyRunLogs(logs, context, cache);
+}
+
+export function classifyRunLogs(logs: LogEntry[], context?: StackContext, cache?: WeakMap<LogEntry, ReturnType<typeof parseLog>>) {
+	const stacks = new Map(context);
+	// 窗口外的异常只保留来源和类型，第一条仍可见的帧接替首行参与计数和跳转。
+	const truncated = new Set(stacks.keys());
+	const errors: LogEntry[] = [];
+	let warnings = 0;
+	const rows = logs.map(entry => {
+		let parsed = cache?.get(entry);
+		if (!parsed) {
+			parsed = parseLog(entry);
+			cache?.set(entry, parsed);
+		}
+		const { source, raw, presentation } = parsed;
+		if (presentation === logStyles.system) {
+			stacks.clear();
+			truncated.clear();
+		}
+		const stack = stacks.get(source);
+		const firstVisible = truncated.delete(source);
+		const line = stack ? raw.trim() : '';
+		// Vite 在失败摘要与第一条诊断之间可能输出空行，第二条诊断独立计数。
+		if (stack === 'transform' && !line) {
+			if (firstVisible) truncated.add(source);
+			return { entry, presentation, continuation: false };
+		}
+		if (stack === 'transform' && parseDiagnostic.test(line)) {
+			stacks.delete(source);
+			if (firstVisible) errors.push(entry);
+			return { entry, presentation, continuation: !firstVisible };
+		}
+		const pythonEnd = stack === 'python' && pythonException.test(line);
+		if (stack && (stackFrame.test(line) || pythonEnd ||
+			(stack === 'python' && /^\s+\S/.test(raw) && presentation === logStyles.info))) {
+			if (pythonEnd) stacks.delete(source);
+			if (firstVisible) errors.push(entry);
+			return { entry, presentation: logStyles.error, continuation: !firstVisible };
+		}
+		stacks.delete(source);
+		if (presentation === logStyles.error) {
+			errors.push(entry);
+			const kind = transformFailure.test(raw.trim()) ? 'transform'
+				: /Traceback \(most recent call last\)/i.test(entry.text) ? 'python' : 'frames';
+			stacks.set(source, kind);
+		}
+		if (presentation === logStyles.warning) warnings++;
+		return { entry, presentation, continuation: false };
+	});
+	return { rows, errors, warnings, stacks };
+}
+
+// 服务端按 ID 合并轮询和实时消息。无服务端 ID 的本地行只能按对象区分。
+export function runLogIdentity(entry: LogEntry): number | LogEntry {
+	return entry.id > 0 ? entry.id : entry;
 }
 
 export function runLogText(entry: Pick<LogEntry, 'stream' | 'text'>): string {

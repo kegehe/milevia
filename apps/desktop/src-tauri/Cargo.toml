@@ -1,6 +1,6 @@
 [package]
 name = "milevia-desktop"
-version = "0.1.16"
+version = "0.1.18"
 description = "Milevia Windows desktop host"
 authors = ["Milevia"]
 edition = "2021"

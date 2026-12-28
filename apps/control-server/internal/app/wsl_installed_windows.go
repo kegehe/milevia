@@ -6,48 +6,72 @@ import (
 	"os"
 	"path/filepath"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
-// wslInstalled 判断本机是否**真正安装**了 WSL，而不是只看 System32 里那个常驻的 wsl.exe 存根。
-//
-// 背景：现代 Windows 的 C:\Windows\System32\wsl.exe 是个存根，即使 WSL 完全没装也存在。
-// 未安装时执行它会弹出交互式“按任意键安装适用于 Linux 的 Windows 子系统…（60s 超时）”。
-// 对不使用 WSL 的机器，这是纯骚扰；所以拉起 wsl.exe 之前必须先过这道检查。
-//
-// 判定为“已安装”的廉价本地证据（任一成立即可，均无需提权）：
-//   - Store/MSIX 版 WSL 的实装位置 %ProgramFiles%\WSL\wsl.exe 存在；
-//   - 当前用户已注册至少一个 WSL 发行版（HKCU\...\Lxss 下有子键，覆盖 inbox 可选功能版）。
-//
-// WSL 已装但尚无发行版时，Program Files 检查仍为真；此时 `wsl.exe --list` 只返回空列表、
-// 不会弹安装提示，属正常路径。
 func wslInstalled() bool {
-	for _, env := range []string{"ProgramFiles", "ProgramW6432"} {
-		if dir := os.Getenv(env); dir != "" {
-			if info, err := os.Stat(filepath.Join(dir, "WSL", "wsl.exe")); err == nil && !info.IsDir() {
-				return true
+	_, err := wslExePath()
+	return err == nil
+}
+
+// System32 包含会提示安装的存根，卸载后也可能保留发行版目录和注册项。
+// 先确认运行时和对应服务，再使用明确的启动器路径，全程不执行探测命令。
+func wslExePath() (string, error) {
+	if wslServiceEnabled("WslService") {
+		for _, env := range []string{"ProgramW6432", "ProgramFiles"} {
+			dir := os.Getenv(env)
+			if filepath.IsAbs(dir) {
+				exe := filepath.Join(dir, "WSL", "wsl.exe")
+				if wslRuntimeFileExists(exe) {
+					return exe, nil
+				}
 			}
 		}
 	}
-	key, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Lxss`, registry.READ)
+	if wslServiceEnabled("LxssManager") && wslInboxServiceDLLExists() {
+		dir, err := windows.GetSystemDirectory()
+		if err != nil {
+			return "", err
+		}
+		exe := filepath.Join(dir, "wsl.exe")
+		if wslRuntimeFileExists(exe) {
+			return exe, nil
+		}
+	}
+	return "", errWSLNotInstalled
+}
+
+func wslRuntimeFileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func wslInboxServiceDLLExists() bool {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\LxssManager\Parameters`, registry.QUERY_VALUE)
 	if err != nil {
 		return false
 	}
 	defer key.Close()
-	names, err := key.ReadSubKeyNames(0)
+	dll, valueType, err := key.GetStringValue("ServiceDll")
 	if err != nil {
 		return false
 	}
-	for _, name := range names {
-		distro, err := registry.OpenKey(key, name, registry.QUERY_VALUE)
+	if valueType == registry.EXPAND_SZ {
+		dll, err = registry.ExpandString(dll)
 		if err != nil {
-			continue
-		}
-		distroName, _, err := distro.GetStringValue("DistributionName")
-		distro.Close()
-		if err == nil && distroName != "" {
-			return true
+			return false
 		}
 	}
-	return false
+	return filepath.IsAbs(dll) && wslRuntimeFileExists(dll)
+}
+
+func wslServiceEnabled(name string) bool {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\`+name, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer key.Close()
+	start, _, err := key.GetIntegerValue("Start")
+	return err == nil && (start == windows.SERVICE_AUTO_START || start == windows.SERVICE_DEMAND_START)
 }

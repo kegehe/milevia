@@ -1051,7 +1051,7 @@
 .insight-edit-field > span { color: #5d766c; font-size: 11px; font-weight: 700; }
 .insight-edit-field input,
 .insight-edit-field textarea,
-.insight-edit-field select {
+.insight-edit-field .custom-select-trigger {
   width: 100%;
   border: 1px solid #c5dad0;
   border-radius: 6px;
@@ -1064,8 +1064,8 @@
 }
 .insight-edit-field input:focus,
 .insight-edit-field textarea:focus,
-.insight-edit-field select:focus { outline: none; border-color: #55a697; box-shadow: 0 0 0 3px #d9eee2; }
-.insight-edit-severity select { max-width: 220px; }
+.insight-edit-field .custom-select-trigger:focus { outline: none; border-color: #55a697; box-shadow: 0 0 0 3px #d9eee2; }
+.insight-edit-severity .custom-select-trigger { max-width: 220px; }
 .insight-card.editing .insight-card-actions { justify-content: flex-end; border-top: 1px solid #e5eee8; padding-top: 10px; }
 .insight-card.editing .insight-card-actions button.secondary,
 .insight-card.editing .insight-card-actions button.primary { margin: 0; }

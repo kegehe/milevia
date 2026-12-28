@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -25,12 +25,13 @@ const transport = `
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import fs from "node:fs";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, rmSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const run = childProcess.execFileSync;
+let failNextAssetDelete = Boolean(process.env.FIXTURE_GH_DELETE_FAIL_ONCE);
 if (process.env.FIXTURE_INTERRUPT_DRAFT) {
   const rename = fs.renameSync;
   const draft = resolve(dirname(process.argv[1]), "..", "latest.json");
@@ -74,6 +75,41 @@ childProcess.execFileSync = (command, args, options) => {
   }
   if (command === "gh") {
     if (!process.env.FIXTURE_GITHUB) throw new Error("fixture GitHub is disabled");
+    if (args[0] === "api") {
+      const endpoint = args.at(-1);
+      if (args.includes("--method") && args[args.indexOf("--method") + 1] === "DELETE") {
+        if (failNextAssetDelete) {
+          failNextAssetDelete = false;
+          throw new Error("fixture transient GitHub delete failure");
+        }
+        const identity = endpoint.split("/").at(-1);
+        const separator = identity.indexOf("__");
+        const tag = identity.slice(0, separator);
+        const name = identity.slice(separator + 2);
+        rmSync(join(process.env.FIXTURE_ROOT, "github", tag, name), { force: true });
+        return;
+      }
+      assert.match(endpoint, /\/releases\?per_page=100$/);
+      const releaseRoot = join(process.env.FIXTURE_ROOT, "github");
+      const releases = existsSync(releaseRoot)
+        ? readdirSync(releaseRoot, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => {
+            const directory = join(releaseRoot, entry.name);
+            const files = readdirSync(directory, { withFileTypes: true }).filter((file) => file.isFile());
+            return {
+              tag_name: entry.name,
+              published_at: statSync(directory).mtime.toISOString(),
+              assets: files.map((file) => ({
+                id: entry.name + "__" + file.name,
+                name: file.name,
+                created_at: statSync(join(directory, file.name)).mtime.toISOString(),
+              })),
+            };
+          })
+        : [];
+      return JSON.stringify([releases]);
+    }
     if (args[0] === "release") assert.deepEqual(args.slice(-2), ["--repo", "fixture/milevia"]);
     if (args[1] === "view" && process.env.FIXTURE_REPLACE_INSTALLER) {
       writeFileSync(process.env.FIXTURE_REPLACE_INSTALLER, "subsequent local build");
@@ -188,7 +224,7 @@ async function fixture(t) {
   put(published, apk("1.3.0"), "published apk");
   const fallbackPath = put(project, "latest.json", fallback);
   const preview = join(project, "release/updates/latest.json");
-  for (const file of ["release.mjs", "release-mobile.mjs", "lib/update-manifest.mjs", "lib/release-artifacts.mjs"]) {
+  for (const file of ["release.mjs", "release-mobile.mjs", "lib/update-manifest.mjs", "lib/release-artifacts.mjs", "lib/release-cleanup.mjs"]) {
     const dest = join(project, "scripts", file);
     mkdirSync(dirname(dest), { recursive: true });
     copyFileSync(new URL(file, import.meta.url), dest);
@@ -716,6 +752,43 @@ test("SCP 上传期间另一端试打包时使用本次发布自己的清单", l
   assert.equal(after.version, "2.0.0");
   assert.deepEqual(after.platforms[android], online.platforms[android]);
   await assertDownloads(after, { [desktop]: "new exe fixture", [android]: "published apk" });
+});
+
+test("GitHub 清理只删超出保留期且未被线上 Pages 引用的资产", linuxOnly, async (t) => {
+  const { published, release, put } = await fixture(t);
+  put(published, "pages/latest.json", {
+    version: "1.1.0",
+    notes: "Pages 仍引用的旧 Windows 包",
+    pub_date: date,
+    platforms: {
+      [desktop]: {
+        signature: "old Windows signature",
+        url: `https://github.com/fixture/milevia/releases/download/v1.1.0/${exe("1.1.0")}`,
+      },
+    },
+  });
+  const oldTime = Date.now() - 30 * 86400_000;
+  let referencedAsset;
+  let expiredAsset;
+  for (let index = 0; index < 8; index++) {
+    const version = `1.0.${index}`;
+    const path = put(published, `github/v${version}/${exe(version)}`, `old release ${version}`);
+    utimesSync(path, new Date(oldTime + index * 1000), new Date(oldTime + index * 1000));
+    const releaseDir = join(published, `github/v${version}`);
+    utimesSync(releaseDir, new Date(oldTime + index * 1000), new Date(oldTime + index * 1000));
+    if (index === 1) referencedAsset = path;
+    if (index === 0) expiredAsset = path;
+  }
+
+  const result = await release(desktop, "2.0.0", ["--deploy"], {
+    FIXTURE_GITHUB: "1",
+    FIXTURE_GH_DELETE_FAIL_ONCE: "1",
+  });
+
+  assert.match(result.stdout, /GitHub 历史安装包清理完成/);
+  assert.equal(existsSync(referencedAsset), true);
+  assert.equal(existsSync(expiredAsset), false);
+  assert.equal(existsSync(join(published, "github/v2.0.0", exe("2.0.0"))), true);
 });
 
 test("GitHub 上传使用主源已经校验的安装包，即使原构建产物被替换", linuxOnly, async (t) => {

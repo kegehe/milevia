@@ -1,4 +1,5 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import CustomSelect from "../../components/CustomSelect";
 
 import { toast } from "sonner";
 
@@ -218,7 +219,7 @@ interface GitWorkbenchProps {
   active: boolean;
   /**
    * 手机端形态：变更列表与 diff **两级推进**（桌面端是两栏并排），
-   * 操作记录的原生 `<select>` 换成胶囊，diff 软换行。
+   * 操作记录的原生 `custom dropdown` 换成胶囊，diff 软换行。
    *
    * 与 `FilesPanel` 的 `mobile` 同构 —— 那一支的实际体量只有"一个 prop + 一批 CSS"，
    * 见 docs/41 §6.2。
@@ -1003,7 +1004,7 @@ export function GitBar({ snapshot, loading, mutating, refreshing, operations, pr
       <button type="button" className={`git-refresh${refreshing ? " spinning" : ""}`} title={refreshing ? GIT_REFRESH_IN_PROGRESS : "刷新仓库状态"} aria-label={refreshing ? GIT_REFRESH_IN_PROGRESS : "刷新仓库状态"} disabled={refreshing || Boolean(mutating)} onClick={requestRefresh}><RefreshIcon /></button>
       <button type="button" ref={opsTriggerRef} className={`git-ops-trigger${opsOpen ? " active" : ""}${needsAttention ? " attention" : ""}`} title="操作记录" aria-label="操作记录" aria-expanded={opsOpen} aria-controls="git-ops-popover" disabled={operations.length === 0} onClick={() => setOpsOpen(!opsOpen)}><HistoryIcon />{needsAttention ? <i className="git-ops-dot" aria-hidden="true" /> : null}</button>
     </div>
-    {opsOpen && <div id="git-ops-popover" ref={opsPopoverRef} className="git-ops-popover" role="dialog" aria-label="操作记录"><header><div><span>审计记录</span><h3>操作记录</h3></div><button type="button" className="git-confirmation-close" title="关闭" aria-label="关闭" onClick={() => setOpsOpen(false)}><CloseIcon /></button></header><div className="git-ops-popover-body"><div className="git-ops-filters">{mobile ? <><FilterChips label="按操作类型筛选" value={opsType} options={[{ value: "", label: "全部类型" }, ...OPERATION_TYPE_VALUES.map((value) => ({ value, label: operationTypeLabel(value) }))]} onChange={setOpsType} /><FilterChips label="按操作状态筛选" value={opsStatus} options={[{ value: "", label: "全部状态" }, ...OPERATION_STATUS_VALUES.map((value) => ({ value, label: operationStatusLabel(value) }))]} onChange={setOpsStatus} /></> : <><select value={opsType} aria-label="按操作类型筛选" onChange={(event) => setOpsType(event.target.value)}><option value="">全部类型</option>{OPERATION_TYPE_VALUES.map((value) => <option key={value} value={value}>{operationTypeLabel(value)}</option>)}</select><select value={opsStatus} aria-label="按操作状态筛选" onChange={(event) => setOpsStatus(event.target.value)}><option value="">全部状态</option>{OPERATION_STATUS_VALUES.map((value) => <option key={value} value={value}>{operationStatusLabel(value)}</option>)}</select></>}<div className="git-ops-search"><input type="text" value={opsQuery} placeholder="搜索操作…" aria-label="搜索操作记录" onChange={(event) => setOpsQuery(event.target.value)} />{opsQuery ? <button type="button" className="git-history-search-clear" title="清除搜索" aria-label="清除搜索" onClick={() => setOpsQuery("")}>×</button> : null}</div></div><Operations operations={opsItems} loading={opsLoading} />{opsHasMore && !opsLoading ? <button type="button" className="git-ops-load-more" onClick={loadMoreOps}>加载更多操作</button> : null}</div></div>}
+    {opsOpen && <div id="git-ops-popover" ref={opsPopoverRef} className="git-ops-popover" role="dialog" aria-label="操作记录"><header><div><span>审计记录</span><h3>操作记录</h3></div><button type="button" className="git-confirmation-close" title="关闭" aria-label="关闭" onClick={() => setOpsOpen(false)}><CloseIcon /></button></header><div className="git-ops-popover-body"><div className="git-ops-filters">{mobile ? <><FilterChips label="按操作类型筛选" value={opsType} options={[{ value: "", label: "全部类型" }, ...OPERATION_TYPE_VALUES.map((value) => ({ value, label: operationTypeLabel(value) }))]} onChange={setOpsType} /><FilterChips label="按操作状态筛选" value={opsStatus} options={[{ value: "", label: "全部状态" }, ...OPERATION_STATUS_VALUES.map((value) => ({ value, label: operationStatusLabel(value) }))]} onChange={setOpsStatus} /></> : <><CustomSelect value={opsType} aria-label="按操作类型筛选" onChange={value => setOpsType(value)} options={[{ value: "", label: "全部类型" }, ...OPERATION_TYPE_VALUES.map((value) => ({ value: value, label: operationTypeLabel(value) }))]} /><CustomSelect value={opsStatus} aria-label="按操作状态筛选" onChange={value => setOpsStatus(value)} options={[{ value: "", label: "全部状态" }, ...OPERATION_STATUS_VALUES.map((value) => ({ value: value, label: operationStatusLabel(value) }))]} /></>}<div className="git-ops-search"><input type="text" value={opsQuery} placeholder="搜索操作…" aria-label="搜索操作记录" onChange={(event) => setOpsQuery(event.target.value)} />{opsQuery ? <button type="button" className="git-history-search-clear" title="清除搜索" aria-label="清除搜索" onClick={() => setOpsQuery("")}>×</button> : null}</div></div><Operations operations={opsItems} loading={opsLoading} />{opsHasMore && !opsLoading ? <button type="button" className="git-ops-load-more" onClick={loadMoreOps}>加载更多操作</button> : null}</div></div>}
   </div>;
 }
 
@@ -1023,10 +1024,10 @@ function CloseIcon() { return <svg viewBox="0 0 16 16" width="16" height="16" fi
 function HistoryIcon() { return <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M3.2 8a4.8 4.8 0 1 1 1.4 3.4" /><path d="M3 4.2v3.4h3.4" /><path d="M8 5v3l2 1.4" /></svg>; }
 
 /**
- * 筛选用的胶囊行（**只在手机端**替代原生 `<select>`）。
+ * 筛选用的胶囊行（**只在手机端**替代原生 `custom dropdown`）。
  *
- * 原生 `<select>` 在手机端本项目明令不用：它的弹层由系统绘制、样式一行都管不到，
- * 而这页的其余分类栏（任务队列等）一直是胶囊行。桌面端保持 `<select>` 不变 ——
+ * 原生 `custom dropdown` 在手机端本项目明令不用：它的弹层由系统绘制、样式一行都管不到，
+ * 而这页的其余分类栏（任务队列等）一直是胶囊行。桌面端保持 `custom dropdown` 不变 ——
  * 那里它更好用（可键盘操作、选项多时不需要横向滚动）。
  */
 function FilterChips({ label, value, options, onChange }: { label: string; value: string; options: Array<{ value: string; label: string }>; onChange: (value: string) => void }) {

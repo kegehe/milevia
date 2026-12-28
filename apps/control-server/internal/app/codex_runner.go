@@ -268,6 +268,13 @@ func codexExecArgs(request AgentRunRequest, profileArgs []string, schemaPath, po
 }
 
 func (r *codexCLIRunner) Run(ctx context.Context, request AgentRunRequest, sink AgentRunSink) error {
+	if instructions, ok := codexReviewInstructions(request.AgentID, request.Prompt); ok {
+		if len(request.Attachments) > 0 {
+			return errors.New("Codex 原生代码审查当前不支持附件，请先移除附件")
+		}
+		request.Prompt = instructions
+		return r.runReview(ctx, request, sink)
+	}
 	if runtime.GOOS == "windows" {
 		if err := validateAttachmentShimArgs(r.codexBinary(), request.Attachments); err != nil {
 			return err
@@ -339,6 +346,71 @@ func (r *codexCLIRunner) Run(ctx context.Context, request AgentRunRequest, sink 
 	if err != nil {
 		return fmt.Errorf(codexExitPrefix+"%w", err)
 	}
+	return nil
+}
+
+func (r *codexCLIRunner) runReview(ctx context.Context, request AgentRunRequest, sink AgentRunSink) error {
+	profileArgs, environment, closeProfile, err := r.profileLaunch(ctx, request.Profile)
+	if err != nil {
+		return err
+	}
+	defer closeProfile()
+
+	args := codexReviewArgs(request, profileArgs)
+	if request.Prompt != "" {
+		args = append(args, "-")
+	}
+	cmd := codexCommandContext(context.Background(), r.codexBinary(), args...)
+	cmd.Dir = request.ProjectPath
+	cmd.Env = environment
+	if request.Prompt != "" {
+		cmd.Stdin = strings.NewReader(request.Prompt)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("open Codex review stdout: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return fmt.Errorf("open Codex review stderr: %w", err)
+	}
+	if err := startOrdinaryCLICommand(ctx, cmd, r.config); err != nil {
+		return fmt.Errorf("start Codex review: %w", err)
+	}
+	releaseTree := containAgentProcess(cmd)
+	defer releaseTree()
+	done := make(chan struct{})
+	defer close(done)
+	go watchAgentProcess(ctx, cmd, nil, done, stdout, stderr)
+
+	var output bytes.Buffer
+	outputWriter := &cappedWriter{buf: &output, limit: maxCodexReviewOutputBytes + 1}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(outputWriter, stdout)
+	}()
+	go func() {
+		defer wg.Done()
+		readCodexStderr(stderr, sink)
+	}()
+	wg.Wait()
+	err = waitOrdinaryCLICommand(cmd)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return fmt.Errorf(codexExitPrefix+"%w", err)
+	}
+	if output.Len() > maxCodexReviewOutputBytes {
+		return errors.New("Codex review output exceeded the size limit")
+	}
+	review := strings.TrimSpace(output.String())
+	if review == "" {
+		return errors.New("Codex review completed without a report")
+	}
+	sink.AssistantText(redactCodexText(review), "")
 	return nil
 }
 
@@ -793,6 +865,16 @@ func readCodexJSONL(ctx context.Context, reader io.Reader, sink AgentRunSink, pr
 	}
 }
 
+// PowerShell 5.1 默认按本地代码页读取无 BOM 文件。父进程的输出编码无法改变
+// 子进程 Get-Content 的解码方式。只在发给模型的会话上下文里提示，不改用户配置。
+func withCodexEncodingHint(agent string, target agentTargetEnv, prompt string) string {
+	if agent != "codex" || target != agentTargetEnvWindows {
+		return prompt
+	}
+	const hint = "Windows 文件操作提示：在 PowerShell 中读取 UTF-8 源文件请用 Get-Content -LiteralPath $path -Encoding UTF8。遇到乱码或异常问号，先用 [IO.File]::ReadAllBytes($path) 核对原始字节，按实际编码重读后再生成补丁，不要用损坏的文本匹配。写入时保留原编码、BOM 和换行格式。"
+	return hint + "\n\n" + prompt
+}
+
 func readCodexStderr(reader io.Reader, sink AgentRunSink) {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
@@ -919,7 +1001,7 @@ func codexDiagnostic(value string) string {
 	if len(value) <= maxCodexDiagnosticBytes {
 		return value
 	}
-	return value[:maxCodexDiagnosticBytes] + "... [TRUNCATED]"
+	return truncateUTF8(value, maxCodexDiagnosticBytes) + "... [TRUNCATED]"
 }
 
 const (

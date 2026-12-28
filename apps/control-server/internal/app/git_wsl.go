@@ -52,7 +52,7 @@ func (b *wslGitBackend) command(ctx context.Context, repo, program string, args 
 }
 
 func (b *wslGitBackend) scriptCommand(ctx context.Context, script string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "wsl.exe", "-d", b.distro, "--", "sh", "-c", wslEncodeArg(script))
+	cmd := wslCommand(ctx, "-d", b.distro, "--", "sh", "-c", wslEncodeArg(script))
 	cmd.Env = gitCommandEnvironment(os.Environ())
 	configureProcessGroup(cmd)
 	return cmd

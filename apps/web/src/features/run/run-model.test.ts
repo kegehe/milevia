@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { createRunCommand, isRunnableCommand, renameEnvironmentVariable, runCommandLabel, runDurationLabel, runLogPresentation, runLogText, selectedRunCommand, withRunCommands, type RunConfig } from "./run-model.ts";
+import { createLogClassifier, classifyRunLogs, createRunCommand, isRunnableCommand, renameEnvironmentVariable, runCommandLabel, runDurationLabel, runLogIdentity, runLogPresentation, runLogText, selectedRunCommand, withRunCommands, type RunConfig } from "./run-model.ts";
 
 function baseConfig(overrides: Partial<RunConfig> = {}): RunConfig {
 	return { workDir: "", command: "", envVars: {}, executionTarget: "auto", commands: [], selectedCommandId: "", ...overrides };
@@ -143,13 +143,33 @@ test("shows the original error log text verbatim", () => {
   assert.equal(runLogText({ stream: "stderr", text: "错误：配置无效" }), "错误：配置无效");
 });
 
-test("reserves room for semantic labels and lets their colors override stderr", () => {
-	const styles = readFileSync(new URL("../../run.css", import.meta.url), "utf8");
+test("两个输出通道按相同规则分类，原文保持不变", () => {
+	const examples = {
+		命令: ["$ node scripts/dev.mjs", "$ pnpm build:preview && pnpm --filter @aurum/api build", "$ tsc -p tsconfig.json", "$ nest build", "14:08:34 \x1b[31m$ echo Error: failed\x1b[0m"],
+		输出: ["[dev] 检查端口占用...", "[ports] 3000 is free", "Listening on port 3000", "Use --warning to show warnings", "$  ", "No errors found"],
+		成功: ["[dev] build:api 完成（4.7s）", "Found 0 errors.", "0 errors, 0 warnings", "Build completed successfully", "Process exited with code 0"],
+		警告: ["npm WARN deprecated xyz", "[api] [WARN] failed to load optional plugin", "0 errors, 2 warnings", "警告：配置缺失", "(node:123) [DEP0005] DeprecationWarning: Buffer"],
+		错误: ["npm ERR! code ERESOLVE", " ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL  build", "[14:08:35] \x1b[31merror TS2322: Type\x1b[0m", "src/main.ts(1,2): error TS2304: name", "Process exited with code 1", "Found 1 error.", "错误：配置无效", "sh: vite: not found", "TypeError: invalid", "[dev] build failed", "[vite] Internal server error: invalid import", "[dev] [ERROR] invalid", "Exit code: 2", "[dev] 构建失败"],
+	};
+	for (const stream of ["stdout", "stderr"] as const) {
+		for (const [label, lines] of Object.entries(examples)) {
+			for (const text of lines) {
+				const entry = { stream, text };
+				assert.equal(runLogPresentation(entry).label, label, text);
+				assert.equal(runLogText(entry), text);
+			}
+		}
+	}
+	assert.equal(runLogPresentation({ stream: "system", text: "Error: stopped" }).label, "系统");
+});
 
+test("日志徽标按语义着色，不依赖输出通道", () => {
+	const styles = readFileSync(new URL("../../run.css", import.meta.url), "utf8");
 	assert.match(styles, /grid-template-columns:\s*70px\s+52px\s+minmax\(0,\s*1fr\)/);
-	assert.ok(styles.indexOf(".run-log-line.stderr .run-log-stream") < styles.indexOf(".run-log-line.is-warning .run-log-stream"));
-	assert.ok(styles.indexOf(".run-log-line.stderr .run-log-stream") < styles.indexOf(".run-log-line.is-info .run-log-stream"));
-	assert.match(styles, /\.run-log-line\.is-error \.run-log-stream\s*\{/);
+	assert.doesNotMatch(styles, /\.run-log-line\.(stderr|stdout)/);
+	for (const tone of ["system", "is-command", "is-success", "is-warning", "is-error"]) {
+		assert.ok(styles.includes(".run-log-line." + tone + " .run-log-stream"));
+	}
 });
 
 test("runDurationLabel 按分钟向上取整，满一小时换算成小时", () => {
@@ -164,4 +184,124 @@ test("runDurationLabel 对非法或未来的时间返回空串（算不出不许
 	const now = Date.parse("2026-10-10T12:00:00Z");
 	assert.equal(runDurationLabel("not-a-time", now), "");
 	assert.equal(runDurationLabel("2026-10-10T12:00:01Z", now), "");
+});
+
+test("堆栈只计一次错误，保留交错的进度行并在系统事件处断开", () => {
+	const lines = ["Error: bad", "progress", "    at main (index.js:1)", "Caused by: TypeError: bad", "warning: test", "    at unrelated", "Traceback (most recent call last):", '  File "a.py", line 1', "    raise ValueError()", "ValueError: bad", "Error: second", "stop", "    at unrelated"];
+	const { rows, errors, warnings } = classifyRunLogs(lines.map((text, id) => ({
+		id, text, timestamp: "", stream: id === 11 ? "system" : id === 1 ? "stdout" : "stderr",
+	})));
+	assert.deepEqual(errors.map(entry => entry.id), [0, 6, 10]);
+	assert.equal(warnings, 1);
+	assert.deepEqual(rows.filter(row => row.continuation).map(row => row.entry.id), [2, 3, 7, 8, 9]);
+	assert.deepEqual(rows.filter(row => row.presentation.label === "错误").map(row => row.entry.id), [0, 2, 3, 6, 7, 8, 9, 10]);
+});
+
+test("工具前缀、文件位置和构建汇总不掩盖实际级别", () => {
+	const examples = [
+		["[Nest] 123 - 12/27/2026, 2:08:38 PM ERROR [Server] boom", "错误"],
+		["[Nest] 123 - 12/27/2026, 2:08:38 PM WARN [Server] timeout", "警告"],
+		["foo.cpp:8:2: error: invalid", "错误"],
+		["main.cs(5,3): warning CS0001: failed to load", "警告"],
+		["error.log updated", "输出"],
+		["warning.json saved", "输出"],
+		["Build completed successfully with 2 warnings", "警告"],
+		["Compiled with warnings.", "警告"],
+		["Build completed with 2 errors", "错误"],
+		["[dev] $ node error.js", "命令"],
+	];
+	for (const [text, expected] of examples) {
+		assert.equal(runLogPresentation({ stream: "stdout", text }).label, expected, text);
+	}
+});
+
+test("带服务名和时间的堆栈跟随异常，普通英文句子不并入堆栈", () => {
+	const lines = ["[api] Error: crash", "[api]     at main (a.js:5:2)", "14:08:34 [api] at a.js:6:2", "at noon", "[api] Traceback (most recent call last):", '[api]   File "main.py", line 1', "[api]     raise Exception()", "[api] Exception: bad"];
+	const { rows, errors } = classifyRunLogs(lines.map((text, id) => ({ id, text, timestamp: "", stream: "stderr" })));
+	assert.deepEqual(errors.map(entry => entry.id), [0, 4]);
+	assert.deepEqual(rows.filter(row => row.continuation).map(row => row.entry.id), [1, 2, 5, 6, 7]);
+});
+
+test("并行启动的服务各自关联堆栈，命令和退出信息保留所属服务的语义", () => {
+	const lines = [
+		"\x1b[34m[api]\x1b[0m [Nest] 42 - 12/27/2026, 2:08:38 PM ERROR [Server] boom",
+		"[worker] at main (a.js:1)", "[worker] Error: stopped", "[web] $ pnpm dev",
+		"[api]     at start (api.js:1)", "[worker]     at stop (worker.js:2)",
+		"[api] node scripts/dev-api.mjs exited with code 1",
+		"[web] pnpm --filter @aurum/web dev exited with code 0",
+		"[dev] 启动服务失败：spawn ENOENT", "[ports] 3000 is still occupied by 123",
+		"[ports] 3001 is free", "[api] $ echo exited with code 1",
+	];
+	const { rows, errors } = classifyRunLogs(lines.map((text, id) => ({ id, text, timestamp: "", stream: "stderr" })));
+	assert.deepEqual(errors.map(entry => entry.id), [0, 2, 6, 8, 9]);
+	assert.deepEqual(rows.filter(row => row.continuation).map(row => row.entry.id), [4, 5]);
+	assert.deepEqual(rows.map(row => row.presentation.label), [
+		"错误", "输出", "错误", "命令", "错误", "错误", "错误", "成功", "错误", "错误", "输出", "命令",
+	]);
+});
+
+test("缓存命中时仍按当前窗口重算堆栈，替换同 ID 的行后重新分类", () => {
+	const classify = createLogClassifier();
+	const head = { id: 1, stream: "stderr" as const, text: "Error: test", timestamp: "" };
+	const frame = { ...head, id: 2, text: "    at main (a.js:1)" };
+	assert.equal(classify([head, frame]).rows[1].continuation, true);
+	assert.equal(classify([frame]).rows[0].presentation.label, "输出");
+	const updated = classify([{ ...head, text: "warning: test" }, frame]);
+	assert.equal(updated.errors.length, 0);
+	assert.equal(updated.warnings, 1);
+	assert.equal(updated.rows[1].continuation, false);
+});
+
+test("时间戳保留 Python 源码缩进，指示符和异常末行不重复计数", () => {
+	const lines = ["Traceback (most recent call last):", '  File "sample.py", line 1, in <module>', "    result = 1/0", "             ~^~", "ZeroDivisionError: division by zero", "    at noon"];
+	const { rows, errors } = classifyRunLogs(lines.map((line, id) => ({ id, text: "[api] 14:08:34 " + line, timestamp: "", stream: "stderr" })));
+	assert.equal(errors.length, 1);
+	assert.deepEqual(rows.filter(row => row.continuation).map(row => row.entry.id), [1, 2, 3, 4]);
+});
+
+test("混合汇总优先报告错误，缩进的普通句子不当作调用栈", () => {
+	const lines = ["0 warnings, 1 error", "    at noon", "2 warnings, 1 error", "0 warnings, 0 errors", "1 warning, 0 errors", "[api]   [worker] $ node dev.js"];
+	const { rows } = classifyRunLogs(lines.map((text, id) => ({ id, text, timestamp: "", stream: "stdout" })));
+	assert.deepEqual(rows.map(row => row.presentation.label), ["错误", "输出", "错误", "成功", "警告", "命令"]);
+});
+
+test("同 ID 刷新保留定位，满窗口仅淘汰旧错误时可见末行不变", () => {
+	const classify = createLogClassifier();
+	const logs = Array.from({ length: 2000 }, (_, i) => ({
+		id: i + 1, timestamp: "", stream: "stderr" as const, text: i < 100 ? "Error: old" : "progress",
+	}));
+	const initial = classify(logs).errors;
+	const updated = { ...logs[0], text: "Error: updated" };
+	assert.equal(runLogIdentity(initial[0]), runLogIdentity(updated));
+	const next = classify([...logs.slice(1), { ...logs[1999], id: 2001 }]).errors;
+	assert.equal(next.length, 99);
+	assert.equal(runLogIdentity(initial[99]), runLogIdentity(next[98]));
+	assert.notEqual(runLogIdentity(updated), runLogIdentity({ ...updated, id: 2002 }));
+	const local = { ...updated, id: 0 };
+	assert.notEqual(runLogIdentity(local), runLogIdentity({ ...local }));
+});
+
+test("窗口淘汰异常首行后，第一条保留的栈帧可定位，清空或更换来源不会延续", () => {
+	const classify = createLogClassifier();
+	const lines = ["[api] Error: bad", "[worker] at other (other.js:1)", "[api] at main (a.js:1)", "[api] at caller (b.js:2)"];
+	const logs = lines.map((text, id) => ({ id, text, stream: "stderr" as const, timestamp: "" }));
+	const { stacks } = classify(logs.slice(0, 1));
+	const remaining = classify(logs.slice(1), stacks);
+	assert.deepEqual(remaining.errors, [logs[2]]);
+	assert.deepEqual(remaining.rows.map(row => row.presentation.label), ["输出", "错误", "错误"]);
+	assert.deepEqual(remaining.rows.map(row => row.continuation), [false, false, true]);
+	const next = classify(logs.slice(1, 3), stacks);
+	assert.deepEqual(classify(logs.slice(3), next.stacks).errors, [logs[3]]);
+	assert.equal(classify(logs.slice(1)).errors.length, 0);
+	assert.equal(classify([{ ...logs[0], stream: "system" }, ...logs.slice(1)], stacks).errors.length, 0);
+});
+
+test("Vite 转换失败摘要和首条解析诊断只计一次，独立诊断仍为错误", () => {
+	const lines = ["Transform failed with 1 error:", "", "\x1b[31m[PARSE_ERROR] \x1b[0mUnexpected token"];
+	const logs = lines.map((text, id) => ({ id, text, stream: "stderr" as const, timestamp: "" }));
+	const { rows, errors } = classifyRunLogs(logs);
+	assert.deepEqual(errors, [logs[0]]);
+	assert.equal(rows[2].continuation, true);
+	assert.equal(rows[2].presentation.label, "错误");
+	assert.deepEqual(classifyRunLogs(logs.slice(2)).errors, [logs[2]]);
 });

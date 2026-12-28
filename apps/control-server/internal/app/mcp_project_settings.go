@@ -68,6 +68,9 @@ func setProjectMCPAllowMcpJson(ctx context.Context, db interface {
 // projectMcpJSONServerNames 读取项目根目录 `.mcp.json` 里声明的 server 名。
 // 只用于展示「放行后会被加载哪些 server」，不参与注入（注入始终由 Milevia 数据库决定）。
 func projectMcpJSONServerNames(projectPath string) []string {
+	if !wslUncHostAccessible(projectPath) {
+		return nil
+	}
 	path := filepath.Join(projectPath, ".mcp.json")
 	raw, err := os.ReadFile(path)
 	if err != nil {

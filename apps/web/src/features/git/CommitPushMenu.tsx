@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import CustomSelect from "../../components/CustomSelect";
 
 import { commitPushMenuHint, commitPushMenuLabel, type CommitPushTarget } from "./git-model";
 
@@ -21,7 +22,7 @@ const MENU_SPACE = 96;
  * 挂到 body 上、用触发键的屏幕坐标定位，两个问题都没有
  * （与 .model-menu / ContextMenu 同一套做法）。
  *
- * 为什么不用原生 <select>：本项目手机端明令不用原生 <select>，
+ * 为什么不用原生 custom dropdown：本项目手机端明令不用原生 custom dropdown，
  * 桌面端也要跟"不用原生控件"这条一致，所以自己画。
  */
 export function CommitPushMenu({ target, disabledReason, buttonDisabled = false, onPick }: {

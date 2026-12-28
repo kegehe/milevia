@@ -1547,6 +1547,7 @@ func (s *Server) routes() http.Handler {
 	r.Get("/api/projects/{projectID}/git/summary", s.gitSummary)
 	r.Get("/api/projects/{projectID}/github/remotes", s.githubProjectRemotes)
 	r.Get("/api/projects/{projectID}/github/pulls", s.githubProjectPulls)
+	r.Get("/api/projects/{projectID}/github/actions/runs", s.githubProjectActionsRuns)
 	r.Get("/api/projects/{projectID}/github/pulls/{number}/checks", s.githubProjectChecks)
 	r.Post("/api/projects/{projectID}/github/pulls/{number}/preview", s.githubPreviewFailure)
 	r.Post("/api/projects/{projectID}/github/send", s.githubSendFailure)
@@ -4305,8 +4306,8 @@ func (s *Server) deleteConversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var projectID, status string
-	err := s.db.QueryRowContext(s.runtimeCtx, `select p.id,c.status from conversations c join projects p on p.id=c.project_id where c.id=?`, conversationID).Scan(&projectID, &status)
+	var projectID, status, title string
+	err := s.db.QueryRowContext(s.runtimeCtx, `select p.id,c.status,c.title from conversations c join projects p on p.id=c.project_id where c.id=?`, conversationID).Scan(&projectID, &status, &title)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(w, http.StatusNotFound, errors.New("conversation not found"))
 		return
@@ -4323,7 +4324,7 @@ func (s *Server) deleteConversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if status != "idle" && status != "archived" {
-		writeError(w, http.StatusConflict, errors.New("stop the active agent run before deleting the conversation"))
+		writeError(w, http.StatusConflict, historyRunConflict(title, conversationID))
 		return
 	}
 	releaseWorkspace, acquired := s.acquireProjectWorkspace(projectID, "conversation-delete:"+conversationID)
@@ -4332,6 +4333,10 @@ func (s *Server) deleteConversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer releaseWorkspace()
+	if err := s.cleanHistoryWorktrees(projectID, []string{conversationID}); err != nil {
+		writeHistoryCleanupError(w, err)
+		return
+	}
 	if err := s.checkHistoryWorkspace(s.runtimeCtx, conversationID); err != nil {
 		writeError(w, http.StatusConflict, err)
 		return
@@ -4417,7 +4422,7 @@ func (s *Server) deleteProjectConversations(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	rows, err := s.db.QueryContext(s.runtimeCtx, `select id,status from conversations where project_id=?`, projectID)
+	rows, err := s.db.QueryContext(s.runtimeCtx, `select id,status,title from conversations where project_id=?`, projectID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -4425,16 +4430,17 @@ func (s *Server) deleteProjectConversations(w http.ResponseWriter, r *http.Reque
 	type conversationRef struct {
 		id     string
 		status string
+		title  string
 	}
 	all := []conversationRef{}
 	for rows.Next() {
-		var id, status string
-		if err := rows.Scan(&id, &status); err != nil {
+		var id, status, title string
+		if err := rows.Scan(&id, &status, &title); err != nil {
 			rows.Close()
 			writeError(w, http.StatusInternalServerError, err)
 			return
 		}
-		all = append(all, conversationRef{id: id, status: status})
+		all = append(all, conversationRef{id: id, status: status, title: title})
 	}
 	if err := rows.Err(); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -4464,7 +4470,7 @@ func (s *Server) deleteProjectConversations(w http.ResponseWriter, r *http.Reque
 			continue
 		}
 		if item.status != "idle" && item.status != "archived" {
-			writeError(w, http.StatusConflict, errors.New("stop the active agent run before deleting all conversations"))
+			writeError(w, http.StatusConflict, historyRunConflict(item.title, item.id))
 			return
 		}
 		if handingOff, err := s.conversationHandoffInProgress(s.runtimeCtx, item.id); err != nil {
@@ -4490,6 +4496,10 @@ func (s *Server) deleteProjectConversations(w http.ResponseWriter, r *http.Reque
 	}
 	defer releaseWorkspace()
 
+	if err := s.cleanHistoryWorktrees(projectID, ids); err != nil {
+		writeHistoryCleanupError(w, err)
+		return
+	}
 	for _, id := range ids {
 		if err := s.checkHistoryWorkspace(s.runtimeCtx, id); err != nil {
 			writeError(w, http.StatusConflict, err)
@@ -5908,12 +5918,17 @@ func (s *Server) runShortcut(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	// 斜杠命令由 CLI 自己解释，而 Codex 的 `codex exec` 不解析斜杠命令（斜杠只存在于
-	// 它的 TUI 层）：把 `/compact` 当普通提示词发过去，模型会去读一个叫 compact 的文件。
-	// 界面按会话 agent 置灰入口，这里再兜一层，保证任何调用方都拿不到这种运行（docs/37 §3.6）。
-	if conversation.AgentID == "codex" && slashCommandName(content) != "" {
-		writeError(w, http.StatusBadRequest, errors.New("Codex 不支持斜杠命令：请改用自定义 shell 命令，或新建 Claude 会话"))
+	if strings.TrimSpace(content) == "/clear" {
+		s.clearConversation(w, r)
 		return
+	}
+	// Codex 的普通回合通过 codex exec 运行。代码审查有原生 `codex review`
+	// 子命令映射，其他斜杠命令仍由 startMessage 的统一入口拒绝。
+	if conversation.AgentID == "codex" && slashCommandName(content) != "" {
+		if _, supported := codexReviewInstructions(conversation.AgentID, content); !supported {
+			writeError(w, http.StatusBadRequest, fmt.Errorf("Codex 会话通过 codex exec 运行，目前只支持 /review 和 /code-review，/%s 暂不可用", slashCommandName(content)))
+			return
+		}
 	}
 	shortcutRun := &ShortcutRun{ID: uuid.NewString(), ShortcutID: shortcut.ID, ConversationID: conversationID, RenderedContent: content, Action: input.Action, Status: "accepted", CreatedAt: time.Now().UTC()}
 	m, runID, execution, status, err := s.startMessage(r.Context(), conversationID, content, "", &runStartRecord{Shortcut: shortcutRun})
@@ -6175,6 +6190,10 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	if err != nil {
 		return Message{}, "", nil, http.StatusInternalServerError, err
 	}
+	reviewInstructions, codexReview := codexReviewInstructions(conversation.AgentID, content)
+	if codexReview && len(attachments) > 0 {
+		return Message{}, "", nil, http.StatusBadRequest, errors.New("Codex 原生代码审查当前不支持附件，请先移除附件")
+	}
 	// 会话回退之后原生会话是全新的：第一轮要把保留下来的对话历史重新喂回去。否则模型
 	// 不但不记得被回退掉的回合（这是对的），连保留的那部分也不记得（这就错了）—— 而工作区
 	// 已经按那一刻恢复，模型只能靠这段历史理解自己从哪来。
@@ -6190,8 +6209,17 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 			prompt = preamble + "\n\n" + content
 		}
 	}
+	if codexReview {
+		prompt = content
+		if reviewInstructions != "" {
+			prompt = "/code-review " + reviewInstructions
+		}
+	}
 	if conversation.Status == "archived" {
 		return Message{}, "", nil, http.StatusConflict, errors.New("conversation was cleared; start a new conversation from its history")
+	}
+	if conversation.AgentID == "codex" && slashCommandName(content) != "" && !codexReview {
+		return Message{}, "", nil, http.StatusBadRequest, fmt.Errorf("Codex 会话通过 codex exec 运行，目前只支持 /review 和 /code-review，/%s 暂不可用", slashCommandName(content))
 	}
 	// Context handoffs deliberately run under a read-only sandbox. They still
 	// use the durable conversation run pipeline, but never inherit a user's
@@ -6328,6 +6356,9 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	// Windows project drives the Windows-side CLI and never silently falls back to
 	// the WSL-side one.
 	target := s.resolveAgentTargetEnv(projectRunner, projectPath)
+	if (record == nil || record.Handoff == nil) && !codexReview {
+		prompt = withCodexEncodingHint(conversation.AgentID, target, prompt)
+	}
 	isSSH := strings.HasPrefix(projectRunner, "ssh-")
 	runnerObj := s.runner // default to the server-level runner (tests may replace it)
 	switch {
@@ -8854,6 +8885,9 @@ func (s *Server) allowedPath(path string) (string, error) {
 // allowedPathForRunner 校验路径是否在指定 runner 的任意一个 root 下。
 // 对于 wsl-local runner，root 包括 WSL Home 和 /mnt/c、/mnt/d 等 Windows 挂载点。
 func (s *Server) allowedPathForRunner(path string, runnerID string) (string, error) {
+	if err := guardWSLUncHostAccess(path); err != nil {
+		return "", err
+	}
 	// WSL UNC 路径：filepath.EvalSymlinks 对 9P UNC 不可靠，改用字符串前缀匹配。
 	if isWSLUncPath(path) {
 		// roots 来自 registry 的 wsl-local meta；若启动期 WSL 探测失败导致 runner 缺失，

@@ -57,7 +57,7 @@
    在 2026-09-20 随「配对页改成整页浮层」一起删掉了 —— 见下面 `.mobile-pairing-page`。
    留着它们不只是死样式：将来谁再写一个 `className="mobile-pairing"`，会凭空继承一整套
    绿底卡片 + 实心按钮，而那套视觉已经没有任何界面在用。 */
-.mobile-remote input, .mobile-remote textarea, .mobile-remote select { width: 100%; border: 1px solid #c5dad0; border-radius: 5px; padding: 9px 10px; color: #19332c; background: #fff; font: inherit; }
+.mobile-remote input, .mobile-remote textarea, .mobile-remote .custom-select-trigger { width: 100%; border: 1px solid #c5dad0; border-radius: 5px; padding: 9px 10px; color: #19332c; background: #fff; font: inherit; }
 .mobile-task small { color: #587568; font-size: 12px; }
 .mobile-section-heading { margin-bottom: 10px; }.mobile-section-heading span { color: #587568; font-size: 12px; }.mobile-task-list { display: grid; gap: 7px; margin-top: 12px; border-top: 1px solid #e3eee7; padding-top: 9px; }.mobile-task { display: flex; align-items: center; justify-content: space-between; gap: 10px; }.mobile-task strong { overflow: hidden; color: #315448; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }.mobile-empty { color: #587568; font-size: 12px; }.mobile-error { max-width: 860px; margin: 0 auto 14px; border: 1px solid #e5b8aa; border-radius: 6px; padding: 10px 12px; color: #933d2e; background: #fff1ed; font-size: 12px; }
 @media (max-width: 620px) { .mobile-remote { padding: 18px 12px 36px; padding-top: calc(18px + env(safe-area-inset-top)); padding-bottom: calc(36px + env(safe-area-inset-bottom)); }.mobile-remote h1 { font-size: 26px; }.mobile-task { align-items: flex-start; flex-direction: column; } }
@@ -698,7 +698,7 @@ html.barcode-scanner-active .mobile-remote > *:not(.mobile-scan) { visibility: h
 /* 搜索框（2026-09-18 按用户要求加）：位置在分类栏**上面**，语义是"在当前这一档里再收一次"。
    四条约定的来由：
      · 两个装饰（放大镜、清除键）都自己画。原生 `type="search"` 的这两颗**由系统绘制**、
-       本页样式一行都管不到 —— 与当初那颗原生 select 是同一类问题（"跳出来一个很难看的单选页"），
+       本页样式一行都管不到 —— 与当初那颗原生 .custom-select-trigger 是同一类问题（"跳出来一个很难看的单选页"），
        所以下面显式关掉 `::-webkit-search-decoration` / `::-webkit-search-cancel-button`。
      · `min-height: 44px` 是**触控尺寸**：输入框本身不是 44 的小方块，整条都是可点区域，
        不给 `::after` 也够；清除键视觉 32，热区靠 `::after { inset: -6px }` 补到 44

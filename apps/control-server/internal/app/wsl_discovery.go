@@ -44,7 +44,8 @@ var errWSLUncHostAccess = errors.New("WSL 未安装：本机不访问 WSL UNC �
 // wslUncHostAccessible 报告路径能否安全地下发文件系统调用。
 // 非 WSL UNC 路径恒为 true；WSL UNC 路径要求本机确实安装了 WSL。
 func wslUncHostAccessible(path string) bool {
-	if isWSLUncPath(path) || isExtendedWSLUncPath(path) {
+	// 补分隔符以识别只到主机名的普通 UNC。
+	if isWSLUncPath(path+`\`) || isExtendedWSLUncPath(path) {
 		return wslInstalled()
 	}
 	return true
@@ -59,6 +60,9 @@ func wslUncHostAccessible(path string) bool {
 func isExtendedWSLUncPath(p string) bool {
 	lower := strings.ToLower(strings.ReplaceAll(p, `/`, `\`))
 	rest, ok := strings.CutPrefix(lower, `\\?\unc\`)
+	if !ok {
+		rest, ok = strings.CutPrefix(lower, `\\.\unc\`)
+	}
 	if !ok {
 		return false
 	}
@@ -79,15 +83,19 @@ func guardWSLUncHostAccess(path string) error {
 	return errWSLUncHostAccess
 }
 
-// wslExePath 返回 wsl.exe 的绝对路径；找不到或本机并未安装 WSL 时返回错误。
-//
-// 先经 wslInstalled() 做一次“真装了才继续”的门禁：这台机器上 wsl.exe 只是存根时，
-// 直接返回错误而**不执行**它，避免任何探测路径（启动注册 / 请求期补注册 / 保活）弹出安装提示。
-func wslExePath() (string, error) {
-	if !wslInstalled() {
-		return "", errWSLNotInstalled
+// wslCommand constructs a WSL process only after the real-installation gate has
+// passed. A stale WSL project can outlive the WSL feature on the host, so every
+// request-time command must use this helper instead of invoking the System32
+// stub directly. When the gate fails, the returned command fails at Start
+// without touching wsl.exe or triggering Windows' installation prompt.
+func wslCommand(ctx context.Context, args ...string) *exec.Cmd {
+	wslPath, err := wslExePath()
+	if err != nil {
+		return &exec.Cmd{Args: append([]string{"wsl.exe"}, args...), Err: err}
 	}
-	return exec.LookPath("wsl.exe")
+	cmd := exec.CommandContext(ctx, wslPath, args...)
+	cmd.Args[0] = "wsl.exe"
+	return cmd
 }
 
 // detectDefaultWSLDistro 返回 WSL 默认发行版名（如 "Ubuntu"）。

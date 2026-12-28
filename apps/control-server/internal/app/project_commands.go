@@ -32,8 +32,8 @@ import (
 //  2. 拿到它不需要花钱也不需要凭据：起一个 stream-json 会话、写一条本地命令
 //     （/context）、读第一行 init 即可，`num_turns=0`、`total_cost_usd=0`；把凭据换成
 //     假的、Base URL 指向黑洞，init 依旧完整。因此探针**不注入任何 profile 凭据**。
-//  3. Codex 的 `codex exec` 不解析斜杠命令（斜杠只存在于它的 TUI 层），所以对 Codex
-//     会话只提供"自定义 shell 命令"，目录恒为空。
+//  3. Codex 的 `codex exec` 不解析通用斜杠命令（斜杠只存在于它的 TUI 层），所以命令
+//     目录恒为空。`/review` 与 `/code-review` 由会话执行器单独映射到 `codex review`。
 
 // AgentCommandOption 是命令选择器里的一项。
 type AgentCommandOption struct {
@@ -452,7 +452,7 @@ func scanLocalCommands(projectPath string) []scannedCommand {
 
 // scanCommandRoot 扫描单个根目录下的 *.md，按相对路径生成命令名。
 func scanCommandRoot(root commandScanRoot) []scannedCommand {
-	if root.dir == "" {
+	if root.dir == "" || !wslUncHostAccessible(root.dir) {
 		return nil
 	}
 	var out []scannedCommand
@@ -748,10 +748,10 @@ func (s *Server) projectCommands(w http.ResponseWriter, r *http.Request) {
 		CustomAllowed: true,
 	}
 	if agentID == "codex" {
-		// Codex 的斜杠命令只存在于它的 TUI 层，`codex exec` 会把 `/status` 当普通提示词
-		// 传给模型（实测）。因此不提供目录，只保留"自定义 shell 命令"这条路。
+		// Codex 的通用斜杠命令只存在于它的 TUI 层，`codex exec` 会把 `/status` 当普通
+		// 提示词传给模型（实测）。代码审查由会话执行器映射到原生 `codex review`，不属于目录。
 		view.Source = "static"
-		view.Note = "Codex 在非交互模式下不支持斜杠命令，请使用自定义 shell 命令。"
+		view.Note = "Codex 当前通过 codex exec 执行普通会话，通用斜杠命令不可用；/review 和 /code-review 会调用原生代码审查。"
 		writeJSON(w, http.StatusOK, view)
 		return
 	}

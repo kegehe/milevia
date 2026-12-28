@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { GitChange, GitStash } from "./git-model";
+import CustomSelect from "../../components/CustomSelect";
 
 export type GitStashAction = "create" | "apply" | "pop" | "drop" | "clear" | "branch";
 type GitStashConfirmationBase = { stateToken?: string };
@@ -71,7 +72,7 @@ export function GitStashDialog({ confirmation, changes, blocked, busy, branch, c
       {action === "create" && <>
         <p className="git-confirmation-lead">保存选定改动并从工作区收起。默认包含已暂存、未暂存及未跟踪文件；忽略文件需单独选择。</p>
         <div className="git-confirmation-scope"><span>当前改动</span><b>{changes.filter((item) => !item.untracked).length} 个受跟踪文件、{changes.filter((item) => item.untracked).length} 个未跟踪文件</b><small>之后可恢复改动和原有暂存状态。</small></div>
-        <label className="git-stash-message">保存范围<select value={scope} disabled={busy} onChange={(event) => setScope(event.target.value)}><option value="untracked">受跟踪 + 未跟踪文件 (-u)</option><option value="tracked">仅受跟踪文件</option><option value="all">全部，包含忽略文件 (-a)</option><option value="staged">仅暂存区 (--staged)</option></select></label>
+        <label className="git-stash-message">保存范围<CustomSelect value={scope} disabled={busy} onChange={value => setScope(value)} options={[{ value: "untracked", label: "受跟踪 + 未跟踪文件 (-u)" }, { value: "tracked", label: "仅受跟踪文件" }, { value: "all", label: "全部，包含忽略文件 (-a)" }, { value: "staged", label: "仅暂存区 (--staged)" }]} /></label>
         {scope === "all" && <p className="git-stash-hint">将包含忽略文件（可能有构建产物、依赖或本地配置），并从工作区移走。指定文件时仅处理勾选的文件。</p>}
         <label className="git-confirmation-check"><input type="checkbox" checked={scope !== "staged" && keepIndex} disabled={busy || scope === "staged"} onChange={(event) => setKeepIndex(event.target.checked)} />保留暂存区 (--keep-index)</label>
         <label className="git-confirmation-check"><input type="checkbox" checked={selectFiles} disabled={busy} onChange={(event) => setSelectFiles(event.target.checked)} />仅收起指定文件</label>

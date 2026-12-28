@@ -1,3 +1,4 @@
+import { verifyConversationSplit } from "./verify-conversation-split.mjs";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import net from "node:net";
@@ -527,6 +528,13 @@ try {
   browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined });
   await verifyLiveContext(browser, base);
   await verifyUnsavedFileNavigation(browser, base);
+  const splitPage = await browser.newPage({ viewport: { width: 960, height: 720 }, serviceWorkers: "block" });
+  splitPage.setDefaultTimeout(8000);
+  await splitPage.route("**/api/**", mockAPI);
+  await splitPage.goto(`${base}/projects/p/conversations/${current.id}`);
+  await verifyConversationSplit(splitPage);
+  await splitPage.close();
+  console.log("Split layout passed");
   await verifyHistory(browser, base, { width: 1280, height: 720 });
   await verifyHistory(browser, base, { width: 800, height: 740 });
   await verifyIndependentWorkspaceLabels(browser, base);

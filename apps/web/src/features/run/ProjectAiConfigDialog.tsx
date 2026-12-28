@@ -9,6 +9,7 @@ import { api } from "../../lib/api";
 import type { AgentID, AgentProfile } from "../../lib/types";
 import { agentDisplayName, catalogAgentID, useAgentCatalogState } from "../../lib/agent-registry";
 import "./project-ai-config.css";
+import CustomSelect from "../../components/CustomSelect";
 
 // GET /api/projects/{id}/agent-config 的只读视图。
 type AgentEntry = {
@@ -374,10 +375,7 @@ export function ProjectAiConfigDialog({ projectId, runnerID, close }: { projectI
                   </label>
                 </>}
                 <label className="project-config-field"><span>使用已有档案</span>
-                  <select aria-label={`${activeEntry?.name ?? id} 使用已有档案`} value="" disabled={saving || reusableProfiles.length === 0} onChange={(event) => void attachProfile(id, event.target.value)}>
-                    <option value="">{reusableProfiles.length === 0 ? "没有可复用的档案" : "选择 AI 配置管理里的档案…"}</option>
-                    {reusableProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.name} · {profile.authMode === "api_key" ? "API Key" : "CLI 登录"}{profile.model ? ` · ${profile.model}` : ""}</option>)}
-                  </select>
+                  <CustomSelect aria-label={`${activeEntry?.name ?? id} 使用已有档案`} value="" disabled={saving || reusableProfiles.length === 0} onChange={value => void attachProfile(id, value)} options={[{ value: "", label: reusableProfiles.length === 0 ? "没有可复用的档案" : "选择 AI 配置管理里的档案…" }, ...reusableProfiles.map((profile) => ({ value: profile.id, label: (profile.name) + ("· ") + (profile.authMode === "api_key" ? "API Key" : "CLI 登录") + (profile.model ? ` · ${profile.model}` : "") }))]} />
                 </label>
                 {profilesFailed && <small className="project-config-links-failed">档案列表读取失败</small>}
                 {reusableProfiles.length > 0 && <small className="project-config-note">「使用已有档案」复用共享档案：之后在这里改模型/密钥会同步影响其它使用它的项目。</small>}
@@ -387,10 +385,7 @@ export function ProjectAiConfigDialog({ projectId, runnerID, close }: { projectI
                   {entry?.isDefault && <button type="button" className="project-config-link" onClick={() => void clearDefault(id)}>改用 CLI 原有配置</button>}
                 </div>
                 {poolPanelOpen && compatiblePools.length > 0 && <div className="project-config-pool-row">
-                  <select aria-label={`${activeEntry?.name ?? id} 凭据池`} value={poolSelections[id] || ""} disabled={saving} onChange={(event) => setPoolSelections((current) => ({ ...current, [id]: event.target.value }))}>
-                    <option value="">选择凭据池</option>
-                    {compatiblePools.map((pool) => <option key={pool.currentRevisionId} value={pool.currentRevisionId}>{pool.name}</option>)}
-                  </select>
+                  <CustomSelect aria-label={`${activeEntry?.name ?? id} 凭据池`} value={poolSelections[id] || ""} disabled={saving} onChange={value => setPoolSelections((current) => ({ ...current, [id]: value }))} options={[{ value: "", label: "选择凭据池" }, ...compatiblePools.map((pool) => ({ value: pool.currentRevisionId, label: pool.name }))]} />
                   <button type="button" className="secondary" disabled={saving || !poolSelections[id]} onClick={() => void applyPool(id)}>应用</button>
                 </div>}
               </>}

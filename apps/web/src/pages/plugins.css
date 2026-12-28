@@ -101,7 +101,7 @@
 .plugins-market-add { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .plugins-market-add input { flex: 1 1 240px; min-height: 34px; padding: 0 12px; border-radius: 8px;
   border: 1px solid #cfe0d6; background: #fff; color: #19332c; font-size: 13px; }
-.plugins-market-add select, .plugins-field select { min-height: 34px; padding: 0 10px; border-radius: 8px;
+.plugins-market-add .custom-select-trigger, .plugins-field .custom-select-trigger { min-height: 34px; padding: 0 10px; border-radius: 8px;
   border: 1px solid #cfe0d6; background: #fff; color: #19332c; font-size: 13px; }
 
 .plugins-drawer-backdrop { position: fixed; inset: 0; z-index: 60; display: flex; justify-content: flex-end;
@@ -167,7 +167,7 @@
 .plugins-shell .secondary:hover:not(:disabled) { border-color: #8eb9aa; background: #eaf5ee; color: #1f6055; }
 .plugins-shell .danger { border-color: #e3b1a7; color: #b84431; background: #fff; }
 .plugins-shell .danger:hover:not(:disabled) { border-color: #b84431; color: #fff; background: #e25b44; }
-.plugins-shell button:focus-visible, .plugins-shell input:focus-visible, .plugins-shell select:focus-visible {
+.plugins-shell button:focus-visible, .plugins-shell input:focus-visible, .plugins-shell .custom-select-trigger:focus-visible {
   outline: 2px solid #2c7567; outline-offset: 1px; }
 
 @media (max-width: 720px) {

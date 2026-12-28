@@ -2432,10 +2432,11 @@ test("mobile timeline carries run status notices alongside messages", () => {
   assert.match(mobileSessionControls, /import \{ getApproval, getAskEvent \} from "\.\.\/\.\.\/lib\/timeline";/);
   // 断言锁在 applyRealtimeEvent 函数体内：只在模块里定义解析函数、实时路径不调用，
   // 手机上依旧什么都看不到（这正是改坏时的表现）。
-  const realtimeBody = page.match(/const applyRealtimeEvent = useCallback\(\(raw: MessageEvent\): boolean => \{[\s\S]*?\n  \}, \[\]\);/)?.[0] ?? "";
+  const realtimeBody = page.match(/const applyRealtimeEvent = useCallback\(\(raw: MessageEvent\): boolean => \{[\s\S]*?\n  \}, \[noticeBatch\]\);/)?.[0] ?? "";
   assert.ok(realtimeBody, "找不到 applyRealtimeEvent");
   assert.match(realtimeBody, /const parsed = noticeFromRealtimeEvent\(\{ eventId: event\.eventId, type: event\.type, taskRunId: event\.taskRunId, payload, createdAt: event\.createdAt \}\);/);
-  assert.match(realtimeBody, /notices: appendNotice\(entry\.notices, parsed\.notice\)/);
+  assert.match(realtimeBody, /noticeBatch\.push\(parsed\)/);
+  assert.match(page, /notices: appendNotice\(entry\.notices, parsed\.notice\)/);
   // 归属只能靠事件自带的会话 id：宁可晚一步（由快照补上），也不能把 A 会话的
   // 重试/失败贴到用户正在看的 B 会话里。
   assert.match(page, /const conversationId = typeof record\.conversationId === "string" \? record\.conversationId : "";/);
@@ -2466,7 +2467,7 @@ test("mobile keeps run status notices across snapshot refreshes", () => {
   // 快照里给的是事件原文（type + payload），必须走同一个解析函数——否则会出现
   // "实时到达时是正常状态卡，刷新之后变成一张没有类型、配色全丢的空卡"
   //（真机探针实测：variant 变成 undefined，六张卡一起失去配色）。
-  assert.match(page, /import \{ mergeSnapshotNotices \} from "\.\.\/features\/remote\/snapshot-notice-merge";/);
+  assert.match(page, /import \{ mergeSnapshotNotices, mergeStderrEvents, type StderrEvent \} from "\.\.\/features\/remote\/snapshot-notice-merge";/);
   assert.match(page, /return mergeSnapshotNotices\(merged, pendingNoticesRef\.current, noticesFromSnapshot, mergeNotices\);/);
   assert.match(page, /function noticesFromSnapshot\(raw: unknown\): RemoteNotice\[\] \{/);
   // 归并模块独立测试覆盖「已进入快照的记录从本地表移除」与 replace 型记录保留的行为；
@@ -2546,7 +2547,7 @@ test("mobile aggregates CLI stderr into one notice and keeps the newest tool con
   assert.ok(appendBody, "找不到 appendNotice");
   assert.match(appendBody, /if \(notice\.merge === "replace"\) \{/);
   assert.match(appendBody, /if \(notice\.merge === "append" && notice\.stderrLines\) \{/);
-  assert.match(appendBody, /new Set\(\[\.\.\.previous, \.\.\.notice\.stderrLines\]\)/);
+  assert.match(appendBody, /mergeStderrEvents\(previous, notice\.stderrEvents \?\? \[\]\)/);
   assert.match(appendBody, /cliOutputDiagnostic\(stderrLines\)/);
   // 合并两份记录时不能退回"按 id 覆盖"，否则已经收到的 stderr 行会被丢掉。
   assert.match(page, /for \(const notice of incoming\) merged = appendNotice\(merged, notice\);/);
@@ -3714,7 +3715,7 @@ test("mobile Git workbench is a sub-state of the conversation, wired to its own 
   assert.match(gitStyles, /\.git-workbench\[data-mobile="true"\] \.git-diff-line code \{[^}]*white-space: pre-wrap;/s);
   assert.match(gitStyles, /\.git-workbench\[data-mobile="true"\] \.git-diff-line \{[^}]*min-width: 0;/s);
 
-  // ⑪ 手机端不用原生 <select>：操作记录的筛选换成胶囊，且用 aria-pressed 当样式钩子
+  // ⑪ 手机端不用原生 custom dropdown：操作记录的筛选换成胶囊，且用 aria-pressed 当样式钩子
   //    （不新造裸的 .active 类名）。
   assert.match(workbench, /\{mobile \? <><FilterChips /);
   assert.match(workbench, /function FilterChips\(\{ label, value, options, onChange \}/);
@@ -3768,19 +3769,16 @@ test("mobile Git workbench is a sub-state of the conversation, wired to its own 
   assert.match(gitStyles, /\.git-workbench\[data-mobile="true"\] \.git-changes-sidebar > \.git-commit-panel \{ order: 1; \}/);
 
   // ⑮ 冲突解决视图里 AI 模型那一项：**手机端必须是胶囊**。
-  //    原生 `<select>` 的弹层由系统绘制、样式一行都管不到 —— 这条是本项目手机端的硬规则
+  //    原生 `custom dropdown` 的弹层由系统绘制、样式一行都管不到 —— 这条是本项目手机端的硬规则
   //    （操作记录的筛选栏当初就是为它换成胶囊的），这一处是上一轮漏网的。
-  //    结构上钉住两点：只有**一个** `<select`，且它排在胶囊那一支**之后**（= 它是 else 支）。
+  //    结构上钉住两点：只有**一个** `custom dropdown`，且它排在胶囊那一支**之后**（= 它是 else 支）。
   const conflictView = normalize(await readFile(new URL("./features/git/ConflictSolveView.tsx", import.meta.url), "utf8"));
   assert.match(conflictView, /mobile\?: boolean;/);
   assert.match(conflictView, /const agentOptions = content\?\.suggestionAgents \?\? \[\];/);
   assert.doesNotMatch(conflictView, /const AI_AGENT_OPTIONS\s*=/, "冲突工具选项应由服务端下发，不能再固定为两个工具");
   assert.match(conflictView, /<div className="git-conflict-ai-agents">/);
-  assert.equal((conflictView.match(/<select /g) ?? []).length, 1, "AI 模型只该留一个原生 select（桌面端那一支）");
-  assert.ok(
-    conflictView.indexOf('className="git-conflict-ai-agents"') < conflictView.indexOf("<select "),
-    "手机端的胶囊分支必须排在桌面端的 <select 之前（否则说明条件写反了）",
-  );
+  assert.doesNotMatch(conflictView, /<select\b/, "no native select");
+  assert.match(conflictView, /<CustomSelect\b/, "uses shared custom select");
   assert.match(gitStyles, /\.git-workbench\[data-mobile="true"\] \.git-conflict-ai-agents button\[aria-pressed="true"\] \{/);
 
   // ⑯ 提交历史必须有「读不到」这一档。

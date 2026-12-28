@@ -29,6 +29,7 @@ import { readMobileAppInfo } from "../features/updater/mobile-update";
 import { formatAppVersion } from "../features/updater/android-release";
 import { IcpFooter } from "../components/IcpFooter";
 import "./settings.css";
+import CustomSelect from "../components/CustomSelect";
 
 type InstallUpdateResult = { installed: boolean };
 type StorageUsage = {
@@ -425,9 +426,7 @@ export default function SettingsPage({ homePath = "/" }: { homePath?: string }) 
         {mobileSettings && activeTab === "general" && <div className="settings-note settings-grid-full"><span className="settings-note-icon"><ShieldIcon /></span><div><b>任务由当前连接的电脑执行</b><span>任务执行、自动验收和 Agent 默认设置由连接的电脑决定；手机端这里只管理本机体验。</span></div></div>}
         {activeTab === "general" && <div className="settings-grid">
           {mobileSettings && <SettingCard wide title="默认 Agent" description="移动端新建会话优先使用此工具；如果连接的电脑没有该工具，会自动回退到可用工具。">
-            <select aria-label="默认 Agent" value={localPreferences.defaultAgentId} onChange={(event) => updateLocalPreferences({ defaultAgentId: event.target.value as AppPreferences["defaultAgentId"] })}>
-              {MOBILE_AGENTS.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-            </select>
+            <CustomSelect aria-label="默认 Agent" value={localPreferences.defaultAgentId} onChange={value => updateLocalPreferences({ defaultAgentId: value as AppPreferences["defaultAgentId"] })} options={MOBILE_AGENTS.map((agent) => ({ value: agent.id, label: agent.name }))} />
           </SettingCard>}
           <SettingCard wide title="代码字号" description="文件查看器和编辑器共用此字号。">
             <div className="font-size-control"><button type="button" aria-label="减小代码字号" title="减小代码字号" disabled={fontSize <= CODE_FONT_SIZE_BOUNDS.min} onClick={() => { const next = setCodeFontSize(fontSize - 1); setFontSize(next); }}>-</button><input aria-label="代码字号" type="range" min={CODE_FONT_SIZE_BOUNDS.min} max={CODE_FONT_SIZE_BOUNDS.max} value={fontSize} style={{ "--range-progress": fontSizeProgress } as CSSProperties} onChange={(event) => { const next = setCodeFontSize(Number(event.target.value)); setFontSize(next); }} /><output>{fontSize}px</output><button type="button" aria-label="增大代码字号" title="增大代码字号" disabled={fontSize >= CODE_FONT_SIZE_BOUNDS.max} onClick={() => { const next = setCodeFontSize(fontSize + 1); setFontSize(next); }}>+</button></div>
@@ -483,15 +482,13 @@ export default function SettingsPage({ homePath = "/" }: { homePath?: string }) 
         {!mobileSettings && activeTab === "security" && <div className="settings-grid">
           {appPreferencesError && <p className="settings-error">{appPreferencesError}</p>}
           <SettingCard wide title="默认 Agent" description="只影响之后打开的新会话，已创建会话不会改变。">
-            <select aria-label="默认 Agent" disabled={appPreferencesLoading} value={appPreferences.defaultAgentId} onChange={(event) => void saveAppPreferences({ defaultAgentId: event.target.value as AppPreferences["defaultAgentId"] })}>{agentOptions.length === 0
-							? <option value={appPreferences.defaultAgentId}>{agentDisplayName(appPreferences.defaultAgentId)}</option>
-							: agentOptions.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select>
+            <CustomSelect aria-label="默认 Agent" disabled={appPreferencesLoading} value={appPreferences.defaultAgentId} onChange={value => void saveAppPreferences({ defaultAgentId: value as AppPreferences["defaultAgentId"] })} options={(agentOptions.length === 0 ? [{ value: appPreferences.defaultAgentId, label: agentDisplayName(appPreferences.defaultAgentId) }] : [...agentOptions.map((entry) => ({ value: entry.id, label: entry.name }))])} />
           </SettingCard>
           <SettingCard title="Claude Code 默认权限" description="设置新建 Claude Code 会话的初始权限。">
-            <select aria-label="Claude Code 默认权限" disabled={appPreferencesLoading} value={appPreferences.claudePermissionMode} onChange={(event) => choosePermission({ claudePermissionMode: event.target.value as AppPreferences["claudePermissionMode"] })}><option value="approval_required">默认权限</option><option value="full_control">完全控制</option></select>
+            <CustomSelect aria-label="Claude Code 默认权限" disabled={appPreferencesLoading} value={appPreferences.claudePermissionMode} onChange={value => choosePermission({ claudePermissionMode: value as AppPreferences["claudePermissionMode"] })} options={[{ value: "approval_required", label: "默认权限" }, { value: "full_control", label: "完全控制" }]} />
           </SettingCard>
           <SettingCard title="Codex 默认权限" description="设置新建 Codex 会话的初始权限。">
-            <select aria-label="Codex 默认权限" disabled={appPreferencesLoading} value={appPreferences.codexPermissionMode} onChange={(event) => choosePermission({ codexPermissionMode: event.target.value as AppPreferences["codexPermissionMode"] })}><option value="read_only">仅分析</option><option value="workspace_write">项目内执行</option><option value="full_control">完全控制</option></select>
+            <CustomSelect aria-label="Codex 默认权限" disabled={appPreferencesLoading} value={appPreferences.codexPermissionMode} onChange={value => choosePermission({ codexPermissionMode: value as AppPreferences["codexPermissionMode"] })} options={[{ value: "read_only", label: "仅分析" }, { value: "workspace_write", label: "项目内执行" }, { value: "full_control", label: "完全控制" }]} />
           </SettingCard>
           {appPreferencesLoading && <p className="settings-loading">正在读取默认设置…</p>}
         </div>}
@@ -509,7 +506,7 @@ export default function SettingsPage({ homePath = "/" }: { homePath?: string }) 
             <Toggle label="自动保存未发送草稿" checked={localPreferences.draftAutoSave} onChange={(checked) => updateLocalPreferences({ draftAutoSave: checked })} />
           </SettingCard>
           <SettingCard title="草稿保留期限" description="缩短期限时会立即清理过期草稿。">
-            <select aria-label="草稿保留期限" value={localPreferences.draftRetentionDays} onChange={(event) => updateLocalPreferences({ draftRetentionDays: Number(event.target.value) as 7 | 30 | 90 })}><option value="7">7 天</option><option value="30">30 天</option><option value="90">90 天</option></select>
+            <CustomSelect aria-label="草稿保留期限" value={localPreferences.draftRetentionDays} onChange={value => updateLocalPreferences({ draftRetentionDays: Number(value) as 7 | 30 | 90 })} options={[{ value: "7", label: "7 天" }, { value: "30", label: "30 天" }, { value: "90", label: "90 天" }]} />
           </SettingCard>
           {isDesktop() && <SettingCard wide title="应用数据库占用" description={storageLoading ? "正在读取占用..." : storage ? <>{storage.reclaiming ? "正在整理数据库空间（期间其它操作会变慢）… " : ""}数据库总量 {formatSize(storage.databaseBytes)}；可回收空间 {formatSize(storage.freelistBytes)}；消息负载约 {formatSize(tableBytes(storage, "messages"))}；会话事件负载约 {formatSize(tableBytes(storage, "events"))}{storage.measurementComplete ? "" : "（统计未跑完，数字不全）"}</> : "暂时无法读取数据占用"}>
             <button type="button" className="secondary" disabled={storageLoading} onClick={() => void loadStorage()}>刷新</button>

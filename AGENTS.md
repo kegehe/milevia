@@ -37,3 +37,8 @@
 ## Skills
 
 - 只有用户在当前对话中明确指定某个 `superpowers` skill 时才能使用；不得根据任务类型自行启用任何 `superpowers` skill。
+
+
+## 界面控件
+
+- 前端界面禁止使用原生下拉框。所有下拉选择必须使用项目统一的自定义下拉组件。新增或修改下拉时应优先复用 `apps/web/src/components/CustomSelect.tsx`。

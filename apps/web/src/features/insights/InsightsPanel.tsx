@@ -42,6 +42,7 @@ import {
   type InsightVerificationResult,
   type InsightVerificationRun,
 } from "./insights-model";
+import CustomSelect from "../../components/CustomSelect";
 
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
 type InsightAgent = AgentID;
@@ -1533,9 +1534,7 @@ export function InsightsFindingCard({ finding, projectID, request, onChanged, fa
         </label>
         <label className="insight-edit-field insight-edit-severity">
           <span>类型</span>
-          <select value={draft.type} onChange={(e) => setDraft((d) => ({ ...d, type: e.target.value as InsightType }))}>
-            {insightTypeOrder.map((t) => <option key={t} value={t}>{insightTypeLabels[t]}</option>)}
-          </select>
+          <CustomSelect value={draft.type} onChange={value => setDraft((d) => ({ ...d, type: value as InsightType }))} options={insightTypeOrder.map((t) => ({ value: t, label: insightTypeLabels[t] }))} />
         </label>
         <label className="insight-edit-field">
           <span>分析依据</span>
@@ -1547,11 +1546,7 @@ export function InsightsFindingCard({ finding, projectID, request, onChanged, fa
         </label>
         <label className="insight-edit-field insight-edit-severity">
           <span>严重度</span>
-          <select value={draft.severity} onChange={(e) => setDraft((d) => ({ ...d, severity: e.target.value as InsightFinding["severity"] }))}>
-            <option value="high">高</option>
-            <option value="normal">普通</option>
-            <option value="low">低</option>
-          </select>
+          <CustomSelect value={draft.severity} onChange={value => setDraft((d) => ({ ...d, severity: value as InsightFinding["severity"] }))} options={[{ value: "high", label: "高" }, { value: "normal", label: "普通" }, { value: "low", label: "低" }]} />
         </label>
         <div className="insight-card-actions">
           <button type="button" className="secondary" disabled={saving} onClick={() => setEditing(false)}>取消</button>

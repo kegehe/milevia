@@ -373,7 +373,7 @@ func (r *wslAgentRunner) wslOrdinaryCLICommand(ctx context.Context, cli string, 
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, "wsl.exe", "-d", r.distro, "--exec", "/bin/sh", "-c", wrapped)
+	cmd := wslCommand(ctx, "-d", r.distro, "--exec", "/bin/sh", "-c", wrapped)
 	cmdEnv, wslenv := wslBuildEnv(env, extraForward...)
 	if wslenv != "" {
 		cmdEnv = append(cmdEnv, "WSLENV="+wslenv)

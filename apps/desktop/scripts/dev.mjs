@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { removeLauncherTestBins } from "./dev-path.mjs";
 
 const desktopRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const agentEnvPath = resolve(desktopRoot, "../agent/.env.windows");
@@ -106,6 +107,14 @@ process.on("SIGINT", () => stopAll(130));
 process.on("SIGTERM", () => stopAll(143));
 
 try {
+  if (isWindows) {
+    const originalPath = process.env.PATH ?? "";
+    process.env.PATH = removeLauncherTestBins(originalPath);
+    if (process.env.PATH !== originalPath) {
+      console.log("[Milevia] Removed test-only launcher directories from PATH.");
+    }
+  }
+
   const config = JSON.parse(readFileSync(resolve(desktopRoot, "src-tauri/tauri.conf.json"), "utf8"));
   const devUrl = new URL(config.build.devUrl);
   const skipSidecar = process.env.MILEVIA_SKIP_SIDECAR === "1";

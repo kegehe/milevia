@@ -186,6 +186,30 @@ func TestRemoteConversationNoticesShrinkOversizedPayload(t *testing.T) {
 	}
 }
 
+func TestRemoteConversationNoticesPreserveLongPatchHeader(t *testing.T) {
+	server := newTestServer(t)
+	const conversationID = "long-patch"
+	runID := seedConversation(t, server, "patch-project", conversationID)
+	const header = "2026-12-27T03:12:03Z ERROR codex_core::tools::router: error=apply_patch verification failed: Failed to find expected lines in "
+	message := header + "D:/" + strings.Repeat("目录&/", 350) + "page.tsx:"
+	payload := mustJSON(map[string]string{"message": message})
+	if len(payload) <= remoteSnapshotNoticePayloadLimit || len(message) >= maxCodexDiagnosticBytes {
+		t.Fatal("fixture must reach snapshot truncation before CLI truncation")
+	}
+	seedEvent(t, server, conversationID, runID, "stderr", string(payload), time.Now().UTC())
+	items, err := server.remoteConversationNotices(context.Background(), conversationID)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("notices=%d err=%v", len(items), err)
+	}
+	var got struct{ Message string }
+	if err := json.Unmarshal(items[0].Payload, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(got.Message, header) || !strings.HasPrefix(message, got.Message) || got.Message == message {
+		t.Fatalf("unexpected snapshot prefix %q", got.Message)
+	}
+}
+
 func TestShrinkNoticePayload(t *testing.T) {
 	small := `{"type":"system","subtype":"task_started","task_id":"t1"}`
 	if got := shrinkNoticePayload(small); got != small {

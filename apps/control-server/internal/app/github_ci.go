@@ -383,6 +383,33 @@ type githubWorkflowAttempt struct {
 	Status string `json:"status"`
 }
 
+type githubWorkflowRun struct {
+	ID           int64  `json:"id"`
+	Name         string `json:"name"`
+	DisplayTitle string `json:"displayTitle"`
+	Event        string `json:"event"`
+	Status       string `json:"status"`
+	Conclusion   string `json:"conclusion,omitempty"`
+	HeadBranch   string `json:"headBranch"`
+	HeadSHA      string `json:"headSHA"`
+	HTMLURL      string `json:"htmlURL"`
+	CreatedAt    string `json:"createdAt"`
+	UpdatedAt    string `json:"updatedAt"`
+	RunNumber    int    `json:"runNumber"`
+	RunAttempt   int    `json:"runAttempt"`
+}
+
+const githubWorkflowRunListFields = `.workflow_runs | map({id, name, displayTitle: .display_title, event, status, conclusion, headBranch: .head_branch, headSHA: .head_sha, htmlURL: .html_url, createdAt: .created_at, updatedAt: .updated_at, runNumber: .run_number, runAttempt: .run_attempt})`
+
+func readGitHubActionsRuns(ctx context.Context, repo string, page int) ([]githubWorkflowRun, error) {
+	runs := []githubWorkflowRun{}
+	path := fmt.Sprintf("repos/%s/actions/runs?per_page=20&page=%d", repo, page)
+	if err := githubJSON(ctx, path, nil, &runs, "--jq", githubWorkflowRunListFields); err != nil {
+		return nil, err
+	}
+	return runs, nil
+}
+
 func (attempt githubWorkflowAttempt) check(expected int) error {
 	if attempt.Number == expected && expected > 0 {
 		return nil

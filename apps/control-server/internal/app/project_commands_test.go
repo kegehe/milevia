@@ -18,7 +18,7 @@ import (
 //   - 目录必须来自 CLI 自己的 init 事件（它才是唯一完整来源）；
 //   - 拿不到目录时必须降级成静态候选并如实说明，且**不得**声称权威——否则前端会把
 //     有效命令误判为失效；
-//   - Codex 会话不得拿到斜杠命令的运行入口（它的 exec 不解析斜杠）；
+//   - Codex 通用斜杠命令不得走 exec（代码审查由独立 native review 路径处理）；
 //   - 探针不是每条请求都拉起，且真实运行的观测优先于探针。
 
 const testInitPayload = `{"type":"system","subtype":"init","model":"claude-opus-5",

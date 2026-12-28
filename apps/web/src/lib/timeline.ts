@@ -91,7 +91,7 @@ function isInternalError(message: string): boolean {
 // 文案（run.failed / error / turn.failed / stream.error 的 detail）都用默认表，与 app.go
 // 严格同表。传错表不会报错，只会让同一条错误在两端形态不同 —— 动这个参数前先看上面
 // rawOutputTerms 的说明。
-function localizedErrorDetail(value: unknown, fallback: string, allowed: Set<string> = allowedTechnicalTerms): string {
+function localizedErrorDetail(value: unknown, fallback: string, allowed: Set<string> = allowedTechnicalTerms, prefix = fallback): string {
   const detail = typeof value === "string" ? value.trim() : "";
   if (!detail) return fallback;
   // Internal Go errors (stack traces, panics) — keep the fallback only.
@@ -117,7 +117,7 @@ function localizedErrorDetail(value: unknown, fallback: string, allowed: Set<str
   }
   // English or mixed-language errors \u2014 keep the fallback as a prefix, then
   // append the original error so users can see the real cause.
-  return fallback + "\uff1a" + detail;
+  return prefix + "\uff1a" + detail;
 }
 
 // Codex 的裸退出诊断：只有退出码、没有可读原因。桌面端靠它决定这条失败要不要
@@ -391,20 +391,38 @@ function codexToolNotice(message: string): string {
   return session ? `Codex 命令会话 ${session[1]} 已失效。需要该命令的结果时，请重新运行该命令。` : "";
 }
 
+// CLI 把匹配失败的上下文逐行写到 stderr，没有结束标记。仅折叠能识别的
+// 源码行，遇到其他输出立即结束，避免吞掉随后到达的独立故障。
+const patchMismatch = /^(?:\d{4}-\d\d-\d\dT\S+\s+)?ERROR codex_core::tools::router: error=apply_patch verification failed: Failed to find expected lines in (.+)$/;
+function isPatchSourceLine(line: string): boolean {
+  if (/^<(?:ERROR|FATAL|WARN|WARNING|PANIC)>/i.test(line)) return false;
+  // codexDiagnostic 会截断超长行，结尾的括号和分号可能已被截掉。
+  if (line.endsWith("... [TRUNCATED]")) {
+    return /^(?:await\s+[\w$.]+\s*\(|expect\(|(?:const|let|var)\s+[\w$]+\s*=)/.test(line);
+  }
+  // 方括号日志、JSON、进程警告和 key=value 诊断也可能紧跟在源码之后。
+  // 不凭首字符或等号判断，无法确认的行继续走普通错误展示。
+  return /^(?:await\s+\S.*[;)]|expect\(.*\);?|(?:const|let|var)\s+\S.*=.+|(?:return|import|export)\s+\S.*;|(?:function|def|class|if|for|func)\s+\S.*[{:])$/.test(line)
+    || /^<\/?[a-zA-Z][\w.:-]*(?:\s[^>]*)?\/?>$/.test(line)
+    || /^[{}()[\],;]+$/.test(line)
+    || /^[\w$.]+\s*\(.*\);$/.test(line);
+}
+
 // cliOutputDiagnostic 把一次运行的多行 stderr 合成一条诊断。
 //
 // CLI 是每条 stderr 一个事件（进度行、编译器提示、真实报错混在一起），逐条展示会刷屏，
 // 所以桌面按 run 聚合成一条"CLI 输出"；手机端也共用这条聚合规则（它把后续行并进同一条卡），
 // 两个界面对同一次失败给出的原因才会是同一段文字。
 export function cliOutputDiagnostic(messages: string[]): { title: string; detail: string; rawOutput?: string; noticeOnly: boolean } | null {
-  const kept = messages.map((message) => message.trim()).filter((message) => message && !isIgnoredCLIStderr(message));
-  if (kept.length === 0) return null;
   const notices = new Set<string>();
   const details: string[] = [];
   const rawOutput: string[] = [];
+  const patches = new Map<string, number>();
+  let incompletePaths = 0;
+  let inPatch = false;
   let noticeOnly = true;
-  for (const message of kept) {
-    const notice = codexToolNotice(message);
+  function addOutput(message: string, notice = codexToolNotice(message)) {
+    if (!message || isIgnoredCLIStderr(message)) return;
     if (notice) {
       if (!notices.has(notice)) details.push(notice);
       notices.add(notice);
@@ -414,16 +432,69 @@ export function cliOutputDiagnostic(messages: string[]): { title: string; detail
       details.push(message);
     }
   }
+  for (const chunk of messages) {
+    if (!inPatch && !chunk.includes("\n") && !chunk.includes("error=apply_patch verification failed:")) {
+      addOutput(chunk.trim());
+      continue;
+    }
+    // 首行和源码可能分属不同事件。只提取确认属于补丁的行，其他段落保留内部格式。
+    const lines = chunk.split(/\r?\n/);
+    let start = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      const target = patchMismatch.exec(line)?.[1];
+      const notice = target ? "" : codexToolNotice(line);
+      const ignored = isIgnoredCLIStderr(line);
+      if (target) {
+        // 手机快照按字节裁剪，可能只留下路径前缀。不能将前缀当成文件名或合并键。
+        if (target.endsWith(":") && target.length > 1) {
+          const path = target.slice(0, -1);
+          patches.set(path, (patches.get(path) ?? 0) + 1);
+        } else {
+          incompletePaths++;
+        }
+        inPatch = true;
+      } else if (!ignored && (!inPatch || !isPatchSourceLine(line))) {
+        inPatch = false;
+        if (!notice) continue;
+      }
+      if (start < i) addOutput(lines.slice(start, i).join("\n").trim(), "");
+      if (notice) addOutput(line, notice);
+      else if (!ignored) rawOutput.push(line);
+      start = i + 1;
+    }
+    if (start < lines.length) addOutput(lines.slice(start).join("\n").trim(), "");
+  }
+  if (!details.length && !patches.size && !incompletePaths) return null;
   if (notices.has(notionAuthorizationNotice) && notices.delete(notionStartupNotice)) {
     details.splice(details.indexOf(notionStartupNotice), 1);
   }
+  const labels = new Map<string, number>();
+  const files = Array.from(patches, ([path, count]) => {
+    const label = shortenPath(path.replace(/\\/g, "/"));
+    labels.set(label, (labels.get(label) ?? 0) + 1);
+    return { path, label, count };
+  });
+  const summaries = files.map(({ path, label, count }) => {
+    const file = labels.get(label) === 1 ? label : path;
+    return file + " 未找到补丁要匹配的原文" + (count > 1 ? "（" + count + " 次）" : "") + "。";
+  });
+  if (incompletePaths) {
+    summaries.push("未找到补丁要匹配的原文" + (incompletePaths > 1 ? "（" + incompletePaths + " 次）" : "") + "，文件路径不完整。");
+  }
   const detail = details.join("\n");
   const fallback = "工具输出异常，请查看任务日志后重试。";
-  const localized = noticeOnly ? detail : localizedErrorDetail(detail, fallback, rawOutputTerms);
+  const localized = noticeOnly ? detail : localizedErrorDetail(detail, fallback, rawOutputTerms, "工具输出异常");
   // 内部错误触发整组日志兜底时，仍保留已经转成安全文案的工具提示。
+  const visible = localized === fallback ? [...notices, fallback] : [localized];
+  // 不拆开输出堆栈。仅对独立的已知错误补充固定文案，避免把认证失败一起隐藏。
+  if (localized === fallback && details.some((line) => /^(?:\[ERROR\][ \t]*)?authentication failed[.!]?$/im.test(line))) {
+    visible.unshift("身份验证失败，请检查登录状态。");
+  }
   return {
     title: noticeOnly ? "CLI 提示" : "CLI 输出",
-    detail: localized === fallback ? [...notices, fallback].join("\n") : localized,
+    detail: [...summaries, ...visible].filter(Boolean).join("\n"),
     rawOutput: rawOutput.length ? rawOutput.join("\n") : undefined,
     noticeOnly,
   };

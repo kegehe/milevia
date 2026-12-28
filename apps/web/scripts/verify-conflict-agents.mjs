@@ -4,6 +4,11 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { createServer, transformWithEsbuild } from "vite";
 
+async function chooseDesktopAgent(page, name) {
+  await page.getByRole("combobox").click();
+  await page.getByRole("listbox").getByRole("option", { name, exact: true }).click();
+}
+
 const agents = [
   { id: "claude-code", name: "Claude Code" },
   { id: "codex", name: "Codex" },
@@ -96,8 +101,9 @@ async function verify(mobile, agent) {
       await picker.click();
       assert.equal(await picker.getAttribute("aria-pressed"), "true");
     } else {
-      assert.deepEqual(await picker.locator("option").allTextContents(), agents.map(item => item.name));
-      await picker.selectOption(agent.id);
+      await picker.click();
+      assert.deepEqual((await page.getByRole("listbox").getByRole("option").allTextContents()).map(text => text.replace(String.fromCodePoint(0x2713), "")), agents.map(item => item.name));
+      await page.getByRole("listbox").getByRole("option", { name: agent.name, exact: true }).click();
     }
     await launch.click();
     const result = page.getByRole("region", { name: "AI 建议", exact: true });
@@ -153,7 +159,7 @@ async function verifyLatePoll(mobile, failLate, replace = true) {
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__conflict-test?${mobile ? "mobile=1" : "desktop=1"}`);
     const choose = async (id, name) => {
       if (mobile) await page.getByRole("button", { name, exact: true }).click();
-      else await page.getByRole("combobox", { name: "AI 模型" }).selectOption(id);
+      else await chooseDesktopAgent(page, name);
     };
     const launch = page.getByRole("button", { name: "AI 生成建议", exact: true });
     await launch.waitFor();
@@ -216,7 +222,7 @@ async function verifyPollError(mobile, cancel) {
     const launch = page.getByRole("button", { name: "AI 生成建议", exact: true });
     await launch.waitFor();
     if (mobile) await page.getByRole("button", { name: "OpenCode", exact: true }).click();
-    else await page.getByRole("combobox", { name: "AI 模型" }).selectOption("opencode");
+    else await chooseDesktopAgent(page, "OpenCode");
     await launch.click();
     const result = page.getByRole("region", { name: "AI 建议", exact: true });
     await result.getByText(/状态服务暂不可用/).waitFor();

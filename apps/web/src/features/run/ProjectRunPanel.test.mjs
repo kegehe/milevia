@@ -42,7 +42,7 @@ test("locks the execution target to WSL for projects whose directory lives in WS
   assert.match(source, /wslProject\?: boolean/);
   assert.match(source, /wslProject \? \{ \.\.\.config, executionTarget: "wsl" \} : config/);
   assert.match(source, /disabled=\{isRemote \|\| wslProject\}/);
-  assert.match(source, /\{!isRemote && !wslProject && <option value="windows">Windows<\/option>\}/);
+  assert.match(source, /!isRemote && !wslProject \? \[\{ value: "windows", label: "Windows" \}\] : \[\]/);
 
   // 判据必须来自服务端下发的 localRunner：非 Windows 服务端的 wsl-local 就是本机 runner。
   const page = await readFile(new URL("../../pages/ProjectRunPage.tsx", import.meta.url), "utf8");

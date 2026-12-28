@@ -24,6 +24,19 @@ const runIndicatorStyles = await readFile(new URL("./run-indicator.css", import.
 const workspaceStyles = stylesheet.slice(stylesheet.indexOf("/* Desktop conversation workspace:"));
 const conversationContentStyles = stylesheet.slice(stylesheet.indexOf("/* 对话内容："));
 
+test("desktop shortcut edit buttons reserve space before hover and keyboard focus", () => {
+  const base = stylesheet.match(/\.quick-block \.quick-tag-edit\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(base, /\bwidth:\s*[1-9]\d*px;/);
+  assert.match(base, /opacity:\s*0;/);
+  assert.doesNotMatch(base, /transition:[^;]*\bwidth\b/);
+  for (const state of ["hover", "focus-within"]) {
+    const selector = `.quick-block .quick-tag:${state} .quick-tag-edit`;
+    const active = stylesheet.slice(stylesheet.indexOf(selector)).split("}")[0];
+    assert.match(active, /opacity:\s*1;/);
+    assert.doesNotMatch(active, /\bwidth:/);
+  }
+});
+
 test("message bubbles use their content width without exceeding the reading measure", () => {
   assert.match(stylesheet, /\.message\s*\{[^}]*display:\s*flex;[^}]*min-width:\s*0;[^}]*width:\s*min\(760px,\s*100%\);[^}]*flex-direction:\s*column;[^}]*align-items:\s*flex-start;/s);
   assert.match(conversationContentStyles, /\.message\s*\{\s*width:\s*fit-content;\s*max-width:\s*min\(832px,\s*100%\);\s*\}/);
@@ -219,6 +232,25 @@ test("shared current conversation refreshes immediately and only frees a tab aft
   assert.match(selectBody, /await projectApi<Conversation>\(`\/api\/conversations\/\$\{conversationID\}\/activate`/);
   assert.match(selectBody, /if \(makeRoomForSharedConversation\) \{/);
   assert.ok(selectBody.indexOf("await projectApi<Conversation>") < selectBody.indexOf("if (makeRoomForSharedConversation)"), "激活失败前不应释放本地标签");
+});
+
+test("selecting an already-open conversation tab navigates before shared activation resolves", () => {
+  const selectBody = conversationPage.match(/const selectConversationTab = useCallback\([\s\S]*?\n  \}, \[fail, navigate, projectApi, projectId, rememberConversationTab, urlConversationId\]\);/)?.[0] ?? "";
+  assert.ok(selectBody, "conversation tab selection handler exists");
+  const alreadyOpenBranch = selectBody.match(/if \(alreadyOpen\) \{[\s\S]*?\n    \}/)?.[0] ?? "";
+  assert.match(alreadyOpenBranch, /rememberConversationTab\(conversationID\)/);
+  assert.match(alreadyOpenBranch, /navigate\(`\/projects\/\$\{projectId\}\/conversations\/\$\{conversationID\}`\)/);
+  assert.match(alreadyOpenBranch, /void projectApi<Conversation>\([\s\S]*?\/activate/);
+  assert.ok(alreadyOpenBranch.indexOf("rememberConversationTab(") < alreadyOpenBranch.indexOf("navigate("));
+  assert.ok(alreadyOpenBranch.indexOf("navigate(") < alreadyOpenBranch.indexOf("void projectApi<Conversation>"));
+});
+
+test("stale shared-current refreshes cannot undo a recent local tab selection", () => {
+  assert.match(conversationPage, /pendingSharedSelectionRef = useRef<\{ conversationID: string \} \| null>\(null\)/);
+  assert.match(conversationPage, /const pendingSelection = followShared \? null : \{ conversationID \}/);
+  assert.match(conversationPage, /pendingSharedSelectionRef\.current === pendingSelection\) pendingSharedSelectionRef\.current = null/);
+  assert.match(conversationPage, /const mayFollowSharedSelection = sharedSelectionShouldFollow\(sharedCurrent\.id\);[\s\S]*?sharedCurrent\.id !== urlConversationId/);
+  assert.match(conversationPage, /const mayFollowSharedSelection = sharedSelectionShouldFollow\(sharedCurrent\.id\);[\s\S]*?sharedCurrent\.id === urlConversationId/);
 });
 
 test("closing the last tab leaves an empty workspace instead of recreating it", () => {

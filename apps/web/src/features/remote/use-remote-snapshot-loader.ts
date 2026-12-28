@@ -73,7 +73,9 @@ export function createRemoteSnapshotLoader<S extends SnapshotWithRevision>(
         const merged = current.mergeSnapshot(snapshot, baseline);
         current.setSnapshot(merged);
         try {
-          current.writeCache(target, merged);
+          // 恢复时会重新解析服务端事件并合并本地状态。缓存已渲染的通知会丢失
+          // type/payload，还会把临时消息与未确认的 stderr 写进持久缓存。
+          current.writeCache(target, snapshot);
         } catch { /* 本地存储配额不足时，继续显示已取得的新快照。 */ }
         return { outcome: merged.snapshotRevision > baseline ? "updated" : "unchanged", snapshot: merged };
       }

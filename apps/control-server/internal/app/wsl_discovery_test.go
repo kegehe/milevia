@@ -215,6 +215,12 @@ func TestWSLPathConsumersUseNormalizedRoots(t *testing.T) {
 		ID: "fixture", Roots: []RootEntry{{Path: root}},
 	})
 	got, err := server.allowedPathForRunner(root+`\a\..\b`, "fixture")
+	if !wslInstalled() {
+		if got != "" || !errors.Is(err, errWSLUncHostAccess) {
+			t.Fatalf("runner path did not reject unavailable WSL: got=%q err=%v", got, err)
+		}
+		return
+	}
 	if err != nil || got != root+`\b` {
 		t.Fatalf("runner path was not normalized: got=%q err=%v", got, err)
 	}

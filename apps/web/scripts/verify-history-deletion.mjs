@@ -146,10 +146,12 @@ async function verify({ name, single = false, lateHistory = false, navigateDurin
     const confirmDeletion = async () => {
       if (single) {
         await page.getByRole("button", { name: "删除会话 旧会话", exact: true }).click();
+        assert.match(await page.locator(".conversation-delete-dialog").innerText(), /隔离工作区和专用分支/);
         await page.locator(".conversation-delete-dialog").getByRole("button", { name: "删除", exact: true }).click();
       } else {
         await page.locator(".history-delete-all").click();
         const dialog = page.locator(".conversation-delete-all-dialog");
+        assert.match(await dialog.innerText(), /隔离工作区和专用分支/);
         const confirm = dialog.getByRole("button", { name: "按住 1.2 秒确认清除", exact: true });
         await confirm.hover();
         await page.mouse.down();

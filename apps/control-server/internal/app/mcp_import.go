@@ -140,6 +140,7 @@ func (s *Server) collectImportCandidates(ctx context.Context, projectID string) 
 			projectPath = project.Path
 		}
 	}
+	projectFilesAccessible := wslUncHostAccessible(projectPath)
 
 	home, _ := os.UserHomeDir()
 	claudeConfigPath := ""
@@ -197,7 +198,7 @@ func (s *Server) collectImportCandidates(ctx context.Context, projectID string) 
 	}
 
 	// 3：项目根目录 .mcp.json。
-	if projectPath != "" {
+	if projectPath != "" && projectFilesAccessible {
 		path := filepath.Join(projectPath, ".mcp.json")
 		source := mcpImportSource{Kind: "mcp-json", Path: path, Label: "项目 .mcp.json"}
 		raw, err := os.ReadFile(path)
@@ -233,7 +234,7 @@ func (s *Server) collectImportCandidates(ctx context.Context, projectID string) 
 	sources = append(sources, codexSource)
 
 	// 5：项目级 `.codex/config.toml`（Codex 官方支持，仅对「可信项目」生效）。
-	if projectPath != "" {
+	if projectPath != "" && projectFilesAccessible {
 		path := filepath.Join(projectPath, ".codex", "config.toml")
 		source := mcpImportSource{Kind: "codex-project", Path: path, Label: "项目 .codex/config.toml"}
 		raw, err := os.ReadFile(path)
@@ -648,6 +649,11 @@ func (s *Server) persistImportedCandidate(ctx context.Context, candidate mcpImpo
 // 实际拿到一条缺凭据的 server，而错误原因（来源被删/改、SSH 超时、WSL 不可用）完全
 // 不可见。预览与确认之间来源发生变化时，也由这里拒绝而不是悄悄写入另一份配置。
 func (s *Server) lookupImportValues(ctx context.Context, candidate mcpImportCandidate) (map[string]string, map[string]string, error) {
+	if candidate.Source == "mcp-json" || candidate.Source == "codex-project" {
+		if err := guardWSLUncHostAccess(candidate.SourcePath); err != nil {
+			return nil, nil, err
+		}
+	}
 	switch candidate.Source {
 	case "claude-global", "claude-project":
 		home, _ := os.UserHomeDir()

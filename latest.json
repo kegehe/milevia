@@ -1,21 +1,21 @@
 {
-  "version": "0.1.15",
-  "notes": "新增任务托管 Agent：任务可派给本机、WSL、SSH 上的 Agent 执行，含预算、产物与证据留痕；优化建议支持在手机上分析、复核并批量转任务，修复启动超时与批量转换响应超限；MCP 管理与 CLI 工具管理完善；通用接口的超时与取消现在覆盖响应正文；任务导出上限与导入规则对齐。",
-  "pub_date": "2026-11-11T06:53:04.346Z",
+  "version": "0.1.18",
+  "notes": "优化任务执行与远程协作体验，改进 GitHub CI 和配置界面，并修复若干稳定性问题。",
+  "pub_date": "2026-12-27T15:54:59.558Z",
   "platforms": {
-    "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRaG5Ya0xvcDNnczJMd05qMlMySUFFQUFTSk8vRUhUQzNZUUpFaUxobjRuUkRFRUNkWWZzU1d2a1U3RmtSam4xdlNtWGkzK0NFdWZ5R3BIUVQxVXlEZU1oV3UyQkU2VWdNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk0Mzc5OTg0CWZpbGU6TWlsZXZpYV8wLjEuMTVfeDY0LXNldHVwLmV4ZQo2UDJoSm90VGpEUHhZRmNpUklDVng5MTZDU0I0eDR0L1MwVTN0M2VUN0JvWkl3V3c3ZEtSYmdlcUVvMkUrWXkvdkNEcm0zcWZFQk5hNkorWktsaFZBUT09Cg==",
-      "url": "https://github.com/kegehe/milevia/releases/download/v0.1.15/Milevia_0.1.15_x64-setup.exe"
-    },
     "android": {
-      "version": "0.1.15",
-      "versionCode": 12,
-      "notes": "新增任务托管 Agent：任务可派给本机、WSL、SSH 上的 Agent 执行，含预算、产物与证据留痕；优化建议支持在手机上分析、复核并批量转任务，修复启动超时与批量转换响应超限；MCP 管理与 CLI 工具管理完善；通用接口的超时与取消现在覆盖响应正文；任务导出上限与导入规则对齐。",
-      "pub_date": "2026-11-11T06:55:56.963Z",
-      "url": "https://github.com/kegehe/milevia/releases/download/v0.1.15/Milevia_0.1.15_android.apk",
-      "size": 28663417,
-      "sha256": "c9a5bf9c20ece76ce762580022e90a60a52d2d1d63c619ce4c18adb80c448c61",
-      "signature": "c9a5bf9c20ece76ce762580022e90a60a52d2d1d63c619ce4c18adb80c448c61"
+      "version": "0.1.17",
+      "versionCode": 14,
+      "notes": "更新路由依赖，修复 GitHub Actions 列表分页重试，并完善会话回退和移动端工作区文件操作。",
+      "pub_date": "2026-12-23T09:23:07.769Z",
+      "url": "https://github.com/kegehe/milevia/releases/download/v0.1.17/Milevia_0.1.17_android.apk",
+      "size": 28979185,
+      "sha256": "c9091d91a8db4c69278050a6dd6dfc44473433f2daa3c8bb03b13cc3a1d33c3f",
+      "signature": "c9091d91a8db4c69278050a6dd6dfc44473433f2daa3c8bb03b13cc3a1d33c3f"
+    },
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRaG5Ya0xvcDNnczFSMzc1eFgzNE5oVnV2SVdFS1FRakdKa3FWTDdZbjRqQ3BONWVFVFRYTE1uejY3Ri9pYnRzYXZNQmNpeklmMU1qeGZaQkJ2TjlLbElKUTV3alFTa2dNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4Mzg2ODk5CWZpbGU6TWlsZXZpYV8wLjEuMThfeDY0LXNldHVwLmV4ZQpYNUExL0pTYW9IZEdFSllSZ1F3K1ZUUVd4MFBhTElqSlcwZXZlV1lIS3VxZXhJTTNCdk1CRmZzNDE5bGFMREFpMmkwVWhJQURwdGg1S2E5bFJpUkhEQT09Cg==",
+      "url": "https://github.com/kegehe/milevia/releases/download/v0.1.18/Milevia_0.1.18_x64-setup.exe"
     }
   }
 }

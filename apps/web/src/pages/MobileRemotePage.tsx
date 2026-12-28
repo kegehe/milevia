@@ -35,7 +35,8 @@ import { snapshotRequestPath } from "../features/remote/snapshot-request";
 import { hasOtherPendingMessages, mergeSnapshotPendingMessages, pendingMessageMatches } from "../features/remote/snapshot-pending-message-merge";
 import { mergeSnapshotRealtimeMessages } from "../features/remote/snapshot-realtime-merge";
 import { mergeSnapshotStreamingMessages, updateSnapshotStreamingMessage } from "../features/remote/snapshot-streaming-merge";
-import { mergeSnapshotNotices } from "../features/remote/snapshot-notice-merge";
+import { createStderrBatch, restoreCachedStderr } from "../features/remote/stderr-batch";
+import { mergeSnapshotNotices, mergeStderrEvents, type StderrEvent } from "../features/remote/snapshot-notice-merge";
 import { useRemoteSnapshotLoader } from "../features/remote/use-remote-snapshot-loader";
 import { useRemoteInstances } from "../features/remote/use-remote-instances";
 import { useRemoteInstancePolling } from "../features/remote/use-remote-instance-polling";
@@ -125,6 +126,7 @@ type RemoteNotice = {
   detail?: string;
   rawOutput?: string;
   stderrLines?: string[];
+  stderrEvents?: StderrEvent[];
   deferFallback?: boolean;
   // task 卡片按成功/失败/中性着色，与桌面端 system-card 的 state 后缀同源。
   state?: string;
@@ -591,7 +593,7 @@ function noticeFromEventFields(type: string, payload: unknown, id: string, runId
     const message = typeof source.payload.message === "string" ? String(source.payload.message) : "";
     const output = cliOutputDiagnostic([message]);
     if (!output) return null; // 心跳行等噪声（过滤规则见 isIgnoredCLIStderr）
-    return { id: `stderr:${runId || createdAt}`, runId, createdAt, variant: output.noticeOnly ? "session" : "error", title: output.title, detail: output.detail, rawOutput: output.rawOutput, stderrLines: [message], merge: "append" };
+    return { id: `stderr:${runId || createdAt}`, runId, createdAt, variant: output.noticeOnly ? "session" : "error", title: output.title, detail: output.detail, rawOutput: output.rawOutput, stderrLines: [message], merge: "append", stderrEvents: [{ id, message, createdAt }] };
   }
   // 提问和工具确认要能在手机上作答，不能只留一张「请在电脑上确认」的说明。
   const interactive = interactiveNotice(type, payload, id, runId, createdAt);
@@ -639,7 +641,7 @@ function noticesFromSnapshot(raw: unknown): RemoteNotice[] {
   let items: RemoteNotice[] = [];
   for (const entry of raw) {
     const record = asRecord(entry);
-    const notice = noticeFromEventFields(
+    const notice = restoreCachedStderr(record) ?? noticeFromEventFields(
       String(record.type || ""),
       record.payload,
       String(record.id || ""),
@@ -671,13 +673,14 @@ function appendNotice(notices: RemoteNotice[] | undefined, notice: RemoteNotice)
   }
   if (notice.merge === "append" && notice.stderrLines) {
     const existing = current[index];
-    // 对原文去重并重新诊断，OAuth 错误晚到时可替代先前的启动提示。
-    const previous = existing.stderrLines ?? [];
-    const stderrLines = [...new Set([...previous, ...notice.stderrLines])];
-    if (stderrLines.length === previous.length) return current;
+    const previous = existing.stderrEvents ?? [];
+    const stderrEvents = mergeStderrEvents(previous, notice.stderrEvents ?? []);
+    if (stderrEvents.length === previous.length && stderrEvents.every((event, i) => event === previous[i])) return current;
+    const stderrLines = stderrEvents.map((event) => event.message);
     const output = cliOutputDiagnostic(stderrLines);
     if (!output) return current;
-    const merged: RemoteNotice = { ...existing, variant: output.noticeOnly ? "session" : "error", title: output.title, detail: output.detail, rawOutput: output.rawOutput, stderrLines };
+    // 跨批次补到更早的事件时，卡片时间也应与第一条日志一致。
+    const merged: RemoteNotice = { ...existing, createdAt: stderrEvents[0].createdAt, variant: output.noticeOnly ? "session" : "error", title: output.title, detail: output.detail, rawOutput: output.rawOutput, stderrLines, stderrEvents };
     return current.map((item, at) => (at === index ? merged : item));
   }
   return current;
@@ -1704,7 +1707,21 @@ export default function MobileRemotePage() {
     reportError: setError,
   });
 
+  const noticeBatch = useMemo(() => createStderrBatch<RemoteNotice>((parsed) => {
+    const pendingNotices = pendingNoticesRef.current;
+    pendingNotices.set(parsed.conversationId, appendNotice(pendingNotices.get(parsed.conversationId), parsed.notice));
+    setSnapshot((current) => {
+      if (!current) return current;
+      return {
+        ...current,
+        projects: current.projects.map((item) => ({ ...item, conversations: item.conversations.map((entry) => entry.id === parsed.conversationId ? { ...entry, notices: appendNotice(entry.notices, parsed.notice) } : entry) })),
+      };
+    });
+  }), []);
+  useEffect(() => noticeBatch.clear, [noticeBatch, instanceID, deviceEpoch]);
+
   const mergeLoadedSnapshot = useCallback((value: Snapshot, baseline: number): Snapshot => {
+    noticeBatch.flush();
     const visibility = checkpointVisibilityRef.current;
     visibility.clear();
     for (const project of value.projects) {
@@ -1732,7 +1749,7 @@ export default function MobileRemotePage() {
       createdAt: chunk.createdAt,
     }));
     return mergeSnapshotNotices(merged, pendingNoticesRef.current, noticesFromSnapshot, mergeNotices);
-  }, []);
+  }, [noticeBatch]);
 
   const { loadSnapshot, snapshotRevisionRef, resetSnapshotRevision } = useRemoteSnapshotLoader({
     instanceID: () => instanceID,
@@ -1813,6 +1830,7 @@ export default function MobileRemotePage() {
   const applyRealtimeEvent = useCallback((raw: MessageEvent): boolean => {
     try {
       const event = JSON.parse(String(raw.data)) as { eventId?: string; type?: string; taskId?: string; taskRunId?: string; payload?: unknown; createdAt?: string };
+      if (event?.type !== "stderr") noticeBatch.flush();
       if (!event || !event.type || !event.payload) return false;
       const payload = event.payload as Partial<Message> & {
         conversationId?: string;
@@ -1958,20 +1976,12 @@ export default function MobileRemotePage() {
       const parsed = noticeFromRealtimeEvent({ eventId: event.eventId, type: event.type, taskRunId: event.taskRunId, payload, createdAt: event.createdAt });
       if (parsed) {
         if (isVisible?.(parsed.notice.createdAt) === false) return true;
-        const pendingNotices = pendingNoticesRef.current;
-        pendingNotices.set(parsed.conversationId, appendNotice(pendingNotices.get(parsed.conversationId), parsed.notice));
-        setSnapshot((current) => {
-          if (!current) return current;
-          return {
-            ...current,
-            projects: current.projects.map((item) => ({ ...item, conversations: item.conversations.map((entry) => entry.id === parsed.conversationId ? { ...entry, notices: appendNotice(entry.notices, parsed.notice) } : entry) })),
-          };
-        });
+        noticeBatch.push(parsed);
         return !reconcileSnapshot;
       }
     } catch { /* malformed realtime payloads are recovered by the snapshot */ }
     return false;
-  }, []);
+  }, [noticeBatch]);
 
   useMobileRemoteEventStream({
     instanceID,

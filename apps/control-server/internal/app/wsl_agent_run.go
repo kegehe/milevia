@@ -1,8 +1,10 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -136,7 +138,7 @@ func (r *wslAgentRunner) wslClaudeCommand(ctx context.Context, args []string, en
 	for _, a := range args {
 		wslArgs = append(wslArgs, wslEncodeArg(a))
 	}
-	cmd := exec.CommandContext(ctx, "wsl.exe", wslArgs...)
+	cmd := wslCommand(ctx, wslArgs...)
 	cmd.Env = cmdEnv
 	configureProcessGroup(cmd)
 	return cmd
@@ -211,7 +213,7 @@ func (r *wslAgentRunner) wslNativeCommand(ctx context.Context, cli string, args 
 	// 参数在进 sh 之前就被拆开、引号丢失（实测 `export: bad variable name`），而 `--`
 	// 交给默认 shell（zsh）重展开，base64 token 经命令替换无损还原为脚本。整条脚本作为
 	// 一个 base64 token 传给 sh -c，PATH 前缀与 cd 在脚本内生效。
-	cmd := exec.CommandContext(ctx, "wsl.exe", "-d", r.distro, "--", "sh", "-c", wslEncodeArg(script))
+	cmd := wslCommand(ctx, "-d", r.distro, "--", "sh", "-c", wslEncodeArg(script))
 	cmd.Env = cmdEnv
 	configureProcessGroup(cmd)
 	return cmd
@@ -388,6 +390,13 @@ func (r *wslAgentRunner) runClaudeOnce(ctx context.Context, request AgentRunRequ
 
 // runCodexOnce 在 WSL 内执行一次性 codex Run。codex 的 -C 项目路径需用 Linux 形式。
 func (r *wslAgentRunner) runCodexOnce(ctx context.Context, request AgentRunRequest, sink AgentRunSink, linuxWorkDir string) error {
+	if instructions, ok := codexReviewInstructions(request.AgentID, request.Prompt); ok {
+		if len(request.Attachments) > 0 {
+			return errors.New("Codex 原生代码审查当前不支持附件，请先移除附件")
+		}
+		request.Prompt = instructions
+		return r.runCodexReview(ctx, request, sink, linuxWorkDir)
+	}
 	policy, err := codexSandbox(request.PermissionMode)
 	if err != nil {
 		return err
@@ -455,6 +464,71 @@ func (r *wslAgentRunner) runCodexOnce(ctx context.Context, request AgentRunReque
 	if err != nil {
 		return fmt.Errorf(codexExitPrefix+"%w", err)
 	}
+	return nil
+}
+
+func (r *wslAgentRunner) runCodexReview(ctx context.Context, request AgentRunRequest, sink AgentRunSink, linuxWorkDir string) error {
+	profileArgs, environment, closeProfile, err := r.codex.profileLaunchWithSkills(ctx, request.Profile, r.codexSkillsRoot)
+	if err != nil {
+		return err
+	}
+	defer closeProfile()
+	environment = wslCodexEnvironment(environment)
+
+	request.ProjectPath = linuxWorkDir
+	args := codexReviewArgs(request, profileArgs)
+	if request.Prompt != "" {
+		args = append(args, "--", request.Prompt)
+	}
+	cmd, err := r.wslOrdinaryCLICommand(ctx, r.codex.codexBinary(), args, environment, linuxWorkDir)
+	if err != nil {
+		return err
+	}
+	defer stopOrdinaryCLITransport(cmd)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("open Codex review stdout: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return fmt.Errorf("open Codex review stderr: %w", err)
+	}
+	if err := startOrdinaryCLITransport(cmd); err != nil {
+		return fmt.Errorf("start Codex review (wsl): %w", err)
+	}
+	done := make(chan struct{})
+	defer close(done)
+	go watchAgentProcess(ctx, cmd, nil, done, stdout, stderr)
+
+	var output bytes.Buffer
+	outputWriter := &cappedWriter{buf: &output, limit: maxCodexReviewOutputBytes + 1}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(outputWriter, stdout)
+	}()
+	go func() {
+		defer wg.Done()
+		readCodexStderr(stderr, sink)
+	}()
+	wg.Wait()
+	err = waitOrdinaryCLICommand(cmd)
+	noteWorkspaceWSLExit(r.distro, ctx, err, true, linuxWorkDir)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return fmt.Errorf(codexExitPrefix+"%w", err)
+	}
+	if output.Len() > maxCodexReviewOutputBytes {
+		return errors.New("Codex review output exceeded the size limit")
+	}
+	review := strings.TrimSpace(output.String())
+	if review == "" {
+		return errors.New("Codex review completed without a report")
+	}
+	sink.AssistantText(redactCodexText(review), "")
 	return nil
 }
 

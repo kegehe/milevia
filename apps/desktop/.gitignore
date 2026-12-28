@@ -1,6 +1,9 @@
 binaries/*.exe
 binaries/.build-cache.json
 binaries/supervision-targets/
-src-tauri/icons/
+src-tauri/icons/*
+!src-tauri/icons/nsis-header.bmp
+!src-tauri/icons/nsis-sidebar.bmp
+!src-tauri/icons/wix-banner.bmp
 src-tauri/target/
 src-tauri/gen/schemas/

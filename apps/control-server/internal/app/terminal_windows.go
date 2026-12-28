@@ -49,14 +49,21 @@ func openPlatformTerminal(ctx context.Context, spec TerminalSpec) (TerminalSessi
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// WSL 终端会直接执行 System32 的 wsl.exe；普通终端也会把 WorkDir 交给
-	// CreateProcess（对 UNC 工作目录来说是 stat）。两条路径都可能在未安装 WSL 的机器上
-	// 触发 9P 服务拉起安装提示，所以先统一过门禁（非 WSL UNC 路径直接放行）。
+	// 普通终端会把 WorkDir 交给 CreateProcess。未安装 WSL 时，访问 UNC
+	// 工作目录会触发 Windows 的 WSL 安装提示。
 	if err := guardWSLUncHostAccess(spec.WorkDir); err != nil {
 		return nil, err
 	}
-	if spec.RunnerID == "wsl-local" && !wslInstalled() {
-		return nil, errWSLUncHostAccess
+	var executable *uint16
+	if spec.RunnerID == "wsl-local" {
+		path, err := wslExePath()
+		if err != nil {
+			return nil, err
+		}
+		executable, err = windows.UTF16PtrFromString(path)
+		if err != nil {
+			return nil, err
+		}
 	}
 	elevated := processIsElevated()
 	// 未提权的控制服务无法用 CreateProcess 直接开管理员子进程；把会话交给
@@ -115,7 +122,7 @@ func openPlatformTerminal(ctx context.Context, spec TerminalSpec) (TerminalSessi
 			return nil, err
 		}
 	}
-	if err = windows.CreateProcess(nil, cmdline, nil, nil, false, windows.EXTENDED_STARTUPINFO_PRESENT, nil, workDir, &si.StartupInfo, &pi); err != nil {
+	if err = windows.CreateProcess(executable, cmdline, nil, nil, false, windows.EXTENDED_STARTUPINFO_PRESENT, nil, workDir, &si.StartupInfo, &pi); err != nil {
 		windows.ClosePseudoConsole(ptyHandle)
 		cleanup()
 		return nil, err

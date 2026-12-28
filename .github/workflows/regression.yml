@@ -29,6 +29,9 @@ jobs:
           node-version: '22'
           cache: pnpm
 
+      - name: 发布与安装包清理回归测试
+        run: node --test scripts/release-cleanup.test.mjs scripts/release-manifest.test.mjs
+
       - name: 安装依赖
         id: install
         run: pnpm install --frozen-lockfile

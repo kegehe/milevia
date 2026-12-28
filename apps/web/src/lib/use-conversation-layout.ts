@@ -17,7 +17,17 @@ import {
   type PaneDrag,
 } from "./conversation-layout";
 
-const WIDE_QUERY = "(min-width: 1200px)";
+function useLayoutQuery(query: string) {
+  const [matches, setMatches] = useState(() => typeof window !== "undefined" && window.matchMedia(query).matches);
+  useLayoutEffect(() => {
+    const media = window.matchMedia(query);
+    const sync = () => setMatches(media.matches);
+    sync();
+    media.addEventListener("change", sync);
+    return () => media.removeEventListener("change", sync);
+  }, [query]);
+  return matches;
+}
 
 type DragSession = {
   side: ConversationPaneSide;
@@ -44,6 +54,11 @@ function setFlag(element: HTMLElement, name: string, on: boolean) {
   else delete element.dataset[name];
 }
 
+function clearSplitterValue(handle: HTMLElement) {
+  handle.removeAttribute("aria-valuenow");
+  handle.removeAttribute("aria-valuetext");
+}
+
 function collapsedWidth(side: ConversationPaneSide): number {
   return side === "left" ? CONVERSATION_LAYOUT.leftCollapsedWidth : CONVERSATION_LAYOUT.rightCollapsedWidth;
 }
@@ -57,12 +72,13 @@ export function useConversationLayout(hasRightPane: boolean) {
   // 拖动期间布局写在 ref 里，父组件重渲染不能把它盖回松手前的状态。
   if (!dragRef.current) layoutRef.current = layout;
   // 含「窗口太窄被临时挤扁」的显示状态。细条按钮要跟它走，不能只看用户主动折叠。
-  const [squeezed, setSqueezed] = useState(() => ({ left: layout.leftCollapsed, right: layout.rightCollapsed }));
-  const hasRightRef = useRef(hasRightPane);
-  hasRightRef.current = hasRightPane;
-  const [wide, setWide] = useState(() => typeof window !== "undefined" && window.matchMedia(WIDE_QUERY).matches);
-  const wideRef = useRef(wide);
-  wideRef.current = wide;
+  const [rightCollapsedVisual, setRightCollapsedVisual] = useState(layout.rightCollapsed);
+  const resizable = useLayoutQuery("(min-width: 821px)");
+  const wide = useLayoutQuery("(min-width: 1200px)");
+  const hasRightRef = useRef(false);
+  hasRightRef.current = wide && hasRightPane;
+  const resizableRef = useRef(resizable);
+  resizableRef.current = resizable;
 
   const writeDom = useCallback((displayed: DisplayedConversationLayout) => {
     const canvas = canvasRef.current;
@@ -73,6 +89,17 @@ export function useConversationLayout(hasRightPane: boolean) {
     setFlag(canvas, "rightCollapsed", displayed.rightCollapsed);
     const leftRail = canvas.querySelector<HTMLElement>(":scope > .quick-tag-rail");
     const rightRail = canvas.querySelector<HTMLElement>(":scope > .task-queue-rail");
+    for (const handle of canvas.querySelectorAll<HTMLElement>(":scope > .pane-splitter")) {
+      const left = handle.dataset.side === "left";
+      if (!left && !hasRightRef.current) {
+        clearSplitterValue(handle);
+        continue;
+      }
+      const width = Math.round(left ? displayed.leftPx : displayed.rightPx);
+      const collapsed = left ? displayed.leftCollapsed : displayed.rightCollapsed;
+      handle.setAttribute("aria-valuenow", String(width));
+      handle.setAttribute("aria-valuetext", collapsed ? "已折叠" : `${width} 像素`);
+    }
     if (leftRail) setFlag(leftRail, "collapsed", displayed.leftCollapsed);
     if (rightRail) setFlag(rightRail, "collapsed", displayed.rightCollapsed);
   }, []);
@@ -82,6 +109,7 @@ export function useConversationLayout(hasRightPane: boolean) {
     if (!canvas) return;
     canvas.style.removeProperty("--pane-left");
     canvas.style.removeProperty("--pane-right");
+    canvas.querySelectorAll<HTMLElement>(":scope > .pane-splitter").forEach(clearSplitterValue);
     delete canvas.dataset.leftCollapsed;
     delete canvas.dataset.rightCollapsed;
     canvas.querySelectorAll<HTMLElement>(":scope > .quick-tag-rail, :scope > .task-queue-rail").forEach((rail) => {
@@ -91,10 +119,10 @@ export function useConversationLayout(hasRightPane: boolean) {
 
   const publish = useCallback((next: ConversationLayout) => {
     const canvas = canvasRef.current;
-    if (!canvas || !wideRef.current) return;
+    if (!canvas || !resizableRef.current) return;
     const displayed = displayConversationLayout(next, canvas.clientWidth, hasRightRef.current);
     writeDom(displayed);
-    setSqueezed((current) => current.left === displayed.leftCollapsed && current.right === displayed.rightCollapsed ? current : { left: displayed.leftCollapsed, right: displayed.rightCollapsed });
+    setRightCollapsedVisual(displayed.rightCollapsed);
   }, [writeDom]);
 
   const commit = useCallback((next: ConversationLayout) => {
@@ -106,20 +134,9 @@ export function useConversationLayout(hasRightPane: boolean) {
   }, [publish]);
 
   useLayoutEffect(() => {
-    const media = window.matchMedia(WIDE_QUERY);
-    const sync = () => {
-      wideRef.current = media.matches;
-      setWide(media.matches);
-    };
-    sync();
-    media.addEventListener("change", sync);
-    return () => media.removeEventListener("change", sync);
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!wide) {
+    if (!resizable) {
       clearDom();
-      setSqueezed((current) => current.left || current.right ? { left: false, right: false } : current);
+      setRightCollapsedVisual(false);
       return;
     }
     publish(layoutRef.current);
@@ -131,11 +148,9 @@ export function useConversationLayout(hasRightPane: boolean) {
     });
     observer.observe(canvas);
     return () => observer.disconnect();
-  }, [wide, hasRightPane, layout, clearDom, publish]);
+  }, [resizable, wide, hasRightPane, layout, clearDom, publish]);
 
-  const endDragRef = useRef<() => void>(() => {});
-
-  const endDrag = useCallback(() => {
+  const stopDrag = useCallback(() => {
     const drag = dragRef.current;
     if (!drag) return;
     dragRef.current = null;
@@ -145,13 +160,20 @@ export function useConversationLayout(hasRightPane: boolean) {
     window.removeEventListener("blur", drag.onBlur);
     delete drag.handle.dataset.dragging;
     document.body.classList.remove("conversation-pane-dragging");
-    const storedCollapsed = drag.side === "left" ? drag.startLayout.leftCollapsed : drag.startLayout.rightCollapsed;
-    const storedWidth = drag.side === "left" ? drag.startLayout.leftWidth : drag.startLayout.rightWidth;
-    const shownCollapsed = storedCollapsed || drag.visualCollapsed;
-    const shown = shownCollapsed ? collapsedWidth(drag.side) : storedWidth;
-    drag.handle.setAttribute("aria-valuenow", String(shown));
-    drag.handle.setAttribute("aria-valuetext", shownCollapsed ? "已折叠" : `${shown} 像素`);
-    const settled = settlePaneDrag({
+    if (drag.handle.hasPointerCapture(drag.pointerId)) drag.handle.releasePointerCapture(drag.pointerId);
+    return drag;
+  }, []);
+
+  // Switching between one, two and three columns invalidates the drag's starting geometry.
+  useLayoutEffect(() => () => {
+    const drag = stopDrag();
+    if (drag) layoutRef.current = drag.startLayout;
+  }, [resizable, wide, hasRightPane, stopDrag]);
+
+  const endDrag = useCallback((cancelled = false) => {
+    const drag = stopDrag();
+    if (!drag) return;
+    const settled = cancelled ? null : settlePaneDrag({
       moved: drag.moved,
       storedCollapsed: drag.storedCollapsed,
       visualCollapsed: drag.visualCollapsed,
@@ -165,8 +187,7 @@ export function useConversationLayout(hasRightPane: boolean) {
       return;
     }
     commit(settled);
-  }, [commit, publish]);
-  endDragRef.current = endDrag;
+  }, [commit, publish, stopDrag]);
 
   const moveDrag = useCallback((event: PointerEvent) => {
     const drag = dragRef.current;
@@ -190,24 +211,11 @@ export function useConversationLayout(hasRightPane: boolean) {
       ? { leftPx: next.px, leftCollapsed: next.visualCollapsed, rightPx: drag.otherPx, rightCollapsed: drag.otherCollapsed }
       : { rightPx: next.px, rightCollapsed: next.visualCollapsed, leftPx: drag.otherPx, leftCollapsed: drag.otherCollapsed };
     writeDom(preview);
-    drag.handle.setAttribute("aria-valuenow", String(Math.round(next.px)));
-    drag.handle.setAttribute("aria-valuetext", next.visualCollapsed ? "已折叠" : `${Math.round(next.px)} 像素`);
   }, [writeDom]);
 
-  useLayoutEffect(() => () => {
-    document.body.classList.remove("conversation-pane-dragging");
-    const drag = dragRef.current;
-    if (!drag) return;
-    dragRef.current = null;
-    window.removeEventListener("pointermove", drag.onMove, true);
-    window.removeEventListener("pointerup", drag.onUp, true);
-    window.removeEventListener("pointercancel", drag.onUp, true);
-    window.removeEventListener("blur", drag.onBlur);
-  }, []);
-
   const startDrag = useCallback((side: ConversationPaneSide, event: ReactPointerEvent<HTMLElement>) => {
-    if (event.button !== 0 || event.isPrimary === false || !wideRef.current) return;
-    if (dragRef.current) endDragRef.current();
+    if (event.button !== 0 || event.isPrimary === false || !resizableRef.current) return;
+    if (dragRef.current) endDrag(true);
     const canvas = canvasRef.current;
     if (!canvas) return;
     event.preventDefault();
@@ -221,9 +229,9 @@ export function useConversationLayout(hasRightPane: boolean) {
     const onMove = (move: PointerEvent) => moveDrag(move);
     const onUp = (up: PointerEvent) => {
       if (up.pointerId !== event.pointerId) return;
-      endDragRef.current();
+      endDrag(up.type === "pointercancel");
     };
-    const onBlur = () => endDragRef.current();
+    const onBlur = () => endDrag(true);
     handle.dataset.dragging = "true";
     document.body.classList.add("conversation-pane-dragging");
     dragRef.current = {
@@ -255,7 +263,7 @@ export function useConversationLayout(hasRightPane: boolean) {
     } catch {
       // 捕获失败时仍靠 window 上的监听收尾。
     }
-  }, [moveDrag]);
+  }, [endDrag, moveDrag]);
 
   const canvasWidth = useCallback(() => canvasRef.current?.clientWidth ?? 0, []);
 
@@ -283,7 +291,7 @@ export function useConversationLayout(hasRightPane: boolean) {
   }, [canvasWidth, commit]);
 
   const onSplitterKeyDown = useCallback((side: ConversationPaneSide, event: ReactKeyboardEvent<HTMLElement>) => {
-    if (!wideRef.current) return;
+    if (!resizableRef.current) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     if (event.key === "Enter") {
@@ -303,32 +311,28 @@ export function useConversationLayout(hasRightPane: boolean) {
   }, [commit, togglePane]);
 
   const splitterProps = useCallback((side: ConversationPaneSide) => {
-    const collapsed = side === "left" ? layout.leftCollapsed || squeezed.left : layout.rightCollapsed || squeezed.right;
-    const width = side === "left" ? layout.leftWidth : layout.rightWidth;
-    const shown = collapsed ? collapsedWidth(side) : width;
     return {
       className: "pane-splitter",
+      "data-side": side,
       role: "separator" as const,
       "aria-orientation": "vertical" as const,
       "aria-label": side === "left" ? "调整常用操作栏宽度" : "调整任务栏宽度",
       "aria-valuemin": 0,
       "aria-valuemax": CONVERSATION_LAYOUT.maxWidth,
-      "aria-valuenow": shown,
-      "aria-valuetext": collapsed ? "已折叠" : `${shown} 像素`,
       tabIndex: 0,
       title: "拖动调整宽度，双击恢复默认",
       onPointerDown: (event: ReactPointerEvent<HTMLElement>) => startDrag(side, event),
       onDoubleClick: () => resetPane(side),
       onKeyDown: (event: ReactKeyboardEvent<HTMLElement>) => onSplitterKeyDown(side, event),
     };
-  }, [layout.leftCollapsed, layout.leftWidth, layout.rightCollapsed, layout.rightWidth, onSplitterKeyDown, resetPane, squeezed.left, squeezed.right, startDrag]);
+  }, [onSplitterKeyDown, resetPane, startDrag]);
 
   return {
     canvasRef,
     wide,
     leftCollapsed: layout.leftCollapsed,
     rightCollapsed: layout.rightCollapsed,
-    rightCollapsedVisual: squeezed.right,
+    rightCollapsedVisual,
     expandPane,
     togglePane,
     splitterProps,

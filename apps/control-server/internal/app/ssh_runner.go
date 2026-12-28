@@ -1550,10 +1550,89 @@ func buildSSHCodexExecCommand(request AgentRunRequest, transportArgs, configArg,
 		transportArgs, modelArg, shellQuote(configArg), shellQuote(codexExecApprovalOverride), shellQuote(request.ProjectPath), policy, schemaArg+imageArgs, shellQuote(request.Prompt))
 }
 
+func buildSSHCodexReviewCommand(request AgentRunRequest, transportArgs string) string {
+	parts := []string{"codex"}
+	if transportArgs != "" {
+		parts = append(parts, transportArgs)
+	}
+	for _, argument := range codexReviewArgs(request, nil) {
+		parts = append(parts, shellQuote(argument))
+	}
+	if request.Prompt != "" {
+		parts = append(parts, shellQuote("--"), shellQuote(request.Prompt))
+	}
+	return strings.Join(parts, " ")
+}
+
+func (r *sshRunner) runCodexReview(ctx context.Context, request AgentRunRequest, sink AgentRunSink) error {
+	transportArgs := ""
+	if baseURL := r.remoteCodexBaseURL(ctx); baseURL != "" {
+		transportArgs = "--disable responses_websockets -c model_provider=milevia -c model_providers.milevia.name=Milevia -c model_providers.milevia.base_url=" + shellQuote(baseURL) +
+			" -c model_providers.milevia.wire_api=responses -c model_providers.milevia.requires_openai_auth=true -c model_providers.milevia.supports_websockets=false -c model_providers.milevia.request_max_retries=2 -c model_providers.milevia.stream_max_retries=2 -c model_auto_compact_token_limit=80000 -c model_context_window=100000"
+	}
+	command := buildSSHCodexReviewCommand(request, transportArgs)
+	fullCommand := fmt.Sprintf("%scd %s && %s", sshSessionPrefix(), shellQuote(request.ProjectPath), command)
+	fullCommand, stopCLI, err := ordinaryCLIRemoteScript(ctx, ordinaryCLIConfig(ctx), r, request.ProjectPath, fullCommand)
+	if err != nil {
+		return err
+	}
+	if stopCLI != nil {
+		defer stopCLI()
+	}
+
+	session, err := r.client.newSession(ctx, request.ProjectPath)
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+
+	var output bytes.Buffer
+	outputWriter := &cappedWriter{buf: &output, limit: maxCodexReviewOutputBytes + 1}
+	var stderr bytes.Buffer
+	stderrWriter := &cappedWriter{buf: &stderr, limit: 64 << 10}
+	session.Stdout = outputWriter
+	session.Stderr = stderrWriter
+	finished := make(chan error, 1)
+	go func() { finished <- session.Run(fullCommand) }()
+	select {
+	case <-ctx.Done():
+		_ = session.Signal(ssh.SIGKILL)
+		_ = session.Close()
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+		}
+		return ctx.Err()
+	case err := <-finished:
+		if err != nil {
+			if detail := strings.TrimSpace(redactCodexText(stderr.String())); detail != "" {
+				sink.Event("stderr", mustJSON(map[string]string{"message": codexDiagnostic(detail)}))
+			}
+			return fmt.Errorf("远程 Codex 代码审查失败：%w", err)
+		}
+	}
+	if outputWriter.written > maxCodexReviewOutputBytes {
+		return errors.New("Codex review output exceeded the size limit")
+	}
+	review := strings.TrimSpace(output.String())
+	if review == "" {
+		return errors.New("Codex review completed without a report")
+	}
+	sink.AssistantText(redactCodexText(review), "")
+	return nil
+}
+
 // runCodex executes one non-interactive Codex turn on the remote host over SSH.
 // It mirrors the local codexCLIRunner.Run command line, streaming JSONL on
 // stdout and diagnostic lines on stderr through the same sinks.
 func (r *sshRunner) runCodex(ctx context.Context, request AgentRunRequest, sink AgentRunSink) error {
+	if instructions, ok := codexReviewInstructions(request.AgentID, request.Prompt); ok {
+		if len(request.Attachments) > 0 {
+			return errors.New("Codex 原生代码审查当前不支持附件，请先移除附件")
+		}
+		request.Prompt = instructions
+		return r.runCodexReview(ctx, request, sink)
+	}
 	policy, err := codexSandbox(request.PermissionMode)
 	if err != nil {
 		return err
