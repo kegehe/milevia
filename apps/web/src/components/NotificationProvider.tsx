@@ -313,7 +313,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
             label: "查看详情",
             onClick: () => {
               activeToastIdsRef.current.delete(event.id);
-              navigate(notificationTargetURL(event));
+              void navigate(notificationTargetURL(event));
               // 审批还在等裁决。打开会话不能当成已经处理，否则人再缩回托盘就没有入口。
               if (event.type !== "approval.pending") dismissNotification(event.id);
             },
@@ -389,7 +389,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         return;
       }
       invoke("show_main_window").catch(() => {});
-      navigate(path);
+      void navigate(path);
       toast.error(cause instanceof Error ? cause.message : "未能处理这条审批");
     } finally {
       decidingApprovalsRef.current.delete(approvalId);
@@ -491,7 +491,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       }
       // 点正文只是去看。审批还没裁决，不能在这里标已读。
       if (notificationId && !approvalId) dismissNotification(notificationId);
-      navigate(path);
+      void navigate(path);
     }).then((stop) => {
       if (disposed) { stop(); return; }
       unlisten = stop;

@@ -507,7 +507,7 @@ function loginSlotFor(input: ToolCardInput, installed: boolean, running: boolean
  *   拿不到状态 → 有任务在跑 → 没装 → 有要留意的事 → 没查成 → 更新 → 读不到最新版本 → 已是最新。
  */
 export function buildToolCard(input: ToolCardInput): ToolCard {
-  const { entry, item, runtime, latest, diagnosis, diagnosisError, skipped, channelOk, remoteInstallAllowed } = input;
+  const { entry, item, latest, diagnosis, diagnosisError, skipped, channelOk } = input;
 
   const installable = canInstallTool(input);
   const installBlocked = installBlockNote(input);

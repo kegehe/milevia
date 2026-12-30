@@ -897,6 +897,12 @@ func TestProjectBotBusyChatRecoversWithoutAnotherMessage(t *testing.T) {
 }
 
 func TestProjectBotUnresolvedBlockerAsksAndResumes(t *testing.T) {
+	t.Run("alone", func(t *testing.T) { testProjectBotUnresolvedBlocker(t, "", false) })
+	t.Run("during local progress query", func(t *testing.T) { testProjectBotUnresolvedBlocker(t, "目前进度如何？", true) })
+	t.Run("after chat reply", func(t *testing.T) { testProjectBotUnresolvedBlocker(t, "进度如何？", false) })
+}
+
+func testProjectBotUnresolvedBlocker(t *testing.T, query string, localReply bool) {
 	ctx := context.Background()
 	s := projectBotTestServer(t, t.TempDir())
 	a, err := s.acceptProjectBotMessage(ctx, "bot-project", "", "", projectBotInput{Mode: "work", Text: "核对数据来源", RequestID: "decision"})
@@ -910,8 +916,32 @@ func TestProjectBotUnresolvedBlockerAsksAndResumes(t *testing.T) {
 	if err != nil || coordinator.ID == "" || !coordinator.AllowWork {
 		t.Fatalf("coordinator: %+v %v", coordinator, err)
 	}
+	var chat projectBotTurn
+	if query != "" {
+		if _, err := s.acceptProjectBotMessage(ctx, a.ProjectID, a.ID, "", projectBotInput{Mode: "chat", Text: query, RequestID: "progress"}); err != nil {
+			t.Fatal(err)
+		}
+		chat = claimProjectBotRegressionTurn(t, s)
+		if !chat.chat() {
+			t.Fatal("expected concurrent progress query")
+		}
+	}
 	if err = s.finishProjectBotTurn(ctx, coordinator, "", true, nil); err != nil {
 		t.Fatal(err)
+	}
+	if localReply {
+		reply, quiet, err := s.executeProjectBotTurn(ctx, chat)
+		if err != nil || !quiet || !strings.Contains(reply, "有 1 个问题等你回答") {
+			t.Fatalf("progress query missed the question: %q, quiet=%t, err=%v", reply, quiet, err)
+		}
+		if err := s.finishProjectBotTurn(ctx, chat, reply, quiet, nil); err != nil {
+			t.Fatal(err)
+		}
+	} else if query != "" {
+		// Model-backed status replies may finish without a planning action.
+		if err := s.finishProjectBotTurn(ctx, chat, "正在核对数据来源。", true, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var question string
 	if err = s.db.QueryRow(`select q.id from project_bot_questions q join project_bot_events e on e.assignment_id=q.assignment_id and e.task_id=q.task_id

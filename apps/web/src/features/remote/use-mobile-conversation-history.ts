@@ -9,14 +9,16 @@ export function useMobileConversationHistory<M, I>(options: HistoryAdapters<M, I
   readToken: () => string;
 }) {
   const scope = JSON.stringify([options.instanceID, options.activeToken, options.deviceEpoch, options.projectID]);
-  const scopeRef = useRef(scope);
-  scopeRef.current = scope;
-  const controller = useMemo(() => createMobileConversationHistory({
-    ...options,
-    isCurrent: () => Boolean(options.instanceID) && scopeRef.current === scope && options.readToken() === options.activeToken,
-    // 设备/实例/项目不变时保留同一控制器，避免内联适配器导致重复加载。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [scope]);
+  const scopeRef = useRef({ key: scope, options });
+  // 同一作用域的控制器始终使用创建时的适配器，切换作用域时才换一套。
+  if (scopeRef.current.key !== scope) scopeRef.current = { key: scope, options };
+  const controller = useMemo(() => {
+    const currentOptions = scopeRef.current.options;
+    return createMobileConversationHistory({
+      ...currentOptions,
+      isCurrent: () => Boolean(currentOptions.instanceID) && scopeRef.current.key === scope && currentOptions.readToken() === currentOptions.activeToken,
+    });
+  }, [scope]);
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
   useEffect(() => {
     controller.activate();

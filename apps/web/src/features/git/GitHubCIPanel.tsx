@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { ExternalLink } from "../../components/ExternalLink";
+import { ServiceLogo } from "../../components/ServiceLogo";
 import type { APIError } from "../../lib/api";
 import { isDesktop, openExternal } from "../../lib/runtime";
 import CustomSelect from "../../components/CustomSelect";
@@ -22,7 +23,27 @@ type Preview = {
   target?: Target;
   evidenceId?: string;
 };
-type Login = { status: "idle" | "waiting" | "cancelling" | "connected" | "failed"; attemptId?: string; code?: string; url?: string; message?: string };
+type Login = {
+  status: "idle" | "preparing" | "waiting" | "cancelling" | "connected" | "failed";
+  attemptId?: string;
+  code?: string;
+  url?: string;
+  message?: string;
+  canInstall?: boolean;
+  phase?: "checking" | "downloading" | "verifying";
+  downloaded?: number;
+  total?: number;
+};
+
+function connectionActive(status: Login["status"]) {
+  return status === "preparing" || status === "waiting" || status === "cancelling";
+}
+
+function needsGitHubConnection(code?: string) {
+  return code === "github_cli_missing" || code === "github_auth_required";
+}
+
+let openedGitHubLogin = "";
 
 function asError(cause: unknown): APIError {
   return (cause instanceof Error ? cause : new Error("请求失败，请重试。")) as APIError;
@@ -210,7 +231,7 @@ function GitHubActions({ request, apiRoot, remote, localBranch, conversationId, 
     if (!runListOpen) return;
     const controller = new AbortController();
     setLoading(true);
-    setError(null);
+    setError((current) => needsGitHubConnection(current?.code) ? current : null);
     const url = apiRoot + "/actions/runs?" + repoQuery + "&page=" + page + (filters ? "&" + filters : "");
     void request<{ runs: WorkflowRun[]; hasMore: boolean }>(url, { signal: controller.signal }).then((response) => {
       if (controller.signal.aborted) return;
@@ -220,6 +241,7 @@ function GitHubActions({ request, apiRoot, remote, localBranch, conversationId, 
         return [...(previous || []), ...response.runs.filter((run) => !existing.has(run.id))];
       });
       setHasMore(response.hasMore);
+      setError(null);
       setLoading(false);
     }).catch((cause: unknown) => {
       if (!controller.signal.aborted) {
@@ -233,7 +255,7 @@ function GitHubActions({ request, apiRoot, remote, localBranch, conversationId, 
   function refresh() {
     setRuns(null);
     setHasMore(false);
-    setError(null);
+    setError((current) => needsGitHubConnection(current?.code) ? current : null);
     setLoading(true);
     setPage(1);
     setRevision((value) => value + 1);
@@ -249,10 +271,9 @@ function GitHubActions({ request, apiRoot, remote, localBranch, conversationId, 
       defaultRef={localBranch} onClose={() => setDispatch(false)}
       onDispatched={() => { setDispatch(false); setFeedback("GitHub 已接收触发请求。运行出现后可在列表中查看。"); refresh(); }} />;
   }
-  if (error?.code === "github_auth_required" || error?.code === "github_permission" || error?.code === "github_not_found") {
-    return <GitHubConnect request={request} problem={error} reload={refresh} />;
+  if (error?.code === "github_cli_missing" || error?.code === "github_auth_required" || error?.code === "github_permission" || error?.code === "github_not_found") {
+    return <GitHubConnect request={request} problem={error} reload={refresh} checking={loading} repo={remote.repo} view="ci" />;
   }
-  if (error?.code === "github_cli_missing") return <GitHubCLISetup problem={error} reload={refresh} />;
 
   return <section className="github-ci-actions-panel" aria-labelledby="github-ci-actions-heading">
     <header className="github-ci-toolbar">
@@ -336,6 +357,7 @@ function GitHubPulls({ request, apiRoot, projectID, remote, conversationId, sele
       if (controller.signal.aborted) return;
       setPulls((previous) => page === 1 ? response.pulls : [...previous, ...response.pulls.filter((pull) => !previous.some((seen) => seen.number === pull.number))]);
       setHasMore(response.hasMore);
+      setPullError(null);
       setLoading(false);
     }).catch((cause: unknown) => {
       if (controller.signal.aborted) return;
@@ -350,15 +372,14 @@ function GitHubPulls({ request, apiRoot, projectID, remote, conversationId, sele
     retryPage();
   }
   function retryPage() {
-    setPullError(null);
+    setPullError((current) => needsGitHubConnection(current?.code) ? current : null);
     setLoading(true);
     setVersion((value) => value + 1);
   }
 
-  if (pullError?.code === "github_auth_required" || pullError?.code === "github_permission" || pullError?.code === "github_not_found") {
-    return <GitHubConnect request={request} problem={pullError} reload={reload} />;
+  if (pullError?.code === "github_cli_missing" || pullError?.code === "github_auth_required" || pullError?.code === "github_permission" || pullError?.code === "github_not_found") {
+    return <GitHubConnect request={request} problem={pullError} reload={reload} checking={loading} repo={remote.repo} view="pr" />;
   }
-  if (pullError?.code === "github_cli_missing") return <GitHubCLISetup problem={pullError} reload={reload} />;
 
   return <>
     <div className="github-ci-toolbar">
@@ -398,34 +419,92 @@ function GitHubPulls({ request, apiRoot, projectID, remote, conversationId, sele
   </>;
 }
 
-function GitHubCLISetup({ problem, reload }: { problem: APIError; reload: () => void }) {
-  return <div className="github-ci-setup" role="alert">
-    <p>{problem.message}</p>
-    <div className="github-ci-actions">
-      <ExternalLink href="https://cli.github.com/" rel="noopener noreferrer">安装 GitHub CLI</ExternalLink>
-      <button className="secondary" type="button" onClick={reload}>重新检查</button>
+function GitHubSetup({ title, children }: { title: string; children: ReactNode }) {
+  return <section className="github-ci-setup" aria-label={title}>
+    <div className="github-ci-emblem" aria-hidden="true">
+      <span className="github-ci-terminal" />
+      <span className="github-ci-logo"><ServiceLogo service="github" size={25} fallback={null} /></span>
     </div>
-  </div>;
+    <h2>{title}</h2>
+    {children}
+  </section>;
 }
 
-function GitHubConnect({ request, problem, reload }: { request: Request; problem: APIError; reload: () => void }) {
+function GitHubCLISetup({ repo, view, checking, reload }: {
+  repo: string; view: "pr" | "ci"; checking: boolean; reload: () => void;
+}) {
+  const [retried, setRetried] = useState(false);
+  const pulls = view === "pr";
+  const webURL = `https://github.com/${repo}/${pulls ? "pulls" : "actions"}`;
+  return <GitHubSetup title={pulls ? "在工作台管理 PR" : "在工作台查看 GitHub Actions"}>
+    <p>未检测到 GitHub CLI。请在运行 Milevia 的电脑上安装，完成后点击「重新检查」，按提示登录 GitHub。</p>
+    <div className="github-ci-actions">
+      <ExternalLink className="github-ci-install" href="https://cli.github.com/" rel="noopener noreferrer">
+        安装 GitHub CLI <ArrowUpRight />
+      </ExternalLink>
+      <button type="button" className="secondary" aria-disabled={checking || undefined} onClick={() => {
+        if (checking) return;
+        setRetried(true);
+        reload();
+      }}>
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M13 5.8A5.5 5.5 0 1 0 13.4 10M13 2.5v3.3H9.7" />
+        </svg>
+        {checking ? "检查中…" : "重新检查"}
+      </button>
+    </div>
+    <div role="status" className="github-ci-setup-status">
+      {checking ? "正在检查 GitHub CLI…" : retried && <>仍未检测到 GitHub CLI。请在新终端运行 <code>gh --version</code> 确认安装。</>}
+    </div>
+    <footer>
+      <ExternalLink href={webURL} rel="noopener noreferrer">
+        {pulls ? "在 GitHub 网页查看 PR" : "在 GitHub 网页查看 Actions"} <ArrowUpRight />
+      </ExternalLink>
+    </footer>
+  </GitHubSetup>;
+}
+
+function ArrowUpRight() {
+  return <svg viewBox="0 0 16 16" width="15" height="15" stroke="currentColor" fill="none" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M4 12 12 4M4.5 4H12v7.5" />
+  </svg>;
+}
+
+function GitHubConnect({ request, problem, reload, checking, repo, view }: {
+  request: Request;
+  problem: APIError;
+  reload: () => void;
+  checking: boolean;
+  repo: string;
+  view: "pr" | "ci";
+}) {
   const [login, setLogin] = useState<Login>({ status: "idle" });
+  const [discovered, setDiscovered] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
-  const opened = useRef("");
+  const refreshed = useRef("");
   const startedHere = useRef(false);
+  const missing = problem.code === "github_cli_missing";
+  const needsConnection = needsGitHubConnection(problem.code);
+  const active = connectionActive(login.status);
+  const browserUrl = `https://github.com/${repo}/${view === "pr" ? "pulls" : "actions"}`;
 
   useEffect(() => {
     const controller = new AbortController();
     void request<Login>("/api/github/login", { signal: controller.signal }).then((result) => {
-      if (!controller.signal.aborted && !startedHere.current && (result.status === "waiting" || result.status === "cancelling")) setLogin(result);
-    }).catch(() => {});
+      if (controller.signal.aborted || startedHere.current) return;
+      const resume = connectionActive(result.status) || (missing && result.status === "failed") ||
+        (needsConnection && result.status === "connected");
+      setLogin(resume ? result : { status: "idle", attemptId: result.attemptId, canInstall: result.canInstall });
+    }).catch(() => {}).finally(() => {
+      if (!controller.signal.aborted) setDiscovered(true);
+    });
     return () => controller.abort();
-  }, [request]);
+  }, [missing, needsConnection, request]);
 
   useEffect(() => {
-    if (busy || !login.attemptId || (login.status !== "waiting" && login.status !== "cancelling")) return;
+    if (busy || !login.attemptId || !active) return;
     const controller = new AbortController();
     const url = `/api/github/login?attemptId=${encodeURIComponent(login.attemptId)}`;
     let timer: ReturnType<typeof setTimeout>;
@@ -433,39 +512,53 @@ function GitHubConnect({ request, problem, reload }: { request: Request; problem
       try {
         const result = await request<Login>(url, { signal: controller.signal });
         if (controller.signal.aborted) return;
-        if (startedHere.current && result.attemptId && result.code && result.url && opened.current !== result.attemptId && isDesktop()) {
-          opened.current = result.attemptId;
+        if (result.attemptId && result.code && result.url && openedGitHubLogin !== result.attemptId && isDesktop()) {
+          openedGitHubLogin = result.attemptId;
           void navigator.clipboard?.writeText(result.code).then(() => setCopied(true)).catch(() => {});
           void openExternal(result.url);
         }
         setError("");
         setLogin(result);
-        if (result.status === "waiting" || result.status === "cancelling") timer = setTimeout(() => void poll(), 1200);
+        if (connectionActive(result.status)) timer = setTimeout(() => void poll(), 750);
       } catch (cause) {
         if (!controller.signal.aborted) {
-          setError(`${asError(cause).message} 正在重新检查授权状态。`);
+          setError(`${asError(cause).message} 正在重新检查连接状态。`);
           timer = setTimeout(() => void poll(), 2500);
         }
       }
     }
     void poll();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [busy, login.attemptId, login.status, request]);
+  }, [active, busy, login.attemptId, request]);
 
   useEffect(() => {
-    if (login.status === "connected") reload();
-  }, [login.status, reload]);
+    if (login.status === "connected" && login.attemptId && refreshed.current !== login.attemptId) {
+      refreshed.current = login.attemptId;
+      reload();
+    }
+  }, [login.attemptId, login.status, reload]);
 
   async function start() {
+    if (busy || active || checking) return;
     startedHere.current = true;
     setBusy(true);
     setError("");
     setCopied(false);
-    opened.current = "";
     try {
-      setLogin(await request<Login>("/api/github/login", { method: "POST" }));
+      setLogin(await request<Login>(missing ? "/api/github/login?install=1" : "/api/github/login", { method: "POST" }));
     } catch (cause) {
-      setError(asError(cause).message);
+      const failure = asError(cause);
+      if (!failure.status || failure.status >= 500) {
+        // The server may have accepted the request before the response was lost.
+        const snapshot = await request<Login>("/api/github/login").catch(() => undefined);
+        const newAttempt = snapshot?.attemptId && snapshot.attemptId !== login.attemptId;
+        if (snapshot && (connectionActive(snapshot.status) ||
+            (newAttempt && (snapshot.status === "connected" || snapshot.status === "failed")))) {
+          setLogin(snapshot);
+          return;
+        }
+      }
+      setError(failure.message);
     } finally {
       setBusy(false);
     }
@@ -494,26 +587,43 @@ function GitHubConnect({ request, problem, reload }: { request: Request; problem
     }
   }
 
-  return <div className="github-ci-setup">
-    {login.status === "waiting" ? <>
+  const refreshing = login.status === "connected" && checking;
+  if (missing && discovered && !login.canInstall && !active && !refreshing) {
+    return <GitHubCLISetup repo={repo} view={view} checking={checking} reload={reload} />;
+  }
+
+  const downloading = login.phase === "downloading" && Boolean(login.total);
+  return <GitHubSetup title={login.status === "waiting" ? "授权 GitHub" : "连接 GitHub"}>
+    {login.status === "preparing" ? <>
+      <p role="status">{downloading ? "正在下载 GitHub CLI…" : login.phase === "verifying" ? "正在校验并安装 GitHub CLI…" : "正在检查 GitHub 连接…"}</p>
+      {downloading && <progress className="github-ci-install-progress" aria-label="GitHub CLI 下载进度" value={login.downloaded ?? 0} max={login.total} />}
+      <button type="button" className="github-ci-cancel" disabled={busy} onClick={() => void cancel()}>取消连接</button>
+    </> : login.status === "waiting" ? <>
       {login.code && login.url ? <>
         <p>在浏览器中输入授权码，完成后这里会自动刷新。</p>
         <code className="github-ci-code">{login.code}</code>
         <div className="github-ci-actions">
-          <ExternalLink href={login.url} rel="noopener noreferrer">打开 GitHub 授权</ExternalLink>
+          <ExternalLink className="github-ci-install" href={login.url} rel="noopener noreferrer">打开 GitHub 授权 <ArrowUpRight /></ExternalLink>
           <button className="secondary" type="button" onClick={() => void copyCode()}>{copied ? "授权码已复制" : "复制授权码"}</button>
         </div>
       </> : <p role="status">正在发起 GitHub 授权…</p>}
-      <button type="button" className="secondary" disabled={busy} onClick={() => void cancel()}>取消连接</button>
-    </> : login.status === "cancelling" ? <p role="status">正在取消 GitHub 授权…</p> : <>
-      <p>{problem.message}</p>
+      <button type="button" className="github-ci-cancel" disabled={busy} onClick={() => void cancel()}>取消连接</button>
+    </> : login.status === "cancelling" ? <p role="status">正在取消连接…</p> : refreshing ? <p role="status">正在刷新 GitHub 数据…</p> : missing && !discovered ? <p role="status">正在检查 GitHub 连接…</p> : <>
+      <p>{missing ? "Milevia 会按需下载 GitHub CLI，约 15 MB。" : problem.message}</p>
       <div className="github-ci-actions">
-      <button type="button" className="primary" disabled={busy} onClick={() => void start()}>{busy ? "正在连接…" : "连接 GitHub"}</button>
-      {problem.code !== "github_auth_required" && <button type="button" className="secondary" onClick={reload}>重新检查权限</button>}
+        <button type="button" className="primary" disabled={busy || checking} onClick={() => void start()}>{busy ? "正在连接…" : "连接 GitHub"}</button>
+        {!missing && problem.code !== "github_auth_required" && <button type="button" className="secondary" onClick={reload}>重新检查权限</button>}
       </div>
     </>}
     {(error || login.message) && <p role="alert">{error || login.message}</p>}
-  </div>;
+    {missing && !active && !refreshing && <footer>
+      {(error || login.status === "failed") && <>
+        <ExternalLink href="https://cli.github.com/" rel="noopener noreferrer">手动安装 <ArrowUpRight /></ExternalLink>
+        <button type="button" className="github-ci-cancel" disabled={checking} onClick={reload}>{checking ? "检查中…" : "重新检查"}</button>
+      </>}
+      <ExternalLink href={browserUrl} rel="noopener noreferrer">{view === "pr" ? "在 GitHub 网页查看 PR" : "在 GitHub 网页查看 Actions"} <ArrowUpRight /></ExternalLink>
+    </footer>}
+  </GitHubSetup>;
 }
 
 function GitHubChecks({ request, apiRoot, projectID, repoQuery, pull, conversationId, reloadPulls, onRun }: {

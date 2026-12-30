@@ -197,7 +197,7 @@ export default function NotificationCenter() {
   };
 
   const handleNavigate = (notification: NotificationEvent) => {
-    navigate(notificationTargetURL(notification));
+    void navigate(notificationTargetURL(notification));
     void handleDismiss(notification.id);
     setOpen(false);
   };

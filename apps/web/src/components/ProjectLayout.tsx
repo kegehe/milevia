@@ -122,7 +122,7 @@ export default function ProjectLayout() {
 		let cancelled = false;
 		setError("");
 		setLoading(true);
-		(async () => {
+		void (async () => {
       try {
         const found = await api<Project>(`/api/projects/${projectId}`);
         if (cancelled) return;

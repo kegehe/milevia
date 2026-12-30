@@ -74,7 +74,7 @@ export async function prepareMicrophone() {
       await Promise.race([
         context.resume(),
         new Promise<never>((_, reject) => {
-          timeout = window.setTimeout(() => reject(new Error("请先在助手面板点按「启用语音」")), 1500);
+          timeout = window.setTimeout(() => reject(new Error("首次使用，请在助手窗口按住麦克风按钮")), 1500);
         }),
       ]);
     } finally { window.clearTimeout(timeout); }

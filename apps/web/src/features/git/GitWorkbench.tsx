@@ -800,7 +800,7 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
   const resolveConflict = (path: string, action: ResolveAction, content?: string) => {
     const payload: Record<string, unknown> = { path, action };
     if (content !== undefined) payload.content = content;
-    mutate(`resolve:${path}:${action}`, "conflicts/resolve", payload, () => {
+    void mutate(`resolve:${path}:${action}`, "conflicts/resolve", payload, () => {
       closeConflict();
       setConfirmation(null);
     });
@@ -915,7 +915,6 @@ const GitWorkbenchSession = forwardRef<GitWorkbenchHandle, GitWorkbenchProps>(fu
 });
 
 export function GitBar({ snapshot, loading, mutating, refreshing, operations, projectID, conversationId, request, fail, mobile = false, tabs, requestRefresh, requestFetch, requestPull, requestPush }: { snapshot: GitSnapshot | null; loading: boolean; mutating: string; refreshing: boolean; operations: GitOperation[]; projectID: string; conversationId?: string; request: Request; fail: (message: string) => void; mobile?: boolean; /** 桌面端把「变更/分支」分段控件插到工具栏同一行（方案 C）；手机端不传。 */ tabs?: ReactNode; requestRefresh: () => void; requestFetch: () => void; requestPull: () => void; requestPush: () => void }) {
-  const withWorkspace = (path: string) => `${path}${path.includes("?") ? "&" : "?"}${conversationId ? `conversationId=${encodeURIComponent(conversationId)}` : ""}`;
   const [opsOpen, setOpsOpen] = useState(false);
   const [opsItems, setOpsItems] = useState<GitOperation[]>([]);
   const [opsLoading, setOpsLoading] = useState(false);
@@ -925,7 +924,7 @@ export function GitBar({ snapshot, loading, mutating, refreshing, operations, pr
   const [opsQuery, setOpsQuery] = useState("");
   const [opsPendingQuery, setOpsPendingQuery] = useState("");
   const opsRequest = useRef(0);
-  const fetchOps = (skip: number, append: boolean) => {
+  const fetchOps = useCallback((skip: number, append: boolean) => {
     const requestID = ++opsRequest.current;
     setOpsLoading(true);
     const params = new URLSearchParams({ limit: String(OPS_PAGE_SIZE) });
@@ -933,18 +932,19 @@ export function GitBar({ snapshot, loading, mutating, refreshing, operations, pr
     if (opsType) params.set("type", opsType);
     if (opsStatus) params.set("status", opsStatus);
     if (opsPendingQuery) params.set("q", opsPendingQuery);
-    request<GitOperation[]>(withWorkspace(`/api/projects/${projectID}/git/operations?${params.toString()}`))
+    if (conversationId) params.set("conversationId", conversationId);
+    void request<GitOperation[]>(`/api/projects/${projectID}/git/operations?${params.toString()}`)
       .then((items) => { if (requestID === opsRequest.current) { setOpsHasMore(items.length === OPS_PAGE_SIZE); setOpsItems((prev) => append ? [...prev, ...items] : items); } })
       .catch((cause) => { if (requestID === opsRequest.current) { if (!append) { setOpsHasMore(false); setOpsItems([]); } fail(cause instanceof Error ? cause.message : "无法读取操作记录"); } })
       .finally(() => { if (requestID === opsRequest.current) setOpsLoading(false); });
-  };
+  }, [conversationId, fail, opsPendingQuery, opsStatus, opsType, projectID, request]);
   // 打开操作记录时读取第一页；筛选条件或检索词变化后重新读取。
   useEffect(() => {
     if (!opsOpen) return;
     fetchOps(0, false);
-    // withWorkspace / request 每次渲染重建，纳入依赖会重复拉取。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [opsOpen, opsType, opsStatus, opsPendingQuery]);
+    const invalidate = () => { opsRequest.current++; };
+    return invalidate;
+  }, [opsOpen, fetchOps]);
   // 检索词防抖后再查询，避免每次按键都打一次接口。
   useEffect(() => {
     const timer = window.setTimeout(() => setOpsPendingQuery(opsQuery), 300);
@@ -1514,16 +1514,16 @@ function Branches({ branches, historyRevision, mutating, projectID, conversation
     setHistoryError("");
     const params = new URLSearchParams({ ref: effectiveSelection, limit: String(HISTORY_PAGE_SIZE) });
     if (pendingQuery) params.set("q", pendingQuery);
-    request<GitCommit[]>(withWorkspace(`/api/projects/${projectID}/git/log?${params.toString()}`))
+    if (conversationId) params.set("conversationId", conversationId);
+    void request<GitCommit[]>(`/api/projects/${projectID}/git/log?${params.toString()}`)
       .then((commits) => { if (requestID === historyRequest.current) { setHistoryHasMore(commits.length === HISTORY_PAGE_SIZE); setBranchCommits(commits); } })
       // 落成**就地**的那一档（与提交详情同一种做法），不再往页面级错误条上抛：
       // 两处说同一件事时，用户关掉错误条之后剩下的那句就成了唯一的说法 —— 而它是假的。
       .catch((cause) => { if (requestID === historyRequest.current) { setHistoryHasMore(false); setBranchCommits([]); setHistoryError(cause instanceof Error ? cause.message : "无法读取该分支的历史"); } })
       .finally(() => { if (requestID === historyRequest.current) setHistoryLoading(false); });
-    return () => { historyRequest.current++; };
-    // withWorkspace 仅追加 conversationId，纳入依赖会导致每次渲染重复拉取。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectID, effectiveSelection, pendingQuery, historyRevision, request, fail]);
+    const invalidate = () => { historyRequest.current++; };
+    return invalidate;
+  }, [projectID, conversationId, effectiveSelection, pendingQuery, historyRevision, request]);
 
   // 加载更多：在当前已显示的提交之后继续取一页，相同检索词下追加。
   const loadMoreHistory = () => {

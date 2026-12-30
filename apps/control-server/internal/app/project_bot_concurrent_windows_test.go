@@ -4,8 +4,10 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -364,6 +366,43 @@ func TestProjectBotWorkerCannotRepeatQuestionAfterConcurrentAnswer(t *testing.T)
 	}
 }
 
+func TestProjectBotTargetedAnswerPreservesOtherWorker(t *testing.T) {
+	ctx := context.Background()
+	s := projectBotTestServer(t, t.TempDir())
+	a, err := s.acceptProjectBotMessage(ctx, "bot-project", "", "", projectBotInput{Mode: "work", Text: "核对两个组件", RequestID: "work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`insert into project_bot_tasks(id,assignment_id,title,instruction,state) values
+('waiting',?,'权限','确认预期','waiting'),('other',?,'筛选','运行检查','queued')`, a.ID, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`insert into project_bot_questions(id,assignment_id,task_id,text)
+values('permission',?,'waiting','预期是什么？')`, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	finishProjectBotRegressionTurn(t, s, claimProjectBotRegressionTurn(t, s), nil)
+	worker := &projectBotBridge{server: s, turn: claimProjectBotRegressionTurn(t, s)}
+	if worker.turn.TaskID != "other" {
+		t.Fatalf("expected the independent worker, got unelected task %q", worker.turn.TaskID)
+	}
+	if _, err := s.acceptProjectBotMessage(ctx, a.ProjectID, a.ID, "permission", projectBotInput{
+		Mode: "answer", Text: "只允许管理员", RequestID: "reply",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worker.applyTool(ctx, "report", "", "筛选检查通过", "", 0, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	finishProjectBotRegressionTurn(t, s, worker.turn, nil)
+	var completed, resumed string
+	if err := s.db.QueryRow(`select
+(select state from project_bot_tasks where id='other'),
+(select state from project_bot_tasks where id='waiting')`).Scan(&completed, &resumed); err != nil || completed != "done" || resumed != "queued" {
+		t.Fatalf("independent task %q, answered task %q: %v", completed, resumed, err)
+	}
+}
+
 func TestProjectBotWorkerWaitsForReopenedPredecessor(t *testing.T) {
 	ctx := context.Background()
 	s := projectBotTestServer(t, t.TempDir())
@@ -470,6 +509,95 @@ insert into project_bot_dependencies(task_id,precedent_id) values('caller','inte
 	}
 }
 
+func TestProjectBotMemoryWorkerReportRevocation(t *testing.T) {
+	ctx := context.Background()
+	s := projectBotTestServer(t, t.TempDir())
+	a, err := s.acceptProjectBotMessage(ctx, "bot-project", "", "", projectBotInput{Mode: "work", Text: "核对快照清单", RequestID: "snapshot"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := func() projectBotTurn {
+		t.Helper()
+		turn, err := s.claimProjectBotTurn(ctx)
+		if err != nil || turn.ID == "" {
+			t.Fatalf("claim: %+v, %v", turn, err)
+		}
+		return turn
+	}
+	finish := func(turn projectBotTurn, runErr error) {
+		t.Helper()
+		if err := s.finishProjectBotTurn(ctx, turn, "", true, runErr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := claim()
+	if _, err := (&projectBotBridge{server: s, turn: plan}).applyTool(ctx, "create_task", "核对快照清单", "检查清单写入顺序", "", 0, "research", nil); err != nil {
+		t.Fatal(err)
+	}
+	finish(plan, nil)
+	worker := claim()
+	if worker.TaskID == "" {
+		t.Fatalf("expected a Worker: %+v", worker)
+	}
+	const entry = "manifest-worker-retry.test.cjs"
+	const progress = "已找到清单，下一步检查 " + entry
+	project, note := projectBotWorkerMemoryFixture(t, s, a, entry)
+	bridge := &projectBotBridge{server: s, project: project, turn: worker, ctx: ctx}
+	if got := bridge.projectMemoryHints(ctx, entry, false); len(got) != 1 || got[0].ID != note.ID {
+		t.Fatalf("Worker could not read the source memory: %+v", got)
+	}
+	if _, err = bridge.applyTool(ctx, "report", "", progress, "", 0, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	finish(worker, nil)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail, err := loadProjectBotDetail(ctx, tx, a)
+	tx.Rollback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail.Tasks = projectBotPromptTasks(detail.Tasks)
+	detail.Events = projectBotPromptEvents(detail.Events, projectBotTurn{}, 0, nil)
+	next := &projectBotBridge{server: s, project: project, ctx: ctx, turn: projectBotTurn{Assignment: a, ChatThrough: 1}}
+	queued := &projectMemoryPromptReader{bridge: next, payload: map[string]any{"assignment": detail}}
+	valid := &projectBotBridge{server: s, project: project, ctx: ctx, turn: next.turn}
+	before, err := valid.findPreviousWork(ctx, "清单")
+	if err != nil || !strings.Contains(before, entry) || len(valid.projectMemoryDependencies()) != 1 {
+		t.Fatalf("valid report: %s %v", before, err)
+	}
+	if _, err = s.changeProjectMemoryNote(ctx, project, note.ID, "forget", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	reportRaw, err := io.ReadAll(queued)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := next.findPreviousWork(ctx, "清单")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var input struct{ Assignment projectBotDetail }
+	if err = json.Unmarshal(reportRaw, &input); err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range input.Assignment.Tasks {
+		if strings.Contains(task.Report, entry) {
+			t.Error("revoked marker in assignment.tasks.report")
+		}
+	}
+	for _, event := range input.Assignment.Events {
+		if strings.Contains(event.Text, entry) {
+			t.Errorf("revoked marker in assignment.events kind=%s", event.Kind)
+		}
+	}
+	if strings.Contains(history, entry) {
+		t.Error("revoked marker in find_previous_work")
+	}
+}
+
 func TestProjectBotResumesBlockedWorkerFromChat(t *testing.T) {
 	ctx := context.Background()
 	s := projectBotTestServer(t, t.TempDir())
@@ -500,12 +628,18 @@ func TestProjectBotResumesBlockedWorkerFromChat(t *testing.T) {
 	if worker.TaskID == "" {
 		t.Fatalf("expected a Worker: %+v", worker)
 	}
-	bridge := &projectBotBridge{server: s, turn: worker}
-	const progress = "已核实清单的裁剪顺序，下一步验证两个进程的并发行为"
-	for _, note := range []string{"已找到清单", progress} {
-		if _, err := bridge.applyTool(ctx, "save_progress", "", note, "", 0, "", nil); err != nil {
-			t.Fatal(err)
-		}
+	const entry = "manifest-worker-retry.test.cjs"
+	const progress = "已找到清单，下一步检查 " + entry
+	project, note := projectBotWorkerMemoryFixture(t, s, a, entry)
+	bridge := &projectBotBridge{server: s, project: project, turn: worker, ctx: ctx}
+	if _, err := bridge.applyTool(ctx, "save_progress", "", "已找到清单", "", 0, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := bridge.projectMemoryHints(ctx, entry, false); len(got) != 1 || got[0].ID != note.ID {
+		t.Fatalf("Worker could not read the source memory: %+v", got)
+	}
+	if _, err := bridge.applyTool(ctx, "save_progress", "", progress, "", 0, "", nil); err != nil {
+		t.Fatal(err)
 	}
 	finish(worker, errors.New("fixture Worker interrupted"))
 	if _, err := bridge.applyTool(ctx, "save_progress", "", "过期进程尝试覆盖进度", "", 0, "", nil); !errors.Is(err, errBotConflict) {
@@ -527,12 +661,43 @@ func TestProjectBotResumesBlockedWorkerFromChat(t *testing.T) {
 	if retry.ID == worker.ID || retry.TaskID != worker.TaskID || retry.TaskRevision != worker.TaskRevision {
 		t.Fatalf("resume changed the task or reused the old turn: first=%+v retry=%+v", worker, retry)
 	}
-	if got, err := loadProjectBotWorkerProgress(ctx, s.db, retry); err != nil || got != progress {
-		t.Fatalf("resume lost the latest progress: %q, %v", got, err)
+	saved, err := loadProjectBotWorkerProgress(ctx, s.db, retry)
+	if err != nil || saved.Text != progress || len(saved.Dependencies) != 1 || saved.Dependencies[0].ID != note.ID {
+		t.Fatalf("latest progress lost text or provenance: %+v, %v", saved, err)
+	}
+	newPrompt := func() *projectMemoryPromptReader {
+		return &projectMemoryPromptReader{
+			bridge:  &projectBotBridge{server: s, project: project, turn: retry, ctx: ctx},
+			payload: map[string]any{"workerProgress": saved},
+			query:   "继续核对快照清单",
+		}
+	}
+	readProgress := func(prompt *projectMemoryPromptReader) string {
+		t.Helper()
+		var input struct{ WorkerProgress string }
+		if err := json.NewDecoder(prompt).Decode(&input); err != nil {
+			t.Fatal(err)
+		}
+		return input.WorkerProgress
+	}
+	allowed := newPrompt()
+	if got := readProgress(allowed); got != progress || len(allowed.bridge.projectMemoryDependencies()) != 1 {
+		t.Fatalf("valid progress did not reach the retry with its source: %q", got)
+	}
+	queued := newPrompt()
+	if _, err := s.changeProjectMemoryNote(ctx, project, note.ID, "forget", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(queued)
+	if err != nil || strings.Contains(string(raw), entry) || !strings.Contains(string(raw), `"workerProgress":""`) {
+		t.Fatalf("forgotten memory returned through queued progress: %s, %v", raw, err)
+	}
+	if got := queued.bridge.projectMemoryDependencies(); len(got) != 0 {
+		t.Fatalf("retry inherited revoked sources: %+v", got)
 	}
 	retry.TaskRevision++
-	if got, err := loadProjectBotWorkerProgress(ctx, s.db, retry); err != nil || got != "" {
-		t.Fatalf("progress from old requirements leaked into a new revision: %q, %v", got, err)
+	if got, err := loadProjectBotWorkerProgress(ctx, s.db, retry); err != nil || got.Text != "" {
+		t.Fatalf("progress from old requirements leaked into a new revision: %q, %v", got.Text, err)
 	}
 }
 

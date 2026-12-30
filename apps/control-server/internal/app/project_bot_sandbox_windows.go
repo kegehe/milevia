@@ -5,6 +5,8 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -171,7 +173,7 @@ var projectBotCodeAvailable = sync.OnceValue(func() bool {
 	return quiet && err == nil && insideErr == nil && strings.Contains(string(inside), "candidate") && errors.Is(outsideErr, os.ErrNotExist) && !strings.Contains(stdout+"\n"+stderr, "host-sentinel")
 })
 
-func runProjectBotSandboxedCheck(ctx context.Context, root, work, container string, command projectBotCheckCommand) (stdoutText, stderrText string, exited bool, runErr error) {
+func runProjectBotSandboxedCheck(ctx context.Context, root, work, container string, command projectBotCheckCommand, prepared ...func(string)) (stdoutText, stderrText string, exited bool, runErr error) {
 	sandbox, err := newProjectBotSandbox(strings.TrimPrefix(container, supervisionJobPrefix))
 	if err != nil {
 		return "", "", true, err
@@ -212,7 +214,12 @@ func runProjectBotSandboxedCheck(ctx context.Context, root, work, container stri
 			return "", "", quiet, err
 		}
 	}
-	executable, args, env, err := botWindowsCheckRuntime(ctx, command, runtimeDir, tempDir)
+	var digestWriters []io.Writer
+	runtimeHash := sha256.New()
+	if len(prepared) > 0 && command.Program == "node" {
+		digestWriters = append(digestWriters, runtimeHash)
+	}
+	executable, args, env, err := botWindowsCheckRuntime(ctx, command, runtimeDir, tempDir, digestWriters...)
 	if err != nil {
 		return "", "", true, fmt.Errorf("准备 %s 验证运行时失败: %w", command.Program, err)
 	}
@@ -222,6 +229,9 @@ func runProjectBotSandboxedCheck(ctx context.Context, root, work, container stri
 	}
 	if info, err := os.Stat(directory); err != nil || !info.IsDir() {
 		return "", "", true, errors.New("候选副本中没有该验证目录")
+	}
+	for _, onPrepared := range prepared {
+		onPrepared(projectMemoryRuntimeID(hex.EncodeToString(runtimeHash.Sum(nil))))
 	}
 	cmd := exec.Command(executable, args...)
 	cmd.Dir, cmd.Env = directory, env
@@ -303,7 +313,7 @@ func botWindowsCheckEnvironment(temp, runtimeDir string) []string {
 		"PYTHONNOUSERSITE=1", "PYTHONDONTWRITEBYTECODE=1"}
 }
 
-func botWindowsCheckRuntime(ctx context.Context, command projectBotCheckCommand, runtimeDir, tempDir string) (string, []string, []string, error) {
+func botWindowsCheckRuntime(ctx context.Context, command projectBotCheckCommand, runtimeDir, tempDir string, digestWriters ...io.Writer) (string, []string, []string, error) {
 	env := botWindowsCheckEnvironment(tempDir, runtimeDir)
 	args := command.Args
 	system := filepath.Join(os.Getenv("SystemRoot"), "System32")
@@ -316,7 +326,7 @@ func botWindowsCheckRuntime(ctx context.Context, command projectBotCheckCommand,
 			return "", nil, nil, errors.New("本机未安装 node.exe")
 		}
 		target := filepath.Join(runtimeDir, "node.exe")
-		if err := copyProjectBotToolFile(source, target); err != nil {
+		if err := copyProjectBotToolFileWithin(source, target, 128<<20, digestWriters...); err != nil {
 			return "", nil, nil, err
 		}
 		if command.Program == "npm" {
@@ -360,7 +370,7 @@ func copyProjectBotToolFile(source, target string) error {
 	return copyProjectBotToolFileWithin(source, target, 128<<20)
 }
 
-func copyProjectBotToolFileWithin(source, target string, limit int64) error {
+func copyProjectBotToolFileWithin(source, target string, limit int64, observers ...io.Writer) error {
 	input, err := os.Open(source)
 	if err != nil {
 		return err
@@ -377,7 +387,11 @@ func copyProjectBotToolFileWithin(source, target string, limit int64) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.CopyN(output, input, info.Size())
+	var targetWriter io.Writer = output
+	if len(observers) > 0 {
+		targetWriter = io.MultiWriter(append([]io.Writer{output}, observers...)...)
+	}
+	_, err = io.CopyN(targetWriter, input, info.Size())
 	return errors.Join(err, output.Close())
 }
 

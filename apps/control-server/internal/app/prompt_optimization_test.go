@@ -3,12 +3,47 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestPromptOptimizationCodexFailureDoesNotExposeDiagnostics(t *testing.T) {
+	server, projectID, conversationID := seedTaskConversation(t)
+	if _, err := server.db.Exec("update projects set runner=? where id=?", server.localRunnerID(), projectID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.db.Exec("update conversations set agent_id='codex' where id=?", conversationID); err != nil {
+		t.Fatal(err)
+	}
+	const exit = codexExitPrefix + "托管进程退出码 1"
+	for _, tc := range []struct{ name, kind, detail, want string }{
+		{"provider JSON", "turn.failed", `{"error":{"message":"{\"error\":{\"code\":\"model_not_supported\",\"message\":\"private-probe\"}}"}}`, "模型不可用"},
+		{"credentials", "turn.failed", `{"error":{"code":"invalid_api_key","message":"private-probe"}}`, "身份验证失败"},
+		{"certificate", "stderr", `{"message":"Failed to read CA certificate file private-probe"}`, "CA 证书"},
+		{"startup", "stderr", `{"message":"error: unexpected argument 'private-probe' found"}`, "启动参数"},
+		{"unrecognized", "turn.failed", `{"error":{"message":"private-probe"}}`, exit},
+		{"temporary retry", "error", `{"message":"Reconnecting... unexpected status 401 private-probe"}`, exit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server.codexRunner = runnerFunc(func(_ context.Context, _ AgentRunRequest, sink AgentRunSink) error {
+				sink.Event(tc.kind, json.RawMessage(tc.detail))
+				sink.Event("stderr", json.RawMessage(`{"message":"Warning: private-probe"}`))
+				return errors.New(exit)
+			})
+			res := httptest.NewRecorder()
+			path := "/api/conversations/" + conversationID + "/prompt-optimization"
+			server.routes().ServeHTTP(res, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"text":"private-probe"}`)))
+			body := res.Body.String()
+			if res.Code != http.StatusBadGateway || !strings.Contains(body, tc.want) || !strings.Contains(body, exit) || strings.Contains(body, "private-probe") {
+				t.Fatalf("unexpected error response: %d %s", res.Code, body)
+			}
+		})
+	}
+}
 
 func TestPromptOptimizationRewritesOnlyTheDraft(t *testing.T) {
 	server, projectID, conversationID := seedTaskConversation(t)

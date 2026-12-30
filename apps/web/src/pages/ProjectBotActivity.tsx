@@ -65,7 +65,7 @@ function duration(seconds: number) {
   return `${seconds} 秒`;
 }
 
-export function ProjectBotActivity({ activity, label, active, stopping, pendingStop, stale, staleMessage, taskTitles, completed, total, onStop }: {
+export function ProjectBotActivity({ activity, label, active, stopping, pendingStop, stale, staleMessage, acceptanceMessage, taskTitles, completed, total, onStop }: {
   activity?: BotActivity;
   label: string;
   active: boolean;
@@ -73,6 +73,7 @@ export function ProjectBotActivity({ activity, label, active, stopping, pendingS
   pendingStop: boolean;
   stale: boolean;
   staleMessage: string;
+  acceptanceMessage?: string;
   taskTitles: Map<string, string>;
   completed: number;
   total: number;
@@ -97,32 +98,31 @@ export function ProjectBotActivity({ activity, label, active, stopping, pendingS
   const recent = activity?.recent ?? [];
   const usage = activity?.usage;
   return <section className="project-bot-activity" aria-label="Bot 活动" data-phase={stale ? "uncertain" : activity?.phase} data-live={active && !stopping && !stale || undefined}>
-    <div className="project-bot-activity-row">
-      <div className="project-bot-activity-main">
-        <div className="project-bot-activity-title">
-          {active && !stopping && !stale && <span className="project-bot-activity-dots" aria-hidden="true"><i /><i /><i /></span>}
-          <strong>{stale ? "运行状态暂待确认" : label}</strong>
-          {task && <span className="project-bot-activity-task">{task}</span>}
-        </div>
-        {action && !stale && !stopping && <p>{active ? action : `本轮最后阶段 · ${action}`}</p>}
-        {stale && <p role="status">{staleMessage}</p>}
-        {(elapsed || total > 0 || active && !stale && sinceActivity !== undefined) && <div className="project-bot-activity-meta">
-          {elapsed && <span>{finished ? "本轮用时" : stale ? "上次确认已运行" : "本轮已运行"} {elapsed}</span>}
-          {total > 0 && <span>{completed}/{total} 项任务完成</span>}
-          {active && !stopping && !stale && sinceActivity !== undefined && <span>{sinceActivity < 5 ? "刚刚有活动" : sinceActivity >= 12 ? `暂时没有新活动 · ${duration(sinceActivity)} 前有更新` : `${duration(sinceActivity)} 前有活动`}</span>}
-        </div>}
+    <div className="project-bot-activity-main">
+      <div className="project-bot-activity-title">
+        {active && !stopping && !stale && <span className="project-bot-activity-dots" aria-hidden="true"><i /><i /><i /></span>}
+        <strong>{stale ? "运行状态暂待确认" : label}</strong>
+        {task && <span className="project-bot-activity-task">{task}</span>}
       </div>
-      {onStop && <button className="secondary project-bot-activity-stop" type="button" disabled={pendingStop || stopping} onClick={onStop}>{stopping ? "正在停止…" : "停止"}</button>}
+      {action && !stale && !stopping && <p>{active ? action : `本轮最后阶段 · ${action}`}</p>}
+      {stale && <p role="status">{staleMessage}</p>}
+      {acceptanceMessage && !stale && !stopping && <p title={acceptanceMessage} className="project-bot-acceptance-summary">{acceptanceMessage}</p>}
+      {(elapsed || total > 0 || active && !stale && sinceActivity !== undefined) && <div className="project-bot-activity-meta">
+        {elapsed && <span>{finished ? "本轮用时" : stale ? "上次确认已运行" : "本轮已运行"} {elapsed}</span>}
+        {total > 0 && <span>{completed}/{total} 项任务完成</span>}
+        {active && !stopping && !stale && sinceActivity !== undefined && <span>{sinceActivity < 5 ? "刚刚有活动" : sinceActivity >= 12 ? `暂时没有新活动 · ${duration(sinceActivity)} 前有更新` : `${duration(sinceActivity)} 前有活动`}</span>}
+      </div>}
+      {(recent.length > 0 || usage) && <div className="project-bot-activity-details">
+        {recent.length > 0 && <details className="project-bot-activity-recent">
+          <summary>最近动作</summary>
+          <ol>{recent.map((item, index) => <li key={`${item.at}/${index}`}>{item.label}{item.taskId && taskTitles.get(item.taskId) ? ` · ${taskTitles.get(item.taskId)}` : ""}</li>)}</ol>
+        </details>}
+        {usage && <details className="project-bot-activity-recent">
+          <summary>本轮 Token 用量</summary>
+          <ProjectBotTokenUsage usage={usage} />
+        </details>}
+      </div>}
     </div>
-    {(recent.length > 0 || usage) && <div className="project-bot-activity-details">
-      {recent.length > 0 && <details className="project-bot-activity-recent">
-        <summary>最近动作</summary>
-        <ol>{recent.map((item, index) => <li key={`${item.at}/${index}`}>{item.label}{item.taskId && taskTitles.get(item.taskId) ? ` · ${taskTitles.get(item.taskId)}` : ""}</li>)}</ol>
-      </details>}
-      {usage && <details className="project-bot-activity-recent">
-        <summary>本轮 Token 用量</summary>
-        <ProjectBotTokenUsage usage={usage} />
-      </details>}
-    </div>}
+    {onStop && <button className="secondary project-bot-activity-stop" type="button" disabled={pendingStop || stopping} onClick={onStop}>{stopping ? "正在停止…" : "停止"}</button>}
   </section>;
 }

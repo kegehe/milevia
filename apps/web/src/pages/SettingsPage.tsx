@@ -10,9 +10,9 @@ import { useUIPreferences, type AppPreferences } from "../stores/useUIPreference
 import { CODE_FONT_SIZE_BOUNDS, CODE_FONT_SIZE_STORAGE_KEY, readCodeFontSize, setCodeFontSize } from "../features/files/useCodeFontSize";
 import { countStoredConversationDrafts } from "../lib/conversation-draft";
 import { formatSize } from "../lib/format-size";
-import { PROJECT_ORDER_STORAGE_KEY, resetProjectOrder } from "../lib/project-order";
+import { resetProjectOrder } from "../lib/project-order";
 import { isDesktop } from "../lib/runtime";
-import { api, apiWithTimeout } from "../lib/api";
+import { apiWithTimeout } from "../lib/api";
 import { agentDisplayName, useAgentCatalog } from "../lib/agent-registry";
 import { MOBILE_AGENTS } from "../lib/mobile-agent-catalog";
 import {

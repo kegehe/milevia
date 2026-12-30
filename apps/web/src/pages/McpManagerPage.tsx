@@ -13,7 +13,7 @@ import { useProjectContext } from "../stores/useProjectStore";
 import { openExternal } from "../lib/runtime";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ServiceLogo } from "../components/ServiceLogo";
-import type { MCPAuditEntry, MCPAuditResponse, MCPImportCandidate, MCPImportResult, MCPInjectionStatus, MCPOAuthStatus, MCPPreset, MCPPreviewResult, MCPProjectView, MCPRuntimeCheckResult, MCPScope, MCPServer, MCPTestResult, MCPTransport } from "../lib/types";
+import type { MCPAuditEntry, MCPAuditResponse, MCPImportResult, MCPInjectionStatus, MCPOAuthStatus, MCPPreset, MCPPreviewResult, MCPProjectView, MCPRuntimeCheckResult, MCPScope, MCPServer, MCPTestResult, MCPTransport } from "../lib/types";
 import { buildDraftServerPayload, connectPlanFor, credentialPlaceholder, credentialsSatisfied, defaultTestEnvironment, draftProbeValues, groupPresetsByCategory, keyValueLines, parseCustomMCPConfig, parseKeyValueLines, parseLines, presetGuidanceLines, redactedMCPConfig, runtimeCommandsFor, uniqueMCPName, wizardStartsAt, type CustomMCPConfig, type MCPSecretInput } from "../features/mcp/mcp-model";
 import "./mcp-manager.css";
 import { waitForOAuthFlowResult } from "../features/mcp/oauth-flow";
@@ -554,7 +554,7 @@ export default function McpManagerPage() {
     }
   };
 
-  const useCustomConfig = (config: CustomMCPConfig, queued = false) => {
+  const selectCustomConfig = (config: CustomMCPConfig, queued = false) => {
     const next = emptyForm();
     const existingNames = [...servers.map((server) => server.name), ...(queued && form.name.trim() ? [form.name.trim()] : [])];
     const nextName = uniqueMCPName(config.name, existingNames);
@@ -588,7 +588,7 @@ export default function McpManagerPage() {
     }
     const [first, ...rest] = selected;
     setCustomQueue(rest);
-    useCustomConfig(first, true);
+    selectCustomConfig(first, true);
   };
 
   const closeForm = () => {
@@ -1026,7 +1026,7 @@ export default function McpManagerPage() {
       const [nextConfig, ...remaining] = customQueue;
       if (!editingId && nextConfig) {
         setCustomQueue(remaining);
-        useCustomConfig(nextConfig, true);
+        selectCustomConfig(nextConfig, true);
         toast.success(`已保存，继续配置 ${nextConfig.displayName || nextConfig.name}`);
       } else {
         setShowForm(false);
@@ -1633,7 +1633,7 @@ export default function McpManagerPage() {
               <label><input type="checkbox" checked={!!customSelected[config.name]} onChange={() => setCustomSelected((old) => ({ ...old, [config.name]: !old[config.name] }))} /> 导入此项</label>
               <small>敏感字段：{secretCount} 个；真实凭据不会明文展示</small>
               <div><b>{config.displayName || config.name}</b><small>{config.name} · {config.transport}{config.command ? ` · ${config.command} ${(config.args || []).join(" ")}` : ` · ${config.url}`}</small></div>
-              <button className="primary" type="button" onClick={() => useCustomConfig(config)}>使用此配置</button>
+              <button className="primary" type="button" onClick={() => selectCustomConfig(config)}>使用此配置</button>
             </article>})}</div><div className="ssh-preflight-checks"><button className="primary" type="button" onClick={beginCustomQueue}>依次配置全部</button></div>
           </section>}
         </div>

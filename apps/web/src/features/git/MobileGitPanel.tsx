@@ -14,7 +14,7 @@
  *  3. **返回键要问"里面还有没有上一层"**，而那一层只有 `GitWorkbench` 知道。
  *     它通过 ref 暴露 `showTopLevel()`，这里原样转发给页面。
  */
-import { forwardRef, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { forwardRef, useCallback, useImperativeHandle, useMemo, useRef, useState } from "react";
 
 import { GitWorkbench, type GitWorkbenchHandle } from "./GitWorkbench";
 import { createMobileGitRequest, STALE_STATE_NOTICE } from "./mobile-git-request";
@@ -67,6 +67,10 @@ export const MobileGitPanel = forwardRef<MobileGitPanelHandle, MobileGitPanelPro
   // 它与 error **分开**：那条提示不该把整屏盖成一个错误条 —— 用户要做的是确认后重试，
   // 不是"出事了"。
   const [notice, setNotice] = useState("");
+  // stateToken 过时的提示由适配器单独显示，避免同一次失败又出现红色错误条。
+  const reportError = useCallback((message: string) => {
+    if (message !== STALE_STATE_NOTICE) setError(message);
+  }, []);
 
   const adapter = useMemo(
     () =>
@@ -94,10 +98,7 @@ export const MobileGitPanel = forwardRef<MobileGitPanelHandle, MobileGitPanelPro
       projectID={projectId}
       conversationId={conversationId}
       request={adapter.request}
-      // 「仓库状态已变化」那条**不进**错误条：它跑在下面的绿色提示里。
-      // 适配器为了让调用方仍能判失败，必须把同一个错误抛出来，所以这里认出那句话并放行 ——
-      // 否则用户会同时看到"已为你刷新"和一条红色的"…：Git state changed…"。
-      fail={(message) => { if (message !== STALE_STATE_NOTICE) setError(message); }}
+      fail={reportError}
       active
       mobile
       initialIsGitRepo={isGitRepo}

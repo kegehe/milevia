@@ -1,0 +1,8 @@
+{
+  "version": "2.108.0",
+  "mirror": "https://keyanjia.info:8443/updates",
+  "windowsAmd64": {
+    "size": 15420133,
+    "sha256": "fbf16c540c4c167fd0b55da15e52cd62ee47a36bdb54e3092583699eff301ef7"
+  }
+}

@@ -89,7 +89,7 @@ childProcess.execFileSync = (command, args, options) => {
         rmSync(join(process.env.FIXTURE_ROOT, "github", tag, name), { force: true });
         return;
       }
-      assert.match(endpoint, /\/releases\?per_page=100$/);
+      assert.ok(endpoint.endsWith("/releases?per_page=100"));
       const releaseRoot = join(process.env.FIXTURE_ROOT, "github");
       const releases = existsSync(releaseRoot)
         ? readdirSync(releaseRoot, { withFileTypes: true })
@@ -233,6 +233,7 @@ async function fixture(t) {
   put(project, `${tauri}/tauri.conf.json`, { productName: "Milevia", version: "1.2.0" });
   put(project, `${tauri}/Cargo.toml`, 'version = "1.2.0"\n');
   put(project, "apps/desktop/package.json", { version: "1.2.0" });
+  put(project, "apps/control-server/internal/app/github-cli-release.json", { mirror: "https://keyanjia.info:8443/updates" });
   put(project, "apps/desktop/node_modules/@tauri-apps/cli/tauri.js",
     'require("node:fs").writeFileSync(process.argv[4] + ".sig", "fixture-signature");');
   const gradleFile = put(project, "apps/web/android/app/build.gradle",
@@ -291,6 +292,33 @@ async function assertDownloads(manifest, files) {
 }
 
 const linuxOnly = { skip: process.platform !== "linux" && "需要 Linux 的 flock 和 coreutils" };
+
+test("桌面发布只镜像通过校验的官方 GitHub CLI 分发包", linuxOnly, async (t) => {
+  const { base, online, getManifest, project, published, put, release, beforeResponse } = await fixture(t);
+  const version = "2.108.0";
+  const archive = `gh_${version}_windows_amd64.zip`;
+  const contents = "verified CLI archive";
+  const windowsAmd64 = {
+    size: Buffer.byteLength(contents),
+    sha256: createHash("sha256").update(contents).digest("hex"),
+  };
+  put(project, "apps/control-server/internal/app/github-cli-release.json", { version, mirror: base, windowsAmd64 });
+  put(published, `github/v${version}/${archive}`, "another CLI archive ");
+  await assert.rejects(release(desktop, "2.0.0", ["--deploy"], { FIXTURE_GITHUB: "1" }), { stderr: /官方发布包校验失败/ });
+  assert.deepEqual(await getManifest(), online);
+  assert.equal((await fetch(`${base}/${archive}`)).status, 404);
+
+  const origin = put(published, `github/v${version}/${archive}`, contents);
+  beforeResponse.set(archive, () => {
+    if (!existsSync(join(published, archive))) throw new Error("mirror gateway returned an error before the asset existed");
+  });
+  await release(desktop, "2.0.0", ["--deploy"], { FIXTURE_GITHUB: "1" });
+  assert.equal(await (await fetch(`${base}/${archive}`)).text(), contents);
+  assert.equal((await getManifest()).version, "2.0.0");
+  rmSync(origin);
+  await release(desktop, "2.0.1", ["--deploy"]);
+  assert.equal(await (await fetch(`${base}/${archive}`)).text(), contents);
+});
 
 test("桌面用 HTTP 地址试打包时保留 Android 的 HTTPS 下载地址", linuxOnly, async (t) => {
   const { base, online, preview, project, put, release } = await fixture(t);
@@ -756,14 +784,15 @@ test("SCP 上传期间另一端试打包时使用本次发布自己的清单", l
 
 test("GitHub 清理只删超出保留期且未被线上 Pages 引用的资产", linuxOnly, async (t) => {
   const { published, release, put } = await fixture(t);
+  const referencedVersion = "1.0.1";
   put(published, "pages/latest.json", {
-    version: "1.1.0",
+    version: referencedVersion,
     notes: "Pages 仍引用的旧 Windows 包",
     pub_date: date,
     platforms: {
       [desktop]: {
         signature: "old Windows signature",
-        url: `https://github.com/fixture/milevia/releases/download/v1.1.0/${exe("1.1.0")}`,
+        url: `https://github.com/fixture/milevia/releases/download/v${referencedVersion}/${exe(referencedVersion)}`,
       },
     },
   });
@@ -776,7 +805,7 @@ test("GitHub 清理只删超出保留期且未被线上 Pages 引用的资产", 
     utimesSync(path, new Date(oldTime + index * 1000), new Date(oldTime + index * 1000));
     const releaseDir = join(published, `github/v${version}`);
     utimesSync(releaseDir, new Date(oldTime + index * 1000), new Date(oldTime + index * 1000));
-    if (index === 1) referencedAsset = path;
+    if (version === referencedVersion) referencedAsset = path;
     if (index === 0) expiredAsset = path;
   }
 

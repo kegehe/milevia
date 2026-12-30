@@ -369,6 +369,69 @@ func TestConversationMediaCodexContextObserver(t *testing.T) {
 	}
 }
 
+func TestConversationMediaCodexGeneratedImage(t *testing.T) {
+	sink, project := mediaFixture(t)
+	home, rollout, thread := newCodexRolloutFixture(t)
+	launch := time.Now()
+	imageDir := filepath.Join(home, "generated_images", thread.String())
+	if err := os.MkdirAll(imageDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := base64.StdEncoding.DecodeString(mediaPNG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeImageEvent := func(timestamp time.Time, threadID, status, filename string, content []byte) {
+		t.Helper()
+		if err := os.WriteFile(filename, content, 0600); err != nil {
+			t.Fatal(err)
+		}
+		appendCodexRollout(t, rollout, string(mustJSON(map[string]any{
+			"type": "event_msg", "timestamp": timestamp,
+			"payload": map[string]any{
+				"type": "item_completed", "thread_id": threadID,
+				"item": map[string]string{
+					"type": "Extension", "kind": "image_gen.generation", "status": status,
+					"id": strings.TrimSuffix(filepath.Base(filename), ".png"), "savedPath": filename, "result": mediaPNG,
+				},
+			},
+		}))+"\n")
+	}
+	writeImageEvent(launch.Add(-time.Second), thread.String(), "completed", filepath.Join(imageDir, "old.png"), data)
+	writeImageEvent(launch, "other-thread", "completed", filepath.Join(imageDir, "other.png"), data)
+	writeImageEvent(launch, thread.String(), "completed", filepath.Join(home, "outside.png"), data)
+	writeImageEvent(launch, thread.String(), "failed", filepath.Join(imageDir, "failed.png"), data)
+	writeImageEvent(launch, thread.String(), "completed", filepath.Join(imageDir, "invalid.png"), []byte("invalid image"))
+	writeImageEvent(launch, thread.String(), "completed", filepath.Join(imageDir, "exec-generated.png"), data)
+
+	observed, finish := observeCodexContext(t.Context(), sink, localCodexRollouts(home), nil, false)
+	defer finish()
+	started := fmt.Sprintf(`{"type":"thread.started","thread_id":%q}`, thread)
+	imageEvent := `{"type":"item.completed","item":{"id":"item_6","type":"tool_call","tool":"image_generation"}}`
+	message := `{"type":"item.completed","item":{"id":"item_7","type":"agent_message","text":"Image generated."}}`
+	stream := strings.Join([]string{started, imageEvent, imageEvent, message, `{"type":"turn.completed"}`}, "\n")
+	readCodexStream(t.Context(), strings.NewReader(stream), observed, project, newCodexTurnCompletion(), &codexGeneratedImages{home: home, launched: launch})
+
+	var count int
+	if err := sink.server.db.QueryRow(`select count(*) from media_blobs`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("media blobs=%d, want 1: %v", count, err)
+	}
+	var messageID, artifactID string
+	if err := sink.server.db.QueryRow(`select message_id, artifact_id from message_media`).Scan(&messageID, &artifactID); err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	uri := "/api/conversations/c/media?messageId=" + messageID + "&artifactId=" + artifactID
+	sink.server.routes().ServeHTTP(response, httptest.NewRequest("GET", uri, nil))
+	if response.Code != http.StatusOK || response.Header().Get("Content-Type") != "image/png" || !bytes.Equal(response.Body.Bytes(), data) {
+		t.Fatalf("generated image response: status=%d type=%q", response.Code, response.Header().Get("Content-Type"))
+	}
+	var leaked int
+	if err := sink.server.db.QueryRow(`select count(*) from events where instr(cast(payload as text),?) > 0`, mediaPNG).Scan(&leaked); err != nil || leaked != 0 {
+		t.Fatalf("events containing image data=%d: %v", leaked, err)
+	}
+}
+
 func TestConversationMediaAdapters(t *testing.T) {
 	sink, root := mediaFixture(t)
 	s := sink.server

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -25,14 +26,18 @@ func TestProjectBotCodexCompletionRequiresToolBridge(t *testing.T) {
 		{"no terminal event", true, "", ""},
 		{"no tool bridge", false, `{"type":"turn.completed"}`, "未连接"},
 		{"failed", true, `{"type":"turn.failed","error":{"message":"mock failure"}}`, "mock failure"},
-		{"extra tool", true, `{"type":"item.started","item":{"type":"mcp_tool_call","server":"other","tool":"read_file"}}`, "额外工具"},
+		{"extra tool", true, `{"type":"item.started","item":{"type":"mcp_tool_call","server":"other","tool":"read_file"}}`, "工具 other/read_file"},
 		{"hook", true, `{"type":"item.started","item":{"type":"hook_prompt"}}`, "额外工具"},
-		{"tool attempt", true, `{"type":"item.started","item":{"type":"tool_call","tool":"exec_command"}}`, "额外工具"},
+		{"tool attempt", true, `{"type":"item.started","item":{"type":"tool_call","tool":"exec_command"}}`, "工具 exec_command"},
+		{"Code Mode entry", true, `{"type":"item.started","item":{"type":"tool_call","tool":"exec"}}`, "工具 exec"},
+		{"tool discovery", true, `{"type":"item.completed","item":{"type":"tool_call","tool":"tool_search"}}`, "工具 tool_search"},
+		{"unknown project tool", true, `{"type":"item.started","item":{"type":"mcp_tool_call","server":"project_bot","tool":"not_available"}}`, "工具 project_bot/not_available"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bridge := &projectBotBridge{server: &Server{}}
 			bridge.ready.Store(tc.ready)
-			o := &projectBotCLIOutput{bridge: bridge, codex: true, cancel: func() {}}
+			cancelled := false
+			o := &projectBotCLIOutput{bridge: bridge, codex: true, cancel: func() { cancelled = true }}
 			o.line([]byte(`{"type":"error","message":"Retrying temporarily"}`))
 			o.line([]byte(`{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}`))
 			if o.complete || o.err != nil || o.result != "Done" {
@@ -40,8 +45,8 @@ func TestProjectBotCodexCompletionRequiresToolBridge(t *testing.T) {
 			}
 			o.line([]byte(tc.event))
 			if tc.wantError != "" {
-				if o.err == nil || !strings.Contains(o.err.Error(), tc.wantError) || o.complete {
-					t.Fatalf("unexpected failure: complete=%v err=%v", o.complete, o.err)
+				if o.err == nil || !strings.Contains(o.err.Error(), tc.wantError) || o.complete || !cancelled {
+					t.Fatalf("unexpected failure: complete=%v cancelled=%v err=%v", o.complete, cancelled, o.err)
 				}
 			} else if o.err != nil || o.complete != (tc.event != "") {
 				t.Fatalf("unexpected completion: complete=%v err=%v", o.complete, o.err)
@@ -50,14 +55,66 @@ func TestProjectBotCodexCompletionRequiresToolBridge(t *testing.T) {
 	}
 }
 
-func TestProjectBotCodexLaunchDoesNotReadMemories(t *testing.T) {
-	args, _ := projectBotCodexLaunch(projectBotCodexSettings{Home: t.TempDir()}, t.TempDir(), "http://127.0.0.1:1/mcp", "token", "instructions", time.Second)
-	for _, arg := range args {
-		if arg == "--no-read-memories" {
-			return
+func TestProjectBotCodexRejectToolRedactsBridgeToken(t *testing.T) {
+	o := &projectBotCLIOutput{
+		bridge: &projectBotBridge{token: "fixture-token"}, codex: true, cancel: func() {},
+	}
+	o.line([]byte(`{"type":"item.started","item":{"type":"tool_call","tool":"fixture-token"}}`))
+	if o.err == nil || !strings.Contains(o.err.Error(), "[已隐藏]") || strings.Contains(o.err.Error(), "fixture-token") {
+		t.Fatalf("unexpected tool diagnostic: %v", o.err)
+	}
+}
+
+func TestProjectBotCodexLaunchUsesDirectTools(t *testing.T) {
+	args, _ := projectBotCodexLaunch(projectBotCodexSettings{Home: t.TempDir()}, t.TempDir(), "bot-models.json", "http://127.0.0.1:1/mcp", "token", "instructions", time.Second)
+	for _, want := range []string{"--no-read-memories", `model_catalog_json="bot-models.json"`, `mcp_servers.project_bot.omit_tools_from=["deferred"]`} {
+		if !slices.Contains(args, want) {
+			t.Errorf("Bot launch missing %s", want)
 		}
 	}
-	t.Fatal("Codex Bot launch must disable saved memories")
+	if strings.Contains(strings.Join(args, " "), "tool_search") {
+		t.Error("Bot prompt must not ask for tool_search")
+	}
+}
+
+func TestProjectBotCodexCatalogPreservesModelMetadata(t *testing.T) {
+	source := `{"models":[{"slug":"gpt-6.2-sol","description":"sample","tool_mode":"code_mode_only","supports_search_tool":true,"shell_type":"unified_exec","apply_patch_tool_type":"freeform","experimental_supported_tools":["clock"],"context_window":500000},{"slug":"custom-model","priority":4}]}`
+	got, err := projectBotDirectCodexCatalog([]byte(source))
+	want := `{"models":[{"apply_patch_tool_type":null,"context_window":500000,"description":"sample","experimental_supported_tools":[],"shell_type":"disabled","slug":"gpt-6.2-sol","supports_search_tool":false,"tool_mode":"direct"},{"apply_patch_tool_type":null,"experimental_supported_tools":[],"priority":4,"shell_type":"disabled","slug":"custom-model","supports_search_tool":false,"tool_mode":"direct"}]}`
+	if err != nil || string(got) != want {
+		t.Fatalf("catalog = %s, err = %v", got, err)
+	}
+	if _, err := projectBotDirectCodexCatalog([]byte(`{"models":[{}]}`)); err == nil {
+		t.Fatal("invalid model entry accepted")
+	}
+}
+
+func TestProjectBotCodexCatalogCacheTracksCLIChanges(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "codex.exe")
+	if err := os.WriteFile(binary, []byte("fixture binary"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := projectBotCodexCatalogCache{binary: binary, info: info, data: []byte("previous catalog")}
+	data, err := cache.read(t.Context(), binary, dir)
+	if err != nil || string(data) != "previous catalog" {
+		t.Fatalf("cached catalog = %q, err = %v", data, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := cache.read(ctx, binary, dir); err != context.Canceled {
+		t.Fatalf("cancelled catalog read = %v", err)
+	}
+	if err := os.WriteFile(binary, []byte("updated fixture binary"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := cache.read(t.Context(), binary, dir); err == nil || len(data) != 0 {
+		t.Fatalf("outdated catalog reused after replacing CLI: %q, err = %v", data, err)
+	}
 }
 
 // Uses the installed CLI, with all model requests served over loopback. It
@@ -71,11 +128,17 @@ func TestProjectBotCodexCLIToolRoundTrip(t *testing.T) {
 		{"Codex API key", "CODEX_API_KEY"},
 		{"OpenAI API key", "OPENAI_API_KEY"},
 	} {
-		t.Run(tc.name, func(t *testing.T) { testProjectBotCodexCLIToolRoundTrip(t, tc.credentialEnv) })
+		t.Run(tc.name, func(t *testing.T) {
+			model := "bot-fixture"
+			if tc.credentialEnv == "" {
+				model = "gpt-6.2-sol"
+			}
+			testProjectBotCodexCLIToolRoundTrip(t, tc.credentialEnv, model)
+		})
 	}
 }
 
-func testProjectBotCodexCLIToolRoundTrip(t *testing.T, credentialEnv string) {
+func testProjectBotCodexCLIToolRoundTrip(t *testing.T, credentialEnv, model string) {
 	t.Helper()
 	const marker = "milevia-codex-file-marker"
 	const apiKey = "milevia-local-fixture"
@@ -87,7 +150,6 @@ func testProjectBotCodexCLIToolRoundTrip(t *testing.T, credentialEnv string) {
 		Tools      []toolSpec `json:"tools"`
 	}
 	var requests atomic.Int32
-	var usedSearch atomic.Bool
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/models" {
 			w.Header().Set("Content-Type", "application/json")
@@ -113,7 +175,7 @@ func testProjectBotCodexCLIToolRoundTrip(t *testing.T, credentialEnv string) {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		if request.Model != "bot-fixture" {
+		if request.Model != model {
 			t.Error("Bot did not use the model from local Codex settings")
 		}
 		if r.Header.Get("Authorization") != "Bearer "+apiKey {
@@ -143,24 +205,29 @@ func testProjectBotCodexCLIToolRoundTrip(t *testing.T, credentialEnv string) {
 					for _, child := range tool.Tools {
 						found = found || child.Name == toolName
 					}
+					continue
 				}
-				if strings.HasPrefix(tool.Name, "mcp__unexpected") || tool.Name == "exec_command" || tool.Name == "shell_command" || tool.Name == "apply_patch" {
-					t.Errorf("unexpected tool in Bot request: %s", tool.Name)
+				names := []string{tool.Name, tool.Type}
+				for _, child := range tool.Tools {
+					names = append(names, child.Name)
+				}
+				for _, name := range names {
+					switch name {
+					case "exec", "exec_command", "shell_command", "apply_patch", "spawn_agent", "tool_search", "view_image", "send_message_to_user_async":
+						t.Errorf("unexpected tool in Bot request: %s", name)
+					}
+					if strings.HasPrefix(name, "mcp__unexpected") {
+						t.Errorf("unexpected MCP server: %s", name)
+					}
 				}
 			}
 			if !found && !flat {
-				usedSearch.Store(true)
-				item := map[string]any{"id": "ts_read", "type": "tool_search_call", "status": "completed", "call_id": "search_read", "execution": "client", "arguments": map[string]any{"query": "project_bot read_file", "limit": 1}}
-				writeCodexBotMockResponse(w, "resp_search", item)
+				t.Error("Codex did not expose the Bot read tool directly")
+				http.Error(w, "missing Bot tool", http.StatusBadRequest)
 				return
 			}
 			writeCodexBotMockRead(w, flat)
-		case step == 2 && usedSearch.Load():
-			if !strings.Contains(string(request.Input), `"type":"tool_search_output"`) || !strings.Contains(string(request.Input), toolName) {
-				t.Error("Codex did not discover the deferred Bot read tool")
-			}
-			writeCodexBotMockRead(w, false)
-		case step == 2 || step == 3 && usedSearch.Load():
+		case step == 2:
 			if !strings.Contains(string(request.Input), marker) {
 				var items []struct {
 					Type   string          `json:"type"`
@@ -202,7 +269,10 @@ func testProjectBotCodexCLIToolRoundTrip(t *testing.T, credentialEnv string) {
 		}
 		t.Setenv(credentialEnv, apiKey)
 	}
-	config := fmt.Sprintf("model = 'bot-fixture'\nmodel_provider = 'openai'\nopenai_base_url = %q\ncli_auth_credentials_store = 'file'\n\n[mcp_servers.unexpected]\nurl = %q\nrequired = true\n", provider.URL+"/v1", provider.URL+"/unexpected")
+	config := fmt.Sprintf("model = %q\nmodel_provider = 'openai'\nopenai_base_url = %q\ncli_auth_credentials_store = 'file'\n\n[mcp_servers.unexpected]\nurl = %q\nrequired = true\n", model, provider.URL+"/v1", provider.URL+"/unexpected")
+	// The normal CLI settings can refer to a removed model catalog. A Bot
+	// turn ignores that override and constructs its catalog from the CLI.
+	config = "model_catalog_json = " + tomlString(filepath.Join(home, "gone-models.json")) + "\n" + config
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}

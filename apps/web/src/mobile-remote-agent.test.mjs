@@ -3413,7 +3413,7 @@ test("mobile conversation creation and message send never wait for the desktop",
   assert.ok(flushBody, "找不到 flushDeferredConversationMessages");
   // 逐条**按顺序**发。电脑端执行远程命令是串行的，而并发 POST 的到达顺序没有保证 ——
   // 用户在会话还没建好时连发三条，并发补发会让电脑端乱序执行、回复也跟着乱序。
-  assert.match(flushBody, /for \(const message of deferred\) \{\n        await dispatchConversationMessage\(realID, message\.content, message\.requestId, message\.createdAt/);
+  assert.match(flushBody, /for \(const message of deferred\) \{\n        await dispatchConversationMessage\(realID, message\.content, message\.requestId,/);
   assert.doesNotMatch(flushBody, /void dispatchConversationMessage\(/);
   const adoptBody = page.match(/function adoptPendingConversation\(pendingID: string, realID: string\) \{[\s\S]*?\n  \}\n/)?.[0] ?? "";
   assert.ok(adoptBody, "找不到 adoptPendingConversation");
@@ -3667,7 +3667,8 @@ test("mobile Git workbench is a sub-state of the conversation, wired to its own 
   //    `fail` **不能**直接接 setError：「仓库状态已变化」那条同时走绿色提示与抛出的错误
   //    （适配器为了让调用方仍能判失败，必须抛），直接接就会让用户同时看到
   //    "已为你刷新"和一条红色的"…：Git state changed…"。所以这里要认出那句话并放行。
-  assert.match(panel, /fail=\{\(message\) => \{ if \(message !== STALE_STATE_NOTICE\) setError\(message\); \}\}/);
+  assert.match(panel, /const reportError = useCallback\(\(message: string\) => \{\s*if \(message !== STALE_STATE_NOTICE\) setError\(message\);\s*\}, \[\]\)/);
+  assert.match(panel, /fail=\{reportError\}/);
   assert.match(panel, /import \{ createMobileGitRequest, STALE_STATE_NOTICE \} from "\.\/mobile-git-request";/);
   assert.match(panel, /<div className="mobile-git-error" role="alert">/);
   assert.match(panel, /<div className="mobile-git-notice" role="status">/);

@@ -11,12 +11,13 @@ type CustomSelectProps = {
   leading?: ReactNode;
   tooltip?: string;
   id?: string;
+  title?: string;
   "aria-label"?: string;
   "aria-labelledby"?: string;
   "aria-describedby"?: string;
 };
 
-export default function CustomSelect({ value, options, onChange, disabled, placeholder = "暂无选项", leading, tooltip, id, ...aria }: CustomSelectProps) {
+export default function CustomSelect({ value, options, onChange, disabled, placeholder = "暂无选项", leading, tooltip, id, title, ...aria }: CustomSelectProps) {
   const listID = useId();
   const root = useRef<HTMLSpanElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -138,7 +139,7 @@ export default function CustomSelect({ value, options, onChange, disabled, place
   }
 
   return <span className="custom-select" ref={root}>
-    <button ref={trigger} id={id} type="button" className="custom-select-trigger" role="combobox" aria-haspopup="listbox"
+    <button ref={trigger} id={id} title={title} type="button" className="custom-select-trigger" role="combobox" aria-haspopup="listbox"
       aria-expanded={expanded} aria-controls={listID} aria-activedescendant={expanded ? activeID : undefined} disabled={inactive}
       data-tooltip={expanded ? undefined : tooltip}
       onClick={() => expanded ? setOpen(false) : show()} onKeyDown={handleKey} {...aria}>

@@ -70,7 +70,6 @@ import { readConversationPanels, writeConversationPanels, type ConversationPanel
 import { useConversationLayout } from "../lib/use-conversation-layout";
 import { modelList } from "../lib/model-options";
 import { dialogParamURL } from "../lib/dialog-params";
-import { isDesktop } from "../lib/runtime";
 import { checkpointHasCode, countDiscardedTurns, rewindConfirmAction, rewindConfirmBody, rewindConfirmTitle, rewindPrimaryMode } from "../lib/conversation-rewind";
 import { checkpointVisibilityFilter, dropAfterCutoff } from "../lib/conversation-cutoff";
 import { isFinishedRunEvent, reconcileActiveRun, runStatusIsFinished } from "../lib/conversation-run-state";
@@ -830,7 +829,7 @@ function ComposerMcpTray({ projectID, agentID, runKey }: { projectID: string; ag
         <div ref={menuRef} className="mcp-menu" role="dialog" aria-label="MCP 服务器" style={position ? { left: position.left, bottom: position.bottom, width: position.width } : undefined}>
           <header>
             <div><b>已连接</b></div>
-            <button type="button" className="mcp-menu-manage" onClick={() => { close(); navigate("/mcp-manager"); }}>管理连接</button>
+            <button type="button" className="mcp-menu-manage" onClick={() => { close(); void navigate("/mcp-manager"); }}>管理连接</button>
           </header>
           {phase === "loading" && <p className="mcp-menu-note">正在读取连接状态…</p>}
           {phase === "error" && <p className="mcp-menu-note mcp-menu-error">MCP 状态读取失败。<button type="button" onClick={() => void load()}>重试</button></p>}
@@ -1046,7 +1045,7 @@ function ComposerBranchPill({ projectID, conversationID, runKey }: { projectID: 
         {dirtyCount > 0 ? <span className="stat amber">{`${dirtyCount}处未提交改动`}</span> : <span className="stat">工作区干净</span>}
       </div>
       <div className="bc-actions">
-          <button type="button" className="bc-btn" onClick={() => { setMenuOpen(false); navigate(`/projects/${projectID}/git`); }}>
+          <button type="button" className="bc-btn" onClick={() => { setMenuOpen(false); void navigate(`/projects/${projectID}/git`); }}>
           查看改动
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6" /></svg>
         </button>
@@ -1568,7 +1567,7 @@ function NewConversationDialog({ runnerID, defaults, defaultsLoading, defaultsEr
                 </button>;
               })}
             </div>
-            {runnableAgentEntries.length > 0 && !runnableAgentEntries.some((entry) => isAgentAvailable(catalogAgentID(entry))) && <div className="new-conversation-no-tool"><p className="new-conversation-error inline">当前没有可用的 CLI 工具。{runnerError || unavailableReason || "请先安装并登录，再回来创建会话。"}</p><button type="button" className="new-conversation-manage-tools" onClick={() => { close(); navigate("/cli-tools"); }}>去管理 CLI 工具</button></div>}
+            {runnableAgentEntries.length > 0 && !runnableAgentEntries.some((entry) => isAgentAvailable(catalogAgentID(entry))) && <div className="new-conversation-no-tool"><p className="new-conversation-error inline">当前没有可用的 CLI 工具。{runnerError || unavailableReason || "请先安装并登录，再回来创建会话。"}</p><button type="button" className="new-conversation-manage-tools" onClick={() => { close(); void navigate("/cli-tools"); }}>去管理 CLI 工具</button></div>}
           </section>
           <section className="new-conversation-section new-conversation-permission-section" aria-labelledby="new-conversation-permission-label">
             <div className="new-conversation-section-heading"><div><span>02</span><h3 id="new-conversation-permission-label">执行权限</h3></div><small>{selectedAgentName}</small></div>
@@ -1653,7 +1652,7 @@ const SystemCard = memo(function SystemCard({ system }: { system: SystemItem }) 
   return <article className={taskState ? `system-card task ${taskState}` : `system-card ${variantClass}`}><header><span className="system-card-icon" aria-hidden="true">{taskState === "failed" ? "!" : icon[system.variant]}</span><div className={system.rawOutput ? "cli-output-summary" : undefined}><b>{system.title}</b>{system.detail && <small>{system.detail}</small>}{system.rawOutput && <details className="cli-output-details"><summary>查看 CLI 原始输出</summary><small>{system.rawOutput}</small></details>}</div></header><time className="system-card-time">{formatTime(system.createdAt)}</time></article>;
 });
 
-const ErrorCard = memo(function ErrorCard({ item, projectId, onViewTask }: { item: TimelineItem & { kind: "error" }; projectId: string; onViewTask: (taskId: string) => void }) {
+const ErrorCard = memo(function ErrorCard({ item, onViewTask }: { item: TimelineItem & { kind: "error" }; onViewTask: (taskId: string) => void }) {
   const { taskId } = item;
   return (
     <article className="error-card">
@@ -2048,14 +2047,13 @@ function ShortcutEditor({ projectID, state, close, refresh, fail, agentID, catal
 // 两种"没有按钮"的情形由 MessageCard 如实处理：
 //   - 这一轮还在跑：节点要等 run 成功结束才生成 → 没有任何回退预告，按钮生成后直接出现；
 //   - 这一轮失败/被停止：服务端不会留节点 → 什么都不显示（不是坏了，是没有这个时间点）。
-const MessageList = memo(function MessageList({ timeline, agentID, fail, resolving, decide, answer, projectId, onViewTask, executionByRun, onOpenExecution, registerUserMessageElement, checkpointByRun, checkpointBusy, rewindDisabled, discardedTurnsAfter, rewindToCheckpoint }: {
+const MessageList = memo(function MessageList({ timeline, agentID, fail, resolving, decide, answer, onViewTask, executionByRun, onOpenExecution, registerUserMessageElement, checkpointByRun, checkpointBusy, rewindDisabled, discardedTurnsAfter, rewindToCheckpoint }: {
   timeline: TimelineItem[];
   agentID: AgentID;
   fail: (message: string) => void;
   resolving: string;
   decide: (approvalId: string, decision: "allow" | "deny") => Promise<void>;
   answer: (askId: string, payload: { answers?: Record<string, string>; notes?: string; action?: "skip" }) => Promise<void>;
-  projectId: string;
   onViewTask: (taskId: string) => void;
   executionByRun: Map<string, AgentExecution>;
   onOpenExecution: (runId: string) => void;
@@ -2076,7 +2074,7 @@ const MessageList = memo(function MessageList({ timeline, agentID, fail, resolvi
       const checkpoint = item.kind === "message" && item.message.role === "user" && item.message.runId ? checkpointByRun.get(item.message.runId) : undefined;
       const isUserMessage = item.kind === "message" && item.message.role === "user";
       const entryClass = item.kind === "message" ? "message-entry" : item.kind === "error" ? "error-entry" : item.kind;
-      return <div key={item.id} className="timeline-item" data-timeline-kind={item.kind} data-user-message-id={isUserMessage ? item.message.id : undefined} ref={isUserMessage ? (element) => { registerUserMessageElement(item.message.id, element); } : undefined}><div className={`timeline-entry ${entryClass}`}>{item.kind === "message" ? <MessageCard message={item.message} agentID={agentID} fail={fail} checkpoint={checkpoint} discarded={checkpoint ? discardedTurnsAfter(checkpoint) : 0} rewindDisabled={rewindDisabled} checkpointBusy={checkpointBusy} rewind={rewindDefault} /> : item.kind === "ask" ? <AskCard ask={item.ask} resolving={resolving} answer={answer} /> : item.kind === "tool" ? <ToolCard action={item.action} resolving={resolving} decide={decide} /> : item.kind === "system" ? <SystemCard system={item.system} /> : <ErrorCard item={item} projectId={projectId} onViewTask={onViewTask} />}</div>{item.kind === "message" && item.message.role === "user" && item.message.runId && executionByRun.get(item.message.runId) && <AgentExecutionCard execution={executionByRun.get(item.message.runId)!} open={() => onOpenExecution(item.message.runId!)} />}</div>;
+      return <div key={item.id} className="timeline-item" data-timeline-kind={item.kind} data-user-message-id={isUserMessage ? item.message.id : undefined} ref={isUserMessage ? (element) => { registerUserMessageElement(item.message.id, element); } : undefined}><div className={`timeline-entry ${entryClass}`}>{item.kind === "message" ? <MessageCard message={item.message} agentID={agentID} fail={fail} checkpoint={checkpoint} discarded={checkpoint ? discardedTurnsAfter(checkpoint) : 0} rewindDisabled={rewindDisabled} checkpointBusy={checkpointBusy} rewind={rewindDefault} /> : item.kind === "ask" ? <AskCard ask={item.ask} resolving={resolving} answer={answer} /> : item.kind === "tool" ? <ToolCard action={item.action} resolving={resolving} decide={decide} /> : item.kind === "system" ? <SystemCard system={item.system} /> : <ErrorCard item={item} onViewTask={onViewTask} />}</div>{item.kind === "message" && item.message.role === "user" && item.message.runId && executionByRun.get(item.message.runId) && <AgentExecutionCard execution={executionByRun.get(item.message.runId)!} open={() => onOpenExecution(item.message.runId!)} />}</div>;
     })}
     {executionByRun && Array.from(executionByRun.values()).filter((execution) => !anchoredExecutionRunIDs.has(execution.runId)).map((execution) => <AgentExecutionCard key={execution.runId} execution={execution} open={() => onOpenExecution(execution.runId)} />)}
   </>;
@@ -2107,11 +2105,11 @@ export default function ConversationPage() {
   locationRef.current = { pathname: location.pathname, search: location.search };
   const openDialogParam = useCallback((name: string, value = "true") => {
     const target = dialogParamURL(locationRef.current, name, value);
-    if (target) navigate(target);
+    if (target) void navigate(target);
   }, [navigate]);
   const closeDialogParam = useCallback((name: string) => {
     const target = dialogParamURL(locationRef.current, name, null);
-    if (target) navigate(target, { replace: true });
+    if (target) void navigate(target, { replace: true });
   }, [navigate]);
   // 弹窗控制辅助函数 — 名字保持原样，调用处不必改。
   const closeHistory = () => closeDialogParam("history");
@@ -2413,7 +2411,7 @@ export default function ConversationPage() {
       });
       if (conversationRef.current?.id !== conversationID) return; // 往返期间用户可能已经切走
       if (result?.forked && result.conversation) {
-        navigate(conversationURL(result.conversation.id));
+        void navigate(conversationURL(result.conversation.id));
         return;
       }
       if (request.mode === "code") return;
@@ -2938,7 +2936,7 @@ export default function ConversationPage() {
       }
       const pendingSelection = followShared ? null : { conversationID };
       if (pendingSelection) pendingSharedSelectionRef.current = pendingSelection;
-      if (conversationID !== urlConversationId) navigate(`/projects/${projectId}/conversations/${conversationID}`);
+      if (conversationID !== urlConversationId) void navigate(`/projects/${projectId}/conversations/${conversationID}`);
       void projectApi<Conversation>(`/api/conversations/${conversationID}/activate`, { method: "POST" }).catch((cause) => {
         // A failed request must not keep blocking shared selections after a
         // route change. An older failure must not clear a newer selection.
@@ -2980,7 +2978,7 @@ export default function ConversationPage() {
       fail(`每个项目最多同时打开 ${MAX_OPEN_CONVERSATION_TABS} 个会话，请先关闭一个 Tab。`);
       return;
     }
-    if (projectId && conversationID !== urlConversationId) navigate(`/projects/${projectId}/conversations/${conversationID}`);
+    if (projectId && conversationID !== urlConversationId) void navigate(`/projects/${projectId}/conversations/${conversationID}`);
   }, [fail, navigate, projectApi, projectId, rememberConversationTab, urlConversationId]);
 
   // 会话目录每 8 秒与服务端对账一次。isCurrent 代表跨端共享选择，
@@ -3015,7 +3013,7 @@ export default function ConversationPage() {
     }
     if (conversationID !== urlConversationId) return;
     const nextID = next.activeConversationId;
-    navigate(nextID ? `/projects/${projectId}/conversations/${nextID}` : `/projects/${projectId}/conversations`);
+    void navigate(nextID ? `/projects/${projectId}/conversations/${nextID}` : `/projects/${projectId}/conversations`);
   }, [navigate, projectId, urlConversationId]);
 
   const replaceConversationTab = useCallback((closedConversationID: string, nextConversationID: string) => {
@@ -3070,7 +3068,7 @@ export default function ConversationPage() {
     if (currentRouteID && unavailable.has(currentRouteID)) {
       // BrowserRouter updates the address before React commits the new route.
       if (window.location.pathname === `/projects/${projectId}/conversations/${currentRouteID}`) {
-        navigate(conversationURL(next.activeConversationId || undefined), { replace: true });
+        void navigate(conversationURL(next.activeConversationId || undefined), { replace: true });
       }
     }
   }, [conversationURL, navigate, projectId]);
@@ -3570,7 +3568,7 @@ export default function ConversationPage() {
 			if (!rememberConversationTab(detail.conversation.id)) {
               fail(`每个项目最多同时打开 ${MAX_OPEN_CONVERSATION_TABS} 个会话，请先关闭一个 Tab。`);
 				const fallbackID = conversationTabsRef.current.activeConversationId;
-				if (fallbackID && fallbackID !== detail.conversation.id) navigate(conversationURL(fallbackID), { replace: true });
+				if (fallbackID && fallbackID !== detail.conversation.id) void navigate(conversationURL(fallbackID), { replace: true });
 				return;
             }
 			setConversationHistory((current) => [detail.conversation, ...current.filter((item) => item.id !== detail.conversation.id)]);
@@ -3630,7 +3628,7 @@ export default function ConversationPage() {
           // 走 conversationURL 把弹窗参数原样带过去，否则刚打开的历史弹窗会被这次 replace
           // 顺手关掉（用户点的那一下就此被吞掉）。
           if (next.id && !urlConversationId) {
-            navigate(conversationURL(next.id), { replace: true });
+            void navigate(conversationURL(next.id), { replace: true });
           }
         }
       } catch (cause) {
@@ -3640,7 +3638,7 @@ export default function ConversationPage() {
             return;
           }
           fail(cause instanceof Error ? cause.message : "无法打开会话");
-          if (urlConversationId) navigate(conversationURL(), { replace: true });
+          if (urlConversationId) void navigate(conversationURL(), { replace: true });
         }
       }
     }
@@ -4803,7 +4801,7 @@ export default function ConversationPage() {
       const next = await projectApi<Conversation>(`/api/projects/${projectId}/conversations?new=true`, { method: "POST", body: JSON.stringify({ agentId, permissionMode, profileId: profileID || "", workspaceId: activeWorkspaceID }) });
       rememberConversationTab(next.id);
       resetConversationView(next);
-      navigate(`/projects/${projectId}/conversations/${next.id}`, { replace: true });
+      void navigate(`/projects/${projectId}/conversations/${next.id}`, { replace: true });
       void refreshConversationHistory().catch((cause) => fail(cause instanceof Error ? cause.message : "无法刷新会话历史"));
     }
     catch (cause) { fail(cause instanceof Error ? cause.message : "无法新建会话"); }
@@ -4847,6 +4845,7 @@ export default function ConversationPage() {
     });
   };
 
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- Codex 上下文交接保留实现，产品目前隐藏入口。
   const handoffConversationContext = async () => {
     if (!conversation || conversation.agentId !== "codex" || readOnlyConversation || sending || clearing || stopping || shortcutBusy || handingOff) return;
     const conversationID = conversation.id;
@@ -4869,7 +4868,7 @@ export default function ConversationPage() {
         if (!handoffStillOwnsView()) return;
         replaceConversationTab(conversationID, detail.conversation.id);
         resetConversationView(detail.conversation);
-        if (projectId) navigate(`/projects/${projectId}/conversations/${detail.conversation.id}`, { replace: true });
+        if (projectId) void navigate(`/projects/${projectId}/conversations/${detail.conversation.id}`, { replace: true });
         void refreshConversationHistory();
         return;
       }
@@ -4961,7 +4960,7 @@ export default function ConversationPage() {
       if (!clearStillOwnsView()) return;
       replaceConversationTab(conversationID, next.id);
       resetConversationView(next);
-      if (projectId) navigate(`/projects/${projectId}/conversations/${next.id}`, { replace: true });
+      if (projectId) void navigate(`/projects/${projectId}/conversations/${next.id}`, { replace: true });
       void refreshConversationHistory().catch((cause) => fail(cause instanceof Error ? cause.message : "无法刷新会话历史"));
     } catch (cause) {
       // The request can fail after the server has committed the new
@@ -4975,7 +4974,7 @@ export default function ConversationPage() {
           if (clearStillOwnsView() && current && current.id !== conversationID) {
             replaceConversationTab(conversationID, current.id);
             resetConversationView(current);
-            if (projectId) navigate(`/projects/${projectId}/conversations/${current.id}`, { replace: true });
+            if (projectId) void navigate(`/projects/${projectId}/conversations/${current.id}`, { replace: true });
             return;
           }
         } catch {
@@ -5032,7 +5031,7 @@ export default function ConversationPage() {
 	      // 现象就是"在历史弹窗里点另一个会话，怎么点都切不过去"（探针抓到的两次 pushState：
 	      // c2 之后立刻又推 c1）。先关弹窗只动 search，再切会话定路径。
 	      closeHistory();
-	      selectConversationTab(item.id);
+	      await selectConversationTab(item.id);
 	    } catch (cause) {
 	      fail(cause instanceof Error ? cause.message : "无法恢复历史会话");
 	    } finally {
@@ -5041,7 +5040,7 @@ export default function ConversationPage() {
   };
 
 	const viewConversation = (item: Conversation) => {
-		activateConversation(item);
+		void activateConversation(item);
 	};
 
 	const deleteHistoryConversation = (item: Conversation) => {
@@ -5203,7 +5202,7 @@ export default function ConversationPage() {
   }, [projectApi, fail]);
 
   // 稳定回调：避免每次渲染新建函数导致 MessageList memo 失效
-  const onViewTask = useCallback((taskId: string) => { navigate(`/projects/${project.id}/tasks/${taskId}`); }, [navigate, project.id]);
+  const onViewTask = useCallback((taskId: string) => { void navigate(`/projects/${project.id}/tasks/${taskId}`); }, [navigate, project.id]);
   const registerUserMessageElement = useCallback((messageId: string, element: HTMLDivElement | null) => {
     if (element) userMessageElements.current.set(messageId, element);
     else userMessageElements.current.delete(messageId);
@@ -5621,7 +5620,7 @@ export default function ConversationPage() {
   // 点技能 = 往输入框上方挂一颗可删除的引用胶囊，**不再碰用户已经写好的正文**
   // （旧实现是 setComposerText 整段覆盖草稿）。
   // 引用文案的展开推迟到发送那一刻，见 composeSkillMessage。
-  const useSkill = (skill: Skill) => {
+  const selectSkill = (skill: Skill) => {
     if (!conversation || readOnlyConversation || sending || clearing || stopping || Boolean(shortcutBusy) || skillsLoading) return;
     addSkillRef(skill);
   };
@@ -5779,7 +5778,7 @@ export default function ConversationPage() {
               </button>
               {!groupCollapsed && <ul className="quick-tag-list">{group.map((skill) => (
                 <li key={skill.name} className="quick-tag-item skill-item">
-                  <button type="button" className="skill-tag" disabled={readOnlyConversation || !conversation || sending || clearing || stopping || handingOff || Boolean(shortcutBusy)} data-tooltip-title={skill.name} data-tooltip-desc={truncateSkillDescription(skill.description, skill.name)} onClick={() => useSkill(skill)}>
+                  <button type="button" className="skill-tag" disabled={readOnlyConversation || !conversation || sending || clearing || stopping || handingOff || Boolean(shortcutBusy)} data-tooltip-title={skill.name} data-tooltip-desc={truncateSkillDescription(skill.description, skill.name)} onClick={() => selectSkill(skill)}>
                     <span className="skill-tag-text">{skill.name}</span>
                   </button>
                 </li>
@@ -5894,7 +5893,7 @@ export default function ConversationPage() {
         {isEmptyConversation && <section className="conversation-starter" aria-label="新会话建议"><img className="conversation-starter-mark" src="/milevia-mark.svg" alt="" width="52" height="52" /><h2>有什么可以帮你？</h2><p>描述一个任务，或从下面挑一个常用的开始</p><div className="conversation-starter-options">{starterSuggestions.map((suggestion) => <button key={suggestion.label} type="button" onClick={() => startFromSuggestion(suggestion.prompt)}>{suggestion.icon}<span>{suggestion.label}</span></button>)}</div></section>}
         {conversation?.imported && <div className="import-source-banner"><span>该会话由终端导入，历史来自原生 transcript。</span>{importRebuildNotice ? <em>{importRebuildNotice}</em> : <button type="button" className="secondary" disabled={importRebuildBusy || Boolean(run) || readOnlyConversation} onClick={() => void rebuildImportedConversation()}>{importRebuildBusy ? "切换中…" : "原生会话不可用？改用历史重建"}</button>}</div>}
         <ConversationMediaSource.Provider value={conversation?.id || ""}>
-        <MessageList timeline={timeline} agentID={conversation?.agentId || "claude-code"} fail={fail} resolving={resolving} decide={decide} answer={answerAsk} projectId={project.id} onViewTask={onViewTask} executionByRun={executionByRun} onOpenExecution={openExecutionParam} registerUserMessageElement={registerUserMessageElement} checkpointByRun={checkpointByRun} checkpointBusy={checkpointBusy} rewindDisabled={rewindDisabled} discardedTurnsAfter={discardedTurnsAfter} rewindToCheckpoint={rewindFromTimeline} />
+        <MessageList timeline={timeline} agentID={conversation?.agentId || "claude-code"} fail={fail} resolving={resolving} decide={decide} answer={answerAsk} onViewTask={onViewTask} executionByRun={executionByRun} onOpenExecution={openExecutionParam} registerUserMessageElement={registerUserMessageElement} checkpointByRun={checkpointByRun} checkpointBusy={checkpointBusy} rewindDisabled={rewindDisabled} discardedTurnsAfter={discardedTurnsAfter} rewindToCheckpoint={rewindFromTimeline} />
         </ConversationMediaSource.Provider>
         {run && runIndicatorVariant && runTextVariant && <RunIndicatorView variant={runIndicatorVariant} textVariant={runTextVariant} label={stageLabel} stageStartMs={clock.stageStartMs} totalStartMs={clock.totalStartMs} />}
         <div ref={bottom} />

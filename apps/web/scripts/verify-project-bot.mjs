@@ -14,7 +14,7 @@ await server.listen();
 let browser;
 
 try {
-  browser = await chromium.launch();
+  browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined });
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, acceptDownloads: true, permissions: ["clipboard-read", "clipboard-write"] });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
@@ -33,6 +33,7 @@ try {
   let enabled = false;
   let assignment;
   let goalReview;
+  let acceptanceChecks;
   let resultDeliverable;
   let taskReopened = false;
   let freshConversation;
@@ -41,6 +42,8 @@ try {
   let freshMessage = "已开启新对话。发来下一项任务时，Bot 会使用当前的 Git 提交或目录快照。";
   let acceptedMessage;
   let taskQuestion = true;
+  let extraQuestion = true;
+  const answerRequestIDs = [];
   let rules = "";
   let botAgentId = "claude-code";
   let holdNextBotList;
@@ -65,7 +68,7 @@ try {
     { id: "claude-code", name: "Claude Code", available: true },
     { id: "codex", name: "Codex", available: true },
   ];
-  const previousConversation = { id: "old", title: "旧对话 · " + "很长的项目标题".repeat(8), state: "stopped", resultVersion: 0 };
+  const previousConversation = { id: "old", title: "旧对话 · " + "很长的项目标题".repeat(8), state: "stopped", resultVersion: 0, agentId: "claude-code" };
   const patch = "diff --git a/math.cjs b/math.cjs\n-exports.beta = () => 0;\n+exports.beta = () => 7;\n";
   const largePatch = patch + "+x".repeat(270).concat("\n").repeat(1605);
   const project = { id: "p", name: "Bot fixture", path: "C:/bot-fixture", runner: "windows-local" };
@@ -75,6 +78,13 @@ try {
   let dashboardProjectReads = 0;
   const bot = "/api/projects/p/bots";
   const item = `${bot}/assignments/a1`;
+  const screenshotBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFBQIAQpJ5WQAAAABJRU5ErkJggg==", "base64");
+  const screenshot = { id: "00000000-0000-4000-8000-000000000001", name: "报错截图.png", mimeType: "image/png", size: screenshotBytes.length };
+  const firstScreenshot = { ...screenshot, id: "00000000-0000-4000-8000-000000000002" };
+  const historicalRecording = { id: "00000000-0000-4000-8000-000000000003", name: "历史录屏.mp4", mimeType: "video/mp4", size: 100, state: "failed", error: "转写暂时失败" };
+  const mediaRequests = [];
+  let memoryState = { enabled: true, version: 1 };
+  const sampleMemory = { id: "m1", version: 1, state: "pending", kind: "correction", text: "登录表单先复查 session.spec.ts", assignmentId: "a1", sourceEvent: 1, updatedAt: "2026-12-17T09:32:00+08:00" };
   const events = [];
   const add = (kind, text, extra = {}) => events.push({ id: ++cursor, kind, text, at: "2026-12-17T09:32:00+08:00", ...extra });
   const markdown = [
@@ -100,6 +110,24 @@ try {
     const request = route.request();
     const pathname = new URL(request.url()).pathname.replace(/\/$/, "");
     const send = json => route.fulfill({ status: 200, json });
+    if (pathname === `${bot}/media` && request.method() === "POST") {
+      assert.equal(new URL(request.url()).searchParams.get("name"), screenshot.name);
+      assert.deepEqual(request.postDataBuffer(), screenshotBytes);
+      return send(new URL(request.url()).searchParams.get("assignment") ? screenshot : firstScreenshot);
+    }
+    if (pathname === `${item}/media/${screenshot.id}` || pathname === `${item}/media/${firstScreenshot.id}`) {
+      return route.fulfill({ status: 200, contentType: screenshot.mimeType, body: screenshotBytes });
+    }
+    if (pathname === `${item}/media/${historicalRecording.id}/analysis`) {
+      if (request.method() === "POST") {
+        assert.equal(request.postDataJSON().action, "retry");
+        historicalRecording.state = "ready";
+        historicalRecording.error = "";
+        historicalRecording.analysis = "录屏已重新完成转写。";
+        return send({ state: "queued" });
+      }
+      return send(historicalRecording);
+    }
     if (pathname === "/api/projects") {
       dashboardProjectReads++;
       return send([project, otherProject]);
@@ -113,6 +141,27 @@ try {
       { id: "source-1", title: "修复计算", description: "修复桌面端计算", status: "todo" },
       ...(sameTitleTaskPresent ? [{ id: "source-2", title: "修复计算", description: "修复手机端计算", status: "todo" }] : []),
     ] : []);
+    if (pathname === `${bot}/memory`) {
+      if (request.method() === "PUT") {
+        const input = request.postDataJSON();
+        assert.equal(input.version, memoryState.version);
+        memoryState = { enabled: input.enabled, version: input.version + 1 };
+        return send(memoryState);
+      }
+      const pending = new URL(request.url()).searchParams.get("state") === "pending";
+      const visible = memoryState.enabled && (pending ? sampleMemory.state === "pending" : sampleMemory.state === "confirmed");
+      return send({ state: memoryState, notes: visible ? [sampleMemory] : [], hasMore: false, waiting: 0, failed: 0 });
+    }
+    if (pathname === `${bot}/memory/m1`) {
+      if (request.method() === "PUT") {
+        const input = request.postDataJSON();
+        assert.equal(input.version, sampleMemory.version);
+        sampleMemory.state = input.action === "approve" ? "confirmed" : "forgotten";
+        sampleMemory.version++;
+        return send(sampleMemory);
+      }
+      return send({ available: true, excerpt: "用户指出登录表单验证入口" });
+    }
     if (pathname === bot) {
       const value = { supported: true, enabled, rules, agentId: botAgentId, code: true, source: projectSource, sourceError: projectSourceError, homeId: freshConversation?.id ?? assignment?.id ?? "",
         assignments: assignment ? [freshConversation, assignment, previousConversation].filter(Boolean) : [] };
@@ -124,7 +173,7 @@ try {
       }
       return send(value);
     }
-    if (pathname === `${bot}/agents`) return send(agentOptions);
+    if (pathname === "/api/agents" || pathname === `${bot}/agents`) return send(agentOptions);
     if (pathname === `${bot}/settings`) {
       const settings = request.postDataJSON();
       enabled = settings.enabled ?? enabled;
@@ -133,19 +182,28 @@ try {
       return send({ enabled, rules, agentId: botAgentId });
     }
     if (pathname === `${bot}/assignments`) {
-      acceptedMessage = request.postDataJSON();
+      const incoming = request.postDataJSON();
+      if (acceptedMessage) {
+        assert.deepEqual(incoming, acceptedMessage, "first-send retry changed the request payload or identifier");
+        return send(assignment);
+      }
+      acceptedMessage = incoming;
       assignment = { id: "a1", state: "open", version: 2, title: acceptedMessage.text, revision: "12345678", code: true, resultVersion: 0, agentId: botAgentId };
-      add("chat", acceptedMessage.text);
+      add("chat", acceptedMessage.text, { at: "2026-12-16T09:32:00+08:00", media: [firstScreenshot] });
       add("question", "期望值是什么？", { taskId: "t1" });
+      add("question", "期望值是什么？", { taskId: "t2" });
+      add("question", "缺少可复现的样例。\n请补充预期结果。");
       stateSocket.send(JSON.stringify({ type: "project-bot", projectId: "p" }));
       await firstSendGate;
-      return send(assignment);
+      return route.abort("failed");
     }
     if (pathname === item) return send({
-      assignment: staleStopAssignment ?? assignment, goalReview, resultDeliverable, events: events.slice(-100), active: active || checkExitPending || !!chatActivity, workActive: active || checkExitPending, checkExitPending, activity, queued: active,
+      assignment: staleStopAssignment ?? assignment, goalReview, acceptanceChecks, resultDeliverable, events: events.slice(-100), active: active || checkExitPending || !!chatActivity, workActive: active || checkExitPending, checkExitPending, activity, queued: active,
       chatActivity, usage, chatPending: !!chatActivity || chatQueued || needsRetry, chatActive: !!chatActivity, chatNeedsRetry: needsRetry,
-      tasks: [{ id: "t1", title: "修复计算", kind: "code", hasDraft: !taskQuestion, state: taskQuestion ? "waiting" : taskReopened ? "queued" : "done" }],
-      questions: taskQuestion ? [{ id: "q1", taskId: "t1", text: "期望值是什么？" }] : [],
+      tasks: [{ id: "t1", title: "修复计算", kind: "code", hasDraft: !taskQuestion, state: taskQuestion ? "waiting" : taskReopened ? "queued" : "done" },
+        ...(taskQuestion ? [{ id: "t2", title: "导出权限", state: extraQuestion ? "waiting" : "done" }] : [])],
+      questions: taskQuestion ? [{ id: "q1", taskId: "t1", text: "期望值是什么？" },
+        ...(extraQuestion ? [{ id: "q2", taskId: "t2", text: "期望值是什么？" }] : [])] : [],
       changes: taskQuestion ? [] : [{ path: "math.cjs", deleted: false }],
       checks: taskQuestion ? [] : [{ id: "check-1", taskId: "t1", command: '{"program":"node","args":["beta-check.cjs"]}', state: "passed", output: "beta passed", current: true, reviewer: true }],
     });
@@ -177,9 +235,34 @@ try {
       assignment = { ...assignment, state: "open", version: assignment.version + 1 };
       return send({ accepted: true });
     }
+    if (pathname === `${item}/questions/q2/answer`) {
+      const body = request.postDataJSON();
+      assert.equal(body.text, "只允许管理员导出");
+      assert.deepEqual(body.taskIds, []);
+      answerRequestIDs.push(body.clientRequestId);
+      if (answerRequestIDs.length === 1) {
+        extraQuestion = false;
+        add("answer", body.text, { taskId: "t2" });
+        assignment = { ...assignment, version: assignment.version + 1 };
+        stateSocket.send(JSON.stringify({ type: "project-bot", projectId: "p" }));
+        return route.abort("failed");
+      }
+      return send(assignment);
+    }
     if (pathname === `${item}/messages`) {
       const body = request.postDataJSON();
       assert.equal(body.mode, undefined);
+      if (body.mediaIds?.length) {
+        assert.equal(body.text, "");
+        assert.deepEqual(body.mediaIds, [screenshot.id]);
+        mediaRequests.push(body.clientRequestId);
+        if (mediaRequests.length === 1) {
+          add("chat", "", { media: [screenshot] });
+          assignment = { ...assignment, version: assignment.version + 1 };
+          return route.abort("failed");
+        }
+        return send(assignment);
+      }
       if (body.text === "立即停止") {
         assert.ok(active || checkExitPending);
         assert.deepEqual(body.taskIds, []);
@@ -188,6 +271,7 @@ try {
         return send(assignment);
       }
       if (body.text === "开启新对话") {
+        assert.deepEqual(body.taskIds, []);
         add("command", body.text);
         freshConversation = { id: "fresh", title: "新对话", state: "open", version: 1, resultVersion: 0 };
         return send(freshConversation);
@@ -267,7 +351,53 @@ try {
   assert.equal(assignment, undefined, "the example should populate a draft without submitting it");
   await emptyComposer.fill("");
   await page.getByText("设置", { exact: true }).click();
-  const agentPicker = page.getByRole("combobox", { exact: true });
+  await page.getByText("项目记忆", { exact: true }).click();
+  const memory = page.locator(".project-bot-memory");
+  await memory.getByRole("button", { name: "关闭项目记忆" }).waitFor();
+  assert.equal(await memory.getByRole("button", { name: "开启项目记忆" }).count(), 0);
+  await memory.getByRole("button", { name: "待确认" }).click();
+  await memory.getByText(sampleMemory.text, { exact: true }).waitFor();
+  await memory.getByRole("button", { name: "查看来源" }).click();
+  await memory.getByText("用户指出登录表单验证入口", { exact: true }).waitFor();
+  await memory.getByRole("button", { name: "确认", exact: true }).click();
+  await memory.getByRole("button", { name: "已在用与回执" }).click();
+  await memory.getByText(sampleMemory.text, { exact: true }).waitFor();
+  await memory.getByRole("button", { name: "忘记", exact: true }).click();
+  await memory.getByRole("button", { name: "确认忘记" }).click();
+  await memory.getByText("已忘记该条目", { exact: true }).waitFor();
+  await memory.getByText(sampleMemory.text, { exact: true }).waitFor({ state: "hidden" });
+  await memory.getByRole("button", { name: "关闭项目记忆" }).click();
+  await memory.getByRole("button", { name: "开启项目记忆" }).waitFor();
+  const memoryViewport = page.viewportSize();
+  for (const width of [320, 390, 1920]) {
+    await page.setViewportSize({ width, height: 850 });
+    const fits = await memory.evaluate(node => {
+      const panel = node.closest(".project-bot-menu-panel");
+      const bounds = panel.getBoundingClientRect();
+      return bounds.left >= 0 && bounds.right <= window.innerWidth && panel.scrollWidth <= panel.clientWidth + 1;
+    });
+    assert.ok(fits, "project memory should fit at " + width + "px");
+  }
+  await page.setViewportSize({ width: 320, height: 400 });
+  assert.ok(await memory.evaluate(node => {
+    const bounds = node.closest(".project-bot-menu-panel").getBoundingClientRect();
+    return bounds.top >= 0 && bounds.bottom <= window.innerHeight;
+  }), "settings panel was clipped in a short window");
+  const saveSettings = page.getByRole("button", { name: "保存设置", exact: true });
+  await saveSettings.scrollIntoViewIfNeeded();
+  assert.ok(await saveSettings.evaluate(node => {
+    const bounds = node.getBoundingClientRect();
+    return bounds.top >= 0 && bounds.bottom <= window.innerHeight &&
+      node.contains(document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2));
+  }), "settings save action could not be reached");
+  const memorySummary = page.locator(".project-bot-memory-panel > summary");
+  await memorySummary.click();
+  await memorySummary.press("Tab");
+  const agentPicker = page.getByRole("combobox", { name: "执行 Agent", exact: true });
+  await agentPicker.waitFor({ state: "hidden" });
+  assert.ok(await page.getByRole("region", { name: "Bot 对话", exact: true }).evaluate(node => document.activeElement === node));
+  await page.setViewportSize(memoryViewport);
+  await page.getByText("设置", { exact: true }).click();
   await page.waitForFunction(() => document.querySelector('[role="combobox"]')?.textContent?.trim() === "Claude Code");
   assert.equal((await agentPicker.textContent()).trim(), "Claude Code");
   await agentPicker.click();
@@ -319,6 +449,9 @@ try {
   await page.getByRole("checkbox", { name: /修复计算.*修复手机端计算/ }).waitFor({ timeout: 3000 });
   await page.getByRole("checkbox", { name: /修复计算.*修复桌面端计算/ }).check();
   sameTitleTaskPresent = false;
+  await page.locator('input[type="file"]').setInputFiles({ name: firstScreenshot.name, mimeType: firstScreenshot.mimeType, buffer: screenshotBytes });
+  const firstDraftMedia = page.getByLabel("待发送附件", { exact: true });
+  await firstDraftMedia.getByText(firstScreenshot.name, { exact: true }).waitFor();
   await page.getByRole("textbox", { name: "给 Bot 的消息" }).fill("完成计算修复并运行检查");
   const firstRefresh = page.waitForResponse(async response =>
     new URL(response.url()).pathname === `${bot}/` && (await response.json()).homeId === "a1");
@@ -329,15 +462,53 @@ try {
   const firstSendPath = new URL(page.url()).pathname;
   finishFirstSend();
   assert.equal(firstSendPath, "/projects/p/bots", "a live refresh navigated away before the first message receipt");
+  await page.locator(".project-bot-error").waitFor();
+  await page.reload();
+  await firstDraftMedia.getByText(firstScreenshot.name, { exact: true }).waitFor({ timeout: 5000 });
+  await page.getByRole("button", { name: "发送", exact: true }).click();
   await page.waitForURL("**/projects/p/bots/a1");
   assert.equal(await page.evaluate(() => sessionStorage.getItem("milevia.bot.draft.p.")), null);
   assert.equal(acceptedMessage.mode, undefined);
   assert.deepEqual(acceptedMessage.taskIds, ["source-1"]);
+  assert.deepEqual(acceptedMessage.mediaIds, [firstScreenshot.id]);
   assert.match(acceptedMessage.clientRequestId, /^[0-9a-f-]{36}$/);
   await page.getByLabel("Bot 对话", { exact: true }).getByText("期望值是什么？").first().waitFor();
-  await page.getByText("待回复", { exact: true }).waitFor();
+  await page.getByText("待回复", { exact: true }).first().waitFor();
+  await page.locator(".project-bot-header").getByText("Codex", { exact: true }).waitFor();
+  const waitingLabels = page.getByText("等你回答", { exact: true }).filter({ visible: true });
+  await waitingLabels.first().waitFor();
+  assert.equal(await waitingLabels.count(), 1);
+  const firstEvent = events[0];
+  events[0] = { ...firstEvent, media: [...firstEvent.media, { ...historicalRecording, state: "processing" }] };
+  stateSocket.send(JSON.stringify({ type: "project-bot", projectId: "p" }));
+  const stopMediaWork = page.getByRole("button", { name: "停止", exact: true });
+  await stopMediaWork.waitFor();
+  events[0] = firstEvent;
+  stateSocket.send(JSON.stringify({ type: "project-bot", projectId: "p" }));
+  await stopMediaWork.waitFor({ state: "hidden" });
   assert.equal(await page.getByRole("textbox").count(), 1);
   const composer = page.getByRole("textbox", { name: "给 Bot 的消息" });
+  const permissionReply = page.getByRole("button", { name: "回复「导出权限」的问题", exact: true });
+  await permissionReply.click();
+  await page.getByText("回复 · 导出权限", { exact: true }).waitFor();
+  assert.equal(await composer.evaluate(node => document.activeElement === node), true);
+  await composer.fill("只允许管理员导出");
+  await composer.press("Enter");
+  await page.getByRole("alert").first().waitFor();
+  await page.reload();
+  await composer.waitFor();
+  assert.equal(await composer.inputValue(), "只允许管理员导出");
+  await page.getByText("可重试发送以确认答复是否已保存。", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await page.getByRole("button", { name: "取消回复", exact: true }).waitFor({ state: "hidden" });
+  assert.equal(answerRequestIDs.length, 2);
+  assert.equal(answerRequestIDs[0], answerRequestIDs[1]);
+  await page.getByRole("button", { name: "回复「修复计算」的问题", exact: true }).waitFor();
+  await permissionReply.waitFor({ state: "hidden" });
+  const questionParagraph = page.locator(".project-bot-message.is-question p").filter({ hasText: "缺少可复现的样例" });
+  assert.equal(await questionParagraph.evaluate(node => getComputedStyle(node).whiteSpace), "pre-line");
+  const datedMessages = page.getByRole("region", { name: "Bot 对话", exact: true }).locator("time");
+  assert.notEqual(await datedMessages.nth(0).innerText(), await datedMessages.nth(1).innerText());
   await composer.fill("中文输入");
   await composer.dispatchEvent("keydown", { key: "Enter", isComposing: true });
   assert.equal(await composer.inputValue(), "中文输入");
@@ -359,10 +530,29 @@ try {
   assert.equal(await page.getByRole("img", { name: "外部图片说明" }).count(), 0);
   await page.getByText("<span data-message-html>原始标签</span>", { exact: true }).waitFor();
   assert.equal(await page.locator("[data-message-html]").count(), 0);
+  await composer.fill("");
+  await composer.evaluate((input, { bytes, name }) => {
+    const clipboard = new DataTransfer();
+    clipboard.items.add(new File([new Uint8Array(bytes)], name, { type: "image/png" }));
+    input.dispatchEvent(new ClipboardEvent("paste", { clipboardData: clipboard, bubbles: true, cancelable: true }));
+  }, { bytes: Array.from(screenshotBytes), name: screenshot.name });
+  const draftMedia = page.getByLabel("待发送附件", { exact: true });
+  await draftMedia.getByText(screenshot.name, { exact: true }).waitFor();
+  await composer.press("Enter");
+  await page.locator(".project-bot-error").waitFor();
+  await page.reload();
+  await draftMedia.getByText(screenshot.name, { exact: true }).waitFor();
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await draftMedia.waitFor({ state: "hidden" });
+  assert.deepEqual(mediaRequests, [mediaRequests[0], mediaRequests[0]]);
+  const historyMedia = page.locator(`.chat-media[data-artifact="${screenshot.id}"]`);
+  await historyMedia.scrollIntoViewIfNeeded();
+  await historyMedia.getByRole("img", { name: screenshot.name }).waitFor();
   await say("把补丁发我");
   const artifact = page.getByRole("button", { name: "查看第 1 版成果" });
   await artifact.click();
-  const dialog = page.getByRole("dialog", { name: "第 1 版补丁", exact: true });
+  const dialog = page.getByRole("dialog", { name: "第 1 版历史补丁", exact: true });
+  await dialog.getByText("第 1 版候选可下载，组合验收尚未完成。", { exact: true }).waitFor();
   await dialog.locator("pre").waitFor();
   const download = page.waitForEvent("download");
   await page.getByRole("button", { name: "下载补丁" }).click();
@@ -398,6 +588,16 @@ try {
   const workWasOpen = await workSummary.locator("..").getAttribute("open") !== null;
   if (!workWasOpen) await workSummary.click();
   await page.getByRole("button", { name: "查看候选补丁" }).waitFor();
+  acceptanceChecks = [{ behavior: "导出结果符合筛选条件", state: "passed" }, { behavior: "校验导出权限", state: "failed" }];
+  resultDeliverable = false;
+  assignment = { ...assignment, version: assignment.version + 1 };
+  stateSocket.send(JSON.stringify({ type: "project-bot", projectId: "p" }));
+  await page.getByText("未通过 · 校验导出权限", { exact: true }).waitFor();
+  await page.getByText("1 / 2 项验收检查已通过", { exact: true }).click();
+  const acceptanceList = page.getByRole("region", { name: "候选成果" });
+  await acceptanceList.getByText("导出结果符合筛选条件", { exact: true }).waitFor();
+  await acceptanceList.getByText("校验导出权限", { exact: true }).waitFor();
+  acceptanceChecks = undefined;
   resultDeliverable = false;
   goalReview = undefined;
   taskReopened = true;
@@ -472,15 +672,24 @@ try {
     const form = rect(".project-bot-compose");
     const tab = rect("#workspace-tab-bots");
     const strip = rect(".workspace-tabs");
-    return { frameWidth: rect(".project-bot-frame")?.width, timelineBottom: timeline?.bottom, formTop: form?.top,
+    const panel = rect("#workspace-panel-bots");
+    const frame = rect(".project-bot-frame");
+    return { panelWidth: panel?.width, frameWidth: frame?.width, centerOffset: (frame?.left + frame?.right - panel?.left - panel?.right) / 2,
+      toolbarRows: new Set(Array.from(document.querySelector(".project-bot-controls").children, node => Math.round(node.getBoundingClientRect().top))).size,
+      replyWidth: rect(".project-bot-message:has(.project-bot-table)")?.width, timelineBottom: timeline?.bottom, formTop: form?.top,
       formBottom: form?.bottom, tabRight: tab?.right, tabLeft: tab?.left, stripRight: strip?.right, stripLeft: strip?.left,
       width: document.documentElement.clientWidth, scrollWidth: document.documentElement.scrollWidth, height: window.innerHeight };
   });
-  for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 760 }, { width: 320, height: 640 }]) {
+  for (const viewport of [{ width: 1920, height: 1080 }, { width: 1280, height: 900 }, { width: 390, height: 760 }, { width: 320, height: 640 }]) {
     await page.setViewportSize(viewport);
     await page.waitForFunction(() => document.querySelector("#workspace-tab-bots").getBoundingClientRect().right <= innerWidth);
     const layout = await layoutMetrics();
-    assert.ok(layout.frameWidth <= 864 && layout.scrollWidth <= layout.width, JSON.stringify(layout));
+    assert.ok(layout.scrollWidth <= layout.width && Math.abs(layout.centerOffset) <= 1, JSON.stringify(layout));
+    if (viewport.width >= 1280) {
+      assert.ok(layout.frameWidth <= 1240 && layout.replyWidth >= 1000, JSON.stringify(layout));
+    } else {
+      assert.ok(Math.abs(layout.frameWidth - layout.panelWidth) <= 1 && layout.toolbarRows === 1, JSON.stringify(layout));
+    }
     assert.ok(layout.timelineBottom <= layout.formTop + 1 && layout.formBottom <= layout.height + 1, JSON.stringify(layout));
     assert.ok(layout.tabRight <= layout.stripRight && layout.tabLeft >= layout.stripLeft, JSON.stringify(layout));
     if (process.env.MILEVIA_BOT_VISUAL_DIR && viewport.width !== 320) {
@@ -495,7 +704,18 @@ try {
   await page.getByText("历史对话", { exact: true }).click();
   await page.getByRole("link", { name: previousConversation.title }).click();
   await page.getByRole("heading", { name: previousConversation.title }).waitFor();
+  await page.locator(".project-bot-header").getByText("Claude Code", { exact: true }).waitFor();
   assert.doesNotMatch(await composer.getAttribute("placeholder"), /开启新对话/);
+  await page.setViewportSize({ width: 320, height: 561 });
+  await page.getByText("设置", { exact: true }).click();
+  await page.getByText("当前对话使用 Claude Code。", { exact: false }).waitFor();
+  assert.ok(await agentPicker.evaluate(node => {
+    const bounds = node.closest(".project-bot-menu-panel").getBoundingClientRect();
+    return bounds.top >= 0 && bounds.bottom <= window.innerHeight;
+  }), "settings panel was clipped below the long history title");
+  await page.keyboard.press("Escape");
+  await agentPicker.waitFor({ state: "hidden" });
+  await page.setViewportSize({ width: 320, height: 640 });
   await page.getByRole("link", { name: "主对话" }).click();
   await page.waitForURL("**/projects/p/bots/a1");
   await artifact.waitFor();
@@ -530,12 +750,28 @@ try {
   await page.setViewportSize({ width: 390, height: 760 });
   await activityCard.getByRole("button", { name: "停止", exact: true }).waitFor();
   assert.ok(await activityCard.evaluate(node => node.scrollWidth <= node.clientWidth));
+  await page.setViewportSize({ width: 320, height: 640 });
+  await activityCard.getByText("最近动作", { exact: true }).click();
+  await referenceTrigger.press("Enter");
+  await referencePicker.waitFor();
+  await activityCard.locator(".project-bot-activity-main").evaluate(node => { node.scrollTop = node.scrollHeight; });
+  const sendButton = page.getByRole("button", { name: "发送", exact: true });
+  const stopButton = activityCard.getByRole("button", { name: "停止", exact: true });
+  for (const control of [stopButton, sendButton]) {
+    assert.ok(await control.evaluate(node => {
+      const bounds = node.getBoundingClientRect();
+      return bounds.top >= 0 && bounds.bottom <= window.innerHeight &&
+        node.contains(document.elementFromPoint(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2));
+    }), "an expanded activity or task picker pushed an action out of view");
+  }
+  await page.keyboard.press("Escape");
+  await referencePicker.waitFor({ state: "hidden" });
   await page.setViewportSize({ width: 320, height: 400 });
   await referenceTrigger.press("Enter");
   await referencePicker.waitFor();
   assert.ok(await page.locator(".project-bot").evaluate(node => getComputedStyle(node).overflowY === "auto" && node.scrollHeight > node.clientHeight),
     "short windows must allow scrolling to controls below the conversation");
-  for (const control of [activityCard.getByRole("button", { name: "停止", exact: true }), page.getByRole("button", { name: "发送", exact: true })]) {
+  for (const control of [stopButton, sendButton]) {
     await control.scrollIntoViewIfNeeded();
     assert.ok(await control.evaluate(node => {
       const { x, y, width, height } = node.getBoundingClientRect();
@@ -572,7 +808,7 @@ try {
     return url.pathname === `${item}/events` && url.searchParams.has("after");
   });
   const firstBurst = cursor + 1;
-  for (let n = 0; n < 130; n++) add("bot", `后台消息 ${n}`);
+  for (let n = 0; n < 130; n++) add("bot", `后台消息 ${n}`, n === 0 ? { media: [historicalRecording] } : {});
   active = true;
   const timeline = page.getByRole("region", { name: "Bot 对话", exact: true });
   await timeline.evaluate(node => { node.scrollTop = 0; });
@@ -613,6 +849,10 @@ try {
   await older.click();
   await page.getByText("后台消息 0", { exact: true }).waitFor();
   assert.equal(await page.getByText("后台消息 0", { exact: true }).count(), 1);
+  const oldRecording = page.locator("article").filter({ hasText: "后台消息 0" });
+  await oldRecording.getByRole("button", { name: "重试分析" }).click();
+  await oldRecording.getByText("媒体资料", { exact: true }).click({ timeout: 5000 });
+  await oldRecording.getByText("录屏已重新完成转写。", { exact: true }).waitFor({ timeout: 5000 });
   active = false;
   activity = { ...activity, phase: "finalizing", turnState: "finished", finishedAt: new Date().toISOString() };
   let finishRetryMessageReceipt;
@@ -723,8 +963,9 @@ try {
   await usageSummary.getByText("未缓存输入 2,834", { exact: true }).waitFor();
   await usageSummary.getByText("已记录的 3 个回合中，2 个有用量回执。", { exact: true }).waitFor();
   await page.getByText("工作详情", { exact: true }).click();
-  await composer.fill("开启新对话");
-  await composer.press("Enter");
+  await composer.fill("待补充的旧任务草稿");
+  const newConversation = page.getByRole("button", { name: "新对话", exact: true });
+  await newConversation.click();
   await page.waitForURL("**/projects/p/bots/fresh");
   await page.getByText(freshMessage, { exact: true }).waitFor();
   assert.equal(await composer.inputValue(), "");
@@ -732,18 +973,19 @@ try {
   await page.getByRole("link", { name: assignment.title }).click();
   await page.getByText("工作详情", { exact: true }).click();
   await page.getByRole("button", { name: "查看交付补丁" }).waitFor();
-  assert.equal(await composer.inputValue(), "");
+  assert.equal(await composer.inputValue(), "待补充的旧任务草稿");
+  assert.equal(await newConversation.count(), 0);
   await page.getByRole("link", { name: "主对话" }).click();
   await page.waitForURL("**/projects/p/bots/fresh");
   projectSource = "folder";
   freshConversation = { ...freshConversation, revision: "folder:fixture", version: freshConversation.version + 1 };
   stateSocket.send(JSON.stringify({ type: "project-bot", projectId: "p" }));
   await page.getByText("本对话使用固定目录快照。", { exact: false }).waitFor();
-  await composer.fill("从当前目录开启新对话");
-  await composer.press("Enter");
+  await newConversation.click();
+  await page.waitForURL("**/projects/p/bots/folder-fresh");
   await page.getByText("Bot 会创建目录快照，修改和测试在独立副本中进行。", { exact: true }).waitFor();
   await page.goto(new URL("/projects/p/bots/a1?resultVersion=1", page.url()).href);
-  await page.getByRole("dialog", { name: "第 1 版补丁", exact: true }).waitFor();
+  await page.getByRole("dialog", { name: "第 1 版历史补丁", exact: true }).waitFor();
 
   assignment = { ...assignment, state: "paused", version: assignment.version + 1 };
   await page.goto(new URL("/projects/p/bots/a1", page.url()).href);
@@ -786,7 +1028,7 @@ try {
   await botCard.waitFor({ state: "hidden" });
   await otherCard.waitFor();
   assert.deepEqual(errors, []);
-  console.log("Bot browser verification passed: concurrent chat and work, live activity during history replay and retry, heartbeat recovery, narrow layouts, reduced motion, versioned downloads, immediate stop and a new main conversation");
+  console.log("Bot browser verification passed: versioned project memory, concurrent chat and work, live activity during history replay and retry, heartbeat recovery, narrow layouts, reduced motion, versioned downloads, immediate stop and a new main conversation");
 } finally {
   await browser?.close();
   await server.close();

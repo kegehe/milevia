@@ -130,6 +130,8 @@ export function UpdateBanner() {
     }).then((unlisten) => {
       if (disposed) unlisten();
       else unlistenRef.current = unlisten;
+    }).catch((cause) => {
+      if (!disposed) console.error("无法订阅更新进度", cause);
     });
     return () => {
       disposed = true;

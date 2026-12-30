@@ -39,6 +39,18 @@ jobs:
       - name: 前端回归测试
         run: pnpm --filter @milevia/web test
 
+      - name: 准备 Go 格式检查工具
+        id: lint_go
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: apps/control-server/go.mod
+          cache: false
+
+      - name: Web、SDK 与 Go 格式检查
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.lint_go.outcome == 'success' }}
+        run: pnpm lint
+
       - name: 前端类型检查
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: pnpm --filter @milevia/web exec tsc --noEmit

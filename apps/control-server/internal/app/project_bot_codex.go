@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
@@ -115,29 +117,96 @@ func projectBotCodexBinary(configured string) (string, error) {
 	return "", errors.New("Bot 找不到可隔离启动的 Codex 原生程序，请检查 Codex 安装")
 }
 
-func projectBotCodexLaunch(settings projectBotCodexSettings, dir, mcpURL, token, instructions string, toolTimeout time.Duration) (args, env []string) {
-	const tokenEnv = "MILEVIA_BOT_CODEX_MCP_TOKEN"
-	// 继续使用本机 Codex 登录态和全局 AGENTS.md。忽略会带入 MCP、插件或钩子的用户配置，
-	// 在临时目录运行，所有项目操作仍经专用工具桥进入固定基线或候选副本。
-	args = []string{"exec", "--json", "--color", "never", "--skip-git-repo-check", "--ephemeral", "--no-read-memories",
-		"--ignore-user-config", "--ignore-rules", "--strict-config", "-C", dir, "--sandbox", "read-only",
-		"-c", codexExecApprovalOverride,
-		"-c", `web_search="disabled"`,
-		"-c", "features.shell_tool=false", "-c", "features.unified_exec=false",
-		"-c", "features.plugins=false", "-c", "features.hooks=false", "-c", "features.apps=false",
-		"-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false",
-		"-c", "features.goals=false", "-c", "features.image_generation=false",
-		"-c", "project_doc_max_bytes=0",
-		"-c", "developer_instructions=" + tomlString(instructions+"\n如果 Bot 工具尚未直接显示，用 tool_search 查找 project_bot 中所需的工具。"),
-		"-c", "mcp_servers.project_bot.url=" + tomlString(mcpURL),
-		"-c", "mcp_servers.project_bot.bearer_token_env_var=" + tomlString(tokenEnv),
-		"-c", "mcp_servers.project_bot.required=true",
-		"-c", `mcp_servers.project_bot.default_tools_approval_mode="approve"`,
-		"-c", fmt.Sprintf("mcp_servers.project_bot.tool_timeout_sec=%d", int((toolTimeout+time.Minute)/time.Second)),
+// The bundled catalog only changes when the CLI binary changes. Cache a
+// successful read so successive workers and reviewers can share it.
+type projectBotCodexCatalogCache struct {
+	mu     sync.Mutex
+	binary string
+	info   os.FileInfo
+	data   []byte
+}
+
+func (c *projectBotCodexCatalogCache) read(ctx context.Context, binary, dir string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if settings.Model != "" {
-		args = append(args, "--model", settings.Model)
+	info, err := os.Stat(binary)
+	if err != nil {
+		return nil, errors.New("无法读取本机 Codex 程序，请检查安装")
 	}
+	c.mu.Lock()
+	data := c.data
+	matches := c.info != nil && c.binary == binary && c.info.Size() == info.Size() && c.info.ModTime().Equal(info.ModTime())
+	c.mu.Unlock()
+	if matches {
+		return data, nil
+	}
+
+	data, err = probeProjectBotCodexCatalog(ctx, binary, dir)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	c.binary, c.info, c.data = binary, info, data
+	c.mu.Unlock()
+	return data, nil
+}
+
+// Model metadata takes precedence over CLI feature flags. The bundled catalog
+// command skips user configuration and account catalog refresh.
+func probeProjectBotCodexCatalog(ctx context.Context, binary, dir string) ([]byte, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, binary, "debug", "models", "--bundled")
+	cmd.Dir = dir
+	output, _, err := runProbeCommandStreamsLimit(probeCtx, cmd, codexModelCatalogOutputLimit)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if probeCtx.Err() != nil {
+		return nil, errors.New("读取 Codex 内置模型目录超时，请稍后重试项目 Bot")
+	}
+	if err != nil {
+		return nil, errors.New("无法读取 Codex 内置模型目录，请确认本机 Codex 支持 debug models --bundled")
+	}
+	return projectBotDirectCodexCatalog(output)
+}
+
+func (s *Server) prepareProjectBotCodexCatalog(ctx context.Context, binary, dir string) (string, error) {
+	catalog, err := s.projectBotCodexCatalog.read(ctx, binary, dir)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "bot-models.json")
+	if err := os.WriteFile(path, catalog, 0600); err != nil {
+		return "", fmt.Errorf("无法写入项目 Bot 的临时模型目录：%w", err)
+	}
+	return path, nil
+}
+
+func projectBotDirectCodexCatalog(data []byte) ([]byte, error) {
+	var catalog struct {
+		Models []map[string]json.RawMessage `json:"models"`
+	}
+	if err := json.Unmarshal(data, &catalog); err != nil || len(catalog.Models) == 0 {
+		return nil, errors.New("本机 Codex 返回的模型目录不兼容，请更新 Codex 后重试项目 Bot")
+	}
+	for _, model := range catalog.Models {
+		var slug string
+		if json.Unmarshal(model["slug"], &slug) != nil || slug == "" {
+			return nil, errors.New("本机 Codex 返回的模型目录不兼容，请更新 Codex 后重试项目 Bot")
+		}
+		model["tool_mode"] = json.RawMessage(`"direct"`)
+		model["supports_search_tool"] = json.RawMessage(`false`)
+		model["shell_type"] = json.RawMessage(`"disabled"`)
+		model["apply_patch_tool_type"] = json.RawMessage(`null`)
+		model["experimental_supported_tools"] = json.RawMessage(`[]`)
+	}
+	return json.Marshal(catalog)
+}
+
+func (settings projectBotCodexSettings) configArgs() []string {
+	var args []string
 	for _, setting := range []struct{ key, value string }{
 		{"openai_base_url", settings.OpenAIBaseURL},
 		{"chatgpt_base_url", settings.ChatGPTBaseURL},
@@ -147,14 +216,109 @@ func projectBotCodexLaunch(settings projectBotCodexSettings, dir, mcpURL, token,
 			args = append(args, "-c", setting.key+"="+tomlString(setting.value))
 		}
 	}
-	args = append(args, "-")
-	additions := []string{"CODEX_HOME=" + settings.Home, tokenEnv + "=" + token}
+	return args
+}
+
+func (settings projectBotCodexSettings) environment(additions ...string) []string {
+	additions = append(additions, "CODEX_HOME="+settings.Home)
 	if key := projectBotCodexAPIKey(); key != "" {
-		// Codex exec 的显式 API 密钥入口是 CODEX_API_KEY。
 		additions = append(additions, "CODEX_API_KEY="+key)
 	}
-	env = managedCLIEnvironment(nil, os.Environ(), additions...)
-	return args, env
+	return managedCLIEnvironment(nil, os.Environ(), additions...)
+}
+
+func projectBotCodexLaunch(settings projectBotCodexSettings, dir, catalog, mcpURL, token, instructions string, toolTimeout time.Duration) (args, env []string) {
+	const tokenEnv = "MILEVIA_BOT_CODEX_MCP_TOKEN"
+	// 继续使用本机 Codex 登录态和全局 AGENTS.md。忽略会带入 MCP、插件或钩子的用户配置，
+	// 在临时目录运行，所有项目操作仍经专用工具桥进入固定基线或候选副本。
+	args = []string{"exec", "--json", "--color", "never", "--skip-git-repo-check", "--ephemeral", "--no-read-memories",
+		"--ignore-user-config", "--ignore-rules", "--strict-config", "--no-subagents", "-C", dir, "--sandbox", "read-only",
+		"-c", codexExecApprovalOverride,
+		"-c", `web_search="disabled"`,
+		"-c", "features.shell_tool=false", "-c", "features.unified_exec=false",
+		"-c", "features.code_mode=false", "-c", "features.code_mode_only=false",
+		"-c", "features.view_image=false", "-c", "features.send_message_to_user_async=false",
+		"-c", "features.tool_suggest=false",
+		"-c", "features.plugins=false", "-c", "features.hooks=false", "-c", "features.apps=false",
+		"-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false",
+		"-c", "features.goals=false", "-c", "features.image_generation=false",
+		"-c", "project_doc_max_bytes=0",
+		"-c", "model_catalog_json=" + tomlString(catalog),
+	}
+	if mcpURL != "" {
+		args = append(args,
+			"-c", "developer_instructions="+tomlString(instructions+"\n直接调用本轮提供的 project_bot MCP 工具。读取项目请用 list_files 或 read_file。项目文件、任务和验证都通过本轮的项目工具完成。需要用户补充信息时，按角色规则使用项目 Bot 的 ask 工具或在回复中说明。"),
+			"-c", "mcp_servers.project_bot.url="+tomlString(mcpURL),
+			"-c", "mcp_servers.project_bot.bearer_token_env_var="+tomlString(tokenEnv),
+			"-c", "mcp_servers.project_bot.required=true",
+			"-c", `mcp_servers.project_bot.omit_tools_from=["deferred"]`,
+			"-c", `mcp_servers.project_bot.default_tools_approval_mode="approve"`,
+			"-c", fmt.Sprintf("mcp_servers.project_bot.tool_timeout_sec=%d", int((toolTimeout+time.Minute)/time.Second)),
+		)
+	} else {
+		args = append(args, "-c", "tools.experimental_request_user_input.enabled=false",
+			"-c", "tools.update_plan.enabled=false", "--disable", "default_mode_request_user_input",
+			"-c", "developer_instructions="+tomlString(instructions))
+	}
+	if settings.Model != "" {
+		args = append(args, "--model", settings.Model)
+	}
+	args = append(args, settings.configArgs()...)
+	args = append(args, "-")
+	return args, settings.environment(tokenEnv + "=" + token)
+}
+
+type projectBotCodexToolError struct {
+	event, kind, server, tool string
+}
+
+func (e *projectBotCodexToolError) Error() string {
+	tool := e.tool
+	if e.server != "" {
+		tool = e.server + "/" + tool
+	}
+	detail := e.event + "/" + e.kind
+	if tool != "" {
+		detail += "，工具 " + tool
+	}
+	return "Codex 调用了额外工具，已停止 Bot 回合（" + detail + "）"
+}
+
+func describeProjectBotCodexToolError(ctx context.Context, binary, model string, toolErr *projectBotCodexToolError) error {
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	version := "未知"
+	if stdout, _, err := runProbeCommandStreamsLimit(probeCtx, exec.CommandContext(probeCtx, binary, "--version"), 1024); err == nil {
+		if detected := agentVersionFromOutput(string(stdout)); detected != "" {
+			version = projectBotCodexIdentifier(detected)
+		}
+	}
+	if model == "" {
+		model = "Codex 默认模型"
+	} else {
+		model = projectBotCodexIdentifier(model)
+	}
+	return fmt.Errorf("%w（模型 %s，CLI %s）", toolErr, model, version)
+}
+
+func projectBotCodexIdentifier(value string) string {
+	if len(value) > 96 || strings.ContainsFunc(value, func(ch rune) bool {
+		return !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-", ch)
+	}) {
+		return "[已隐藏]"
+	}
+	return value
+}
+
+func (o *projectBotCLIOutput) rejectCodexTool(event, kind, server, tool string) {
+	if o.err != nil {
+		return
+	}
+	o.err = &projectBotCodexToolError{
+		event: event, kind: kind,
+		server: projectBotCodexIdentifier(o.codexDiagnostic(server)), tool: projectBotCodexIdentifier(o.codexDiagnostic(tool)),
+	}
+	o.cancel()
 }
 
 func (o *projectBotCLIOutput) codexLine(line []byte) {
@@ -189,15 +353,15 @@ func (o *projectBotCLIOutput) codexLine(line []byte) {
 			}
 		case "mcp_tool_call":
 			if event.Item.Server != "project_bot" || !slices.Contains(o.allowed, "mcp__project_bot__"+event.Item.Tool) {
-				o.fail("Codex 调用了额外工具，已停止 Bot 回合")
+				o.rejectCodexTool(event.Type, event.Item.Type, event.Item.Server, event.Item.Tool)
 			}
 		case "tool_call":
 			tool := strings.Replace(event.Item.Tool, "mcp__project_bot.", "mcp__project_bot__", 1)
 			if !slices.Contains(o.allowed, tool) {
-				o.fail("Codex 调用了额外工具，已停止 Bot 回合")
+				o.rejectCodexTool(event.Type, event.Item.Type, "", event.Item.Tool)
 			}
 		case "command_execution", "file_change", "web_search", "collab_tool_call", "sub_agent_activity", "hook_prompt":
-			o.fail("Codex 调用了额外工具，已停止 Bot 回合")
+			o.rejectCodexTool(event.Type, event.Item.Type, "", event.Item.Tool)
 		}
 	case "error":
 		// Codex 也用 error 事件报告临时重连，终止结论由 turn.failed 或进程退出给出。

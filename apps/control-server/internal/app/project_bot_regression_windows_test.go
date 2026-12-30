@@ -509,6 +509,11 @@ where a.id=? and t.id='goal-task'`, string(legacy), "退出码 1\nAssertion fail
 }
 
 func TestProjectBotEmptyResultSuiteBlocksSignoff(t *testing.T) {
+	t.Run("default", func(t *testing.T) { testProjectBotEmptyResultSuite(t, false) })
+	t.Run("junit", func(t *testing.T) { testProjectBotEmptyResultSuite(t, true) })
+}
+
+func testProjectBotEmptyResultSuite(t *testing.T, junit bool) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("requires Node.js")
 	}
@@ -541,6 +546,25 @@ func TestProjectBotEmptyResultSuiteBlocksSignoff(t *testing.T) {
 		t.Fatalf("a command rejected before verification invalidated signoff: %v", err)
 	}
 	command := projectBotCheckCommand{Program: "node", Args: []string{"--test"}}
+	if junit {
+		command.Args = append(command.Args, "--test-reporter=junit")
+		candidate, err := loadProjectBotCandidate(ctx, s.db, a.ID, "goal-task")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(command)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const oldCheck = "legacy-junit"
+		if err := bridge.recordProjectBotResultCheck(ctx, candidate, command, string(raw), 0, oldCheck, oldCheck, 0, 1); err != nil {
+			t.Fatal(err)
+		}
+		oldOutput := "<testsuites>\n\t<!-- tests 0 -->\n\t<!-- pass 0 -->\n</testsuites>"
+		if err := s.finishProjectBotCheck(ctx, oldCheck, "passed", &oldOutput); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if reply, err := bridge.verifyProjectBotResult(ctx, "goal-task", command); err != nil || !strings.Contains(reply, "未发现任何测试用例") {
 		t.Fatalf("expected empty suite, got %q %v", reply, err)
 	}
@@ -655,6 +679,17 @@ func TestProjectBotAllSkippedSuiteIsNotEvidence(t *testing.T) {
 	}
 }
 
+func TestProjectBotNodeJUnitSummary(t *testing.T) {
+	cmd := projectBotCheckCommand{Program: "node", Args: []string{"--test", "--test-reporter=junit"}}
+	const skipped = "\t<!-- tests 2 -->\r\n\t<!-- suites 0 -->\r\n\t<!-- pass 0 -->\r\n\t<!-- fail 0 -->\r\n\t<!-- cancelled 0 -->\r\n\t<!-- skipped 1 -->\r\n\t<!-- todo 1 -->"
+	if projectBotNodeTestFailure(cmd, skipped) != projectBotNodeAllSkipped {
+		t.Fatal("JUnit suite without a single executed test counted as evidence")
+	}
+	if projectBotNodeTestFailure(cmd, skipped+"\n\t<!-- tests 1 -->\n\t<!-- suites 0 -->\n\t<!-- pass 1 -->") != "" {
+		t.Fatal("a passing suite alongside a skipped suite was rejected")
+	}
+}
+
 func TestProjectBotUpgradePreservesLegacyDelivery(t *testing.T) {
 	ctx := context.Background()
 	s, a := projectBotPendingResult(t, `{"program":"node","args":["component-check.cjs"]}`)
@@ -730,21 +765,25 @@ values(?,1,?,'goal-task',0,'旧场景','goal-check','旧回执','old-review',CUR
 func TestProjectBotInvalidLegacyProofRequiresNewSignoff(t *testing.T) {
 	ctx := context.Background()
 	s, a := projectBotPendingResult(t, `{"program":"node","args":["--version"]}`)
-	if _, err := s.db.Exec("update project_bot_checks set steps=3,durable=1 where id='goal-check'"); err != nil {
+	if _, err := s.db.Exec("update project_bot_checks set steps=4,durable=1 where id='goal-check'"); err != nil {
 		t.Fatal(err)
 	}
-	for i, check := range []struct{ id, command, output string }{
-		{"zero", `{"program":"node","args":["--test"]}`, "ℹ tests 0\nℹ pass 0"},
-		{"behavior", `{"program":"node","args":["component-check.cjs"]}`, "assertions passed"},
+	for i, check := range []struct {
+		id, command, output string
+		stdoutChecked       bool
+	}{
+		{"zero", `{"program":"node","args":["--test"]}`, "ℹ tests 0\nℹ pass 0", false},
+		{"junit-zero", `{"program":"node","args":["--test","--test-reporter=junit"]}`, "<testsuites>\n\t<!-- tests 0 -->\n\t<!-- pass 0 -->\n</testsuites>", true},
+		{"behavior", `{"program":"node","args":["component-check.cjs"]}`, "assertions passed", true},
 	} {
-		if _, err := s.db.Exec(`insert into project_bot_checks(id,candidate_id,generation,command,reviewer,state,batch_id,step,steps,container,created_at,durable,output)
-select ?,candidate_id,generation,?,1,'passed',batch_id,?,steps,?,CURRENT_TIMESTAMP,1,? from project_bot_checks where id='goal-check'`,
-			check.id, check.command, i+1, check.id, check.output); err != nil {
+		if _, err := s.db.Exec(`insert into project_bot_checks(id,candidate_id,generation,command,reviewer,state,batch_id,step,steps,container,created_at,durable,output,node_stdout_checked)
+select ?,candidate_id,generation,?,1,'passed',batch_id,?,steps,?,CURRENT_TIMESTAMP,1,?,? from project_bot_checks where id='goal-check'`,
+			check.id, check.command, i+1, check.id, check.output, check.stdoutChecked); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := s.db.Exec(`insert into project_bot_goal_reviews(assignment_id,result_version,requirements,task_id,task_revision,instruction,check_id,explanation,turn_id,created_at)
-values(?,1,?,'goal-task',0,'检查组件行为','goal-check','旧回执','old-review',CURRENT_TIMESTAMP)`, a.ID, a.requirements); err != nil {
+values(?,1,?,'goal-task',0,'检查组件行为','junit-zero','旧回执','old-review',CURRENT_TIMESTAMP)`, a.ID, a.requirements); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.db.Exec("update project_bot_assignments set pending_goal_version=0 where id=?", a.ID); err != nil {

@@ -336,10 +336,11 @@ func TestPairingReplacesPreviousPhoneEndToEnd(t *testing.T) {
 // 用户在手机上看到"已连接"、在电脑上看到一片沉默（2026-09-18 补）。
 //
 // 这条测试守三段，少任何一段桌面端那一屏就是错的：
-//   ① 平台闭集落库（不认识的值塌成空串，前端据此整行不渲染）
-//   ② 「绑定后还没同步过」必须是**键在、值为 null**，不是缺键 ——
-//      前端把缺键读成"本机云端版本不提供这一项"，两句措辞完全不同
-//   ③ 手机一发请求 lastUsedAt 就落下来，且**节流**（每次轮询都写会把连接打满）
+//
+//	① 平台闭集落库（不认识的值塌成空串，前端据此整行不渲染）
+//	② 「绑定后还没同步过」必须是**键在、值为 null**，不是缺键 ——
+//	   前端把缺键读成"本机云端版本不提供这一项"，两句措辞完全不同
+//	③ 手机一发请求 lastUsedAt 就落下来，且**节流**（每次轮询都写会把连接打满）
 func TestPhoneActivityAndPlatformReachTheDesktop(t *testing.T) {
 	server, handler := openTestServer(t)
 

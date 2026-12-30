@@ -1,6 +1,6 @@
 // Timeline 构建逻辑 — 从 App.tsx 提取
 
-import type { Event, Message, ToolAction, ToolOutput, AgentExecution, AgentNode, AgentLog, TimelineItem, Approval, ApprovalEvent, SystemItem, SystemVariant, Ask, AskQuestion } from "./types";
+import type { Event, Message, ToolAction, ToolOutput, AgentExecution, AgentNode, AgentLog, TimelineItem, Approval, ApprovalEvent, SystemItem, Ask, AskQuestion } from "./types";
 import { asRecord } from "./api";
 import { runStatusIsFinished } from "./conversation-run-state";
 import { contentToText, agentSummary, toolSummary, formatTokens, formatDuration } from "./utils";

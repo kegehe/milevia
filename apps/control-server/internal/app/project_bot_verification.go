@@ -23,6 +23,7 @@ type projectBotCheckCommand struct {
 	Args       []string `json:"args"`
 	Directory  string   `json:"directory,omitempty"`
 	Regression *bool    `json:"-"`
+	MediaPath  string   `json:"-"`
 	inherited  bool
 }
 
@@ -211,6 +212,9 @@ func (b *projectBotBridge) verifyCandidate(ctx context.Context, taskID string, c
 }
 
 func validateProjectBotCheck(c projectBotCheckCommand) error {
+	if c.MediaPath != "" && !botReadablePath(c.MediaPath) {
+		return errors.New("验证媒体需要工作副本内的有效相对路径")
+	}
 	if !validProjectBotCheckProgram(c.Program) || len(c.Args) > 32 {
 		return errors.New("请选择已支持的本机验证工具，并提供实际命令参数")
 	}
@@ -264,6 +268,8 @@ const (
 	projectBotNodeSummaryEnd    = `[ \t]*\r?$`
 )
 
+var projectBotNodeJUnitCount = regexp.MustCompile(`(?m)^[ \t]*<!--[ \t]+((?:tests|suites|pass|fail|cancelled|skipped|todo)[ \t]+[0-9]+)[ \t]+-->[ \t]*\r?$`)
+
 var projectBotNodeTestCounts = regexp.MustCompile(`(?m)^` + projectBotNodeSummaryPrefix + `tests[ \t]+([0-9]+)` + projectBotNodeSummaryEnd +
 	`(?:\n` + projectBotNodeSummaryPrefix + `suites[ \t]+[0-9]+` + projectBotNodeSummaryEnd +
 	`\n` + projectBotNodeSummaryPrefix + `pass[ \t]+0` + projectBotNodeSummaryEnd +
@@ -288,6 +294,10 @@ func projectBotNodeTestFailure(command projectBotCheckCommand, output string) st
 	if !projectBotUsesNodeTestSummary(command) {
 		return ""
 	}
+	// Node's JUnit reporter writes the same counters as XML comments.
+	if strings.Contains(output, "<!--") {
+		output = projectBotNodeJUnitCount.ReplaceAllString(output, "# $1")
+	}
 	// A wrapper can report several suites. Reject only when every reported
 	// suite ran zero tests or explicitly accounted for all tests as skipped/todo.
 	var failure string
@@ -311,8 +321,10 @@ func projectBotNodeTestFailure(command projectBotCheckCommand, output string) st
 
 func projectBotCheckEvidence(command projectBotCheckCommand, output string, stdoutChecked bool) bool {
 	failure := projectBotNodeTestFailure(command, output)
+	// Older runs checked text summaries in stdout only. A zero-count text line
+	// in the saved combined log may be stderr noise, but JUnit was not checked.
 	return validProjectBotCheckProgram(command.Program) && !projectBotNonCheckCommand(command) &&
-		(failure == "" || (stdoutChecked && failure == projectBotNodeNoTests))
+		(failure == "" || (stdoutChecked && failure == projectBotNodeNoTests && !projectBotNodeJUnitCount.MatchString(output)))
 }
 
 func projectBotPriorChecks(ctx context.Context, q projectBotQueryer, assignmentID, taskID string, current []projectBotCheckCommand) ([]projectBotCheckCommand, error) {
@@ -413,7 +425,8 @@ func (b *projectBotBridge) runRecordedProjectBotCheck(ctx context.Context, taskI
 	}
 	finishActivity := b.beginActivity("checking", label, taskID)
 	defer finishActivity()
-	state, output := b.runCandidateCommand(ctx, files, command, supervisionJobPrefix+id)
+	var capture bool
+	state, output := b.runCandidateCommand(ctx, files, command, supervisionJobPrefix+id, &capture)
 	finish, cancel := context.WithTimeout(context.Background(), projectBotCheckSettlementTimeout)
 	defer cancel()
 	output = truncateBotRunes(redactAgentText(output), 6500)
@@ -422,6 +435,17 @@ func (b *projectBotBridge) runRecordedProjectBotCheck(ctx context.Context, taskI
 	}
 	if err := b.server.finishProjectBotCheck(finish, id, state, &output); err != nil {
 		return "", "", err
+	}
+	if command.MediaPath != "" && !preserved && (state == "passed" || state == "failed") && ctx.Err() == nil {
+		if capture {
+			if note, err := b.publishProjectBotCheckMedia(ctx, id, command.MediaPath, state, taskID); err == nil {
+				output += "\n" + note
+			} else {
+				output += "\n验证媒体未发布：" + redactAgentText(err.Error())
+			}
+		} else {
+			output += "\n验证媒体路径必须是工作副本中本次检查新建的文件。"
+		}
 	}
 	if state != "unknown" {
 		b.server.cleanSettledProjectBotCheck(finish, id)
@@ -498,7 +522,7 @@ where c.assignment_id=? and k.state in ('running','unknown'))`, assignmentID).Sc
 	return pending, err
 }
 
-func (b *projectBotBridge) runCandidateCommand(ctx context.Context, files map[string]projectBotFile, command projectBotCheckCommand, container string) (string, string) {
+func (b *projectBotBridge) runCandidateCommand(ctx context.Context, files map[string]projectBotFile, command projectBotCheckCommand, container string, media ...*bool) (string, string) {
 	if projectBotNonCheckCommand(command) {
 		return "failed", "该命令未执行检查，请提供验证项目行为的命令。"
 	}
@@ -516,7 +540,37 @@ func (b *projectBotBridge) runCandidateCommand(ctx context.Context, files map[st
 	if err := b.baseline().materialize(ctx, files, work, nil); err != nil {
 		return "blocked", fmt.Sprintf("准备验证使用的项目快照失败: %v", err)
 	}
-	stdout, stderr, quiet, err := runProjectBotSandboxedCheck(ctx, root, work, container, command)
+	if len(media) > 0 && command.MediaPath != "" && botReadablePath(command.MediaPath) {
+		if reference, err := os.OpenRoot(work); err == nil {
+			_, err = reference.Lstat(filepath.FromSlash(command.MediaPath))
+			*media[0] = errors.Is(err, os.ErrNotExist)
+			reference.Close()
+		}
+	}
+	checkID := strings.TrimPrefix(container, supervisionJobPrefix)
+	var captured bool
+	finishProof := func(state, stdout string) {
+		if !captured {
+			return
+		}
+		settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), 750*time.Millisecond)
+		defer cancel()
+		b.settleProjectMemoryProof(settle, checkID, state, stdout)
+	}
+	var observers []func(string)
+	if projectMemoryNodePath(command) != "" && b.project.ID != "" {
+		stateCtx, end := context.WithTimeout(ctx, 100*time.Millisecond)
+		state, err := readProjectMemoryState(stateCtx, b.server.db, b.project.ID)
+		end()
+		if err == nil && state.Enabled && state.Workspace != "" {
+			observers = append(observers, func(runtimeID string) {
+				proofCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+				captured = b.prepareProjectMemoryProof(proofCtx, checkID, work, runtimeID, command)
+			})
+		}
+	}
+	stdout, stderr, quiet, err := runProjectBotSandboxedCheck(ctx, root, work, container, command, observers...)
 	output := strings.TrimSpace(stdout + "\n" + stderr)
 	if !quiet {
 		return "unknown", "验证进程尚未确认退出。" + output
@@ -532,6 +586,7 @@ func (b *projectBotBridge) runCandidateCommand(ctx context.Context, files map[st
 			if command.Program == "go" && projectBotGoNullDeviceBlocked(output) {
 				return "blocked", "当前 Windows 隔离环境无法访问 Go 编译器启动所需的 NUL 设备，测试尚未执行。\n" + output
 			}
+			finishProof("failed", stdout)
 			return "failed", fmt.Sprintf("%s%d\n%s", projectBotCheckExitPrefix, exit.Code, output)
 		}
 		return "blocked", err.Error() + "\n" + output
@@ -542,6 +597,7 @@ func (b *projectBotBridge) runCandidateCommand(ctx context.Context, files map[st
 	if reason := projectBotNodeTestFailure(command, stdout); reason != "" {
 		return "failed", reason + "\n" + output
 	}
+	finishProof("passed", stdout)
 	return "passed", output
 }
 

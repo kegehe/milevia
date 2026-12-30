@@ -159,6 +159,7 @@ test("外链调用点都接了 ExternalLink / openExternal，没有留在裸锚�
     { file: "components/ConversationMessage.tsx", wired: /<ExternalLink[^>]*href=\{href\}/, why: "对话消息的 Markdown 正文" },
     { file: "components/ConversationMessage.tsx", wired: /<ExternalLink[^>]*href=\{externalImage\}/, why: "对话消息里的外链图片" },
     { file: "components/ConversationMessage.tsx", wired: /<ExternalLink[^>]*href=\{href\}/, why: "托管过程里的消息正文" },
+    { file: "pages/ProjectBotMessage.tsx", wired: /<ExternalLink[^>]*href=\{href\}/, why: "项目 Bot 消息的 Markdown 正文" },
     { file: "features/files/FileViewer.tsx", wired: /<ExternalLink[^>]*href=\{safeHref\(href\)\}/, why: "文件页的 Markdown" },
     { file: "features/run/ProjectRunPanel.tsx", wired: /<ExternalLink[^>]*href=\{part\.url\}/, why: "运行日志里的链接" },
     { file: "pages/McpManagerPage.tsx", wired: /await openExternal\(started\.authorizationUrl\)/, why: "MCP 授权页（连接向导 / 重新授权）" },
@@ -189,15 +190,16 @@ test("ExternalLink 挂了 onAuxClick 且用 lib/external-link 的判据", () => 
   });
 });
 
-test("手机页正文外链分平台：手机保留裸锚点，桌面壳走 ExternalLink", async () => {  // 这是唯一**必须**分平台的地方，两条路都不能少：
+test("手机页正文与更新链接共用平台适配：手机保留裸锚点，桌面壳走 ExternalLink", async () => {
   //   · 桌面壳里这一页会渲染（首页「远程控制」→ /mobile），裸 target="_blank" 会被 Deny 吃掉；
   //   · 手机上却必须留裸锚点 —— Capacitor 8 没开 supportMultipleWindows，`window.open` 是
   //     空操作，外链正是靠裸锚点走 `shouldOverrideUrlLoading → launchIntent` 进系统浏览器的。
   // 所以这条同时钉"桌面那条接上了"与"手机那条没被删掉"。
   const source = await readFile(new URL("pages/MobileRemotePage.tsx", import.meta.url), "utf8");
-  assert.match(source, /<MobileMarkdownLink href=\{href\}>/, "手机页的正文外链没有接上 MobileMarkdownLink");
-  assert.match(source, /isDesktop\(\)\) return <ExternalLink/, "MobileMarkdownLink 丢了桌面那条分支");
-  assert.match(source, /<a href=\{href\} target="_blank"/, "MobileMarkdownLink 丢了手机/Web 那条裸锚点（手机上链接会失效）");
+  assert.match(source, /<MobileExternalLink href=\{href\}>/, "手机页的正文外链没有接上 MobileExternalLink");
+  assert.match(source, /<MobileExternalLink className="mobile-update-action" href=\{mobileUpdate\.release\.url\}>/);
+  assert.match(source, /isDesktop\(\)\) return <ExternalLink/, "MobileExternalLink 丢了桌面那条分支");
+  assert.equal(source.match(/<a href=\{href\} target="_blank"/g)?.length, 1, "手机/Web 应保留一个集中处理的原生导航入口");
 });
 
 test("判据放行 ⇒ SDK 一定接受：两处读同一份协议白名单", async () => {

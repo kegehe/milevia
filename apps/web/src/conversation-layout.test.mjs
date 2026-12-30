@@ -330,7 +330,7 @@ test("opening the history dialog issues one refresh and never renders a pending 
   assert.match(page, /navigate\(conversationURL\(next\.id\), \{ replace: true \}\);/);
   assert.match(page, /navigate\(conversationURL\(next\.activeConversationId \|\| undefined\), \{ replace: true \}\);/);
   assert.match(page, /navigate\(conversationURL\(fallbackID\), \{ replace: true \}\);/);
-  assert.match(page, /if \(urlConversationId\) navigate\(conversationURL\(\), \{ replace: true \}\);/);
+  assert.match(page, /if \(urlConversationId\) (?:void )?navigate\(conversationURL\(\), \{ replace: true \}\);/);
   assert.match(page, /readOnlyConversation, clearing, fail, refreshConversationHistory, projectApi, navigate, conversationURL, rememberConversationTab/);
   // ⑧ 切项目后旧项目那份列表结果必须被认出且丢弃（不是"新项目没有会话"）。
   assert.match(page, /const projectIDRef = useRef\(projectId\);\n\s*projectIDRef\.current = projectId;/);
@@ -468,8 +468,8 @@ test("switching conversations from the history dialog closes it before moving th
   // 的 pathname，会把 selectConversationTab 刚 push 出去的新会话 URL replace 回旧会话；
   // 症状是"在历史弹窗里点另一个会话，怎么点都切不过去"。真浏览器证据（两次 pushState c2 → c1）见
   // .tmp/probe-skill-refs-desktop.mjs 的"切会话"段，变异见 .tmp/mutation-skill-refs.py 的 m16。
-  assert.match(conversationPage, /closeHistory\(\);\s*\n\s*selectConversationTab\(item\.id\);/);
-  assert.doesNotMatch(conversationPage, /selectConversationTab\(item\.id\);\s*\n\s*closeHistory\(\);/);
+  assert.match(conversationPage, /closeHistory\(\);\s*await selectConversationTab\(item\.id\);/);
+  assert.doesNotMatch(conversationPage, /selectConversationTab\(item\.id\);\s*closeHistory\(\);/);
 });
 
 test("conversation entries keep card styles separate from their layout and align user messages to the reading column", () => {

@@ -178,7 +178,7 @@ func (git githubCISnapshotRunner) ConflictOverview(context.Context, string) (Git
 func TestGitHubCIRejectsUnfinishedMergeEvenWithoutConflicts(t *testing.T) {
 	head := GitHead{OID: strings.Repeat("a", 40), Branch: "fix"}
 	admission := githubRunAdmission{Head: head, Git: githubCISnapshotRunner{head: head, operation: GitConflictOperationMerge}}
-	if err := admission.verifyBeforeStart(context.Background()); err == nil || !strings.Contains(err.Error(), "未结束的 Git 操作") {
+	if err := admission.verifyBeforeStart(context.Background(), &Server{}); err == nil || !strings.Contains(err.Error(), "未结束的 Git 操作") {
 		t.Fatalf("pending merge allowed a CI turn: %v", err)
 	}
 }

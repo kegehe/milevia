@@ -233,6 +233,188 @@ async function verify({ mobile = false, pushFailure = false, commitFailure = fal
   }
 }
 
+async function verifyGitHubSetup() {
+  const page = await browser.newPage();
+  const missing = { status: 503, json: { code: "github_cli_missing", error: "需要安装 GitHub CLI。安装后刷新即可连接。" } };
+  let checks = 0;
+  let ciChecks = 0;
+  let authorized = false;
+  const waiting = { status: "waiting", attemptId: "setup", code: "ABCD-1234", url: "https://github.com/login/device" };
+  let finishCheck;
+  const pending = new Promise((resolve) => { finishCheck = resolve; });
+  await page.route("**/api/projects/p/git/**", route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/summary")) {
+      return route.fulfill({ json: {
+        repositoryState: "ready", stateToken: "token",
+        head: { oid: "b".repeat(40), branch: "main", upstream: "origin/main", ahead: 0, behind: 0 },
+        worktree: { staged: 0, modified: 0, untracked: 0, deleted: 0, renamed: 0, conflicted: 0 },
+        changes: [],
+      } });
+    }
+    if (path.endsWith("/conflicts")) return route.fulfill({ json: { context: { operationType: "none" }, files: [] } });
+    return route.fulfill({ json: [] });
+  });
+  await page.route("**/api/projects/p/github/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/remotes")) return route.fulfill({ json: { remotes: [{ name: "origin", repo: "acme/example" }] } });
+    if (path.endsWith("/actions/runs")) {
+      return route.fulfill(++ciChecks === 1 ? missing : { json: { runs: [], hasMore: false } });
+    }
+    assert.ok(path.endsWith("/pulls"));
+    checks++;
+    if (checks === 2) await pending;
+    if (checks <= 2) return route.fulfill(missing);
+    if (checks === 3) return route.fulfill({ status: 401, json: { code: "github_auth_required", error: "请先连接 GitHub。" } });
+    return route.fulfill({ json: { pulls: [], hasMore: false } });
+  });
+  await page.route(/\/api\/github\/login(?:\?|$)/, route => {
+    if (route.request().method() === "POST") return route.fulfill({ json: waiting });
+    const attempt = new URL(route.request().url()).searchParams.get("attemptId");
+    return route.fulfill({ json: attempt === "setup" ? (authorized ? { status: "connected", attemptId: "setup" } : waiting) : { status: "idle" } });
+  });
+  try {
+    await page.goto(base + "/__git-commit-push-test?github-setup=1");
+    const pr = page.getByRole("tab", { name: "PR", exact: true });
+    await pr.click();
+    const card = page.locator(".github-ci-setup");
+    const check = card.getByRole("button", { name: "重新检查" });
+    await check.waitFor();
+    assert.equal(await card.getByRole("link", { name: "安装 GitHub CLI" }).getAttribute("href"), "https://cli.github.com/");
+    assert.equal(await card.getByRole("link", { name: /查看 PR/ }).getAttribute("href"), "https://github.com/acme/example/pulls");
+    for (const [width, height] of [[1280, 800], [540, 500], [390, 700], [320, 480]]) {
+      await page.setViewportSize({ width, height });
+      const dimensions = await card.evaluate(node => {
+        const panel = node.closest(".github-ci");
+        const body = node.closest(".git-workbench-body");
+        const rect = node.getBoundingClientRect();
+        const bounds = panel.getBoundingClientRect();
+        return {
+          offset: rect.left + rect.width / 2 - (bounds.left + bounds.width / 2),
+          overflow: Math.max(body.scrollWidth - body.clientWidth, node.scrollWidth - node.clientWidth),
+        };
+      });
+      assert.ok(Math.abs(dimensions.offset) < 2 && dimensions.overflow <= 1, "setup layout at " + width + ": " + JSON.stringify(dimensions));
+      if (width === 320) {
+        const webLink = await card.getByRole("link", { name: /查看 PR/ }).boundingBox();
+        assert.ok(webLink && webLink.y + webLink.height <= height, "the browser fallback should fit in the short window");
+      }
+    }
+    await check.click();
+    const checking = card.getByRole("button", { name: "检查中…" });
+    await checking.waitFor();
+    assert.ok(await checking.isDisabled());
+    assert.equal(await checking.evaluate(node => node === document.activeElement), true);
+    await page.keyboard.press("Enter");
+    assert.equal(checks, 2);
+    finishCheck();
+    await card.getByRole("status").getByText(/仍未检测到/).waitFor();
+    await check.click();
+    await card.getByRole("button", { name: "连接 GitHub" }).click();
+    await card.getByText("ABCD-1234", { exact: true }).waitFor();
+    assert.equal(await card.getByRole("link", { name: "打开 GitHub 授权" }).getAttribute("href"), "https://github.com/login/device");
+    authorized = true;
+    const emptyPulls = page.getByText("这个仓库目前没有开放的 PR。", { exact: true });
+    await emptyPulls.waitFor();
+    await page.getByRole("tab", { name: "CI", exact: true }).click();
+    assert.equal(await card.getByRole("link", { name: /查看 Actions/ }).getAttribute("href"), "https://github.com/acme/example/actions");
+    await check.click();
+    await page.getByText("没有符合条件的 Actions 运行记录。", { exact: true }).waitFor();
+    await pr.click();
+    await emptyPulls.waitFor();
+    assert.equal(await card.count(), 0);
+    console.log("PASS: GitHub CLI setup, browser links, narrow layouts, retry and login handoff");
+  } finally {
+    finishCheck();
+    await page.close();
+  }
+}
+
+async function verifyManagedGitHubConnection() {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  let posts = 0;
+  let connected = false;
+  let stalePRResponse = false;
+  let authRequired = false;
+  let authFailures = 0;
+  let phase = { status: "idle", canInstall: true };
+  const attempt = (status, data = {}) => ({ canInstall: true, attemptId: String(posts), status, ...data });
+  await page.route("**/api/projects/p/**", route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/summary")) return route.fulfill({ json: {
+      repositoryState: "ready", stateToken: "token",
+      head: { oid: "b".repeat(40), branch: "main" },
+      worktree: { staged: 0, modified: 0, untracked: 0, deleted: 0, renamed: 0, conflicted: 0 },
+      changes: [],
+    } });
+    if (path.endsWith("/conflicts")) return route.fulfill({ json: { context: { operationType: "none" }, files: [] } });
+    if (path.endsWith("/remotes")) return route.fulfill({ json: { remotes: [{ name: "origin", repo: "acme/example" }] } });
+    if (path.endsWith("/pulls") || path.endsWith("/actions/runs")) {
+      if (authRequired) {
+        authFailures++;
+        return route.fulfill({ status: 401, json: { code: "github_auth_required", error: "请重新连接 GitHub。" } });
+      }
+      const stale = path.endsWith("/pulls") && stalePRResponse;
+      if (stale) stalePRResponse = false;
+      return route.fulfill(connected && !stale ? { json: { pulls: [], runs: [], hasMore: false } } : {
+        status: 503, json: { code: "github_cli_missing", error: "需要 GitHub CLI。" },
+      });
+    }
+    return route.fulfill({ json: [] });
+  });
+  await page.route(/\/api\/github\/login(?:\?|$)/, route => {
+    if (route.request().method() === "POST") {
+      assert.equal(new URL(route.request().url()).searchParams.get("install"), "1");
+      posts++;
+      phase = attempt("preparing", { phase: "downloading", downloaded: 5, total: 10 });
+      if (posts === 1) return route.abort();
+    }
+    return route.fulfill({ json: phase });
+  });
+  try {
+    await page.goto(base + "/__git-commit-push-test?github-managed=1");
+    const pr = page.getByRole("tab", { name: "PR", exact: true });
+    await pr.click();
+    const card = page.locator(".github-ci-setup");
+    const connect = card.getByRole("button", { name: "连接 GitHub", exact: true });
+    await connect.waitFor();
+    assert.equal(await card.getByRole("link", { name: "手动安装" }).count(), 0);
+    await connect.click();
+    const progress = card.getByRole("progressbar", { name: "GitHub CLI 下载进度" });
+    await progress.waitFor();
+    assert.equal(await progress.getAttribute("value"), "5");
+    phase = attempt("failed", { message: "GitHub CLI 下载包校验失败，请重试或手动安装。" });
+    await card.getByRole("alert").getByText(/校验失败/).waitFor();
+    assert.equal(await card.getByRole("link", { name: "手动安装" }).getAttribute("href"), "https://cli.github.com/");
+    await connect.click();
+    await progress.waitFor();
+    await page.getByRole("tab", { name: "CI", exact: true }).click();
+    await progress.waitFor();
+    assert.equal(posts, 2, "switching tabs must resume the active download");
+    phase = attempt("waiting", { code: "ABCD-1234", url: "https://github.com/login/device" });
+    await card.getByText("ABCD-1234", { exact: true }).waitFor();
+    connected = true;
+    phase = attempt("connected");
+    await page.getByText("没有符合条件的 Actions 运行记录。", { exact: true }).waitFor();
+    stalePRResponse = true;
+    await pr.click();
+    await page.getByText("这个仓库目前没有开放的 PR。", { exact: true }).waitFor();
+    assert.equal(posts, 2, "installation and authorization use the same connection request");
+    authRequired = true;
+    const checkedAuth = page.waitForResponse(response =>
+      response.url().includes("/actions/runs") && response.status() === 401 && authFailures === 2);
+    await page.getByRole("tab", { name: "CI", exact: true }).click();
+    await checkedAuth;
+    await card.getByText("请重新连接 GitHub。", { exact: true }).waitFor();
+    assert.equal(authFailures, 2, "a historical success triggers only one recheck when authorization is no longer valid");
+    assert.equal(posts, 2, "a read-only recheck must not open a new authorization attempt");
+    console.log("PASS: GitHub response-loss recovery, integrity failure retry, tab switch and completed-connection refresh");
+  } finally {
+    await page.close();
+  }
+}
+
 async function verifyActionsRetry() {
   const page = await browser.newPage();
   const duplicateKeys = [];
@@ -614,6 +796,8 @@ try {
   await verify({ detached: true });
   await verify({ noUpstream: true });
   console.log("PASS: first push establishes the upstream");
+  await verifyGitHubSetup();
+  await verifyManagedGitHubConnection();
   await verifyActionsRetry();
   await verifyGitHubWorkbench();
 } finally {

@@ -98,7 +98,7 @@ func writeGitHubError(w http.ResponseWriter, err error) {
 	writeJSON(w, http.StatusBadGateway, map[string]string{"code": "github_unavailable", "error": "暂时无法读取 GitHub，请稍后重试。"})
 }
 
-func githubCommand(ctx context.Context, args ...string) *exec.Cmd {
+func (s *Server) githubCommand(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "gh", args...)
 	if runtime.GOOS == "windows" && errors.Is(cmd.Err, exec.ErrNotFound) {
 		if programFiles := os.Getenv("ProgramFiles"); filepath.IsAbs(programFiles) {
@@ -108,10 +108,19 @@ func githubCommand(ctx context.Context, args ...string) *exec.Cmd {
 			}
 		}
 	}
+	if errors.Is(cmd.Err, exec.ErrNotFound) && s.managedGitHubCLIEnabled() {
+		if path := s.managedGitHubCLIPath(); githubCLIFileExists(path) {
+			cmd = exec.CommandContext(ctx, path, args...)
+		}
+	}
+	configureGitHubCommand(cmd)
+	return cmd
+}
+
+func configureGitHubCommand(cmd *exec.Cmd) {
 	cmd.Env = append(os.Environ(), "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "NO_COLOR=1")
 	cmd.WaitDelay = time.Second
 	configureProcessGroup(cmd)
-	return cmd
 }
 
 func githubCommandError(ctx context.Context, err error, output string) error {
@@ -143,10 +152,10 @@ func githubCommandError(ctx context.Context, err error, output string) error {
 	return githubError(http.StatusBadGateway, "github_unavailable", "暂时无法读取 GitHub，请稍后重试。")
 }
 
-func githubCLI(ctx context.Context, input []byte, limit int, args ...string) ([]byte, bool, error) {
+func (s *Server) githubCLI(ctx context.Context, input []byte, limit int, args ...string) ([]byte, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	cmd := githubCommand(ctx, args...)
+	cmd := s.githubCommand(ctx, args...)
 	if input != nil {
 		cmd.Stdin = bytes.NewReader(input)
 	}
@@ -155,6 +164,9 @@ func githubCLI(ctx context.Context, input []byte, limit int, args ...string) ([]
 	cmd.Stdout, cmd.Stderr = output.stdoutWriter(), diagnostic.stderrWriter()
 	var oversized bool
 	if err := cmd.Start(); err != nil {
+		if ctx.Err() == nil && s.managedGitHubCLINeedsRepair(cmd.Path, err) {
+			return nil, false, githubError(http.StatusServiceUnavailable, "github_cli_missing", "Milevia 的 GitHub CLI 无法运行，请重新连接以修复。")
+		}
 		return nil, false, githubCommandError(ctx, err, "")
 	}
 	done := make(chan error, 1)
@@ -177,13 +189,13 @@ func githubCLI(ctx context.Context, input []byte, limit int, args ...string) ([]
 	return output.Stdout(), false, nil
 }
 
-func githubJSON(ctx context.Context, path string, input []byte, dest any, options ...string) error {
+func (s *Server) githubJSON(ctx context.Context, path string, input []byte, dest any, options ...string) error {
 	args := []string{"api", "--hostname", "github.com", path}
 	args = append(args, options...)
 	if input != nil {
 		args = append(args, "--input", "-")
 	}
-	data, oversized, err := githubCLI(ctx, input, 4<<20, args...)
+	data, oversized, err := s.githubCLI(ctx, input, 4<<20, args...)
 	if err != nil {
 		return err
 	}
@@ -282,7 +294,7 @@ const githubChecksQuery = `query($owner:String!,$name:String!,$number:Int!,$afte
   } }
 }`
 
-func readGitHubChecks(ctx context.Context, repo string, number int, expectedHead string) ([]githubCheck, error) {
+func (s *Server) readGitHubChecks(ctx context.Context, repo string, number int, expectedHead string) ([]githubCheck, error) {
 	owner, name, _ := strings.Cut(repo, "/")
 	checks := []githubCheck{}
 	seen := map[string]bool{}
@@ -295,7 +307,7 @@ func readGitHubChecks(ctx context.Context, repo string, number int, expectedHead
 			Data   struct{ Repository *githubCheckPage }
 			Errors []json.RawMessage
 		}
-		if err := githubJSON(ctx, "graphql", payload, &response); err != nil {
+		if err := s.githubJSON(ctx, "graphql", payload, &response); err != nil {
 			return nil, err
 		}
 		if response.Data.Repository == nil || len(response.Errors) > 0 {
@@ -430,21 +442,21 @@ func (attempt githubWorkflowAttempt) check(expected int) error {
 	return githubError(http.StatusConflict, "github_stale", "日志属于较早的运行。请刷新 checks 查看当前结果，或复制这份历史日志。")
 }
 
-func checkGitHubJobAttempt(ctx context.Context, repo string, runID int64, attempt int) error {
+func (s *Server) checkGitHubJobAttempt(ctx context.Context, repo string, runID int64, attempt int) error {
 	var current githubWorkflowAttempt
-	if err := githubJSON(ctx, fmt.Sprintf("repos/%s/actions/runs/%d", repo, runID), nil, &current); err != nil {
+	if err := s.githubJSON(ctx, fmt.Sprintf("repos/%s/actions/runs/%d", repo, runID), nil, &current); err != nil {
 		return err
 	}
 	return current.check(attempt)
 }
 
-func readGitHubJob(ctx context.Context, repo, head string, check githubCheck) (githubJob, error) {
+func (s *Server) readGitHubJob(ctx context.Context, repo, head string, check githubCheck) (githubJob, error) {
 	var job githubJob
 	if check.JobID == 0 || !check.failed() {
 		return job, githubError(http.StatusConflict, "github_no_job", "此 check 没有可以回灌的 GitHub Actions 失败日志。")
 	}
 	path := fmt.Sprintf("repos/%s/actions/jobs/%d", repo, check.JobID)
-	if err := githubJSON(ctx, path, nil, &job); err != nil {
+	if err := s.githubJSON(ctx, path, nil, &job); err != nil {
 		return job, err
 	}
 	expected := fmt.Sprintf("https://api.github.com/repos/%s/check-runs/%d", repo, check.JobID)
@@ -454,13 +466,13 @@ func readGitHubJob(ctx context.Context, repo, head string, check githubCheck) (g
 	return job, nil
 }
 
-func readGitHubJobLog(ctx context.Context, repo string, job githubJob) (string, bool, error) {
+func (s *Server) readGitHubJobLog(ctx context.Context, repo string, job githubJob) (string, bool, error) {
 	const limit = 5 << 20
 	path := fmt.Sprintf("repos/%s/actions/jobs/%d/logs", repo, job.ID)
-	data, clipped, err := githubCLI(ctx, nil, limit, "api", "--hostname", "github.com", "--allow-escape-sequences", path)
+	data, clipped, err := s.githubCLI(ctx, nil, limit, "api", "--hostname", "github.com", "--allow-escape-sequences", path)
 	var failure *githubCIError
 	if errors.As(err, &failure) && failure.code == "github_cli_log_flag" {
-		data, clipped, err = githubCLI(ctx, nil, limit, "api", "--hostname", "github.com", path)
+		data, clipped, err = s.githubCLI(ctx, nil, limit, "api", "--hostname", "github.com", path)
 	}
 	if err == nil && !clipped {
 		excerpt, truncated := githubLogExcerpt(data, job, clipped)
@@ -476,7 +488,7 @@ func readGitHubJobLog(ctx context.Context, repo string, job githubJob) (string, 
 	if job.Conclusion == "failure" || job.Conclusion == "timed_out" || job.Conclusion == "error" {
 		logFlag = "--log-failed"
 	}
-	fallbackData, fallbackClipped, fallbackErr := githubCLI(ctx, nil, limit, "run", "view", strconv.FormatInt(job.RunID, 10),
+	fallbackData, fallbackClipped, fallbackErr := s.githubCLI(ctx, nil, limit, "run", "view", strconv.FormatInt(job.RunID, 10),
 		"--repo", "github.com/"+repo, "--attempt", strconv.Itoa(job.RunAttempt), "--job", strconv.FormatInt(job.ID, 10), logFlag)
 	if fallbackErr == nil {
 		excerpt, truncated := githubLogExcerpt(fallbackData, job, fallbackClipped)

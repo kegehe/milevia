@@ -78,11 +78,23 @@ func projectBotServiceWait(ctx context.Context, tx *sql.Tx, a projectBotAssignme
 	return true, err
 }
 
+func finishProjectBotBlockers(ctx context.Context, tx *sql.Tx, a projectBotAssignment) error {
+	pending, err := projectBotHasPendingInstructions(ctx, tx, a)
+	if err != nil || pending {
+		return err
+	}
+	if err := askAboutProjectBotBlockers(ctx, tx, a.ID); err != nil {
+		return err
+	}
+	return syncProjectBotBoardTasks(ctx, tx, a.ID)
+}
+
 // The planner gets the first opportunity to diagnose a blocked worker. If
 // it leaves the task without an action, surface the evidence in the inbox.
 func askAboutProjectBotBlockers(ctx context.Context, tx *sql.Tx, id string) error {
 	rows, err := tx.QueryContext(ctx, `select id,report from project_bot_tasks
  where assignment_id=? and state='blocked' and not exists
+ (select 1 from project_bot_planner_faults f where f.assignment_id=project_bot_tasks.assignment_id and f.question_id<>'') and not exists
  (select 1 from project_bot_questions q where q.assignment_id=? and q.task_id=project_bot_tasks.id and q.closed=0)`, id, id)
 	if err != nil {
 		return err
@@ -292,19 +304,23 @@ func findEquivalentProjectBotTask(ctx context.Context, q projectBotQueryer, assi
 }
 
 type projectBotWorkerNote struct {
-	Sender string `json:"sender"`
-	Text   string `json:"text"`
+	Sender       string             `json:"sender"`
+	Text         string             `json:"text"`
+	Dependencies []projectMemoryRef `json:"-"`
 }
 
-func sendProjectBotWorkerNote(ctx context.Context, tx *sql.Tx, a projectBotAssignment, turn projectBotTurn, target, body string) (string, error) {
+func sendProjectBotWorkerNote(ctx context.Context, tx *sql.Tx, a projectBotAssignment, turn projectBotTurn, target, body string, refs []projectMemoryRef) (string, error) {
 	if turn.TaskID == target || target == "" {
 		return "", errBotConflict
 	}
-	result, err := tx.ExecContext(ctx, `insert into project_bot_worker_notes(assignment_id,sender_id,target_id,target_revision,requirements,text,created_at)
-    select t.assignment_id,?,t.id,t.task_revision,?,?,CURRENT_TIMESTAMP
+	result, err := tx.ExecContext(ctx, `insert into project_bot_worker_notes(assignment_id,sender_id,target_id,target_revision,requirements,text,created_at,memory_dependencies)
+    select t.assignment_id,?,t.id,t.task_revision,?,?,CURRENT_TIMESTAMP,?
     from project_bot_tasks t where t.id=? and t.assignment_id=? and t.state not in ('done','cancelled','cancelling')
     and exists(select 1 from project_bot_tasks s where s.id=? and s.assignment_id=t.assignment_id and s.state='running')
-    on conflict do nothing`, turn.TaskID, a.requirements, body, target, a.ID, turn.TaskID)
+    on conflict(assignment_id,sender_id,target_id,target_revision,requirements,text)
+    do update set memory_dependencies=excluded.memory_dependencies
+    where project_bot_worker_notes.memory_dependencies<>'[]'
+      and project_bot_worker_notes.memory_dependencies<>excluded.memory_dependencies`, turn.TaskID, a.requirements, body, projectMemoryJSON(refs), target, a.ID, turn.TaskID)
 	if err != nil {
 		return "", err
 	}
@@ -318,7 +334,7 @@ func sendProjectBotWorkerNote(ctx context.Context, tx *sql.Tx, a projectBotAssig
 	return "已将消息持久化到对应任务，运行中可读取，重开时会自动带上。", nil
 }
 func loadProjectBotWorkerNotes(ctx context.Context, q projectBotQueryer, assignment, task string, requirements, revision int64) ([]projectBotWorkerNote, error) {
-	rows, err := q.QueryContext(ctx, `select sender_id,text from project_bot_worker_notes
+	rows, err := q.QueryContext(ctx, `select sender_id,text,memory_dependencies from project_bot_worker_notes
     where assignment_id=? and target_id=? and requirements=? and target_revision=? order by id desc limit 20`, assignment, task, requirements, revision)
 	if err != nil {
 		return nil, err
@@ -327,10 +343,13 @@ func loadProjectBotWorkerNotes(ctx context.Context, q projectBotQueryer, assignm
 	notes := []projectBotWorkerNote{}
 	for rows.Next() {
 		var note projectBotWorkerNote
-		if err := rows.Scan(&note.Sender, &note.Text); err != nil {
+		var refs string
+		if err := rows.Scan(&note.Sender, &note.Text, &refs); err != nil {
 			return nil, err
 		}
-		notes = append(notes, note)
+		if json.Unmarshal([]byte(refs), &note.Dependencies) == nil {
+			notes = append(notes, note)
+		}
 	}
 	return notes, rows.Err()
 }

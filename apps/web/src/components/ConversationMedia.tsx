@@ -54,7 +54,7 @@ function InlineHTML({ html, standalone }: { html: string; standalone: boolean })
   </div>;
 }
 
-function MediaCard({ part, messageId }: { part: ContentPart; messageId: string }) {
+export function MediaCard({ part, messageId, load }: { part: ContentPart; messageId: string; load?: (signal: AbortSignal) => Promise<Blob | string> }) {
   const transport = useContext(ConversationMediaSource);
   const ref = useRef<HTMLDivElement>(null);
   const [active, setActive] = useState(false);
@@ -69,7 +69,7 @@ function MediaCard({ part, messageId }: { part: ContentPart; messageId: string }
   // Only desktop images near the viewport load automatically. Mobile network
   // traffic and the lifetime of playback tickets start with a user gesture.
   useEffect(() => {
-    if (type !== "image" || artifact.mimeType === "image/svg+xml" || typeof transport !== "string" || !transport || !ref.current) return;
+    if (type !== "image" || artifact.mimeType === "image/svg+xml" || (!load && (typeof transport !== "string" || !transport)) || !ref.current) return;
     if (!window.IntersectionObserver) { setActive(true); return; }
     const observer = new IntersectionObserver((entries) => {
       if (entries.some((entry) => entry.isIntersecting)) {
@@ -79,21 +79,21 @@ function MediaCard({ part, messageId }: { part: ContentPart; messageId: string }
     }, { rootMargin: "240px" });
     observer.observe(ref.current);
     return () => observer.disconnect();
-  }, [type, transport, artifact.mimeType]);
+  }, [type, transport, artifact.mimeType, load]);
 
   // A history refresh creates fresh message objects. The resource key stays
   // stable, so a playing video or a remote transfer can continue undisturbed.
   const { id, mimeType, source, filename } = artifact;
   const stablePart = useMemo<ContentPart>(() => ({ artifact: { id, mimeType, source, filename }, type }), [id, mimeType, source, filename, type]);
   useEffect(() => {
-    if (!active || !transport) return;
+    if (!active || (!load && !transport)) return;
     const controller = new AbortController();
     const { signal } = controller;
     let objectURL = "";
     setResource(undefined);
     setError("");
     setPercent(0);
-    void loadConversationMedia(transport, messageId, stablePart, signal, setPercent).then(async (value) => {
+    void (load ? load(signal) : loadConversationMedia(transport, messageId, stablePart, signal, setPercent)).then(async (value) => {
       if (signal.aborted) return;
       if (typeof value === "string") setResource({ url: value });
       else if (stablePart.type === "html" || stablePart.artifact.mimeType === "image/svg+xml") {
@@ -108,7 +108,7 @@ function MediaCard({ part, messageId }: { part: ContentPart; messageId: string }
       controller.abort();
       if (objectURL) URL.revokeObjectURL(objectURL);
     };
-  }, [active, attempt, messageId, stablePart, transport]);
+  }, [active, attempt, messageId, stablePart, transport, load]);
 
   const failed = () => setError("文件不可用或当前设备不支持此格式");
   const retry = () => { setActive(true); setAttempt((value) => value + 1); };

@@ -938,6 +938,55 @@ func TestProjectBotParallelCandidateLeaseAndSerialIntegration(t *testing.T) {
 	if err != nil || len(stale) != 0 {
 		t.Fatalf("old notes entered new revision: %+v %v", stale, err)
 	}
+	const peerEntry = "peer-worker-memory.test.cjs"
+	project, dependency := projectBotWorkerMemoryFixture(t, s, a, peerEntry)
+	first.project, first.ctx = project, ctx
+	second.project, second.ctx = project, ctx
+	if got := first.projectMemoryHints(ctx, peerEntry, false); len(got) != 1 || got[0].ID != dependency.ID {
+		t.Fatalf("sender did not receive source memory: %+v", got)
+	}
+	if _, err := first.applyTool(ctx, "send_task_note", "", peerEntry, second.turn.TaskID, 0, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	peerNotes, err := loadProjectBotWorkerNotes(ctx, s.db, a.ID, second.turn.TaskID, second.turn.Requirements, second.turn.TaskRevision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readNotes := func(b *projectBotBridge) string {
+		t.Helper()
+		b.token = "fixture"
+		b.ready.Store(true)
+		request := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_task_notes"}}`))
+		request.Header.Set("Authorization", "Bearer "+b.token)
+		res := httptest.NewRecorder()
+		b.ServeHTTP(res, request)
+		if res.Code != http.StatusOK || strings.Contains(res.Body.String(), `"isError":true`) {
+			t.Fatalf("read_task_notes failed: %d %s", res.Code, res.Body.String())
+		}
+		return res.Body.String()
+	}
+	receiver := &projectBotBridge{server: s, project: project, turn: second.turn, ctx: ctx}
+	if got := readNotes(receiver); !strings.Contains(got, peerEntry) || len(receiver.projectMemoryDependencies()) != 1 {
+		t.Fatalf("valid peer note or its provenance did not reach the receiver: %s", got)
+	}
+	queued := &projectMemoryPromptReader{
+		bridge: second, payload: map[string]any{"workerNotes": peerNotes}, query: "核对接口",
+	}
+	if _, err := s.changeProjectMemoryNote(ctx, project, dependency.ID, "forget", "", 1); err != nil {
+		t.Fatal(err)
+	}
+	toolOutput := readNotes(second)
+	raw, err := io.ReadAll(queued)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(toolOutput, peerEntry) || strings.Contains(string(raw), peerEntry) {
+		t.Fatalf("revoked source returned through peer notes: tool=%s, prompt=%s", toolOutput, raw)
+	}
+	if !strings.Contains(toolOutput, "接口约定为 value") || !strings.Contains(string(raw), "接口约定为 value") {
+		t.Fatalf("unrelated note was lost: tool=%s, prompt=%s", toolOutput, raw)
+	}
 	if _, err := second.applyTool(ctx, "report", "", "页面已实现", "", 0, "", nil); err != nil {
 		t.Fatal(err)
 	}

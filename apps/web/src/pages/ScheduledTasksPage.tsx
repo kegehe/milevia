@@ -7,7 +7,7 @@ import { useDocumentVisible } from "../lib/useDocumentVisible";
 import { useProjectContext } from "../stores/useProjectStore";
 import type { AgentID, PermissionMode, ScheduledTask, ScheduledTaskRun } from "../lib/types";
 import { schedulePayload, unlistedSkills, type ScheduleSkillScan } from "../features/tasks/schedule-form";
-import { agentDisplayName, agentEntry, agentPermissionModes, permissionCopy, catalogAgentID, useAgentCatalog } from "../lib/agent-registry";
+import { agentDisplayName, agentEntry, agentPermissionModes, permissionCopy, useAgentCatalog } from "../lib/agent-registry";
 import { TasksSubnav } from "./TasksSubnav";
 import CustomSelect from "../components/CustomSelect";
 
@@ -113,7 +113,6 @@ function ScheduleIcon() {
 }
 
 export default function ScheduledTasksPage() {
-  const agentOptions = useAgentCatalog();
   const { projectId, scheduledTaskId } = useParams<{ projectId: string; scheduledTaskId?: string }>();
   const navigate = useNavigate();
   const { api: projectApi, setError } = useProjectContext();
@@ -178,7 +177,7 @@ export default function ScheduledTasksPage() {
     try {
       const detail = await projectApi<ScheduledTask>(`/api/scheduled-tasks/${task.id}`);
       setEditor(detail);
-      navigate(`/projects/${projectId}/tasks/schedules/${task.id}`, { replace: true });
+      void navigate(`/projects/${projectId}/tasks/schedules/${task.id}`, { replace: true });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "无法加载定时任务详情");
     } finally {
@@ -188,7 +187,7 @@ export default function ScheduledTasksPage() {
 
   const closeEditor = () => {
     setEditor(null);
-    navigate(`/projects/${projectId}/tasks/schedules`, { replace: true });
+    void navigate(`/projects/${projectId}/tasks/schedules`, { replace: true });
   };
 
   const runNow = async (task: ScheduledTask) => {

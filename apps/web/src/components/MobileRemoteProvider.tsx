@@ -261,7 +261,7 @@ export function MobileRemoteProvider({ children }: { children: ReactNode }) {
         if (!device) return;
         if (readActiveToken() !== device.token) setActiveToken(device.token);
         setPendingTarget(target);
-        navigateRef.current("/mobile");
+        void navigateRef.current("/mobile");
       }).then(keep).catch(reportError);
     }
     return () => {

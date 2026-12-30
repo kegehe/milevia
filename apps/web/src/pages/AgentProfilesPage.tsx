@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import type { AgentID, AgentProfile, CredentialPool, QuotaGroup, RunnerInfo } from "../lib/types";
-import { agentDisplayName, agentEntry, agentPermissionModes, permissionCopy, catalogAgentID, useAgentCatalog } from "../lib/agent-registry";
+import { agentDisplayName, useAgentCatalog } from "../lib/agent-registry";
 import "../agent-profiles.css";
 import CustomSelect from "../components/CustomSelect";
 

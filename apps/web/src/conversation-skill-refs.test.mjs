@@ -18,12 +18,12 @@ const stylesheet = normalize(await readFile(new URL("./conversation.css", import
 const mobileStyles = normalize(await readFile(new URL("./pages/mobile-remote.css", import.meta.url), "utf8"));
 
 test("clicking a skill attaches a reference chip instead of overwriting the draft", () => {
-  // 断言锁在 useSkill 的函数体内：文件里还有别的 addSkillRef 调用点，
+  // 断言锁在 selectSkill 的函数体内：文件里还有别的 addSkillRef 调用点，
   // 用 `[\s\S]*?` 跨过去的话"点技能没挂胶囊"也能被别处满足。
-  const useSkillBody = conversationPage.match(/const useSkill = \(skill: Skill\) => \{[\s\S]*?\n  \};/)?.[0] ?? "";
-  assert.ok(useSkillBody, "找不到 useSkill");
-  assert.match(useSkillBody, /addSkillRef\(skill\)/);
-  assert.doesNotMatch(useSkillBody, /setComposerText|mergeSkillPrompt/);
+  const selectSkillBody = conversationPage.match(/const selectSkill = \(skill: Skill\) => \{[\s\S]*?\n  \};/)?.[0] ?? "";
+  assert.ok(selectSkillBody, "找不到 selectSkill");
+  assert.match(selectSkillBody, /addSkillRef\(skill\)/);
+  assert.doesNotMatch(selectSkillBody, /setComposerText|mergeSkillPrompt/);
   assert.match(conversationPage, /const addSkillRef = \(skill: Skill\) => \{[\s\S]*?setSkillRefs\(/);
   assert.match(conversationPage, /const removeSkillRef = \(skill: Skill\) => \{/);
   // 同名同来源只挂一次：连点同一颗技能不该冒出两颗一模一样的胶囊。

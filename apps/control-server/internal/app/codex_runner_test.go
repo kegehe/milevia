@@ -80,6 +80,13 @@ func TestCodexStdinHelperProcess(t *testing.T) {
 		}
 		os.Exit(0)
 	}
+	if want := os.Getenv("MILEVIA_CODEX_FIXTURE_EXPECT_CA"); want != "" && os.Getenv("SSL_CERT_FILE") != want {
+		os.Exit(3)
+	}
+	if len(args) == 3 && args[0] == "mcp" && args[1] == "list" && args[2] == "--json" {
+		_, _ = io.WriteString(os.Stdout, "[]")
+		os.Exit(0)
+	}
 	prompt, err := io.ReadAll(os.Stdin)
 	if err != nil {
 		os.Exit(2)
@@ -162,6 +169,29 @@ func TestCodexRunRefreshesEffortSupportBetweenTurns(t *testing.T) {
 			}
 			if tc.resume && index >= indexOfArgument(got.Args, "resume") {
 				t.Fatalf("resume did not inherit the exec effort setting: %q", got.Args)
+			}
+		})
+	}
+}
+
+func TestCodexRunPreservesCertificateEnvironment(t *testing.T) {
+	path := writeCodexStdinFixture(t)
+	runner := newCodexCLIRunner(Config{CodexPath: path}, nil)
+	root := t.TempDir()
+	cert := filepath.Join(root, "custom.pem")
+	t.Setenv("SSL_CERT_FILE", cert)
+	t.Setenv("MILEVIA_CODEX_FIXTURE_EXPECT_CA", cert)
+	for _, mode := range []string{"normal", "optimization", "optimization with valid file"} {
+		t.Run(mode, func(t *testing.T) {
+			if mode == "optimization with valid file" {
+				if err := os.WriteFile(cert, []byte("fixture"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			request := AgentRunRequest{ProjectPath: root, PermissionMode: "read_only", Prompt: "probe", PromptOptimization: mode != "normal"}
+			sink := &recordingSink{}
+			if err := runner.Run(t.Context(), request, sink); err != nil || len(sink.texts) != 1 {
+				t.Fatalf("expected Codex to inherit the configured CA: %v, responses=%d", err, len(sink.texts))
 			}
 		})
 	}
@@ -292,6 +322,16 @@ func TestReadCodexJSONLSignalsTurnCompletion(t *testing.T) {
 	readCodexJSONL(t.Context(), strings.NewReader(`{"type":"turn.completed"}`+"\n"), &recordingSink{}, "", completion)
 	if !completion.finished() {
 		t.Fatal("turn.completed did not signal completion")
+	}
+}
+
+func TestReadCodexJSONLAcceptsStructuredToolMetadata(t *testing.T) {
+	sink := &recordingSink{}
+	stream := `{"type":"item.completed","item":{"id":"item_1","type":"tool_call","tool":{"name":"other_tool"}}}` + "\n" +
+		`{"type":"turn.completed"}`
+	readCodexJSONL(t.Context(), strings.NewReader(stream), sink, "")
+	if got := strings.Join(sink.events, ","); got != "item.completed,turn.completed" {
+		t.Fatalf("events = %s, want item.completed,turn.completed", got)
 	}
 }
 

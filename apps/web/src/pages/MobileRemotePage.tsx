@@ -167,9 +167,6 @@ type DeviceSnapshot = { value: Snapshot; instanceID: string; deviceEpoch: number
 type CommandState = { commandId: string; status: string; result?: unknown };
 type AcceptedCommand = { commandId: string; status: string };
 type TaskCommandOutcome = { commandId: string; settled: boolean; result: unknown; error: string };
-// 实例列表请求的结果。superseded 必须与 failed 分开：列表每 5 秒被轮询拉一次，
-// 手动刷新那一次被轮询抢答是常态而不是故障（见 loadInstances 注释）。
-type InstanceFetchResult = { instances: Instance[]; outcome: "ok" | "failed" | "superseded"; reason?: string };
 // 刷新按钮的结果条：refreshing 与其它状态互斥，at 为完成时刻（refreshing 时为空）。
 type RefreshStatus = { state: "refreshing" | "success" | "unchanged" | "failed"; message: string; at: Date | null };
 type PendingMessage = { requestId: string; content: string; createdAt: string; attachments?: MessageAttachment[] };
@@ -181,13 +178,6 @@ const terminalCommandStatuses = ["completed", "failed", "expired", "cancelled", 
 // 会话视图里刷新状态条的存活时间。顶栏折成一行才省下 ~40px，这条回执不该把它吃回去；
 // 6 秒足够看清"已刷新/失败"，又不至于让人以为它要一直挂着。仅会话视图生效（见该 effect）。
 const REMOTE_REFRESH_STATUS_TTL_MS = 6000;
-
-// Git 视图后台对账的节流窗口（见那个 SSE effect 里的 scheduleGitRefresh）。
-//
-// 为什么是 3 秒而不是跟着快照走的那 500ms：结构事件里 AI 每调一次工具就有一条，
-// 而"手机上的 Git 列表跟电脑差 3 秒"和"差 0.5 秒"对人是没有区别的 —— 但每一次对账
-// 都实打实走一趟云中继（本机实测到云端 RTT ~150ms）。取值标准是**人眼**，不是事件密度。
-const GIT_REFRESH_THROTTLE_MS = 3000;
 
 function commandStatusRank(status: string): number {
   if (status === "queued" || status === "pending") return 0;
@@ -962,9 +952,10 @@ function instanceStatusLabel(status: string): string {
  * 分平台判据用 `isDesktop()`：它内建 Capacitor 判据（原生包一律 false），所以手机这条路
  * 不可能被这段改到。Web 浏览器版（手机浏览器打开 `/mobile`）同样走裸锚点，也是对的。
  */
-function MobileMarkdownLink({ href, children }: { href?: string; children: ReactNode }) {
-  if (isDesktop()) return <ExternalLink href={href} target="_blank" rel="noreferrer">{children}</ExternalLink>;
-  return <a href={href} target="_blank" rel="noreferrer">{children}</a>;
+function MobileExternalLink({ href, children, className }: { href?: string; children: ReactNode; className?: string }) {
+  if (isDesktop()) return <ExternalLink href={href} target="_blank" rel="noreferrer" className={className}>{children}</ExternalLink>;
+  // eslint-disable-next-line no-restricted-syntax -- Android WebView 通过原生导航交给系统处理外链和安装包。
+  return <a href={href} target="_blank" rel="noreferrer" className={className}>{children}</a>;
 }
 
 function MobileInlineCode({ className, children, onOpenFile }: { className?: string; children?: ReactNode; onOpenFile: (path: string) => void }) {
@@ -981,7 +972,7 @@ const MobileMessageMarkdown = memo(function MobileMessageMarkdown({ message, onO
   return <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{
     ...markdownCodeComponents,
     img: ({ src, alt }) => <MediaLink path={src} parts={message.parts} fallback={<MarkdownImage src={src} alt={alt} />}>{alt}</MediaLink>,
-    a: ({ href, children }) => <MediaLink path={href} parts={message.parts} fallback={<MobileMarkdownLink href={href}>{children}</MobileMarkdownLink>}>{children}</MediaLink>,
+    a: ({ href, children }) => <MediaLink path={href} parts={message.parts} fallback={<MobileExternalLink href={href}>{children}</MobileExternalLink>}>{children}</MediaLink>,
     code: ({ className, children }) => <MobileInlineCode className={className} onOpenFile={onOpenFile}>{children}</MobileInlineCode>,
   }}>{body}</ReactMarkdown>;
 });
@@ -1447,8 +1438,6 @@ export default function MobileRemotePage() {
   // 页面可见性：切到后台时暂停轮询与快照兜底，回到前台立即补一次，省电又省流量。
   const documentVisible = useDocumentVisible();
   const documentVisibleRef = useRef(documentVisible);
-  // 上一次的可见性，用来识别「由隐藏转为可见」这个瞬间。
-  const wasDocumentVisibleRef = useRef(documentVisible);
   // 消息列表是否「贴着底部」。用户主动向上翻阅时不能夺走滚动位置。
   const stickToBottomRef = useRef(true);
   // 消息列里一条消息都没有（空态上屏）。渲染里算出来的是后置值，而输入条高度的
@@ -4578,7 +4567,7 @@ export default function MobileRemotePage() {
       return;
     }
     if (overlaid) markPendingConversationsChanged();
-    await dispatchConversationMessage(conversationID, content, clientRequestId, createdAt, (reason) => {
+    await dispatchConversationMessage(conversationID, content, clientRequestId, (reason) => {
       setMessageDraft((current) => current.trim() ? current : draft);
       setSkillRefs((current) => current.length > 0 ? current : refs);
       setQuoteRef((current) => current ?? quote);
@@ -4777,7 +4766,7 @@ export default function MobileRemotePage() {
   // id"那条路径），这里只负责发命令与收尾；`onRejected` 只在**明确失败**时被调用一次。
   //
   // 这里**不碰全局 busy**：发消息完全是本机的操作，那条命令只是事后发给电脑端的一条通知。
-  async function dispatchConversationMessage(conversationID: string, content: string, clientRequestId: string, createdAt: string, onRejected: (reason: string) => void, attachments: MessageAttachment[] = []) {
+  async function dispatchConversationMessage(conversationID: string, content: string, clientRequestId: string, onRejected: (reason: string) => void, attachments: MessageAttachment[] = []) {
     const ownerProjectID = projects.find((item) => item.conversations.some((entry) => entry.id === conversationID))?.id || project?.id || "";
     const restoreAttachmentDraft = () => {
       if (!attachments.length) return;
@@ -4977,7 +4966,7 @@ export default function MobileRemotePage() {
     // 并发补发就会让电脑端按乱序执行，回复也跟着乱序。
     void (async () => {
       for (const message of deferred) {
-        await dispatchConversationMessage(realID, message.content, message.requestId, message.createdAt, (reason) => {
+        await dispatchConversationMessage(realID, message.content, message.requestId, (reason) => {
           setMessageDraft((current) => (current.trim() ? current : message.draft));
           // 引用比草稿更需要还回来：被引用的那条消息在列表里可能已经滚出屏幕，
           // 用户没法"再点一次"把它找回来（技能胶囊至少还能在面板里重新点一遍）。
@@ -5476,11 +5465,11 @@ export default function MobileRemotePage() {
       return;
     }
     if (window.history.length > 1 && !Capacitor.isNativePlatform()) {
-      navigate(-1);
+      void navigate(-1);
     } else if (Capacitor.isNativePlatform()) {
       void CapacitorApp.minimizeApp().catch(() => undefined);
     } else if (!Capacitor.isNativePlatform()) {
-      navigate("/");
+      void navigate("/");
     }
   }
 
@@ -5721,7 +5710,7 @@ export default function MobileRemotePage() {
       </div>
     </header>}
     {refreshStatus && <div className={`mobile-refresh-status mobile-refresh-status-${refreshStatus.state}`} role="status">{refreshStatus.state === "refreshing" && <span className="mobile-refresh-spinner" aria-hidden="true" />}<span className="mobile-refresh-status-text">{refreshStatus.message}</span>{refreshStatus.at && <time dateTime={refreshStatus.at.toISOString()}>{refreshStatus.at.toLocaleTimeString()}</time>}</div>}
-    {mobileUpdate && !updateDismissed && <section className="mobile-update" role="status"><div className="mobile-update-text"><strong>发现新版本 v{mobileUpdate.release.version}</strong><small>当前 v{mobileUpdate.currentVersion}{mobileUpdate.release.size ? ` · ${(mobileUpdate.release.size / 1024 / 1024).toFixed(1)} MB` : ""}{mobileUpdate.release.notes ? ` · ${mobileUpdate.release.notes.slice(0, 40)}` : ""}</small></div><a className="mobile-update-action" href={mobileUpdate.release.url} target="_blank" rel="noreferrer">立即更新</a><button className="mobile-update-dismiss" type="button" onClick={() => setUpdateDismissed(true)} aria-label="稍后提醒" title="稍后提醒">✕</button></section>}
+    {mobileUpdate && !updateDismissed && <section className="mobile-update" role="status"><div className="mobile-update-text"><strong>发现新版本 v{mobileUpdate.release.version}</strong><small>当前 v{mobileUpdate.currentVersion}{mobileUpdate.release.size ? ` · ${(mobileUpdate.release.size / 1024 / 1024).toFixed(1)} MB` : ""}{mobileUpdate.release.notes ? ` · ${mobileUpdate.release.notes.slice(0, 40)}` : ""}</small></div><MobileExternalLink className="mobile-update-action" href={mobileUpdate.release.url}>立即更新</MobileExternalLink><button className="mobile-update-dismiss" type="button" onClick={() => setUpdateDismissed(true)} aria-label="稍后提醒" title="稍后提醒">✕</button></section>}
     {/* 首启（这台手机还没有任何电脑）：给一张空态卡，而不是把配对表单摊在项目列表上。
         与任务队列 / 会话页的空态同族（白底 + 圆形图标 + 一行说明 + 一颗主按钮）；
         没有可选择的项目时连「选择项目」那一段一起不渲染 —— 摆一个空标题加一行灰字

@@ -48,7 +48,7 @@ test("project creation does not require a validation request", () => {
   assert.doesNotMatch(page, /api\("\/api\/projects\/validate"/);
   assert.doesNotMatch(page, /validationRequestRef/);
   assert.match(page, /const createRequestRef = useRef\(0\);/);
-  assert.match(page, /requestID === createRequestRef\.current\) navigate\(`/);
+  assert.match(page, /requestID === createRequestRef\.current\) (?:void )?navigate\(`/);
   assert.match(page, /disabled=\{busy\} onClick=\{returnToRootSelection\}/);
 });
 

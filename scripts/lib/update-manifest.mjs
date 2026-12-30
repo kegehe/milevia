@@ -294,6 +294,35 @@ async function downloadSha256(url) {
   return hash.digest("hex");
 }
 
+async function stageGitHubCLIMirror(release, snapshot) {
+  const { version, mirror, windowsAmd64: { size, sha256: expected } } = release;
+  if (!/^\d+\.\d+\.\d+$/.test(version) || !/^[0-9a-f]{64}$/.test(expected) ||
+      !Number.isSafeInteger(size) || size <= 0 || size > 32 * 1024 * 1024) {
+    throw new Error("GitHub CLI 发布配置无效");
+  }
+  const name = `gh_${version}_windows_amd64.zip`;
+  const url = `${mirror}/${name}`;
+  // A failed probe only rules out reuse. The staged upload still gets a
+  // mandatory readback before the desktop manifest is published.
+  const existingDigest = await downloadSha256(url).catch(() => null);
+  if (existingDigest === expected) return null;
+
+  const body = await fetchInstaller(`https://github.com/cli/cli/releases/download/v${version}/${name}`);
+  if (!body) throw new Error("GitHub CLI 官方发布包不存在");
+  const chunks = [];
+  let received = 0;
+  for await (const chunk of body) {
+    received += chunk.byteLength;
+    if (received > size) throw new Error("GitHub CLI 官方发布包大小不符");
+    chunks.push(chunk);
+  }
+  const content = Buffer.concat(chunks, received);
+  if (received !== size || sha256(content) !== expected) throw new Error("GitHub CLI 官方发布包校验失败");
+  const file = join(snapshot, name);
+  writeFileSync(file, content, { flag: "wx" });
+  return { name, url, file, digest: expected };
+}
+
 function installerDigest(entry) {
   const value = typeof entry.sha256 === "string" ? entry.sha256.trim() : "";
   return /^[0-9a-f]{64}$/i.test(value) ? value.toLowerCase() : null;
@@ -645,7 +674,7 @@ async function verifyDownloads(entries, verified) {
 }
 
 /** 安装包就位并通过下载校验后，在锁内比对基线并原子替换主清单。 */
-async function deployUpdate({ target, downloadBase, baseline, manifest, manifestPath, key, file, fileDigest, prune }) {
+async function deployUpdate({ target, downloadBase, baseline, manifest, manifestPath, key, file, fileDigest, prune, mirrorAsset }) {
   const sep = target.lastIndexOf(":");
   if (sep <= 0 || sep === target.length - 1) {
     throw new Error(`MILEVIA_DEPLOY_TARGET 格式应为 user@host:/path，收到：${target}`);
@@ -674,6 +703,8 @@ async function deployUpdate({ target, downloadBase, baseline, manifest, manifest
   const finalFile = shellQuote(`./${fileName}`);
   const stagedFile = shellQuote(`${stage}/${fileName}`);
   const stagedManifest = shellQuote(`${stage}/latest.json`);
+  const stagedMirror = mirrorAsset ? shellQuote(`${stage}/${mirrorAsset.name}`) : null;
+  const mirrorFile = mirrorAsset ? shellQuote(`./${mirrorAsset.name}`) : null;
   const pendingFile = (digest, shellName) => `.milevia-release-${digest ?? "initial"}-*/${shellName}`;
   const nextDigest = sha256(formatManifest(manifest));
   const replacingPublishedFile = baseline && manifestDownloads(baseline.manifest).some((url) => diskFileNameOf(url) === fileName);
@@ -692,12 +723,18 @@ done`;
   ssh(`mkdir -m 700 -- ${stage}`);
   try {
     console.log(`正在上传安装包与清单至 ${target} …`);
-    execFileSync("scp", [file, manifestPath, `${host}:${dir}/${stage}/`], { stdio: "inherit" });
+    const upload = mirrorAsset ? [file, manifestPath, mirrorAsset.file] : [file, manifestPath];
+    execFileSync("scp", [...upload, `${host}:${dir}/${stage}/`], { stdio: "inherit" });
     withManifestLock(
       baselineDigest,
       ...checkInitialSource,
       `test "${remoteDigest(stagedManifest)}" = '${nextDigest}' || { echo '待发布清单已变化，请重试发布。' >&2; exit 1; }`,
       checkFile(stagedFile),
+      ...(mirrorAsset ? [
+        `test "${remoteDigest(stagedMirror)}" = '${mirrorAsset.digest}' || { echo 'GitHub CLI 镜像校验失败。' >&2; exit 1; }`,
+        `chmod 644 -- ${stagedMirror}`,
+        `mv -fT -- ${stagedMirror} ${mirrorFile}`,
+      ] : []),
       `chmod 644 -- ${stagedFile} ${stagedManifest}`,
       replacingPublishedFile || !baseline
         ? `if [ -e ${finalFile} ]; then
@@ -717,6 +754,9 @@ fi`
     if (!publicDigest) throw new Error(`安装包下载返回 HTTP 404：${downloadUrl}`);
     if (publicDigest !== fileDigest) {
       throw new Error(`主源下载内容与上传安装包不一致：${downloadUrl}`);
+    }
+    if (mirrorAsset && await downloadSha256(mirrorAsset.url) !== mirrorAsset.digest) {
+      throw new Error(`主源 GitHub CLI 镜像回读校验失败：${mirrorAsset.url}`);
     }
     verified.add(JSON.stringify([downloadUrl, installerDigest(ownEntry)]));
     withManifestLock(
@@ -745,7 +785,7 @@ done`,
       console.warn(`〔警告〕请在回读主源后确认 ${fileName} 是否仍需要保留。`);
     }
     try {
-      ssh(`rm -f -- ${stagedFile} ${stagedManifest}`, `rmdir -- ${stage}`);
+      ssh(`rm -f -- ${stagedFile} ${stagedManifest}${stagedMirror ? ` ${stagedMirror}` : ""}`, `rmdir -- ${stage}`);
     } catch {
       console.warn(`〔警告〕暂存目录 ${host}:${dir}/${stage} 清理失败。`);
     }
@@ -780,16 +820,18 @@ done`));
 }
 
 /** 主源与 GitHub 共用本次发布的副本，本地预览和后续构建可独立更新。 */
-export async function publishRelease({ repoRoot, downloadBase, target, baseline, manifest, key, file, fileDigest, prune, title, notes }) {
+export async function publishRelease({ repoRoot, downloadBase, target, baseline, manifest, key, file, fileDigest, prune, title, notes, githubCLI }) {
   const snapshot = mkdtempSync(join(repoRoot, "release", ".publish-"));
   const stagedFile = join(snapshot, basename(file));
   const manifestPath = join(snapshot, "latest.json");
+  let mirrorAsset;
   try {
     copyFileSync(file, stagedFile);
     if (fileSha256(stagedFile) !== fileDigest) throw new Error("安装包在生成发布副本时发生变化，请重试发布。");
     writeManifest(manifestPath, manifest);
+    if (githubCLI) mirrorAsset = await stageGitHubCLIMirror(githubCLI, snapshot);
     const published = await deployUpdate({
-      target, downloadBase, baseline, manifest, manifestPath, key, file: stagedFile, fileDigest, prune,
+      target, downloadBase, baseline, manifest, manifestPath, key, file: stagedFile, fileDigest, prune, mirrorAsset,
     });
     await publishFallbackManifest({
       repoRoot, downloadBase, manifest: published, key, title, notes, file: stagedFile, fileDigest,
@@ -810,6 +852,7 @@ export async function publishRelease({ repoRoot, downloadBase, target, baseline,
     try {
       rmSync(manifestPath, { force: true });
       rmSync(stagedFile, { force: true });
+      if (mirrorAsset) rmSync(mirrorAsset.file, { force: true });
       rmdirSync(snapshot);
     } catch (error) {
       console.warn(`〔警告〕本地发布副本清理失败：${snapshot}（${error.message}）`);

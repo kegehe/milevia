@@ -270,6 +270,7 @@ console.log(`已生成自建源清单：${selfHostedManifestPath}（url 指向 $
 
 /* ── 5. 发布：自建源 + GitHub Release 资产 ───────────────── */
 if (deploy) {
+  const githubCLI = readJson(join(repoRoot, "apps/control-server/internal/app/github-cli-release.json"));
   await publishRelease({
     repoRoot,
     target: deployTarget,
@@ -282,6 +283,7 @@ if (deploy) {
     file: installer,
     fileDigest: installerDigest,
     prune: ["Milevia_*_x64-setup.exe", "Milevia_*_x64_en-US.msi"],
+    githubCLI: downloadBase === githubCLI.mirror ? githubCLI : undefined,
   });
 } else {
   console.log("\n本地打包完成。正式发布请设置 MILEVIA_DEPLOY_TARGET，再加 --deploy 重跑；已有安装包可用 --no-build。");

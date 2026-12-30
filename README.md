@@ -218,6 +218,8 @@ pnpm --filter @milevia/web exec tsc --noEmit -p ../../packages/sdk/tsconfig.json
 pnpm --filter @milevia/web build
 ```
 
+在仓库根目录运行 `pnpm lint` 可检查 Web 和 SDK 源码、三个 Go 模块的格式和 lint 规则本身。前端检查覆盖统一下拉和确认控件、跨平台外链、Hooks、未使用代码、未处理的 Promise 和可静态检查的无障碍属性。Hook 依赖项问题在终端和 CI 中以警告显示，其他规则报错会使检查失败。本地需要 Node.js 22.x（至少 22.13）或 Node.js 24 及以上，并在 PATH 中提供 Go 工具链。
+
 ### 桌面端开发
 
 ```powershell

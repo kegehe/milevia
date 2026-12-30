@@ -20,6 +20,12 @@ const projectBotTurnTimeout = 4 * time.Minute
 
 type projectBotRuntime struct {
 	wake             chan struct{}
+	mediaWake        chan struct{}
+	mediaMu          sync.Mutex
+	mediaID          string
+	mediaAssignment  string
+	mediaEvent       int64
+	mediaCancel      context.CancelFunc
 	done             chan struct{}
 	mu               sync.Mutex
 	work, peer, chat projectBotRunningTurn
@@ -35,10 +41,19 @@ type projectBotRunningTurn struct {
 
 // The caller holds mu so a stop cannot race the process resume handshake.
 func (b *projectBotRuntime) cancelAssignment(id string) {
+	b.cancelMediaAssignment(id, 0)
 	for _, running := range [...]projectBotRunningTurn{b.work, b.peer, b.chat} {
 		if running.assignment == id && running.cancel != nil {
 			running.cancel()
 		}
+	}
+}
+
+func (b *projectBotRuntime) cancelMediaAssignment(id string, through int64) {
+	b.mediaMu.Lock()
+	defer b.mediaMu.Unlock()
+	if b.mediaAssignment == id && b.mediaCancel != nil && (through == 0 || b.mediaEvent <= through) {
+		b.mediaCancel()
 	}
 }
 
@@ -118,8 +133,9 @@ func (s *Server) startProjectBot() {
 	if s.config.DisableProjectBotWorker || runtime.GOOS != "windows" {
 		return
 	}
-	b := &projectBotRuntime{wake: make(chan struct{}, 1), done: make(chan struct{})}
+	b := &projectBotRuntime{wake: make(chan struct{}, 1), mediaWake: make(chan struct{}, 1), done: make(chan struct{})}
 	s.projectBot = b
+	s.startProjectMemory()
 	go s.runProjectBot(b, s.executeProjectBotTurn)
 }
 
@@ -127,6 +143,9 @@ func (s *Server) runProjectBot(b *projectBotRuntime, execute func(context.Contex
 	defer close(b.done)
 	var running sync.WaitGroup
 	defer running.Wait()
+	if b.mediaWake != nil {
+		running.Go(func() { s.runProjectBotMedia(b) })
+	}
 	s.recoverProjectBot(s.runtimeCtx)
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
@@ -187,7 +206,12 @@ func (s *Server) runProjectBot(b *projectBotRuntime, execute func(context.Contex
 }
 
 func (s *Server) wakeProjectBot() {
+	s.wakeProjectMemory()
 	if b := s.projectBot; b != nil {
+		select {
+		case b.mediaWake <- struct{}{}:
+		default:
+		}
 		select {
 		case b.wake <- struct{}{}:
 		default:
@@ -232,8 +256,12 @@ func (s *Server) claimProjectBotTurn(ctx context.Context) (projectBotTurn, error
 select `+projectBotAssignmentFields+` from candidates a
 where not exists(select 1 from project_bot_wakeups w where w.assignment_id=a.id
  and w.lane=case when has_chat then 'chat' else 'work' end and w.ready_at>?)
-and ((? and has_chat and a.state in ('open','paused','stopped'))
+and ((? and has_chat and a.state in ('open','paused','stopped') and not exists(
+ select 1 from project_bot_media m join project_bot_events e on e.id=m.event_id
+ where e.assignment_id=a.id and e.kind='chat' and e.id>a.chat_cursor and m.state in ('queued','processing')))
 or (? and not has_chat and a.active='' and a.state='open'
+and not exists(select 1 from project_bot_media m join project_bot_events e on e.id=m.event_id
+ where e.assignment_id=a.id and e.kind in ('answer','work','code') and m.state in ('queued','processing'))
 and not exists(select 1 from project_bot_candidates c join project_bot_checks k on k.candidate_id=c.id where c.assignment_id=a.id and k.state in ('running','unknown'))
 and (a.coord=1 or (a.pending_goal_version=a.result_version and a.result_version>0
  and exists(select 1 from project_bot_tasks where assignment_id=a.id and kind='code' and state='done')
@@ -302,6 +330,12 @@ where assignment_id=? and lane=case when ? then 'chat' else 'work' end),0)`, a.I
 				return projectBotTurn{}, err
 			}
 			turn.GoalProofCount, turn.GoalConfirmedCount = projectBotGoalProgress(goals)
+			acceptance, err := loadProjectBotAcceptance(ctx, tx, a)
+			if err != nil {
+				return projectBotTurn{}, err
+			}
+			passed, _ := acceptance.progress()
+			turn.GoalProofCount += passed
 		}
 	}
 	var review bool
@@ -334,7 +368,7 @@ where assignment_id=? and lane=case when ? then 'chat' else 'work' end),0)`, a.I
 		turn.CodeTask = kind == "code"
 	}
 	if turn.TaskID != "" {
-		if _, err := tx.ExecContext(ctx, `update project_bot_tasks set state='running',attempts=attempts+1,report='' where id=?`, turn.TaskID); err != nil {
+		if _, err := tx.ExecContext(ctx, `update project_bot_tasks set state='running',attempts=attempts+1,report='',report_dependencies='[]' where id=?`, turn.TaskID); err != nil {
 			return projectBotTurn{}, err
 		}
 		if err := syncProjectBotBoardTasks(ctx, tx, a.ID); err != nil {
@@ -527,7 +561,7 @@ func (s *Server) finishProjectBotTurn(ctx context.Context, turn projectBotTurn, 
 				failed = false
 			}
 		}
-		return finishProjectBotChat(ctx, tx, a, turn, output, quiet, failed, runErr)
+		return finishProjectBotChat(ctx, tx, a, turn, output, quiet, failed, runErr, activity.memoryDependencies)
 	}
 	stopRequested := a.State == "stopping" || a.State == "stop_uncertain"
 	if !quiet {
@@ -685,12 +719,18 @@ where id=? and state in ('running','reported','pausing','cancelling')`, stopRequ
 					return err
 				}
 				proofs, confirmed := projectBotGoalProgress(goals)
-				if len(goals) > 0 && confirmed == len(goals) {
+				acceptance, err := loadProjectBotAcceptance(ctx, tx, a)
+				if err != nil {
+					return err
+				}
+				passed, missing := acceptance.progress()
+				proofs += passed
+				if len(goals) > 0 && confirmed == len(goals) && missing == "" {
 					// A check later in this same turn can invalidate an earlier signoff.
 					if _, err := tx.ExecContext(ctx, "update project_bot_assignments set pending_goal_version=0 where id=?", a.ID); err != nil {
 						return err
 					}
-				} else if confirmed < len(goals) {
+				} else if confirmed < len(goals) || missing != "" {
 					output = ""
 					if proofs <= turn.GoalProofCount && confirmed <= turn.GoalConfirmedCount {
 						newFailure, err := projectBotHasNewResultFailure(ctx, tx, a, turn.GoalCheckAfter)
@@ -698,7 +738,7 @@ where id=? and state in ('running','reported','pausing','cancelling')`, stopRequ
 							return err
 						}
 						if !newFailure {
-							if err := askProjectBotFinalQuestion(ctx, tx, a, goals); err != nil {
+							if err := askProjectBotFinalQuestion(ctx, tx, a, goals, missing); err != nil {
 								return err
 							}
 						}
@@ -708,7 +748,7 @@ where id=? and state in ('running','reported','pausing','cancelling')`, stopRequ
 		}
 	}
 	if output != "" && runErr == nil && turn.TaskID == "" && !stopRequested && state != "stopped" {
-		if err := appendProjectBotEvent(ctx, tx, a.ID, "bot", output, ""); err != nil {
+		if err := appendProjectBotEvent(ctx, tx, a.ID, "bot", output, "", activity.memoryDependencies...); err != nil {
 			return err
 		}
 	}
@@ -734,11 +774,8 @@ where id=? and state in ('running','reported','pausing','cancelling')`, stopRequ
 			}
 		}
 	}
-	if state == "open" && runErr == nil && turn.TaskID == "" && turn.AllowWork && a.requirements == turn.Requirements && !a.work && !a.coord && a.chatActive == "" {
-		if err := askAboutProjectBotBlockers(ctx, tx, a.ID); err != nil {
-			return err
-		}
-		if err := syncProjectBotBoardTasks(ctx, tx, a.ID); err != nil {
+	if state == "open" && runErr == nil && turn.TaskID == "" && turn.AllowWork && a.requirements == turn.Requirements && !a.work && !a.coord {
+		if err := finishProjectBotBlockers(ctx, tx, a); err != nil {
 			return err
 		}
 	}
@@ -856,7 +893,7 @@ func questionProjectBotUnchangedReviews(ctx context.Context, tx *sql.Tx, assignm
 	return nil
 }
 
-func finishProjectBotChat(ctx context.Context, tx *sql.Tx, a projectBotAssignment, turn projectBotTurn, output string, quiet, failed bool, runErr error) error {
+func finishProjectBotChat(ctx context.Context, tx *sql.Tx, a projectBotAssignment, turn projectBotTurn, output string, quiet, failed bool, runErr error, refs []projectMemoryRef) error {
 	stopping := a.State == "stopping" || a.State == "stop_uncertain"
 	state := a.State
 	chatCursor, chatNeedsRetry := a.chatCursor, a.chatNeedsRetry
@@ -917,7 +954,7 @@ func finishProjectBotChat(ctx context.Context, tx *sql.Tx, a projectBotAssignmen
 		}
 	}
 	if output != "" && runErr == nil && !stopping && turn.ChatThrough > a.chatCursor {
-		if err := appendProjectBotEvent(ctx, tx, a.ID, "bot", output, ""); err != nil {
+		if err := appendProjectBotEvent(ctx, tx, a.ID, "bot", output, "", refs...); err != nil {
 			return err
 		}
 	}
@@ -928,6 +965,13 @@ func finishProjectBotChat(ctx context.Context, tx *sql.Tx, a projectBotAssignmen
 	}
 	if _, err := tx.ExecContext(ctx, `update project_bot_assignments set state=?,chat_active='',chat_cursor=?,chat_needs_retry=? where id=?`, state, chatCursor, chatNeedsRetry, a.ID); err != nil {
 		return err
+	}
+	if state == "open" && chatCursor > a.chatCursor && a.active == "" && !a.coord && !a.work {
+		// Finish work that the coordinator deferred while chat handled new input.
+		a.chatCursor = chatCursor
+		if err := finishProjectBotBlockers(ctx, tx, a); err != nil {
+			return err
+		}
 	}
 	if err := touchProjectBot(ctx, tx, a.ID); err != nil {
 		return err
@@ -992,6 +1036,9 @@ func (s *Server) projectBotControlHTTP(w http.ResponseWriter, r *http.Request) {
 		writeProjectBotError(w, err)
 		return
 	}
+	if input.Action == "stop" || input.Action == "pause" {
+		s.cancelProjectMemoryAssignment(id)
+	}
 	if b != nil && input.Action == "stop" {
 		b.cancelAssignment(id)
 	}
@@ -1050,6 +1097,10 @@ func (s *Server) controlProjectBot(ctx context.Context, projectID, id, action st
 }
 
 func stopProjectBotTx(ctx context.Context, tx *sql.Tx, a projectBotAssignment, messageID int64) error {
+	if _, err := tx.ExecContext(ctx, `update project_bot_media set state='cancelled',attempt='',error='' where state in ('queued','processing')
+and event_id in (select id from project_bot_events where assignment_id=? and (?=0 or id<=?))`, a.ID, messageID, messageID); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, "delete from project_bot_planner_faults where assignment_id=?", a.ID); err != nil {
 		return err
 	}

@@ -35,17 +35,19 @@ func projectBotPromptTasks(tasks []projectBotTask) []projectBotTask {
 }
 
 type projectBotChatAction struct {
-	MessageID    int64
-	TaskID       string
-	QuestionID   string
-	Control      string
-	Title        string
-	Text         string
-	Kind         string
-	Priority     *int
-	Dependencies []string
-	CargoTest    []string `json:",omitempty"`
-	BoardTaskID  string   `json:",omitempty"`
+	MessageID         int64
+	TaskID            string
+	QuestionID        string
+	Control           string
+	Title             string
+	Text              string
+	Kind              string
+	Priority          *int
+	Dependencies      []string
+	CargoTest         []string                    `json:",omitempty"`
+	BoardTaskID       string                      `json:",omitempty"`
+	Acceptance        []projectBotAcceptanceCheck `json:",omitempty"`
+	requireAcceptance bool
 }
 
 type projectBotChatReceipt struct {
@@ -208,7 +210,11 @@ order by ref.id`, a.ID, a.chatCursor, through)
 			messages[index].References = append(messages[index].References, ref)
 		}
 	}
-	return messages, refs.Err()
+	if err := refs.Err(); err != nil {
+		return nil, err
+	}
+	refs.Close()
+	return messages, attachProjectBotMedia(ctx, tx, a.ID, messages)
 }
 
 func projectBotHasPendingChat(ctx context.Context, q sqlQueryer, a projectBotAssignment) (bool, error) {
@@ -271,7 +277,7 @@ func projectBotSimpleProgress(detail projectBotDetail, messages []projectBotEven
 		return "", false
 	}
 	for _, message := range messages {
-		if len(message.References) != 0 || !projectBotProgressQuestion(message.Text) {
+		if len(message.References) != 0 || len(message.Media) != 0 || !projectBotProgressQuestion(message.Text) {
 			return "", false
 		}
 	}
@@ -441,19 +447,6 @@ func shareProjectBotResults(ctx context.Context, tx *sql.Tx, a projectBotAssignm
 	return reply, err
 }
 
-func rememberProjectBotPreferences(ctx context.Context, tx *sql.Tx, a projectBotAssignment, preferences string) (string, error) {
-	if preferences != "" && !botTextOK(preferences, projectBotRulesLimit) {
-		return "", errors.New("项目规则过长或包含无效字符")
-	}
-	if _, err := tx.ExecContext(ctx, `update project_bot_settings set rules=? where project_id=?`, preferences, a.ProjectID); err != nil {
-		return "", err
-	}
-	if _, err := tx.ExecContext(ctx, `update project_bot_assignments set rules=? where id=?`, preferences, a.ID); err != nil {
-		return "", err
-	}
-	return "项目偏好已保存", nil
-}
-
 func (b *projectBotBridge) findBoardTasks(ctx context.Context, search string) (string, error) {
 	search = strings.TrimSpace(search)
 	if search != "" && !botTextOK(search, 160) {
@@ -494,7 +487,7 @@ func (b *projectBotBridge) findPreviousWork(ctx context.Context, search string) 
 	if !botTextOK(search, 160) {
 		return "", errors.New("请填写要查找的任务标题")
 	}
-	rows, err := b.server.db.QueryContext(ctx, `select id,title,instruction,state,report from project_bot_tasks
+	rows, err := b.server.db.QueryContext(ctx, `select id,title,instruction,state,report,report_dependencies from project_bot_tasks
 where assignment_id=? and instr(lower(title),lower(?))>0 order by rowid desc limit 12`, b.turn.Assignment.ID, search)
 	if err != nil {
 		return "", err
@@ -503,7 +496,7 @@ where assignment_id=? and instr(lower(title),lower(?))>0 order by rowid desc lim
 	tasks := []projectBotTask{}
 	for rows.Next() {
 		var task projectBotTask
-		if err := rows.Scan(&task.ID, &task.Title, &task.Instruction, &task.State, &task.Report); err != nil {
+		if err := rows.Scan(&task.ID, &task.Title, &task.Instruction, &task.State, &task.Report, &task.reportDependencies); err != nil {
 			return "", err
 		}
 		task.Report = truncateBotRunes(task.Report, 2000)
@@ -512,6 +505,13 @@ where assignment_id=? and instr(lower(title),lower(?))>0 order by rowid desc lim
 	if err := rows.Err(); err != nil {
 		return "", err
 	}
+	// Release the single SQLite connection before validating report sources.
+	if err := rows.Close(); err != nil {
+		return "", err
+	}
+	lookup, cancel := context.WithTimeout(ctx, projectMemorySnapshotTimeout)
+	defer cancel()
+	filterProjectBotReports(tasks, b.projectMemoryReplayFilter(lookup))
 	raw, err := json.Marshal(tasks)
 	return string(raw), err
 }

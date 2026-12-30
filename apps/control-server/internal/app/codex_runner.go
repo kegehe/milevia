@@ -339,8 +339,10 @@ func (r *codexCLIRunner) Run(ctx context.Context, request AgentRunRequest, sink 
 	if err != nil {
 		return fmt.Errorf("open Codex stderr: %w", err)
 	}
-	sink, finishContext := observeCodexContext(ctx, sink, localCodexRollouts(localCodexHome(codexHomeEnv(cmd.Environ()), cmd.Dir)), nil, false)
+	codexHome := localCodexHome(codexHomeEnv(cmd.Environ()), cmd.Dir)
+	sink, finishContext := observeCodexContext(ctx, sink, localCodexRollouts(codexHome), nil, false)
 	defer finishContext()
+	images := &codexGeneratedImages{home: codexHome, launched: time.Now()}
 	if err := startOrdinaryCLICommand(ctx, cmd, r.config); err != nil {
 		return fmt.Errorf("start Codex: %w", err)
 	}
@@ -358,7 +360,7 @@ func (r *codexCLIRunner) Run(ctx context.Context, request AgentRunRequest, sink 
 	go watchAgentProcess(ctx, cmd, completion.done, done, stdout, stderr)
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); readCodexJSONL(ctx, stdout, sink, request.ProjectPath, completion) }()
+	go func() { defer wg.Done(); readCodexStream(ctx, stdout, sink, request.ProjectPath, completion, images) }()
 	go func() { defer wg.Done(); readCodexStderr(stderr, sink) }()
 	wg.Wait()
 	err = waitOrdinaryCLICommand(cmd)
@@ -832,6 +834,11 @@ func readCodexJSONL(ctx context.Context, reader io.Reader, sink AgentRunSink, pr
 	if len(completions) > 0 {
 		completion = completions[0]
 	}
+	readCodexStream(ctx, reader, sink, projectPath, completion, nil)
+}
+
+func readCodexStream(ctx context.Context, reader io.Reader, sink AgentRunSink, projectPath string, completion *codexTurnCompletion, images *codexGeneratedImages) {
+	var pendingImage bool
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
 	for scanner.Scan() {
@@ -845,8 +852,9 @@ func readCodexJSONL(ctx context.Context, reader io.Reader, sink AgentRunSink, pr
 			ThreadID string          `json:"thread_id"`
 			UnixMS   json.RawMessage `json:"unix_ms"`
 			Item     struct {
-				Type    string `json:"type"`
-				Text    string `json:"text"`
+				Type    string          `json:"type"`
+				Tool    json.RawMessage `json:"tool"`
+				Text    string          `json:"text"`
 				Changes []struct {
 					Path string `json:"path"`
 					Kind string `json:"kind"`
@@ -876,13 +884,22 @@ func readCodexJSONL(ctx context.Context, reader io.Reader, sink AgentRunSink, pr
 		sink.Event(event.Type, emitted)
 		media.emit(sink)
 		if event.Type == "thread.started" && event.ThreadID != "" {
+			if images != nil {
+				images.setThread(event.ThreadID)
+			}
 			sink.SessionIdentified(event.ThreadID)
 			sink.SessionInitialized()
+		}
+		if images != nil && len(media) == 0 && event.Type == "item.completed" && event.Item.Type == "tool_call" && bytes.Equal(event.Item.Tool, []byte(`"image_generation"`)) {
+			pendingImage = !images.capture(ctx, sink)
 		}
 		if event.Type == "item.completed" && event.Item.Type == "agent_message" && strings.TrimSpace(event.Item.Text) != "" {
 			sink.AssistantText(event.Item.Text, "")
 		}
 		if event.Type == "turn.completed" {
+			if pendingImage {
+				images.capture(ctx, sink)
+			}
 			completion.finish()
 		}
 	}

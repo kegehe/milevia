@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -154,12 +155,15 @@ func (s *Server) runPromptOptimization(ctx context.Context, project Project, con
 		PermissionMode: "read_only", SkipSessionID: true, PromptViaStdin: true,
 		PromptOptimization: true, OutputSchema: promptOptimizationSchema,
 	}
-	sink := &assistantTextSink{}
+	sink := &promptOptimizationSink{}
 	err = runner.Run(ctx, request, sink)
 	if cause := context.Cause(ctx); cause != nil {
 		return promptOptimizationText{}, cause
 	}
 	if err != nil {
+		if agentID == "codex" && strings.HasPrefix(err.Error(), codexExitPrefix) {
+			return promptOptimizationText{}, sink.codexFailure(err)
+		}
 		return promptOptimizationText{}, err
 	}
 	var result promptOptimizationText
@@ -170,6 +174,78 @@ func (s *Server) runPromptOptimization(ctx context.Context, project Project, con
 		}
 	}
 	return promptOptimizationText{}, errors.New("AI 没有返回可用的提示词，请重试。")
+}
+
+// Keep CLI diagnostics out of the draft and the HTTP response. Only return
+// fixed hints for recognizable failures, preferring the terminal event over
+// startup notices and transient reconnects on the other pipe.
+type promptOptimizationSink struct {
+	assistantTextSink
+	terminalHint string
+	startupHint  string
+}
+
+func (sink *promptOptimizationSink) Event(kind string, raw json.RawMessage) {
+	if kind != "turn.failed" && kind != "stderr" {
+		return
+	}
+	var event struct {
+		Message string `json:"message"`
+		Error   struct {
+			Message string `json:"message"`
+			Code    string `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &event) != nil {
+		return
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if kind == "turn.failed" {
+		sink.terminalHint = promptOptimizationCodexHint(event.Error.Code, event.Error.Message)
+	} else if hint := promptOptimizationCodexHint("", event.Message); hint != "" {
+		sink.startupHint = hint
+	}
+}
+
+func (sink *promptOptimizationSink) codexFailure(err error) error {
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	hint := sink.terminalHint
+	if hint == "" {
+		hint = sink.startupHint
+	}
+	if hint == "" {
+		return err
+	}
+	return fmt.Errorf("%s（%w）", hint, err)
+}
+
+func promptOptimizationCodexHint(code, message string) string {
+	// Some providers put the entire JSON error envelope in error.message.
+	var envelope struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if code == "" && strings.HasPrefix(message, "{") && json.Unmarshal([]byte(message), &envelope) == nil {
+		code = envelope.Error.Code
+	}
+	msg := strings.ToLower(message)
+	switch {
+	case code == "model_not_supported", code == "model_not_found", strings.Contains(msg, "model is not supported"), strings.Contains(msg, "model is not available"):
+		return "当前会话所选模型不可用，请核对模型和账号权限。"
+	case code == "invalid_api_key", strings.Contains(msg, "unexpected status 401"), strings.Contains(msg, "not logged in"):
+		return "Codex 身份验证失败，请检查当前会话的登录或凭据。"
+	case code == "insufficient_quota", code == "usage_limit_reached", strings.Contains(msg, "usage limit has been reached"):
+		return "Codex 可用额度不足，请检查当前账号的用量。"
+	case strings.Contains(msg, "failed to read ca certificate file"), strings.Contains(msg, "failed to load ca certificate"):
+		return "Codex 无法读取自定义 CA 证书，请检查启动桌面应用时的证书配置。"
+	case strings.Contains(msg, "unexpected argument"), strings.Contains(msg, "unknown feature flag"):
+		return "当前 Codex CLI 不支持提示词优化的启动参数，请检查 CLI 版本。"
+	default:
+		return ""
+	}
 }
 
 func (s *Server) reservePromptOptimizationQuota(ctx context.Context, project Project, agentID string, profile *AgentRuntimeProfile, routeRevisionID, runID string, cancel context.CancelCauseFunc) (func(), error) {

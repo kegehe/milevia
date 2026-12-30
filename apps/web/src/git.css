@@ -256,9 +256,182 @@
   white-space: break-spaces;
   overflow-wrap: anywhere;
 }
-.github-ci-setup { display: grid; gap: 10px; justify-items: start; width: min(100%, 38rem); padding: 16px; color: #4a685d; }
-.github-ci-setup p { margin: 0; overflow-wrap: anywhere; }
-.github-ci-code { user-select: all; padding: 5px 9px; border-radius: 5px; background: #eaf5ee; color: #21483d; font-size: 18px; font-weight: 700; }
+/* 未安装、未登录和授权中共用一个落点，矮窗口由工作台正文滚动。 */
+.github-ci:has(> .github-ci-setup) { min-height: 100%; grid-template-rows: auto 1fr; }
+.github-ci:has(> .github-ci-setup) .github-ci-repository { gap: 8px; }
+.github-ci:has(> .github-ci-setup) .github-ci-repository strong {
+  flex-basis: 0;
+  color: #345449;
+  font-size: 14px;
+}
+.github-ci:has(> .github-ci-setup) .github-ci-repository button.secondary {
+  min-height: 32px;
+  border-radius: 99px;
+  padding: 6px 13px;
+  font-size: 12px;
+}
+.github-ci-setup {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  place-self: center;
+  gap: 12px;
+  width: min(100%, 32rem);
+  margin-block: 8px clamp(12px, 7vh, 72px);
+  padding: 30px 36px 0;
+  overflow-wrap: anywhere;
+  text-align: center;
+  color: #49675d;
+  font-size: 14px;
+  line-height: 1.7;
+  border-radius: 18px;
+  border-color: #e0ebe4;
+  background: radial-gradient(ellipse 62% 42% at 50% 0, #ecf8f1, transparent), #fff;
+  box-shadow: 0 8px 28px -10px rgb(24 65 48 / 12%), 0 2px 5px rgb(24 65 48 / 3%);
+}
+.github-ci-emblem {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: min(100%, 188px);
+  height: 86px;
+  margin-bottom: 2px;
+}
+.github-ci-emblem::before, .github-ci-emblem::after {
+  content: "";
+  position: absolute;
+  top: 24px;
+  left: 0;
+  right: 0;
+  height: 32px;
+  border: 1.5px solid #85ba9f;
+  border-radius: 22px 7px 22px 7px;
+  transform: skewX(-22deg);
+}
+.github-ci-emblem::after {
+  inset: 15px 9% auto;
+  height: 42px;
+  border-style: dashed;
+  border-color: #a7cbba;
+  border-radius: 5px 22px 5px 22px;
+  transform: skewX(26deg);
+}
+.github-ci-terminal {
+  position: relative;
+  z-index: 1;
+  width: 78px;
+  height: 60px;
+  border: 1px solid #214e40;
+  border-radius: 12px;
+  background: linear-gradient(to bottom, #214e40 16px, #193c33 16px);
+}
+.github-ci-terminal::before {
+  content: "";
+  position: absolute;
+  top: 6px;
+  left: 8px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #a5e8cb;
+  box-shadow: 8px 0 #8bb7a6, 16px 0 #8bb7a6;
+}
+.github-ci-terminal::after {
+  content: "›_";
+  position: absolute;
+  top: 19px;
+  left: 12px;
+  color: #9de7c4;
+  font: 700 25px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.github-ci-logo {
+  position: absolute;
+  z-index: 2;
+  left: 54%;
+  top: 47%;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 2px 10px rgb(22 73 51 / 14%), 0 0 0 1px rgb(29 89 62 / 6%);
+}
+.github-ci-setup h2 { font-size: 21px; line-height: 1.35; letter-spacing: -.02em; color: #193c33; }
+.github-ci-setup p { margin: 0; max-width: 100%; text-wrap: pretty; }
+.github-ci-setup .github-ci-actions { justify-content: center; gap: 10px; margin: 10px 0 0; }
+.github-ci-setup .github-ci-actions > * {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 18px;
+  border-radius: 99px;
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.4;
+  text-decoration: none;
+}
+.github-ci-setup .github-ci-install, .github-ci-setup .primary:not(:disabled) {
+  background: #247954;
+  color: white;
+  box-shadow: 0 3px 8px rgb(25 95 64 / 14%);
+}
+.github-ci-setup .github-ci-install:hover, .github-ci-setup .primary:hover:not(:disabled) { background: #1b6346; }
+.github-ci-setup .secondary { border-color: #d2e1d9; background: white; color: #315749; }
+.github-ci-setup .secondary:hover:not(:disabled, [aria-disabled="true"]) { border-color: #a8c8ba; background: #f1f8f4; }
+.github-ci-setup .secondary[aria-disabled="true"] { color: #617b71; background: #f4f8f5; cursor: wait; }
+.github-ci-setup :is(a, button):focus-visible { outline: 2px solid #247954; outline-offset: 4px; }
+.github-ci-setup-status:empty { margin-block-end: -12px; }
+.github-ci-setup [role="status"], .github-ci-setup [role="alert"] { font-size: 13px; }
+.github-ci-setup [role="alert"] { color: #a13034; }
+.github-ci-install-progress { width: min(240px, 100%); height: 10px; accent-color: #247954; }
+.github-ci-setup footer {
+  width: 100%;
+  margin-top: 12px;
+  padding: 15px 0 18px;
+  border-top: 1px solid #e5eee8;
+}
+.github-ci-setup footer a, .github-ci-cancel {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  color: #396957;
+  text-decoration: none;
+  font-size: 13px;
+  font-weight: 600;
+}
+.github-ci-setup footer a:hover, .github-ci-cancel:hover { text-decoration: underline; }
+.github-ci-cancel { border: 0; background: none; color: #526f65; }
+.github-ci-code { user-select: all; padding: 6px 14px; border-radius: 8px; background: #eaf5ee; color: #21483d; font-size: 18px; letter-spacing: .1em; font-weight: 700; }
+.github-ci-setup:not(:has(footer)) { padding-bottom: 30px; }
+@media (prefers-reduced-motion: no-preference) {
+  .github-ci-setup .secondary[aria-disabled="true"] svg { animation: git-spin .9s linear infinite; }
+}
+@container github-ci (max-width: 28rem) {
+  .github-ci-setup { padding: 20px 18px 0; margin-block: 4px 12px; font-size: 13px; }
+  .github-ci-setup h2 { font-size: 19px; }
+  .github-ci-setup .github-ci-actions { width: 100%; }
+  .github-ci-setup .github-ci-actions > * { flex: 1 1 auto; min-height: 42px; padding-inline: 12px; }
+  .github-ci-setup:not(:has(footer)) { padding-bottom: 20px; }
+}
+@container github-ci (max-width: 21rem) {
+  .github-ci-setup { gap: 9px; padding-top: 16px; }
+  .github-ci-emblem { width: min(100%, 140px); height: 64px; }
+  .github-ci-emblem::before, .github-ci-emblem::after { top: 15px; height: 25px; }
+  .github-ci-terminal { transform: scale(.78); }
+  .github-ci-logo { transform: scale(.8); transform-origin: top left; }
+  .github-ci-setup .github-ci-actions { margin-top: 5px; }
+  .github-ci-setup .github-ci-actions > * { flex-basis: 100%; }
+  .github-ci-setup-status:empty { margin-block-end: -9px; }
+  .github-ci-setup footer { margin-top: 8px; padding-block: 11px 14px; }
+}
+@media (max-height: 520px) {
+  @container github-ci (max-width: 25rem) {
+    .github-ci-setup .github-ci-emblem { display: none; }
+  }
+}
 
 @container github-ci (max-width: 42rem) {
   .github-ci-grid { grid-template-columns: minmax(0, 1fr); }

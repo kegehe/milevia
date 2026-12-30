@@ -264,8 +264,8 @@ fn open_window(app: &AppHandle, focus: bool) -> Result<(), String> {
     let (base, token) = crate::sidecar_snapshot(app).ok_or("本机控制服务未就绪")?;
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("index.html".into()))
         .title("Milevia 桌面助手")
-        .inner_size(500.0, 680.0)
-        .min_inner_size(400.0, 460.0)
+        .inner_size(420.0, 310.0)
+        .min_inner_size(330.0, 275.0)
         .always_on_top(true)
         .focused(focus)
         .use_https_scheme(true)
@@ -419,8 +419,14 @@ async fn handle_request(
         Request::Timings => Ok(json!(assistant.0.lock().unwrap().timings)),
         Request::Windows => {
             let windows = worker(windows_native::windows).await?;
-            assistant.0.lock().unwrap().windows = windows.clone();
-            Ok(json!(windows))
+            let choices = windows
+                .iter()
+                .map(|window| {
+                    json!({"id": window.id, "title": window.title, "foreground": window.foreground()})
+                })
+                .collect::<Vec<_>>();
+            assistant.0.lock().unwrap().windows = windows;
+            Ok(json!(choices))
         }
         Request::Select { id } => {
             let (target, intent) = {
@@ -667,11 +673,13 @@ fn propose(
         "{} · {}",
         match action.kind.as_str() {
             "invoke" => "点击",
-            "scroll" => "滚动",
+            "scroll" if action.down => "向下滚动",
+            "scroll" => "向上滚动",
             _ => "写入空白编辑框",
         },
         control.name
     );
+    let scroll = action.kind == "scroll";
     let text = action.text.clone();
     state.proposal = Some(Proposal {
         id: id.clone(),
@@ -681,7 +689,7 @@ fn propose(
         created: Instant::now(),
         presented: false,
     });
-    Ok(json!({"id":id,"description":description,"text":text}))
+    Ok(json!({"id":id,"description":description,"text":text,"scroll":scroll}))
 }
 
 fn risky_button(name: &str) -> bool {
@@ -719,46 +727,116 @@ fn risky_button(name: &str) -> bool {
 }
 
 async fn local(assistant: &Assistant, input: &str) -> Result<Value, String> {
-    let text = input.trim().trim_end_matches(['。', '！', '.', '!']).trim();
-    if matches!(text, "停止" | "停一下" | "stop") {
+    let command = input.trim().trim_end_matches(['。', '！', '.', '!']).trim();
+    if matches!(command, "停止" | "停一下" | "stop") {
         assistant.stop();
         return Ok(json!({"description":"已停止接收动作"}));
     }
-    local_with_intent(assistant, text, assistant.clear_proposal()).await
-}
-
-async fn local_with_intent(
-    assistant: &Assistant,
-    text: &str,
-    intent: u64,
-) -> Result<Value, String> {
-    let (kind, name, down) = if matches!(text, "向下滚动" | "往下滚动" | "滚动一页" | "scroll down")
-    {
-        ("scroll", "", true)
-    } else if matches!(text, "向上滚动" | "往上滚动" | "scroll up") {
-        ("scroll", "", false)
-    } else if let Some(name) = ["点一下", "点击", "click "]
-        .into_iter()
-        .find_map(|prefix| text.strip_prefix(prefix))
-    {
-        ("invoke", name.trim().trim_start_matches("计算器的"), true)
-    } else if let Some(value) = ["写入", "输入", "write "]
-        .into_iter()
-        .find_map(|prefix| text.strip_prefix(prefix))
-    {
-        ("set_text", value.trim(), true)
-    } else if let Some(name) = ["指出", "找到", "point to "]
-        .into_iter()
-        .find_map(|prefix| text.strip_prefix(prefix))
-    {
-        ("point", name.trim(), true)
-    } else {
-        return Err("未识别为快捷指令。可使用指引、模型分析或转交项目".into());
+    let intent = assistant.clear_proposal();
+    let Some((kind, name, down)) = parse_command(input) else {
+        return Ok(json!({"unrecognized": true}));
     };
     if name.is_empty() && kind != "scroll" {
         return Err("请提供控件名称或要写入的内容".into());
     }
     propose_local_action(assistant, intent, kind, name, down).await
+}
+
+// Match a complete request. A longer instruction with a condition must not
+// execute just its first verb.
+fn parse_command(text: &str) -> Option<(&'static str, &str, bool)> {
+    let text = text.trim();
+    let text = [
+        "麻烦你",
+        "麻烦",
+        "可以帮我",
+        "请你",
+        "请",
+        "能不能",
+        "能帮我",
+    ]
+    .into_iter()
+    .find_map(|prefix| text.strip_prefix(prefix))
+    .unwrap_or(text)
+    .trim_start()
+    .trim_start_matches("帮我")
+    .trim_start();
+    let scroll = text
+        .trim_end_matches(['。', '！', '.', '!', '？', '?'])
+        .trim_end_matches(['吗', '吧']);
+    let scroll = scroll.strip_suffix("一下").unwrap_or(scroll).trim();
+    match scroll {
+        "向下滚动" | "往下滚动" | "向下滚" | "往下滚" | "向下翻" | "往下翻" | "向下翻一页"
+        | "往下翻一页" | "往下翻1页" | "下翻一页" | "滚动一页" | "向下滚动一页"
+        | "往下滚动一页" | "scroll down" => return Some(("scroll", "", true)),
+        "向上滚动" | "往上滚动" | "向上滚" | "往上滚" | "向上翻" | "往上翻" | "向上翻一页"
+        | "往上翻一页" | "往上翻1页" | "上翻一页" | "向上滚动一页" | "往上滚动一页"
+        | "scroll up" => return Some(("scroll", "", false)),
+        _ => {}
+    }
+    for (kind, prefixes) in [
+        (
+            "invoke",
+            &["点击一下", "点一下", "点击", "按一下", "点开", "click "][..],
+        ),
+        ("set_text", &["写入", "输入", "write "][..]),
+        (
+            "point",
+            &["指出", "找到", "找一下", "标出", "point to "][..],
+        ),
+    ] {
+        if let Some(name) = prefixes
+            .iter()
+            .find_map(|prefix| text.strip_prefix(*prefix))
+        {
+            let name = name.trim();
+            let name = if kind == "set_text" {
+                name
+            } else {
+                name.trim_end_matches(['。', '！', '.', '!']).trim_end()
+            };
+            let name = if kind == "invoke" {
+                name.strip_prefix("计算器的").unwrap_or(name)
+            } else {
+                name
+            };
+            return Some((kind, name, true));
+        }
+    }
+    None
+}
+
+#[test]
+fn voice_commands_preserve_payloads_and_require_a_complete_match() {
+    assert_eq!(
+        parse_command("请帮我往下翻一页。"),
+        Some(("scroll", "", true))
+    );
+    assert_eq!(
+        parse_command("麻烦你向上滚动一下"),
+        Some(("scroll", "", false))
+    );
+    assert_eq!(
+        parse_command("点一下计算器的等号"),
+        Some(("invoke", "等号", true))
+    );
+    assert_eq!(
+        parse_command("帮我输入 请帮我点击"),
+        Some(("set_text", "请帮我点击", true))
+    );
+    assert_eq!(
+        parse_command("输入 Hello!"),
+        Some(("set_text", "Hello!", true))
+    );
+    assert_eq!(
+        parse_command("帮我写入 检查完成。"),
+        Some(("set_text", "检查完成。", true))
+    );
+    assert_eq!(parse_command("找到保存。"), Some(("point", "保存", true)));
+    assert_eq!(parse_command("下一页"), None);
+    assert_eq!(parse_command("上一页"), None);
+    assert_eq!(parse_command("往下翻两页，找到报错就停"), None);
+    assert_eq!(parse_command("不要点击等号"), None);
 }
 
 async fn propose_local_action(

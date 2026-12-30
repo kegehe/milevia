@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import CustomSelect from "../../components/CustomSelect";
 
 import { commitPushMenuHint, commitPushMenuLabel, type CommitPushTarget } from "./git-model";
 

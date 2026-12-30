@@ -226,7 +226,7 @@ export default function ImportProjectPage() {
     setBusy(true);
     try {
       const created = await api<Project>("/api/projects", { method: "POST", body: JSON.stringify({ path, runner: activeRunner }) });
-      if (mountedRef.current && requestID === createRequestRef.current) navigate(`/projects/${created.id}`);
+      if (mountedRef.current && requestID === createRequestRef.current) void navigate(`/projects/${created.id}`);
     }
     catch (cause) { if (mountedRef.current && requestID === createRequestRef.current) setLocalError(cause instanceof Error ? cause.message : "无法加载项目"); }
     finally { if (mountedRef.current && requestID === createRequestRef.current) setBusy(false); }

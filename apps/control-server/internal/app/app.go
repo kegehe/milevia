@@ -361,6 +361,9 @@ type Server struct {
 	// Codex 模型目录按 runner 和项目路径缓存，同一个键共享一次探测。
 	modelCatalogMu sync.Mutex
 	modelCatalog   map[codexModelCatalogKey]*codexModelCatalogEntry
+
+	projectBotCodexCatalog projectBotCodexCatalogCache
+
 	// agentReadingsMu 保护"这台机器上的工具状态"读数缓存（按 runnerID 一条），
 	// agentUpdateChecksMu 保护"最新版本"读数缓存（按 runner+agent 一条）。
 	// 两份都只活在内存里：它们是**读数**不是事实，重启后重新探一遍即可。
@@ -442,6 +445,7 @@ type Server struct {
 	// 有删除留下的墓碑待清理（产物被占用、目录保护记录删不掉）。worker 只在置位时
 	// 才去补做：平时每轮维护不为此多查一次库、不碰目录保护日志。
 	projectBot            *projectBotRuntime
+	projectMemory         projectMemoryManager
 	workspaceGuardTargets *workspaceGuardConnections
 	gitIndexLocks         map[string]*sync.Mutex
 	gitIndexActive        map[string]bool
@@ -1182,6 +1186,9 @@ func (s *Server) Close() {
 		if s.projectBot != nil {
 			<-s.projectBot.done
 		}
+		if s.projectMemory.done != nil {
+			<-s.projectMemory.done
+		}
 		// 长驻登录进程（Qoder）也要收掉：Windows 上父进程退出不会带走子进程，
 		// 留下一个还在等浏览器授权的 node 进程，既占资源又会让下一次登录撞上
 		// "已经有一次在进行中"的假象。
@@ -1831,7 +1838,7 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 					return
 				}
 			}
-		} else if r.Header.Get("X-Milevia-Session") == s.config.SessionToken || s.validDownloadTicket(r) || s.validMediaTicket(r) {
+		} else if r.Header.Get("X-Milevia-Session") == s.config.SessionToken || s.validDownloadTicket(r) || s.validMediaTicket(r) || s.validProjectBotMediaTicket(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -6533,7 +6540,7 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 		return Message{}, "", nil, http.StatusServiceUnavailable, agentTargetEnvUnavailable(target, "Cursor CLI")
 	}
 	if github != nil {
-		if err := github.verifyBeforeStart(ctx); err != nil {
+		if err := github.verifyBeforeStart(ctx, s); err != nil {
 			return Message{}, "", nil, http.StatusConflict, err
 		}
 	}

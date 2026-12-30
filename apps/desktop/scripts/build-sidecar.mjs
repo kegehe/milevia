@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSy
 import { basename, dirname, extname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildWorkspaceGuardTargets } from "../../../scripts/build-workspace-guard-targets.mjs";
+import { prepareMediaRuntime } from "./prepare-media-runtime.mjs";
 
 const desktopRoot = resolve(import.meta.dirname, "..");
 const controlRoot = resolve(desktopRoot, "../control-server");
@@ -19,6 +20,8 @@ const agentConfigOutput = resolve(binaries, "milevia-agent.env");
 if (process.platform !== "win32") {
   throw new Error("Windows desktop sidecar must be built on Windows so the CGO SQLite toolchain is reproducible.");
 }
+
+await prepareMediaRuntime();
 
 const force = process.argv.includes("--force");
 

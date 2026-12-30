@@ -182,7 +182,7 @@ func (s *Server) githubProjectChecks(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	checks, err := readGitHubChecks(r.Context(), remote.Repo, number, head)
+	checks, err := s.readGitHubChecks(r.Context(), remote.Repo, number, head)
 	if err != nil {
 		writeGitHubError(w, err)
 		return
@@ -211,25 +211,25 @@ func (evidence githubCIEvidence) checkExpiry() error {
 	return nil
 }
 
-func (evidence githubCIEvidence) verify(ctx context.Context) error {
+func (evidence githubCIEvidence) verify(ctx context.Context, s *Server) error {
 	if err := evidence.checkExpiry(); err != nil {
 		return err
 	}
 	if evidence.PullNumber == 0 {
-		job, err := readGitHubActionsJob(ctx, requestGitHub, evidence.Remote.Repo, evidence.Check.RunID, evidence.Check.JobID)
+		job, err := readGitHubActionsJob(ctx, s.githubRequest, evidence.Remote.Repo, evidence.Check.RunID, evidence.Check.JobID)
 		if err != nil {
 			return err
 		}
-		if err := verifyGitHubJobAttempt(ctx, requestGitHub, evidence.Remote.Repo, &job, evidence.JobAttempt); err != nil {
+		if err := verifyGitHubJobAttempt(ctx, s.githubRequest, evidence.Remote.Repo, &job, evidence.JobAttempt); err != nil {
 			return err
 		}
 		if job.HeadSHA != evidence.Head.OID ||
 			job.Conclusion != evidence.Check.Conclusion || job.Status != "completed" {
 			return githubStale("该 Job 已变化，请重新读取日志。")
 		}
-		return checkGitHubJobAttempt(ctx, evidence.Remote.Repo, job.RunID, job.RunAttempt)
+		return s.checkGitHubJobAttempt(ctx, evidence.Remote.Repo, job.RunID, job.RunAttempt)
 	}
-	checks, err := readGitHubChecks(ctx, evidence.Remote.Repo, evidence.PullNumber, evidence.Head.OID)
+	checks, err := s.readGitHubChecks(ctx, evidence.Remote.Repo, evidence.PullNumber, evidence.Head.OID)
 	if err != nil {
 		return err
 	}
@@ -237,14 +237,14 @@ func (evidence githubCIEvidence) verify(ctx context.Context) error {
 		return githubError(http.StatusConflict, "github_stale", "该失败已经被更新，请刷新 checks。")
 	}
 	// A rerun may have started before the new checks appeared in the PR rollup.
-	return checkGitHubJobAttempt(ctx, evidence.Remote.Repo, evidence.Check.RunID, evidence.JobAttempt)
+	return s.checkGitHubJobAttempt(ctx, evidence.Remote.Repo, evidence.Check.RunID, evidence.JobAttempt)
 }
 
-func (admission *githubRunAdmission) verifyBeforeStart(ctx context.Context) error {
+func (admission *githubRunAdmission) verifyBeforeStart(ctx context.Context, s *Server) error {
 	if evidence := admission.Evidence; evidence != nil {
 		// Authenticate the current failure after readiness and without holding
 		// a database transaction or the project lifecycle lock.
-		if err := evidence.verify(ctx); err != nil {
+		if err := evidence.verify(ctx, s); err != nil {
 			return err
 		}
 	}
@@ -337,7 +337,7 @@ func (s *Server) githubPreviewFailure(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &input) {
 		return
 	}
-	checks, err := readGitHubChecks(ctx, remote.Repo, number, head)
+	checks, err := s.readGitHubChecks(ctx, remote.Repo, number, head)
 	if err != nil {
 		writeGitHubError(w, err)
 		return
@@ -351,7 +351,7 @@ func (s *Server) githubPreviewFailure(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"check": check, "logState": "external", "notice": "此 check 没有关联可读取的 GitHub Actions job。"})
 		return
 	}
-	job, err := readGitHubJob(ctx, remote.Repo, head, check)
+	job, err := s.readGitHubJob(ctx, remote.Repo, head, check)
 	if err != nil {
 		writeGitHubError(w, err)
 		return
@@ -363,7 +363,7 @@ func (s *Server) githubPreviewFailure(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	detail := map[string]any{"check": check, "steps": steps, "attempt": job.RunAttempt, "workflow": job.Workflow}
-	logExcerpt, clipped, err := readGitHubJobLog(ctx, remote.Repo, job)
+	logExcerpt, clipped, err := s.readGitHubJobLog(ctx, remote.Repo, job)
 	if err != nil {
 		detail["logState"], detail["notice"] = "unavailable", err.Error()
 		writeJSON(w, http.StatusOK, detail)
@@ -382,13 +382,13 @@ func (s *Server) githubPreviewFailure(w http.ResponseWriter, r *http.Request) {
 	}
 	var pull githubPull
 	if target.Blocked == "" {
-		if err := githubJSON(ctx, fmt.Sprintf("repos/%s/pulls/%d", remote.Repo, number), nil, &pull); err != nil {
+		if err := s.githubJSON(ctx, fmt.Sprintf("repos/%s/pulls/%d", remote.Repo, number), nil, &pull); err != nil {
 			target.Blocked = "无法确认 PR 的当前状态。你可以复制日志，或重开预览。"
 		} else if pull.Head.SHA != head || pull.State != "open" {
 			target.Blocked = "PR 已变化，请刷新 PR 列表。下面是此前读取的日志。"
 		} else if workspace.Workspace.Mode != "isolated_worktree" && (target.Branch == "" || target.Branch != pull.Head.Ref) {
 			target.Blocked = "请在 PR 源分支或独立会话工作区中发送修复请求。"
-		} else if err := checkGitHubJobAttempt(ctx, remote.Repo, job.RunID, job.RunAttempt); err != nil {
+		} else if err := s.checkGitHubJobAttempt(ctx, remote.Repo, job.RunID, job.RunAttempt); err != nil {
 			target.Blocked = err.Error()
 		}
 	}

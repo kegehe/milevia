@@ -34,19 +34,20 @@ var (
 )
 
 type projectBotTask struct {
-	ID          string   `json:"id"`
-	Title       string   `json:"title"`
-	Instruction string   `json:"instruction"`
-	State       string   `json:"state"`
-	Priority    int      `json:"priority"`
-	Attempts    int      `json:"attempts"`
-	Report      string   `json:"report,omitempty"`
-	Kind        string   `json:"kind"`
-	DependsOn   []string `json:"dependsOn,omitempty"`
-	HasDraft    bool     `json:"hasDraft,omitempty"`
-	CargoTest   []string `json:"cargoTest,omitempty"`
-	BoardTaskID string   `json:"boardTaskId,omitempty"`
-	sequence    int64
+	ID                 string   `json:"id"`
+	Title              string   `json:"title"`
+	Instruction        string   `json:"instruction"`
+	State              string   `json:"state"`
+	Priority           int      `json:"priority"`
+	Attempts           int      `json:"attempts"`
+	Report             string   `json:"report,omitempty"`
+	Kind               string   `json:"kind"`
+	DependsOn          []string `json:"dependsOn,omitempty"`
+	HasDraft           bool     `json:"hasDraft,omitempty"`
+	CargoTest          []string `json:"cargoTest,omitempty"`
+	BoardTaskID        string   `json:"boardTaskId,omitempty"`
+	sequence           int64
+	reportDependencies string
 }
 
 type projectBotQuestion struct {
@@ -95,13 +96,15 @@ type projectBotAgentOption struct {
 }
 
 type projectBotEvent struct {
-	ID            int64                     `json:"id"`
-	Kind          string                    `json:"kind"`
-	Text          string                    `json:"text"`
-	TaskID        string                    `json:"taskId,omitempty"`
-	At            time.Time                 `json:"at"`
-	ResultVersion int64                     `json:"resultVersion,omitempty"`
-	References    []projectBotTaskReference `json:"taskReferences,omitempty"`
+	ID                 int64                     `json:"id"`
+	Kind               string                    `json:"kind"`
+	Text               string                    `json:"text"`
+	TaskID             string                    `json:"taskId,omitempty"`
+	At                 time.Time                 `json:"at"`
+	ResultVersion      int64                     `json:"resultVersion,omitempty"`
+	References         []projectBotTaskReference `json:"taskReferences,omitempty"`
+	Media              []projectBotMediaPart     `json:"media,omitempty"`
+	memoryDependencies string
 }
 
 type projectBotTaskReference struct {
@@ -188,6 +191,11 @@ create table if not exists project_bot_chat_actions (
  message_id integer not null references project_bot_events(id) on delete cascade,
  action_key text not null, response text not null,
  primary key(message_id,action_key)
+);
+create table if not exists project_bot_acceptance (
+ assignment_id text primary key references project_bot_assignments(id) on delete cascade,
+ source_event integer not null references project_bot_events(id) on delete cascade,
+ checks text not null
 );
 create table if not exists project_bot_apply_operations (
  assignment_id text not null references project_bot_assignments(id) on delete cascade,
@@ -301,6 +309,12 @@ create index if not exists project_bot_turn_assignment on project_bot_turns(assi
 	if err := ensureColumn(ctx, s.db, "project_bot_snapshot_files", "directory", "integer not null default 0"); err != nil {
 		return err
 	}
+	if err := s.migrateProjectMemory(ctx); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, projectBotMediaSchema); err != nil {
+		return err
+	}
 	// Keep an unfinished conversation turn recoverable when upgrading the database.
 	_, err = s.db.ExecContext(ctx, `update project_bot_assignments as a set chat_active=active,active=''
 where a.active<>'' and a.chat_active='' and exists(select 1 from project_bot_turns t where t.id=a.active and t.assignment_id=a.id and t.chat_through>0)`)
@@ -346,33 +360,38 @@ func touchProjectBot(ctx context.Context, tx *sql.Tx, id string) error {
 	return err
 }
 
-func appendProjectBotEvent(ctx context.Context, tx *sql.Tx, id, kind, body, task string) error {
-	_, err := tx.ExecContext(ctx, `insert into project_bot_events(assignment_id,kind,text,task_id,at) values(?,?,?,?,?)`,
-		id, kind, body, task, time.Now().UTC())
+func appendProjectBotEvent(ctx context.Context, tx *sql.Tx, id, kind, body, task string, refs ...projectMemoryRef) error {
+	dependencies := "[]"
+	if len(refs) > 0 {
+		dependencies = projectMemoryJSON(refs)
+	}
+	_, err := tx.ExecContext(ctx, `insert into project_bot_events(assignment_id,kind,text,task_id,at,memory_dependencies) values(?,?,?,?,?,?)`,
+		id, kind, body, task, time.Now().UTC(), dependencies)
 	return err
 }
 
 type projectBotDetail struct {
-	GoalReview        []projectBotGoalItem     `json:"goalReview,omitempty"`
-	ResultDeliverable bool                     `json:"resultDeliverable"`
-	ParallelTasks     int                      `json:"parallelTasks,omitempty"`
-	Assignment        projectBotAssignment     `json:"assignment"`
-	Activity          *projectBotActivity      `json:"activity,omitempty"`
-	ChatActivity      *projectBotActivity      `json:"chatActivity,omitempty"`
-	Usage             *projectBotUsageSummary  `json:"usage,omitempty"`
-	Active            bool                     `json:"active"`
-	WorkActive        bool                     `json:"workActive"`
-	CheckExitPending  bool                     `json:"checkExitPending,omitempty"`
-	Queued            bool                     `json:"queued"`
-	ChatPending       bool                     `json:"chatPending"`
-	ChatActive        bool                     `json:"chatActive"`
-	ServiceWaiting    bool                     `json:"serviceWaiting,omitempty"`
-	ChatNeedsRetry    bool                     `json:"chatNeedsRetry"`
-	Tasks             []projectBotTask         `json:"tasks"`
-	Questions         []projectBotQuestion     `json:"questions"`
-	Events            []projectBotEvent        `json:"events"`
-	Changes           []projectBotChangedPath  `json:"changes"`
-	Checks            []projectBotCheckSummary `json:"checks"`
+	GoalReview        []projectBotGoalItem         `json:"goalReview,omitempty"`
+	AcceptanceChecks  []projectBotAcceptanceStatus `json:"acceptanceChecks,omitempty"`
+	ResultDeliverable bool                         `json:"resultDeliverable"`
+	ParallelTasks     int                          `json:"parallelTasks,omitempty"`
+	Assignment        projectBotAssignment         `json:"assignment"`
+	Activity          *projectBotActivity          `json:"activity,omitempty"`
+	ChatActivity      *projectBotActivity          `json:"chatActivity,omitempty"`
+	Usage             *projectBotUsageSummary      `json:"usage,omitempty"`
+	Active            bool                         `json:"active"`
+	WorkActive        bool                         `json:"workActive"`
+	CheckExitPending  bool                         `json:"checkExitPending,omitempty"`
+	Queued            bool                         `json:"queued"`
+	ChatPending       bool                         `json:"chatPending"`
+	ChatActive        bool                         `json:"chatActive"`
+	ServiceWaiting    bool                         `json:"serviceWaiting,omitempty"`
+	ChatNeedsRetry    bool                         `json:"chatNeedsRetry"`
+	Tasks             []projectBotTask             `json:"tasks"`
+	Questions         []projectBotQuestion         `json:"questions"`
+	Events            []projectBotEvent            `json:"events"`
+	Changes           []projectBotChangedPath      `json:"changes"`
+	Checks            []projectBotCheckSummary     `json:"checks"`
 }
 
 func loadProjectBotDetail(ctx context.Context, tx *sql.Tx, a projectBotAssignment) (projectBotDetail, error) {
@@ -385,8 +404,13 @@ func loadProjectBotDetail(ctx context.Context, tx *sql.Tx, a projectBotAssignmen
 		if err != nil {
 			return detail, err
 		}
+		acceptance, err := loadProjectBotAcceptance(ctx, tx, a)
+		if err != nil {
+			return detail, err
+		}
 		detail.GoalReview = items
-		detail.ResultDeliverable, err = projectBotDeliveryReadyForGoals(ctx, tx, a, items)
+		detail.AcceptanceChecks = acceptance.statuses()
+		detail.ResultDeliverable, err = projectBotDeliveryReadyForGoals(ctx, tx, a, items, acceptance)
 		if err != nil {
 			return detail, err
 		}
@@ -414,7 +438,7 @@ func loadProjectBotDetail(ctx context.Context, tx *sql.Tx, a projectBotAssignmen
 			return detail, err
 		}
 	}
-	rows, err := tx.QueryContext(ctx, `select t.id,t.title,t.instruction,t.state,t.priority,t.attempts,t.report,t.kind,t.rowid,
+	rows, err := tx.QueryContext(ctx, `select t.id,t.title,t.instruction,t.state,t.priority,t.attempts,t.report,t.report_dependencies,t.kind,t.rowid,
 coalesce((select group_concat(d.precedent_id) from project_bot_dependencies d where d.task_id=t.id),''),
  exists(select 1 from project_bot_candidates c where c.task_id=t.id and c.assignment_id=t.assignment_id),t.cargo_test,t.board_task_id,`+projectBotBoardBindingCurrent+`
 from project_bot_tasks t where assignment_id=? order by priority desc,rowid`, a.ID)
@@ -425,7 +449,7 @@ from project_bot_tasks t where assignment_id=? order by priority desc,rowid`, a.
 		var item projectBotTask
 		var dependencies, cargoTest, boardTaskID string
 		var boardCurrent bool
-		if err := rows.Scan(&item.ID, &item.Title, &item.Instruction, &item.State, &item.Priority, &item.Attempts, &item.Report, &item.Kind, &item.sequence, &dependencies, &item.HasDraft, &cargoTest, &boardTaskID, &boardCurrent); err != nil {
+		if err := rows.Scan(&item.ID, &item.Title, &item.Instruction, &item.State, &item.Priority, &item.Attempts, &item.Report, &item.reportDependencies, &item.Kind, &item.sequence, &dependencies, &item.HasDraft, &cargoTest, &boardTaskID, &boardCurrent); err != nil {
 			rows.Close()
 			return detail, err
 		}
@@ -482,10 +506,10 @@ from project_bot_tasks t where assignment_id=? order by priority desc,rowid`, a.
 		return detail, err
 	}
 	rows.Close()
-	rows, err = tx.QueryContext(ctx, `select id,kind,text,task_id,at,result_version from (
- select id,kind,text,task_id,at,result_version from (select id,kind,text,task_id,at,result_version from project_bot_events where assignment_id=? and kind not in ('evidence','apply_preview') order by id desc limit 100)
+	rows, err = tx.QueryContext(ctx, `select id,kind,text,task_id,at,result_version,memory_dependencies from (
+ select id,kind,text,task_id,at,result_version,memory_dependencies from (select id,kind,text,task_id,at,result_version,memory_dependencies from project_bot_events where assignment_id=? and kind not in ('evidence','apply_preview') order by id desc limit 100)
  union all
- select id,kind,text,task_id,at,result_version from (select id,kind,text,task_id,at,result_version from project_bot_events where assignment_id=? and kind='evidence' order by id desc limit 40)
+ select id,kind,text,task_id,at,result_version,memory_dependencies from (select id,kind,text,task_id,at,result_version,memory_dependencies from project_bot_events where assignment_id=? and kind='evidence' order by id desc limit 40)
 ) order by id`, a.ID, a.ID)
 	if err != nil {
 		return detail, err
@@ -493,7 +517,7 @@ from project_bot_tasks t where assignment_id=? order by priority desc,rowid`, a.
 	defer rows.Close()
 	for rows.Next() {
 		var item projectBotEvent
-		if err := rows.Scan(&item.ID, &item.Kind, &item.Text, &item.TaskID, &item.At, &item.ResultVersion); err != nil {
+		if err := rows.Scan(&item.ID, &item.Kind, &item.Text, &item.TaskID, &item.At, &item.ResultVersion, &item.memoryDependencies); err != nil {
 			return detail, err
 		}
 		detail.Events = append(detail.Events, item)
@@ -502,6 +526,9 @@ from project_bot_tasks t where assignment_id=? order by priority desc,rowid`, a.
 		return detail, err
 	}
 	rows.Close()
+	if err := attachProjectBotMedia(ctx, tx, a.ID, detail.Events); err != nil {
+		return detail, err
+	}
 	if a.Code {
 		detail.Changes, detail.Checks, err = projectBotResultSummary(ctx, tx, a)
 	}
@@ -513,6 +540,14 @@ func (s *Server) registerProjectBotRoutes(r chi.Router) {
 		r.Get("/", s.projectBotListHTTP)
 		r.Get("/agents", s.projectBotAgentsHTTP)
 		r.Put("/settings", s.projectBotSettingsHTTP)
+		r.Get("/media-settings", s.projectBotMediaSettingsHTTP)
+		r.Put("/media-settings", s.projectBotMediaSettingsHTTP)
+		r.Post("/media", s.stageProjectBotMediaHTTP)
+		r.Delete("/media/{mediaID}", s.discardProjectBotMediaHTTP)
+		r.Get("/memory", s.projectMemoryHTTP)
+		r.Put("/memory", s.projectMemoryHTTP)
+		r.Get("/memory/{memoryID}", s.projectMemoryHTTP)
+		r.Put("/memory/{memoryID}", s.projectMemoryHTTP)
 		r.Post("/assignments", s.projectBotMessageHTTP)
 		r.Get("/assignments/{assignmentID}", s.projectBotDetailHTTP)
 		r.Post("/assignments/{assignmentID}/messages", s.projectBotMessageHTTP)
@@ -522,6 +557,11 @@ func (s *Server) registerProjectBotRoutes(r chi.Router) {
 		r.Get("/assignments/{assignmentID}/patch", s.projectBotPatchHTTP)
 		r.Get("/assignments/{assignmentID}/workspace", s.projectBotWorkspaceHTTP)
 		r.Get("/assignments/{assignmentID}/events", s.projectBotHistoryHTTP)
+		r.Get("/assignments/{assignmentID}/media/{mediaID}", s.readProjectBotMediaHTTP)
+		r.Head("/assignments/{assignmentID}/media/{mediaID}", s.readProjectBotMediaHTTP)
+		r.Post("/assignments/{assignmentID}/media/{mediaID}/ticket", s.readProjectBotMediaHTTP)
+		r.Get("/assignments/{assignmentID}/media/{mediaID}/analysis", s.readProjectBotMediaAnalysisHTTP)
+		r.Post("/assignments/{assignmentID}/media/{mediaID}/analysis", s.controlProjectBotMediaHTTP)
 	})
 }
 
@@ -691,6 +731,10 @@ func (s *Server) projectBotSettingsHTTP(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	ctx := r.Context()
+	if input.Enabled != nil {
+		s.projectMemory.handoff.Lock()
+		defer s.projectMemory.handoff.Unlock()
+	}
 	if s.projectBot != nil {
 		s.projectBot.mu.Lock()
 		defer s.projectBot.mu.Unlock()
@@ -722,8 +766,13 @@ on conflict(project_id) do update set enabled=coalesce(?,enabled),rules=coalesce
 		writeProjectBotError(w, err)
 		return
 	}
-	if input.Enabled != nil && settings.Enabled {
-		s.wakeProjectBot()
+	if input.Enabled != nil {
+		if settings.Enabled {
+			s.wakeProjectBot()
+			s.wakeProjectMemory()
+		} else {
+			s.cancelProjectMemory(project.ID)
+		}
 	}
 	writeJSON(w, http.StatusOK, settings)
 	s.broadcastStateEvent(stEvProjectBot, project.ID)
@@ -803,6 +852,11 @@ func (s *Server) projectBotHistoryHTTP(w http.ResponseWriter, r *http.Request) {
 	if more {
 		events = events[:50]
 	}
+	rows.Close()
+	if err := attachProjectBotMedia(ctx, s.db, a.ID, events); err != nil {
+		writeProjectBotError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": events, "hasMore": more})
 }
 
@@ -811,6 +865,7 @@ type projectBotInput struct {
 	Mode      string   `json:"mode"`
 	RequestID string   `json:"clientRequestId"`
 	TaskIDs   []string `json:"taskIds"`
+	MediaIDs  []string `json:"mediaIds,omitempty"`
 }
 
 func (s *Server) projectBotMessageHTTP(w http.ResponseWriter, r *http.Request) {
@@ -830,7 +885,8 @@ func (s *Server) projectBotMessageHTTP(w http.ResponseWriter, r *http.Request) {
 	} else if input.Mode == "" {
 		input.Mode = "chat"
 	}
-	if !projectBotSupported(project) || !botTextOK(input.Text, projectBotMessageLimit) || !botTextOK(input.RequestID, 100) ||
+	if !projectBotSupported(project) || (!botTextOK(input.Text, projectBotMessageLimit) && !(input.Text == "" && len(input.MediaIDs) > 0)) || !botTextOK(input.RequestID, 100) ||
+		!validProjectBotMediaIDs(input.MediaIDs) ||
 		(input.Mode != "chat" && input.Mode != "ask" && input.Mode != "work" && input.Mode != "code" && (input.Mode != "answer" || questionID == "")) ||
 		len(input.TaskIDs) > 12 || (questionID != "" && len(input.TaskIDs) > 0) {
 		writeError(w, http.StatusBadRequest, errors.New("请提供有效的项目、消息和请求编号"))
@@ -845,6 +901,10 @@ func (s *Server) projectBotMessageHTTP(w http.ResponseWriter, r *http.Request) {
 		writeProjectBotError(w, err)
 		return
 	}
+	if input.immediateCommand() == "stop" {
+		s.cancelProjectMemoryAssignment(a.ID)
+	}
+	_, _ = s.bindProjectMemoryWorkspace(r.Context(), project)
 	s.wakeProjectBot()
 	s.broadcastStateEvent(stEvProjectBot, project.ID)
 	writeJSON(w, http.StatusAccepted, a)
@@ -855,7 +915,7 @@ func botTextOK(value string, maxRunes int) bool {
 }
 
 func (input projectBotInput) immediateCommand() string {
-	if input.Mode != "chat" || len(input.TaskIDs) != 0 {
+	if input.Mode != "chat" || len(input.TaskIDs) != 0 || len(input.MediaIDs) != 0 {
 		return ""
 	}
 	// Require a complete, explicit command. Questions and quoted instructions
@@ -871,12 +931,16 @@ func (input projectBotInput) immediateCommand() string {
 }
 
 func projectBotMessageTitle(text string) string {
+	if text == "" {
+		return "附件消息"
+	}
 	title := []rune(strings.SplitN(text, "\n", 2)[0])
 	return string(title[:min(len(title), 54)])
 }
 
 func (s *Server) acceptProjectBotMessage(ctx context.Context, projectID, id, questionID string, input projectBotInput) (projectBotAssignment, error) {
 	command := input.immediateCommand()
+	draftAssignment := id
 	bot := s.projectBot
 	if command == "stop" && bot != nil {
 		// Serialize stop with the process registration and resume handshake.
@@ -892,6 +956,9 @@ func (s *Server) acceptProjectBotMessage(ctx context.Context, projectID, id, que
 		return projectBotAssignment{}, err
 	}
 	body, _ := json.Marshal(append([]string{id, questionID, input.Mode, input.Text}, input.TaskIDs...))
+	if len(input.MediaIDs) != 0 {
+		body, _ = json.Marshal([]any{id, questionID, input.Mode, input.Text, input.TaskIDs, input.MediaIDs})
+	}
 	fingerprint := sha256.Sum256(body)
 	payloadKey := hex.EncodeToString(fingerprint[:])
 	var previousID, previousBody string
@@ -970,7 +1037,7 @@ select ?,project_id,?,?,rules,?,agent_id from project_bot_settings where project
 		}
 		err = appendProjectBotEvent(ctx, tx, id, "status", message, "")
 	default:
-		err = recordProjectBotMessage(ctx, tx, a, questionID, input, now)
+		err = recordProjectBotMessage(ctx, tx, a, draftAssignment, questionID, input, now)
 	}
 	if err != nil {
 		return a, err
@@ -988,7 +1055,7 @@ select ?,project_id,?,?,rules,?,agent_id from project_bot_settings where project
 	return a, err
 }
 
-func recordProjectBotMessage(ctx context.Context, tx *sql.Tx, a projectBotAssignment, questionID string, input projectBotInput, now time.Time) error {
+func recordProjectBotMessage(ctx context.Context, tx *sql.Tx, a projectBotAssignment, draftAssignment, questionID string, input projectBotInput, now time.Time) error {
 	taskID := ""
 	if questionID != "" {
 		var err error
@@ -1003,7 +1070,11 @@ not exists(select 1 from project_bot_events where assignment_id=? and kind='chat
 			return err
 		}
 	}
-	if err := appendProjectBotEvent(ctx, tx, a.ID, input.Mode, input.Text, taskID); err != nil {
+	event, err := projectBotMediaEvent(ctx, tx, a.ID, input.Mode, input.Text, taskID, 0)
+	if err != nil {
+		return err
+	}
+	if err := bindProjectBotMedia(ctx, tx, a.ProjectID, draftAssignment, event, input.MediaIDs); err != nil {
 		return err
 	}
 	seen := map[string]bool{}
@@ -1029,14 +1100,18 @@ not exists(select 1 from project_bot_events where assignment_id=? and kind='chat
 		if _, err := tx.ExecContext(ctx, "delete from project_bot_wakeups where assignment_id=? and lane='chat'", a.ID); err != nil {
 			return err
 		}
-		resetTurns := !projectBotReadOnlyQuery(a.Revision, input.Text, len(input.TaskIDs) > 0)
+		resetTurns := !projectBotReadOnlyQuery(a.Revision, input.Text, len(input.TaskIDs) > 0 || len(input.MediaIDs) > 0)
 		_, err := tx.ExecContext(ctx, `update project_bot_assignments set version=version+1,updated_at=?,chat_needs_retry=0,
  turns=case when ? and active='' then 0 else turns end,
  rules=coalesce((select rules from project_bot_settings where project_id=? and home_id=?),rules) where id=?`, now, resetTurns, a.ProjectID, a.ID, a.ID)
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `update project_bot_assignments set coord=1,work=max(work,?),
-code_enabled=max(code_enabled,?),requirements=requirements+?,version=version+1,updated_at=? where id=?`, input.Mode != "ask", input.Mode == "code", input.Mode == "code" || (input.Mode == "work" && a.Code), now, a.ID)
+	// A targeted answer resumes its own task without invalidating another
+	// Worker's in-flight report. Coordination can run when that round ends.
+	_, err = tx.ExecContext(ctx, `update project_bot_assignments set coord=1,work=max(work,? and not (? and exists(
+select 1 from project_bot_turns where id=project_bot_assignments.active and task_id<>''))),
+code_enabled=max(code_enabled,?),requirements=requirements+?,version=version+1,updated_at=? where id=?`,
+		input.Mode != "ask", questionID != "" && taskID != "", input.Mode == "code", input.Mode == "code" || (input.Mode == "work" && a.Code), now, a.ID)
 	return err
 }
 

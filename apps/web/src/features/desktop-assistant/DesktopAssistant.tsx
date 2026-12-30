@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { api, type APIError } from "../../lib/api";
@@ -10,13 +10,13 @@ import { FILE_UPLOAD_LIMIT, uploadFiles } from "../files/file-upload";
 import { audioPlayer, bytes64, decode64, microphone, prepareMicrophone, waitForIceGathering, wave } from "./media";
 import "./desktop-assistant.css";
 
-type WindowChoice = { id: string; title: string };
+type WindowChoice = { id: string; title: string; foreground?: boolean };
 type NativeStatus = { target?: WindowChoice; stopAvailable: boolean; talkAvailable: boolean; applyAvailable: boolean; talkActive: boolean };
 type Rect = [number, number, number, number];
 type Control = { name: string; bounds: Rect; actions: string[] };
 type Inspection = { id: string; controls: Control[] };
 type Timing = { operation: string; durationMs: number; succeeded: boolean };
-type Proposal = { id?: string; description: string; text?: string; bounds?: Rect; windowBounds?: Rect };
+type Proposal = { id?: string; scroll?: boolean; description: string; text?: string; bounds?: Rect; windowBounds?: Rect };
 type Conversation = { id: string; title: string; agentId: string; status: string; isOrchestration?: boolean };
 type Target = { projectId: string; workspaceId: string; path: string; runner: string; agent: string; policy: string };
 type Handoff = {
@@ -40,7 +40,8 @@ type OpenAILiveEvent = {
   delegation?: { id?: string; target?: string };
 };
 type RecordingSource = "shortcut" | "keyboard" | number;
-type Recording = { source: RecordingSource; draftVersion: number; capture?: Awaited<ReturnType<typeof microphone>>; chunks: Int16Array[]; timer?: number; finishing?: boolean };
+type WindowPrompt = { command: string; suggested?: WindowChoice };
+type Recording = { source: RecordingSource; windows?: Promise<WindowChoice[]>; draftVersion: number; capture?: Awaited<ReturnType<typeof microphone>>; chunks: Int16Array[]; timer?: number; finishing?: boolean };
 type LiveSession = { id: string; abort: AbortController; close?: () => void; player?: ReturnType<typeof audioPlayer> };
 
 const call = <T,>(type: string, data: Record<string, unknown> = {}) =>
@@ -94,6 +95,8 @@ const timingNames: Record<string, string> = { inspect: "观察控件", snapshot:
   execute: "执行动作", transcribe: "语音转写", analyze: "视觉分析", connect: "连接实时模型" };
 
 const iconPaths = {
+  send: "M12 20V4 M5 11l7-7 7 7",
+  back: "M20 12H4 M11 5l-7 7 7 7",
   window: "M4 6h16v12H4z M4 9h16 M7 7.5h.1 M9 7.5h.1",
   refresh: "M19 8v4h-4 M19 12a7 7 0 1 0-2 5",
   scan: "M4 9V5h4 M16 5h4v4 M20 15v4h-4 M8 19H4v-4 M4 12h16",
@@ -121,7 +124,9 @@ export function DesktopAssistant() {
   const [text, setText] = useState("");
   const [notice, setNotice] = useState("");
   const [recording, setRecording] = useState(false);
-  const [voiceReady, setVoiceReady] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [windowPrompt, setWindowPrompt] = useState<WindowPrompt>();
+  const [needsAnalysis, setNeedsAnalysis] = useState(false);
   const [whisperPort, setWhisperPort] = useState("");
   const [openaiKey, setOpenaiKey] = useState("");
   const [geminiKey, setGeminiKey] = useState("");
@@ -134,6 +139,8 @@ export function DesktopAssistant() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectId, setProjectId] = useState("");
   const [conversationId, setConversationId] = useState("");
+  const projectSelectId = useId();
+  const conversationSelectId = useId();
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [conversationCursor, setConversationCursor] = useState("");
   const [loadingConversations, setLoadingConversations] = useState(false);
@@ -145,19 +152,32 @@ export function DesktopAssistant() {
   const [handoffBusy, setHandoffBusy] = useState(false);
   const savedAttachment = useRef<{ id: string; attachment: MessageAttachment } | undefined>(undefined);
   const recordingState = useRef<Recording | undefined>(undefined);
+  const windowRefresh = useRef<Promise<WindowChoice[]> | undefined>(undefined);
   const conversationRequest = useRef<AbortController | undefined>(undefined);
   const liveState = useRef<LiveSession | undefined>(undefined);
   const listeners = useRef<{ talk: (pressed: boolean) => void }>({ talk: () => undefined });
   const interaction = useRef(0);
   const draftVersion = useRef(0);
 
-  function report(cause: unknown) { setNotice(asError(cause)); }
+  function editCommand(value: string) {
+    draftVersion.current++;
+    setText(value);
+    setWindowPrompt(undefined);
+    setNeedsAnalysis(false);
+    setNotice("");
+    if (proposal) {
+      setProposal(undefined);
+      void call("cancel_proposal").catch(report);
+    }
+  }
+
+  const report = useCallback((cause: unknown) => { setNotice(asError(cause)); }, []);
 
   useEffect(() => {
-    if (proposal?.id) void call("present_proposal", { id: proposal.id }).catch(report);
-  }, [proposal?.id]);
+    if (!toolsOpen && proposal?.id) void call("present_proposal", { id: proposal.id }).catch(report);
+  }, [proposal?.id, report, toolsOpen]);
 
-  function cancelRecording(source?: RecordingSource) {
+  const cancelRecording = useCallback((source?: RecordingSource) => {
     const current = recordingState.current;
     if (!current || (source !== undefined && (current.source !== source || current.finishing))) return false;
     recordingState.current = undefined;
@@ -165,13 +185,13 @@ export function DesktopAssistant() {
     current.capture?.close();
     setRecording(false);
     return true;
-  }
+  }, []);
 
-  function cancelHold(source: "keyboard" | number) {
+  const cancelHold = useCallback((source: "keyboard" | number) => {
     if (cancelRecording(source)) setNotice("录音已取消，未提交指令");
-  }
+  }, [cancelRecording]);
 
-  function clearLocal() {
+  const clearLocal = useCallback(() => {
     interaction.current++;
     cancelRecording();
     const session = liveState.current;
@@ -181,19 +201,34 @@ export function DesktopAssistant() {
     setLive(undefined);
     setTarget(undefined);
     setQuickScroll(false);
+    setWindowPrompt(undefined);
+    setNeedsAnalysis(false);
+    setPending(false);
+    setNotice("");
+    setWithImage(false);
     setImage("");
     setInspection(undefined);
     setProposal(undefined);
-  }
+  }, [cancelRecording]);
 
   async function stop() {
     clearLocal();
     try { await call("stop"); setNotice("已停止接收桌面动作"); } catch (cause) { report(cause); }
   }
 
-  async function refreshWindows() {
-    try { setWindows(await call<WindowChoice[]>("windows")); } catch (cause) { report(cause); }
-  }
+  const refreshWindows = useCallback(() => {
+    if (windowRefresh.current) return windowRefresh.current;
+    const refresh = call<WindowChoice[]>("windows").then((choices) => {
+      setWindows(choices);
+      return choices;
+    }).catch((cause: unknown) => {
+      setWindows([]);
+      report(cause);
+      return [];
+    }).finally(() => { windowRefresh.current = undefined; });
+    windowRefresh.current = refresh;
+    return refresh;
+  }, [report]);
 
   useEffect(() => {
     let mounted = true;
@@ -208,6 +243,7 @@ export function DesktopAssistant() {
       }),
       listen<{ id: string; proposal: Proposal }>("desktop-assistant-proposal", ({ payload }) => {
         if (liveState.current?.id !== payload.id) return;
+        setToolsOpen(false);
         setProposal(payload.proposal);
         setNotice(payload.proposal.description);
       }),
@@ -237,20 +273,28 @@ export function DesktopAssistant() {
     void Promise.all(subscriptions).then(() => call<NativeStatus>("status")).then((current) => {
       if (!mounted) return;
       setStatus(current);
-      setTarget(current.target);
+      if (current.target) setTarget(current.target);
       if (current.talkActive) listeners.current.talk(true);
     }).catch(report);
     void refreshWindows();
-    void api<Project[]>("/api/projects").then((items) => { if (mounted) setProjects(items); }).catch(report);
     return () => {
       mounted = false;
       window.removeEventListener("blur", cancelKeyboardHold);
       subscriptions.forEach((subscription) => void subscription.then((unlisten) => unlisten()).catch(() => {}));
       clearLocal();
     };
-  }, []);
+  }, [cancelHold, clearLocal, refreshWindows, report]);
 
-  async function loadConversations(project: string, cursor: string, signal: AbortSignal) {
+  useEffect(() => {
+    if (!projectPanelOpen) return;
+    const request = new AbortController();
+    void api<Project[]>("/api/projects", { signal: request.signal })
+      .then((items) => { if (!request.signal.aborted) setProjects(items); })
+      .catch((cause: unknown) => { if (!request.signal.aborted) report(cause); });
+    return () => request.abort();
+  }, [projectPanelOpen, report]);
+
+  const loadConversations = useCallback(async (project: string, cursor: string, signal: AbortSignal) => {
     setLoadingConversations(true);
     try {
       const query = new URLSearchParams({ limit: "100" });
@@ -266,7 +310,7 @@ export function DesktopAssistant() {
       setConversationCursor(reply.nextCursor ?? "");
     } catch (cause) { if (!signal.aborted) report(cause); }
     finally { if (!signal.aborted) setLoadingConversations(false); }
-  }
+  }, [report]);
 
   useEffect(() => {
     const request = new AbortController();
@@ -277,19 +321,36 @@ export function DesktopAssistant() {
     setLoadingConversations(false);
     if (projectId) void loadConversations(projectId, "", request.signal);
     return () => request.abort();
-  }, [projectId]);
+  }, [projectId, loadConversations]);
 
   async function selectWindow(id: string) {
     if (!id) { await stop(); return; }
+    const resume = windowPrompt?.command;
     clearLocal();
     const operation = interaction.current;
+    setPending(true);
+    let authorized = false;
     try {
       const next = await call<WindowChoice>("select", { id });
       if (operation !== interaction.current) return;
+      authorized = true;
       setTarget(next);
-      setNotice("已授权观察指定窗口");
-      await observe();
-    } catch (cause) { if (operation === interaction.current) report(cause); }
+      if (resume) {
+        setToolsOpen(false);
+        await runWindowCommand(resume, operation);
+      } else if (toolsOpen) await observe();
+    } catch (cause) {
+      if (operation !== interaction.current) return;
+      report(cause);
+      if (!authorized) {
+        const choices = await refreshWindows();
+        if (resume && operation === interaction.current) {
+          setWindowPrompt({ command: resume, suggested: choices.find((choice) => choice.foreground) });
+        }
+      }
+    } finally {
+      if (operation === interaction.current) setPending(false);
+    }
   }
 
   async function observe() {
@@ -303,8 +364,18 @@ export function DesktopAssistant() {
     else { setInspection(undefined); report(list.reason); }
   }
 
-  async function local(command: string) {
+  function runCommand(command: string) {
+    const clean = command.trim();
+    if (!clean || pending || recordingState.current || liveState.current || handoffBusy || handoff) return;
+    reportButton(() => dispatchCommand(clean))();
+  }
+
+  async function dispatchCommand(command: string, recordingWindows?: Promise<WindowChoice[]>) {
     const operation = interaction.current;
+    setNotice("");
+    setNeedsAnalysis(false);
+    setWindowPrompt(undefined);
+    setToolsOpen(false);
     const clean = command.trim().replace(/[。！.!]$/, "");
     if (/^(停止|停一下|stop)$/i.test(clean)) { await stop(); return; }
     setProposal(undefined);
@@ -312,6 +383,7 @@ export function DesktopAssistant() {
     if (/^(把|将).+(交给|转交给)(当前|所选)?项目|^(交给|转交给)(当前|所选)?项目/i.test(clean)) {
       await call("cancel_proposal");
       if (operation !== interaction.current) return;
+      setToolsOpen(true);
       setProjectPanelOpen(true);
       if (!conversationId) { setNotice("请选择项目与会话，再预览转交"); return; }
       await prepareHandoff(command.trim());
@@ -320,23 +392,67 @@ export function DesktopAssistant() {
     if (/^(打开(当前)?项目(的)?日志|看(当前)?项目日志|open project logs)$/i.test(clean)) {
       await call("cancel_proposal");
       if (operation !== interaction.current) return;
-      if (!projectId) { setNotice("请先选择项目"); return; }
+      if (!projectId) {
+        setToolsOpen(true);
+        setProjectPanelOpen(true);
+        setNotice("请选择项目，再打开日志");
+        return;
+      }
       await invoke("navigate_main", { path: `/projects/${encodeURIComponent(projectId)}/run` });
       setNotice("已打开项目运行与日志");
       return;
     }
-    const result = await call<Proposal>("local", { text: command });
-    if (operation === interaction.current) { setProposal(result); setNotice(result.description); }
+    if (!target) {
+      await call("cancel_proposal");
+      if (operation !== interaction.current) return;
+      const choices = await (recordingWindows ?? refreshWindows());
+      if (operation !== interaction.current) return;
+      setWindowPrompt({ command, suggested: choices.find((choice) => choice.foreground) });
+      return;
+    }
+    await runWindowCommand(command, operation);
+  }
+
+  async function runWindowCommand(command: string, operation: number) {
+    const result = await call<Proposal & { unrecognized?: boolean }>("local", { text: command });
+    if (operation !== interaction.current) return;
+    if (result.unrecognized) {
+      if (ollamaPort.trim()) {
+        await analyze(command);
+      } else {
+        setNeedsAnalysis(true);
+        setNotice("没听懂这条指令。试试“往下翻一页”或“找到保存”。");
+      }
+      return;
+    }
+    await showProposal(result, result.description, operation);
+  }
+
+  async function showProposal(result: Proposal | undefined, message: string, operation: number, valid = () => true) {
+    if (operation !== interaction.current || !valid()) return;
+    if (result?.bounds && result.windowBounds) {
+      const frame = await call<string>("snapshot");
+      if (operation !== interaction.current || !valid()) return;
+      setImage(frame);
+    }
+    setProposal(result);
+    setNotice(message);
   }
 
   async function startRecording(source: RecordingSource) {
-    if (recordingState.current || liveState.current) return;
+    if (recordingState.current || liveState.current || pending || handoffBusy || handoff) return;
+    setToolsOpen(false);
+    setNeedsAnalysis(false);
+    setWindowPrompt(undefined);
     interaction.current++;
     setProposal(undefined);
     void call("cancel_proposal").catch(report);
-    const current: Recording = { source, draftVersion: draftVersion.current, chunks: [] };
+    const current: Recording = {
+      source, windows: target ? undefined : refreshWindows(), draftVersion: draftVersion.current, chunks: [],
+    };
     recordingState.current = current;
     setRecording(true);
+    setNotice("正在打开麦克风…");
     current.timer = window.setTimeout(() => {
       if (recordingState.current !== current) return;
       cancelRecording(source);
@@ -345,7 +461,7 @@ export function DesktopAssistant() {
     try {
       const capture = await microphone((chunk) => { if (recordingState.current === current) current.chunks.push(chunk); });
       if (recordingState.current !== current || current.finishing) capture.close();
-      else { current.capture = capture; setVoiceReady(true); }
+      else { current.capture = capture; setNotice(""); }
     } catch (cause) {
       if (recordingState.current === current) {
         cancelRecording(source);
@@ -366,7 +482,8 @@ export function DesktopAssistant() {
       recordingState.current = undefined;
       setRecording(false);
       if (!current.chunks.length) { setNotice("未收到可识别的录音，请重新按住说话"); return; }
-      setNotice("正在本机转写…");
+      setPending(true);
+      setNotice("正在识别…");
       const result = await call<string>("transcribe", { audio: wave(current.chunks), port: Number(whisperPort) });
       if (operation !== interaction.current) return;
       if (draftVersion.current !== current.draftVersion) {
@@ -374,11 +491,12 @@ export function DesktopAssistant() {
         return;
       }
       setText(result);
-      setNotice("已转写");
-      await local(result);
+      await dispatchCommand(result, current.windows);
     } catch (cause) {
       if (recordingState.current === current) cancelRecording();
       if (operation === interaction.current) report(cause);
+    } finally {
+      if (operation === interaction.current) setPending(false);
     }
   }
 
@@ -399,9 +517,11 @@ export function DesktopAssistant() {
       text: input, key: openaiKey, model, port,
     });
     if (operation !== interaction.current || !valid()) throw new Error("指令已停止或更新");
-    setProposal(reply.proposal ?? undefined);
-    setNotice(reply.message || reply.proposal?.description || "模型已完成观察");
-    return reply.message || reply.proposal?.description || "已完成观察";
+    setNeedsAnalysis(false);
+    const message = reply.message || reply.proposal?.description || "模型已完成观察";
+    await showProposal(reply.proposal ?? undefined, message, operation, valid);
+    if (operation === interaction.current && valid() && reply.proposal) setToolsOpen(false);
+    return message;
   }
 
   async function openLive(kind: LiveKind) {
@@ -409,6 +529,7 @@ export function DesktopAssistant() {
     interaction.current++;
     const session: LiveSession = { id: crypto.randomUUID(), abort: new AbortController() };
     liveState.current = session;
+    setToolsOpen(false);
     setLive(kind);
     setNotice("正在连接实时模型…");
     const timeout = window.setTimeout(() => { if (liveState.current === session) void stop(); }, 300_000);
@@ -594,7 +715,9 @@ export function DesktopAssistant() {
       const endpoint = `/api/conversations/${encodeURIComponent(conversationId)}/desktop-handoff`;
       const picked = await api<Target>(endpoint);
       if (picked.projectId !== projectId) throw new Error("会话不属于当前项目");
-      let jpeg = withImage && image ? image : undefined;
+      let jpeg = withImage
+        ? image || await call<string>("snapshot")
+        : undefined;
       const identity = [conversationId, picked.projectId, picked.workspaceId, picked.path, picked.runner, picked.agent, picked.policy, content];
       const retryKey = `milevia:desktop-handoff:v3:${await fingerprint(JSON.stringify([conversationId, projectId, content]))}`;
       const targetDigest = await fingerprint(JSON.stringify(identity));
@@ -702,13 +825,44 @@ export function DesktopAssistant() {
     finally { setHandoffBusy(false); }
   }
 
+  async function confirmAction() {
+    const id = proposal?.id;
+    if (!id) return;
+    const operation = interaction.current;
+    const result = await call<string>("execute", { id });
+    if (operation !== interaction.current) return;
+    setNotice(result);
+    setProposal((current) => current?.id === id ? undefined : current);
+  }
+
+  const scrollPreference = status?.stopAvailable && target && (
+    <label className="assistant-check assistant-quick-scroll">
+      <input type="checkbox" disabled={pending} checked={quickScroll} onChange={(event) => {
+        const enabled = event.target.checked;
+        const operation = interaction.current;
+        void call("quick_scroll", { enabled }).then(() => {
+          if (operation === interaction.current) setQuickScroll(enabled);
+        }).catch(report);
+      }} />此窗口在前台时，允许直接滚动
+    </label>
+  );
+
   function reportButton(work: () => Promise<unknown>) {
     return () => {
       setPending(true);
-      void work().catch(report).finally(() => setPending(false));
+      const operation = interaction.current;
+      void work().catch((cause: unknown) => {
+        if (operation === interaction.current) report(cause);
+      }).finally(() => {
+        if (operation === interaction.current) setPending(false);
+      });
     };
   }
 
+  const suggested = windows.find((choice) => choice.id === windowPrompt?.suggested?.id);
+  const busy = pending || recording || Boolean(live);
+  const locked = busy || handoffBusy || Boolean(handoff);
+  const hasSession = Boolean(target || busy || windowPrompt);
   const outline = proposal?.bounds && proposal.windowBounds ? (() => {
     const [x, y, right, bottom] = proposal.bounds!;
     const [left, top, endX, endY] = proposal.windowBounds!;
@@ -716,161 +870,197 @@ export function DesktopAssistant() {
       width: `${(right - x) * 100 / (endX - left)}%`, height: `${(bottom - y) * 100 / (endY - top)}%` };
   })() : undefined;
 
+  const windowPicker = (
+    <CustomSelect
+      aria-label="授权窗口"
+      value={target?.id ?? ""}
+      disabled={busy || Boolean(proposal?.id)}
+      leading={<AssistantIcon name="window" />}
+      tooltip={target?.title}
+      onChange={(value) => void selectWindow(value)}
+      options={[
+        { value: "", label: "选择窗口" },
+        ...(target && !windows.some((choice) => choice.id === target.id) ? [{ value: target.id, label: target.title }] : []),
+        ...windows.map((choice) => ({ value: choice.id, label: choice.title })),
+      ]}
+    />
+  );
+
   return <main className="desktop-assistant">
     <header className="assistant-header">
       <div className="assistant-header-inner">
-        <div className="assistant-identity">
-          <img src="/milevia-mark.svg" alt="" width="36" height="36" />
-          <h1>桌面助手</h1>
-        </div>
-        <button type="button" className="assistant-button assistant-stop" aria-label="停止助手" aria-keyshortcuts={status?.stopAvailable ? "Control+Alt+Escape" : undefined} onClick={() => void stop()}>
-          <AssistantIcon name="stop" />停止助手{status?.stopAvailable && <kbd>Ctrl Alt Esc</kbd>}
-        </button>
+        {toolsOpen ? <button type="button" className="assistant-button assistant-quiet" onClick={() => setToolsOpen(false)}>
+          <AssistantIcon name="back" />返回
+        </button> : <div className="assistant-window-picker">
+          {windowPicker}
+        </div>}
+        {hasSession && <button type="button" className="assistant-button assistant-stop" aria-label="停止助手" title="停止并取消窗口授权 (Ctrl Alt Esc)" aria-keyshortcuts={status?.stopAvailable ? "Control+Alt+Escape" : undefined}
+          onMouseDown={(event) => { if (recording) event.preventDefault(); }} onClick={() => void stop()}>
+          <AssistantIcon name="stop" />停止
+        </button>}
+        {!toolsOpen && <button type="button" className="assistant-button assistant-icon-button assistant-quiet" aria-label="工具与设置" title="工具与设置"
+          disabled={pending || recording || Boolean(proposal?.id)} onClick={() => setToolsOpen(true)}><AssistantIcon name="settings" /></button>}
       </div>
     </header>
 
-    <div className="assistant-workspace">
-      <section className="assistant-panel assistant-observation" aria-labelledby="assistant-observation-title">
-        <div className="assistant-panel-heading">
-          <h2 id="assistant-observation-title"><AssistantIcon name="window" />窗口观察</h2>
-          <span className="assistant-window-state" data-authorized={Boolean(target)}><i />{target ? "已选定窗口" : "未选择窗口"}</span>
-        </div>
-        <div className="assistant-window-picker">
-          <CustomSelect
-            aria-label="授权窗口"
-            value={target?.id ?? ""}
-            disabled={Boolean(live)}
-            tooltip={target?.title}
-            onChange={(value) => void selectWindow(value)}
-            options={[
-              { value: "", label: "选择要观察的窗口" },
-              ...(target && !windows.some((choice) => choice.id === target.id) ? [{ value: target.id, label: target.title }] : []),
-              ...windows.map((choice) => ({ value: choice.id, label: choice.title })),
-            ]}
-          />
-          <button type="button" className="assistant-button assistant-icon-button" aria-label="刷新窗口" title="刷新窗口列表" onClick={() => void refreshWindows()}><AssistantIcon name="refresh" /></button>
-        </div>
-        <div className="assistant-stage" data-image={Boolean(image)}>
-          {image ? <figure className="assistant-preview">
-            <img src={'data:image/jpeg;base64,' + image} alt={target?.title || "窗口预览"} />
-            {outline && <span className="assistant-preview-outline" style={outline} />}
-          </figure> : <div className="assistant-stage-empty">
-            <AssistantIcon name="scan" />
-            <strong>{target ? "暂无窗口预览" : "选择窗口查看预览"}</strong>
-            <span>{target ? "点击「重新观察」获取画面" : "预览仅包含你选定的窗口"}</span>
-          </div>}
-        </div>
-        {target && <div className="assistant-observation-tools">
-          <button type="button" className="assistant-button assistant-quiet" disabled={pending} onClick={reportButton(observe)}><AssistantIcon name="refresh" />重新观察</button>
-          {status?.stopAvailable && <label className="assistant-check assistant-quick-scroll" title="快捷滚动只对当前前台窗口生效">
-            <input type="checkbox" checked={quickScroll} onChange={(event) => {
-              const enabled = event.target.checked;
-              void call("quick_scroll", { enabled }).then(() => setQuickScroll(enabled)).catch(report);
-            }} />前台窗口直接滚动
-          </label>}
-        </div>}
-        {inspection && inspection.controls.length > 0 && <details className="assistant-control-details">
-          <summary><span>可见控件 <span className="assistant-count">{inspection.controls.length}</span></span><i className="assistant-chevron" /></summary>
-          <ul className="assistant-controls">
-            {inspection.controls.map((control, index) => <li key={index}>
-              <span>{control.name || "未命名控件"}</span>
-              <div className="assistant-control-actions">
-                {["point", ...control.actions].map((kind) => <button key={kind} className="assistant-button assistant-small" type="button" disabled={pending} onClick={reportButton(async () => {
-                  const result = await call<Proposal>("propose", {
-                    observation: inspection.id, action: { kind, index, text: kind === "set_text" ? text : "" },
-                  });
-                  setProposal(result); setNotice(result.description);
-                })}>{({ point: "指引", invoke: "点击", scroll: "向下滚动", set_text: "写入" } as Record<string, string>)[kind]}</button>)}
+    <div className="assistant-workspace" hidden={toolsOpen}>
+      <section className="assistant-command" aria-label="桌面指令">
+        <div className="assistant-center">
+          {live && !proposal?.id ? <strong role="status">正在实时共享 · {live === "gemini" ? "Gemini" : "OpenAI"}</strong>
+          : proposal?.id ? (
+            <section className="assistant-confirmation" aria-label="待确认动作">
+              <h3 title={target?.title}>{target?.title}</h3>
+              <strong>{proposal.description}</strong>
+              {proposal.text && <p className="assistant-command-preview">{proposal.text}</p>}
+              {proposal.scroll && scrollPreference}
+              <div className="assistant-actions">
+                <button type="button" className="assistant-button assistant-primary" disabled={pending || !status?.stopAvailable} onClick={reportButton(confirmAction)}>确认执行</button>
+                <button type="button" className="assistant-button" disabled={pending} onClick={() => { setProposal(undefined); setNotice("已取消"); void call("cancel_proposal").catch(report); }}>取消</button>
               </div>
-            </li>)}
-          </ul>
-        </details>}
-      </section>
-
-      <section className="assistant-panel assistant-command" aria-labelledby="assistant-command-title">
-        <div className="assistant-panel-heading">
-          <h2 id="assistant-command-title"><AssistantIcon name="terminal" /><label htmlFor="assistant-command-input">指令</label></h2>
-          {recording && <span className="assistant-recording-indicator"><i />正在录音</span>}
+              {status?.applyAvailable && !proposal.scroll && <small>也可回到目标窗口按 <kbd>Ctrl Alt Enter</kbd> 确认</small>}
+            </section>
+          ) : windowPrompt ? <div className="assistant-permission">
+            {suggested ? <>
+              <strong title={suggested.title}>{suggested.title}</strong>
+              <button type="button" className="assistant-button assistant-primary" disabled={busy} onClick={() => void selectWindow(suggested.id)}>允许观察此窗口并继续</button>
+              <small>也可以从左上角选择其他窗口</small>
+            </> : <>
+              <strong>要在哪个窗口操作？</strong>
+              <span>从左上角选择窗口后会继续处理这条指令。</span>
+            </>}
+            <button type="button" className="assistant-button assistant-quiet assistant-small" onClick={() => setWindowPrompt(undefined)}>取消</button>
+          </div> : outline && image ? (
+            <figure className="assistant-preview">
+              <img src={'data:image/jpeg;base64,' + image} alt={target?.title || "窗口预览"} />
+              <span className="assistant-preview-outline" style={outline} />
+            </figure>
+          ) : <>
+            <button type="button" className="assistant-button assistant-talk" aria-label={recording ? "松开发送" : "按住说话"} aria-keyshortcuts="Space" data-recording={recording} disabled={locked}
+              onPointerDown={(event) => {
+                if (!event.isPrimary || event.button !== 0 || recordingState.current) return;
+                event.currentTarget.setPointerCapture(event.pointerId);
+                void startRecording(event.pointerId);
+              }}
+              onPointerUp={(event) => { if (event.button === 0) void finishRecording(event.pointerId); }}
+              onPointerCancel={(event) => cancelHold(event.pointerId)}
+              onLostPointerCapture={(event) => cancelHold(event.pointerId)}
+              onBlur={() => cancelHold("keyboard")}
+              onKeyDown={(event) => {
+                if (event.code !== "Space" || event.ctrlKey || event.altKey || event.metaKey) return;
+                event.preventDefault();
+                if (!event.repeat) void startRecording("keyboard");
+              }}
+              onKeyUp={(event) => {
+                if (event.code !== "Space") return;
+                event.preventDefault();
+                void finishRecording("keyboard");
+              }}>
+              <AssistantIcon name="mic" />
+            </button>
+            <strong className="assistant-talk-label">{recording ? "松开发送" : pending ? "处理中…" : "按住说话"}</strong>
+            {!notice && !recording && status?.talkAvailable && <span className="assistant-shortcut"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>Space</kbd></span>}
+          </>}
+          {notice && (!proposal?.id || notice !== proposal.description) && <p className="assistant-status" role="status">{notice}</p>}
+          {needsAnalysis && cloudConsent && openaiKey && <button type="button" className="assistant-button" disabled={busy} onClick={reportButton(() => analyze(text))}>将窗口和指令交给 OpenAI 分析</button>}
         </div>
-        <textarea id="assistant-command-input" rows={3} value={text} placeholder="试试「向下滚动」或「打开当前项目日志」" onChange={(event) => {
-          draftVersion.current++;
-          setText(event.target.value);
-        }} />
-        <div className="assistant-command-actions">
-          <button type="button" className="assistant-button assistant-primary" disabled={pending || !text.trim()} onClick={reportButton(() => local(text))}><AssistantIcon name="terminal" />本机指令</button>
-          <button type="button" className="assistant-button" disabled={!target || pending || !text.trim()} onClick={reportButton(() => analyze(text))}><AssistantIcon name="scan" />分析窗口</button>
-          <button type="button" className="assistant-button assistant-talk" data-recording={recording} disabled={Boolean(live)}
-            onPointerDown={(event) => {
-              if (!event.isPrimary || event.button !== 0 || recordingState.current) return;
-              event.currentTarget.setPointerCapture(event.pointerId);
-              void startRecording(event.pointerId);
-            }}
-            onPointerUp={(event) => { if (event.button === 0) void finishRecording(event.pointerId); }}
-            onPointerCancel={(event) => cancelHold(event.pointerId)}
-            onLostPointerCapture={(event) => cancelHold(event.pointerId)}
-            onBlur={() => cancelHold("keyboard")}
+        <div className="assistant-composer">
+          <textarea id="assistant-command-input" aria-label="输入指令" rows={1} value={text} placeholder="或者打字，回车发送" disabled={pending || Boolean(live)}
+            onChange={(event) => editCommand(event.target.value)}
             onKeyDown={(event) => {
-              if (event.code !== "Space" || event.ctrlKey || event.altKey || event.metaKey) return;
+              if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
               event.preventDefault();
-              if (!event.repeat) void startRecording("keyboard");
-            }}
-            onKeyUp={(event) => {
-              if (event.code !== "Space") return;
-              event.preventDefault();
-              void finishRecording("keyboard");
-            }}>
-            <AssistantIcon name="mic" />{recording ? "松开转写" : "按住说话"}
+              if (!event.repeat) runCommand(text);
+            }} />
+          <button type="button" className="assistant-button assistant-primary" aria-label="发送指令" title="发送指令" disabled={locked || !text.trim()} onClick={() => runCommand(text)}>
+            <AssistantIcon name="send" />
           </button>
         </div>
-        {status?.talkAvailable && <div className="assistant-voice-shortcut">
-          <span>全局语音 <kbd>Ctrl Alt Space</kbd></span>
-          {!voiceReady && <button type="button" className="assistant-button assistant-quiet assistant-small" onClick={reportButton(async () => {
-            await prepareMicrophone(); setVoiceReady(true);
-          })}>启用语音</button>}
-        </div>}
-        {notice && <p className={proposal?.id && notice === proposal.description ? "assistant-status-hidden" : "assistant-status"} role="status">{notice}</p>}
-        {proposal?.id && <section className="assistant-confirmation" aria-label="待确认动作">
-          <h3>待确认动作</h3>
-          <strong>{proposal.description}</strong>
-          {proposal.text && <p className="assistant-command-preview">{proposal.text}</p>}
-          <div className="assistant-actions">
-            <button type="button" className="assistant-button assistant-primary" disabled={pending || !status?.stopAvailable} onClick={reportButton(async () => {
-              setNotice(await call<string>("execute", { id: proposal.id })); setProposal(undefined);
-            })}>确认执行</button>
-            <button type="button" className="assistant-button" onClick={() => { setProposal(undefined); void call("cancel_proposal").catch(report); }}>取消</button>
-          </div>
-          {status?.applyAvailable && <small>也可回到目标窗口按 <kbd>Ctrl Alt Enter</kbd> 确认</small>}
-        </section>}
       </section>
+    </div>
+
+    <div className="assistant-workspace assistant-tools" hidden={!toolsOpen}>
+      {notice && <p role="status" className="assistant-status">{notice}</p>}
+      <details className="assistant-disclosure">
+        <summary><span><AssistantIcon name="window" />窗口与控件</span><i className="assistant-chevron" /></summary>
+        <div className="assistant-disclosure-body">
+          <div className="assistant-window-picker">
+            {windowPicker}
+            <button type="button" className="assistant-button assistant-icon-button" aria-label="刷新窗口" title="刷新窗口列表" onClick={() => void refreshWindows()}><AssistantIcon name="refresh" /></button>
+          </div>
+          <div className="assistant-stage" data-image={Boolean(image)}>
+            {image ? <figure className="assistant-preview">
+              <img src={'data:image/jpeg;base64,' + image} alt={target?.title || "窗口预览"} />
+              {outline && <span className="assistant-preview-outline" style={outline} />}
+            </figure> : <div className="assistant-stage-empty">
+              <AssistantIcon name="scan" />
+              <strong>{target ? "暂无窗口预览" : "选择窗口查看预览"}</strong>
+              <span>{target ? "点击「重新观察」获取画面" : "预览仅包含你选定的窗口"}</span>
+            </div>}
+          </div>
+          {target && <div className="assistant-observation-tools">
+            <button type="button" className="assistant-button assistant-quiet" disabled={pending} onClick={reportButton(observe)}><AssistantIcon name="refresh" />重新观察</button>
+            {scrollPreference}
+          </div>}
+          {inspection && inspection.controls.length > 0 && <details className="assistant-control-details">
+            <summary><span>可见控件 <span className="assistant-count">{inspection.controls.length}</span></span><i className="assistant-chevron" /></summary>
+            <ul className="assistant-controls">
+              {inspection.controls.map((control, index) => <li key={index}>
+                <span>{control.name || "未命名控件"}</span>
+                <div className="assistant-control-actions">
+                  {["point", ...control.actions].map((kind) => <button key={kind} className="assistant-button assistant-small" type="button" disabled={pending} onClick={reportButton(async () => {
+                    const operation = interaction.current;
+                    const result = await call<Proposal>("propose", {
+                      observation: inspection.id, action: { kind, index, text: kind === "set_text" ? text : "" },
+                    });
+                    await showProposal(result, result.description, operation);
+                    if (operation === interaction.current) setToolsOpen(false);
+                  })}>{({ point: "指引", invoke: "点击", scroll: "向下滚动", set_text: "写入" } as Record<string, string>)[kind]}</button>)}
+                </div>
+              </li>)}
+            </ul>
+          </details>}
+          <button type="button" className="assistant-button" disabled={!target || pending || !text.trim() || Boolean(live)} onClick={reportButton(async () => {
+            setToolsOpen(false);
+            await analyze(text);
+          })}><AssistantIcon name="scan" />分析窗口</button>
+        </div>
+      </details>
 
       <details className="assistant-disclosure assistant-project" open={projectPanelOpen || Boolean(handoff || receipt)} onToggle={(event) => setProjectPanelOpen(event.currentTarget.open)}>
         <summary><span><AssistantIcon name="project" />交给项目会话</span><i className="assistant-chevron" /></summary>
         <div className="assistant-disclosure-body">
           <div className="assistant-fields">
-            <label className="assistant-field">项目
+            <div className="assistant-field">
+              <label htmlFor={projectSelectId}>项目</label>
               <CustomSelect
+                id={projectSelectId}
                 aria-label="项目"
                 value={projectId}
                 disabled={handoffBusy || Boolean(handoff)}
-                onChange={setProjectId}
                 options={[{ value: "", label: "选择项目" }, ...projects.map((item) => ({ value: item.id, label: item.name }))]}
+                onChange={setProjectId}
               />
-            </label>
-            <label className="assistant-field">会话
+            </div>
+            <div className="assistant-field">
+              <label htmlFor={conversationSelectId}>会话</label>
               <CustomSelect
+                id={conversationSelectId}
                 aria-label="会话"
                 value={conversationId}
                 disabled={!projectId || handoffBusy || Boolean(handoff)}
+                options={[
+                  { value: "", label: loadingConversations ? "正在读取会话…" : "选择会话" },
+                  ...conversations.map((item) => ({ value: item.id, label: `${item.title} · ${item.agentId}` })),
+                ]}
                 onChange={setConversationId}
-                options={[{ value: "", label: loadingConversations ? "正在读取会话…" : "选择会话" }, ...conversations.map((item) => ({ value: item.id, label: `${item.title} · ${item.agentId}` }))]}
               />
-            </label>
+            </div>
           </div>
           {conversationCursor && <button type="button" className="assistant-button assistant-quiet assistant-small" disabled={loadingConversations || handoffBusy || Boolean(handoff)} onClick={() => {
             const signal = conversationRequest.current?.signal;
             if (signal) void loadConversations(projectId, conversationCursor, signal);
           }}>{loadingConversations ? "正在加载…" : "加载更多会话"}</button>}
-          <label className="assistant-check assistant-attachment-option"><input type="checkbox" disabled={!image || Boolean(handoff)} checked={withImage && Boolean(image)} onChange={(event) => setWithImage(event.target.checked)} />把预览截图保存到项目并作为附件发送</label>
+          <label className="assistant-check assistant-attachment-option"><input type="checkbox" disabled={!target || handoffBusy || Boolean(handoff)} checked={withImage && Boolean(target)} onChange={(event) => setWithImage(event.target.checked)} />附上目标窗口截图</label>
           {!handoff && <div className="assistant-actions"><button type="button" className="assistant-button assistant-primary" disabled={handoffBusy || !conversationId || !text.trim()} onClick={() => void prepareHandoff()}>预览转交</button></div>}
           {handoff && <section className="assistant-confirmation" aria-label="转交确认">
             <h3>转交确认</h3>
@@ -907,6 +1097,9 @@ export function DesktopAssistant() {
         <details className="assistant-disclosure">
           <summary><span><AssistantIcon name="settings" />语音与模型</span><i className="assistant-chevron" /></summary>
           <div className="assistant-disclosure-body assistant-settings">
+            <button type="button" className="assistant-button" disabled={busy} onClick={reportButton(async () => {
+              await prepareMicrophone(); setNotice("麦克风已就绪");
+            })}>启用语音</button>
             <fieldset>
               <legend>本机服务</legend>
               <div className="assistant-fields">

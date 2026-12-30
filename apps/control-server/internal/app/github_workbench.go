@@ -19,10 +19,6 @@ func (s *Server) githubRequest(ctx context.Context, method, path string, body, d
 	if s.githubAPI != nil {
 		return s.githubAPI(ctx, method, path, body, dest, options...)
 	}
-	return requestGitHub(ctx, method, path, body, dest, options...)
-}
-
-func requestGitHub(ctx context.Context, method, path string, body, dest any, options ...string) error {
 	var payload []byte
 	if body != nil {
 		var err error
@@ -33,13 +29,13 @@ func requestGitHub(ctx context.Context, method, path string, body, dest any, opt
 	}
 	options = append([]string{"--method", method}, options...)
 	if dest != nil {
-		return githubJSON(ctx, path, payload, dest, options...)
+		return s.githubJSON(ctx, path, payload, dest, options...)
 	}
 	args := append([]string{"api", "--hostname", "github.com", path}, options...)
 	if payload != nil {
 		args = append(args, "--input", "-")
 	}
-	_, oversized, err := githubCLI(ctx, payload, 4<<20, args...)
+	_, oversized, err := s.githubCLI(ctx, payload, 4<<20, args...)
 	if oversized {
 		return githubWriteUnknown()
 	}

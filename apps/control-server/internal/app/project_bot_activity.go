@@ -20,18 +20,21 @@ type projectBotAction struct {
 }
 
 type projectBotActivity struct {
-	TurnID         string                  `json:"turnId"`
-	TurnState      string                  `json:"turnState"`
-	Failed         bool                    `json:"failed,omitempty"`
-	Phase          string                  `json:"phase"`
-	Action         string                  `json:"action,omitempty"`
-	TaskID         string                  `json:"taskId,omitempty"`
-	StartedAt      time.Time               `json:"startedAt"`
-	LastActivityAt *time.Time              `json:"lastActivityAt,omitempty"`
-	HeartbeatAt    *time.Time              `json:"heartbeatAt,omitempty"`
-	FinishedAt     *time.Time              `json:"finishedAt,omitempty"`
-	Recent         []projectBotAction      `json:"recent,omitempty"`
-	Usage          *claudeResultTokenUsage `json:"usage,omitempty"`
+	TurnID             string                  `json:"turnId"`
+	TurnState          string                  `json:"turnState"`
+	Failed             bool                    `json:"failed,omitempty"`
+	Phase              string                  `json:"phase"`
+	Action             string                  `json:"action,omitempty"`
+	TaskID             string                  `json:"taskId,omitempty"`
+	StartedAt          time.Time               `json:"startedAt"`
+	LastActivityAt     *time.Time              `json:"lastActivityAt,omitempty"`
+	HeartbeatAt        *time.Time              `json:"heartbeatAt,omitempty"`
+	FinishedAt         *time.Time              `json:"finishedAt,omitempty"`
+	Recent             []projectBotAction      `json:"recent,omitempty"`
+	Usage              *claudeResultTokenUsage `json:"usage,omitempty"`
+	MemoryReads        []projectMemoryRef      `json:"memoryReads,omitempty"`
+	MemoryBytes        int                     `json:"memoryBytes,omitempty"`
+	memoryDependencies []projectMemoryRef
 }
 
 type projectBotUsageSummary struct {
@@ -272,7 +275,9 @@ func (b *projectBotBridge) beginToolActivity(tool, taskID string) func() {
 		return b.beginActivity("working", "修改候选副本", taskID)
 	case "diff":
 		return b.beginActivity("checking", "检查代码差异", taskID)
-	case "report", "accept_task", "share_results":
+	case "generate_image":
+		return b.beginActivity("working", "生成图片", taskID)
+	case "report", "accept_task", "share_results", "share_media":
 		return b.beginActivity("finalizing", "整理任务成果", taskID)
 	default:
 		return func() {}

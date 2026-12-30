@@ -23,7 +23,7 @@ export default function TaskBoardPage() {
         request={api}
         fail={setError}
         onDispatched={(conversationId) => {
-          navigate(`/projects/${projectId}/conversations/${conversationId}`);
+          void navigate(`/projects/${projectId}/conversations/${conversationId}`);
         }}
       />
     </div>

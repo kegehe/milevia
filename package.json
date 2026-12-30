@@ -3,6 +3,9 @@
   "private": true,
   "scripts": {
     "dev": "node scripts/dev.mjs",
+    "lint": "pnpm run lint:go && pnpm run lint:js && node --test scripts/lint-rules.test.mjs",
+    "lint:go": "node scripts/check-go-format.mjs",
+    "lint:js": "eslint \"apps/web/src/**/*.{js,jsx,ts,tsx}\" \"packages/sdk/src/**/*.{js,jsx,ts,tsx}\"",
     "release": "node scripts/release.mjs",
     "release:bump": "node scripts/release.mjs --bump-only"
   },
@@ -13,5 +16,12 @@
   },
   "dependencies": {
     "tsx": "^4.23.1"
+  },
+  "devDependencies": {
+    "eslint": "^9.39.5",
+    "eslint-plugin-jsx-a11y": "^6.10.2",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "typescript": "5.9.2",
+    "typescript-eslint": "^8.77.0"
   }
 }

@@ -29,6 +29,7 @@
       "../binaries/milevia-terminal-bridge.exe": "milevia-terminal-bridge.exe",
       "../binaries/milevia-agent.exe": "milevia-agent.exe",
       "../binaries/milevia-agent.env": "milevia-agent.env",
+      "../binaries/media-runtime/": "media-runtime/",
       "../binaries/supervision-targets/": "supervision-targets/"
     },
     "windows": {

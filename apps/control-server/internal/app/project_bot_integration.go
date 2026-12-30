@@ -229,18 +229,18 @@ const projectBotResultCheckComplete = `k.steps=(select count(distinct s.step) fr
 where s.candidate_id=k.candidate_id and s.generation=k.generation and s.batch_id=k.batch_id
 and s.reviewer=1 and s.state='passed' and s.steps=k.steps and s.step>=0 and s.step<k.steps)`
 
-func (b *projectBotBridge) loadProjectBotResultCheck(ctx context.Context, candidate projectBotCandidate, revision int64, command string) (id, state, output string, err error) {
+func (b *projectBotBridge) loadProjectBotResultCheck(ctx context.Context, candidate projectBotCandidate, revision int64, command string) (id, state, output string, stdoutChecked bool, err error) {
 	a := b.turn.Assignment
 	err = b.server.db.QueryRowContext(ctx, `with requested(command) as (values (?))
-select k.id,k.state,k.output from project_bot_checks k cross join requested
+select k.id,k.state,k.output,k.node_stdout_checked from project_bot_checks k cross join requested
 where k.candidate_id=? and k.generation=? and k.reviewer=1 and k.result_version=? and k.result_requirements=? and k.result_task_revision=?
 and `+projectBotSameCheckCommand("k.command", "requested.command")+`
 and (case when k.state='passed' then `+projectBotResultCheckComplete+` else k.rowid>? end)
 and not exists(select 1 from project_bot_checks later where later.candidate_id=k.candidate_id and later.generation=k.generation and later.reviewer=1
 and later.result_version=k.result_version and later.result_requirements=k.result_requirements and later.result_task_revision=k.result_task_revision
 and `+projectBotSameCheckCommand("later.command", "k.command")+` and later.rowid>k.rowid) order by k.rowid desc limit 1`,
-		command, candidate.ID, candidate.Generation, a.Result, a.requirements, revision, b.turn.GoalCheckAfter).Scan(&id, &state, &output)
-	return id, state, output, err
+		command, candidate.ID, candidate.Generation, a.Result, a.requirements, revision, b.turn.GoalCheckAfter).Scan(&id, &state, &output, &stdoutChecked)
+	return id, state, output, stdoutChecked, err
 }
 
 // Verification runs against the pinned combined version. The candidate is
@@ -277,7 +277,7 @@ where id=? and assignment_id=? and kind='code' and state='done'`, task, a.ID).Sc
 		}
 		if command.Program != "cargo" || command.Directory != "" || !slices.Equal(args, command.Args) {
 			raw, _ := json.Marshal(projectBotCheckCommand{Program: "cargo", Args: args})
-			_, state, _, err := b.loadProjectBotResultCheck(ctx, candidate, revision, string(raw))
+			_, state, _, _, err := b.loadProjectBotResultCheck(ctx, candidate, revision, string(raw))
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return "", err
 			}
@@ -287,9 +287,17 @@ where id=? and assignment_id=? and kind='code' and state='done'`, task, a.ID).Sc
 		}
 	}
 	raw, _ := json.Marshal(command)
-	existing, state, output, err := b.loadProjectBotResultCheck(ctx, candidate, revision, string(raw))
-	if err == nil && (state != "passed" || projectBotNodeTestFailure(command, output) != projectBotNodeAllSkipped) {
-		return fmt.Sprintf("第 %d 版已有检查回执 %s · %s\n%s", a.Result, existing, state, output), nil
+	existing, state, output, stdoutChecked, err := b.loadProjectBotResultCheck(ctx, candidate, revision, string(raw))
+	if err == nil && (state != "passed" || projectBotCheckEvidence(command, output, stdoutChecked)) {
+		var captured bool
+		if command.MediaPath != "" {
+			if err := b.server.db.QueryRowContext(ctx, `select exists(select 1 from project_bot_check_media where check_id=? and path=?)`, existing, command.MediaPath).Scan(&captured); err != nil {
+				return "", err
+			}
+		}
+		if command.MediaPath == "" || captured {
+			return fmt.Sprintf("第 %d 版已有检查回执 %s · %s\n%s", a.Result, existing, state, output), nil
+		}
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", err
@@ -443,6 +451,13 @@ func confirmProjectBotGoal(ctx context.Context, tx *sql.Tx, a projectBotAssignme
 	if !ready {
 		return "", errors.New("仍有任务或用户问题未解决，当前不能交付")
 	}
+	acceptance, err := loadProjectBotAcceptance(ctx, tx, a)
+	if err != nil {
+		return "", err
+	}
+	if _, missing := acceptance.progress(); missing != "" {
+		return "", fmt.Errorf("验收清单仍有未通过的检查：%s。请在组合成果运行该项约定的命令", missing)
+	}
 	goals, err := loadProjectBotGoals(ctx, tx, a)
 	if err != nil {
 		return "", err
@@ -479,10 +494,10 @@ func projectBotDeliveryReady(ctx context.Context, tx *sql.Tx, a projectBotAssign
 	if err != nil {
 		return false, err
 	}
-	return projectBotDeliveryReadyForGoals(ctx, tx, a, goals)
+	return projectBotDeliveryReadyForGoals(ctx, tx, a, goals, nil)
 }
 
-func projectBotDeliveryReadyForGoals(ctx context.Context, tx *sql.Tx, a projectBotAssignment, goals []projectBotGoalItem) (bool, error) {
+func projectBotDeliveryReadyForGoals(ctx context.Context, tx *sql.Tx, a projectBotAssignment, goals []projectBotGoalItem, acceptance *projectBotAcceptance) (bool, error) {
 	if !a.requiresGoalReview() {
 		return true, nil
 	}
@@ -490,7 +505,17 @@ func projectBotDeliveryReadyForGoals(ctx context.Context, tx *sql.Tx, a projectB
 	if err != nil || !ready {
 		return false, err
 	}
-	return len(goals) > 0 && !slices.ContainsFunc(goals, func(item projectBotGoalItem) bool { return item.Finding == "" }), nil
+	if len(goals) == 0 || slices.ContainsFunc(goals, func(item projectBotGoalItem) bool { return item.Finding == "" }) {
+		return false, nil
+	}
+	if acceptance == nil {
+		acceptance, err = loadProjectBotAcceptance(ctx, tx, a)
+		if err != nil {
+			return false, err
+		}
+	}
+	_, missing := acceptance.progress()
+	return missing == "", nil
 }
 
 func pendingProjectBotGoal(ctx context.Context, tx *sql.Tx, a projectBotAssignment) (string, error) {
@@ -507,7 +532,9 @@ func pendingProjectBotGoal(ctx context.Context, tx *sql.Tx, a projectBotAssignme
 			return truncateBotRunes(title, 120), nil
 		}
 	}
-	return "", nil
+	acceptance, err := loadProjectBotAcceptance(ctx, tx, a)
+	_, missing := acceptance.progress()
+	return missing, err
 }
 
 func projectBotGoalProgress(goals []projectBotGoalItem) (proofs, confirmed int) {
@@ -522,7 +549,14 @@ func projectBotGoalProgress(goals []projectBotGoalItem) (proofs, confirmed int) 
 	return proofs, confirmed
 }
 
-func askProjectBotFinalQuestion(ctx context.Context, tx *sql.Tx, a projectBotAssignment, goals []projectBotGoalItem) error {
+func askProjectBotFinalQuestion(ctx context.Context, tx *sql.Tx, a projectBotAssignment, goals []projectBotGoalItem, missingAcceptance string) error {
+	if missingAcceptance != "" {
+		question := fmt.Sprintf("第 %d 版已保留。验收项「%s」尚未通过。请补充预期结果、验收步骤或可用的验证环境。", a.Result, truncateBotRunes(missingAcceptance, 120))
+		if _, err := tx.ExecContext(ctx, "insert into project_bot_questions(id,assignment_id,task_id,text) values(?,?,'',?)", uuid.NewString(), a.ID, question); err != nil {
+			return err
+		}
+		return appendProjectBotEvent(ctx, tx, a.ID, "question", question, "")
+	}
 	for _, goal := range goals {
 		if goal.Finding != "" {
 			continue

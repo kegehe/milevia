@@ -184,7 +184,7 @@ func (s *Server) githubActionsJobLog(w http.ResponseWriter, r *http.Request) {
 		writeGitHubError(w, githubStale("日志未就绪或不属于所选运行次数。"))
 		return
 	}
-	log, truncated, err := readGitHubJobLog(r.Context(), remote.Repo, job)
+	log, truncated, err := s.readGitHubJobLog(r.Context(), remote.Repo, job)
 	if err != nil {
 		writeGitHubError(w, err)
 		return
@@ -203,7 +203,7 @@ func (s *Server) githubPrepareActionEvidence(ctx context.Context, projectID, con
 		target.Blocked = "会话工作区的 HEAD 与这个 Job 的提交不同。"
 	}
 	if target.Blocked == "" {
-		if err := checkGitHubJobAttempt(ctx, remote.Repo, job.RunID, job.RunAttempt); err != nil {
+		if err := s.checkGitHubJobAttempt(ctx, remote.Repo, job.RunID, job.RunAttempt); err != nil {
 			target.Blocked = err.Error()
 		}
 	}

@@ -689,7 +689,6 @@ function TaskQueueRow({ task, index, open, confirm, redispatch, redispatching, d
   const canHover = useMemo(() => typeof window !== "undefined" && window.matchMedia("(hover: hover) and (pointer: fine)").matches, []);
   const didDragRef = useRef(false);
   const mouseDownPosRef = useRef<{ x: number; y: number } | null>(null);
-  const queued = task.status === "running" && task.lastRun?.status === "queued";
   const note = taskQueueNote(task);
   const isReviewing = reviewingTaskID === task.id && canOfferReview(task);
   const reviewRef = useRef<HTMLDivElement>(null);
@@ -806,8 +805,8 @@ function TaskQueueRow({ task, index, open, confirm, redispatch, redispatching, d
     {isReviewing && <div className="task-queue-inline-review" ref={reviewRef}>
       <textarea autoFocus required disabled={reviewSubmitting} value={reviewNote} onChange={(event) => setReviewNote(event.target.value)} placeholder="说明需要补充或修改的内容，留空即确认完成…" onDragStart={(e) => e.stopPropagation()} />
       <div className="task-queue-inline-review-actions">
-        <button type="button" className="secondary" draggable={false} disabled={reviewSubmitting} onClick={(event) => { event.stopPropagation(); submitReview(task.id, "accept"); }}>确认完成</button>
-        <button type="button" className="primary" draggable={false} disabled={!reviewNote.trim() || reviewSubmitting} onClick={(event) => { event.stopPropagation(); submitReview(task.id, "request_changes"); }}>{reviewSubmitting ? "提交中" : "要求修改"}</button>
+        <button type="button" className="secondary" draggable={false} disabled={reviewSubmitting} onClick={(event) => { event.stopPropagation(); void submitReview(task.id, "accept"); }}>确认完成</button>
+        <button type="button" className="primary" draggable={false} disabled={!reviewNote.trim() || reviewSubmitting} onClick={(event) => { event.stopPropagation(); void submitReview(task.id, "request_changes"); }}>{reviewSubmitting ? "提交中" : "要求修改"}</button>
         <button type="button" className="danger-text" draggable={false} disabled={reviewSubmitting} onClick={(event) => { event.stopPropagation(); closeReview(); }}>取消</button>
       </div>
     </div>}
