@@ -12,6 +12,7 @@ const utilsLib = await readFile(new URL("./lib/utils.ts", import.meta.url), "utf
 const projectLayout = await readFile(new URL("./components/ProjectLayout.tsx", import.meta.url), "utf8");
 const projectLayoutStyles = await readFile(new URL("./components/project-layout.css", import.meta.url), "utf8");
 const conversationPage = await readFile(new URL("./pages/ConversationPage.tsx", import.meta.url), "utf8");
+const timelineSync = await readFile(new URL("./features/conversation/use-conversation-timeline-sync.ts", import.meta.url), "utf8");
 const conversationMessage = await readFile(new URL("./components/ConversationMessage.tsx", import.meta.url), "utf8");
 const conversationLayoutHook = await readFile(new URL("./lib/use-conversation-layout.ts", import.meta.url), "utf8");
 const taskQueue = await readFile(new URL("./features/tasks/TaskQueue.tsx", import.meta.url), "utf8");
@@ -170,7 +171,8 @@ test("stopping an unanswered direct prompt restores it to the composer", () => {
   assert.match(conversationPage, /composer-stop-note/);
   // 20s 兜底现在写成可重排的 check（请求在飞时每 5s 复查一次），复位与提示仍在同一个函数里。
   assert.match(conversationPage, /const check = \(\) => \{[\s\S]{0,500}?setStopping\(false\);[\s\S]{0,240}?setStopNotice\("停止请求已发出/);
-  assert.match(conversationPage, /pendingUserDrafts\.current\.delete\(event\.runId\);\s*pendingUserAttachments\.current\.delete\(event\.runId\);\s*assistantOutputRuns\.current\.delete\(event\.runId\);/s);
+  assert.match(timelineSync, /onRunFinished\(event\.runId\);[\s\S]*?rememberFinishedRun\(event\.runId\);/);
+  assert.match(conversationPage, /const clearFinishedRunDrafts = useCallback\(\(runID: string\) => \{\s*pendingUserDrafts\.current\.delete\(runID\);\s*pendingUserAttachments\.current\.delete\(runID\);\s*assistantOutputRuns\.current\.delete\(runID\);/);
 });
 
 test("branch status card opens upward and keeps a single source for its readings", () => {
@@ -192,11 +194,11 @@ test("branch status card opens upward and keeps a single source for its readings
 });
 
 test("persisted conversation history loads without waiting for the realtime socket", () => {
-  assert.match(conversationPage, /const refreshHistory = coalesceRefresh\(async \(\) => \{[\s\S]*?setMessages\(\(current\) => dropAfterCutoff\(mergeReloadMessages\(filteredMessages, current\), data\.messagesCutoff, data\.messagesVisibleAfter\)\);/);
-  assert.match(conversationPage, /const initialHistoryLoad = reload\(\);\s*connect\(\);/);
-  assert.match(conversationPage, /void initialHistoryLoad\.then\(\(loaded\) => \{\s*if \(!loaded && isCurrentConversation\(\)\) void reload\(\);\s*}\);/s);
-  assert.match(conversationPage, /let hasOpenedSocket = false;/);
-  assert.match(conversationPage, /const reconnecting = hasOpenedSocket;\s*hasOpenedSocket = true;\s*if \(reconnecting\) \{\s*void reload\(\);\s*void refreshUsage\(\);\s*void refreshConversationCheckpoints\(conversation\.id\);\s*return;\s*}/s);
+  assert.match(timelineSync, /const refreshHistory = coalesceRefresh\(async \(\) => \{[\s\S]*?setMessages\(\(current\) => dropAfterCutoff\(mergeReloadMessages\(filteredMessages, current\), data\.messagesCutoff, data\.messagesVisibleAfter\)\);/);
+  assert.match(timelineSync, /const initialHistoryLoad = reload\(\);\s*connect\(\);/);
+  assert.match(timelineSync, /void initialHistoryLoad\.then\(\(loaded\) => \{\s*if \(!loaded && isCurrentConversation\(\)\) void reload\(\);\s*}\);/s);
+  assert.match(timelineSync, /let hasOpenedSocket = false;/);
+  assert.match(timelineSync, /const reconnecting = hasOpenedSocket;\s*hasOpenedSocket = true;\s*if \(reconnecting\) \{\s*void reload\(\);\s*void refreshUsage\(\);\s*void refreshConversationCheckpoints\(conversation\.id\);\s*return;\s*}/s);
   assert.match(conversationPage, /const abort = new AbortController\(\);/);
   assert.match(conversationPage, /`\/api\/conversations\/\$\{urlConversationId\}\?limit=1`, \{ signal: abort\.signal \}/);
   assert.match(conversationPage, /if \(!isCurrentRoute\(\)\) return;[\s\S]*?rememberConversationTab\(detail\.conversation\.id\)/);
@@ -259,7 +261,7 @@ test("stale shared-current refreshes cannot undo a recent local tab selection", 
 test("closing the last tab leaves an empty workspace instead of recreating it", () => {
   assert.match(conversationPage, /const next = restored \|\| list\.find\(\(item\) => item\.isCurrent && !closed\.has\(item\.id\)\) \|\| list\.find\(\(item\) => !closed\.has\(item\.id\)\) \|\| \(list\.length === 0/);
   assert.match(conversationPage, /setConversation\(next\);[\s\S]*?if \(!next\) \{/);
-  assert.match(conversationPage, /setConversation\(null\);\s*setMessages\(\[\]\);\s*setEvents\(\[\]\);\s*setRun\(""\);\s*setUsage\(null\);/);
+  assert.match(conversationPage, /setConversation\(null\);\s*timelineUpdates\.clearItems\(\);\s*setUsage\(null\);/);
 });
 
 test("the HTTP fallback poll also pauses while the window is hidden", () => {
@@ -268,13 +270,13 @@ test("the HTTP fallback poll also pauses while the window is hidden", () => {
   // 这条效果 setup 时不主动拉取（首次加载交给 WebSocket 那侧），所以回到前台必须显式
   // 补一次；「由隐藏转为可见」那一跳靠这个 ref 认出来。ref 必须在 !run 守卫之前无条件
   // 同步，否则 run 为空的那些可见性变化不更新它，下次启动运行会被误判成"刚从后台回来"。
-  assert.match(conversationPage, /const prevRunPollVisible = useRef\(documentVisible\);/);
-  assert.match(conversationPage, /const becameVisible = documentVisible && !prevRunPollVisible\.current;/);
-  assert.match(conversationPage, /prevRunPollVisible\.current = documentVisible;/);
-  assert.match(conversationPage, /if \(!conversation\?\.id\) return undefined;/);
-  assert.match(conversationPage, /if \(!documentVisible\) return undefined;/);
-  assert.match(conversationPage, /if \(becameVisible\) void poll\(\);\s*const interval = window\.setInterval\(\(\) => \{ void poll\(\); \}, 15_000\);/);
-  assert.match(conversationPage, /const poll = \(\) => pollHistoryRef\.current\?\.\(\);[\s\S]*?\}, \[documentVisible, conversation\?\.id\]\);/);
+  assert.match(timelineSync, /const prevRunPollVisible = useRef\(documentVisible\);/);
+  assert.match(timelineSync, /const becameVisible = documentVisible && !prevRunPollVisible\.current;/);
+  assert.match(timelineSync, /prevRunPollVisible\.current = documentVisible;/);
+  assert.match(timelineSync, /if \(!conversationID\) return undefined;/);
+  assert.match(timelineSync, /if \(!documentVisible\) return undefined;/);
+  assert.match(timelineSync, /if \(becameVisible\) void poll\(\);\s*const interval = window\.setInterval\(\(\) => \{ void poll\(\); \}, 15_000\);/);
+  assert.match(timelineSync, /const poll = \(\) => pollHistoryRef\.current\?\.\(\);[\s\S]*?\}, \[documentVisible, conversationID\]\);/);
 });
 
 test("task queue polling pauses while the window is hidden", () => {
@@ -753,8 +755,8 @@ test("clearing context closes the current tab and starts a fresh conversation wi
   assert.match(conversationPage, /const replaceConversationTab = useCallback\(\(closedConversationID: string, nextConversationID: string\) => \{[\s\S]*?closeConversationTab\(conversationTabsRef\.current, closedConversationID\);[\s\S]*?openConversationTab\(closed, nextConversationID\);/);
   assert.match(conversationPage, /if \(!clearStillOwnsView\(\)\) return;\s*replaceConversationTab\(conversationID, next\.id\);\s*resetConversationView\(next\);/s);
   assert.match(conversationPage, /if \(conversationTransitionRef\.current \|\| !conversation \|\| readOnlyConversation \|\| sending \|\| clearing \|\| stopping \|\| handingOff \|\| shortcutBusy\) return;/);
-  assert.match(conversationPage, /const isCurrentConversation = \(\) => !cancelled && conversationRef\.current\?\.id === conversation\.id;/);
-  assert.match(conversationPage, /socket\.onmessage = \(raw\) => \{\s*if \(!isCurrentConversation\(\)\) return;/s);
+  assert.match(timelineSync, /const isCurrentConversation = \(\) => !cancelled && conversationRef\.current\?\.id === conversation\.id;/);
+  assert.match(timelineSync, /socket\.onmessage = \(raw\) => \{\s*if \(!isCurrentConversation\(\)\) return;/s);
   assert.match(conversationPage, /if \(sending \|\| clearing \|\| stopping \|\| shortcutBusy\) \{ closeHistory\(\); return; \}/);
   assert.match(conversationPage, /disabled=\{readOnlyConversation \|\| !!run \|\| clearing \|\| stopping \|\| handingOff \|\| changingPermission\}/);
   assert.match(conversationPage, /if \(!conversation \|\| readOnlyConversation \|\| conversation\.permissionMode === permissionMode \|\| run \|\| clearing \|\| stopping \|\| handingOff\) return;/);
@@ -775,7 +777,7 @@ test("clearing context closes the current tab and starts a fresh conversation wi
   assert.match(conversationPage, /if \(!projectId \|\| conversationTransitionRef\.current\) return;/);
   assert.match(conversationPage, /const clearStillOwnsView = \(\) =>/);
   assert.match(conversationPage, /conversationRouteVersion\.current === routeVersion/);
-  assert.match(conversationPage, /setHasNewContent\(false\); userNearBottom\.current = true;/);
+  assert.match(conversationPage, /setHasNewContent\(false\);\s*userNearBottom\.current = true;/);
   assert.match(conversationPage, /<TaskQueue projectID=\{project\.id\} conversationID=\{conversation\?\.id \|\| ""\}[\s\S]*?dispatchDisabled=\{clearing \|\| stopping \|\| handingOff \|\| !conversation\}/);
   assert.match(taskQueue, /conversationId: dispatchConversationID/);
   assert.match(taskQueue, /conversationIDRef\.current !== dispatchConversationID/);
@@ -901,9 +903,9 @@ test("agent work is progressive: primary chat stays clean and trace details rema
   assert.match(conversationPage, /<AgentExecutionDialog execution=/);
   assert.match(timelineLib, /node\.status = "unresolved"/);
   // reload 合完本地消息之后还要按会话回退节点的可见性再滤一遍（本地缓存里可能有被丢掉的回合）。
-  assert.match(conversationPage, /setMessages\(\(current\) => dropAfterCutoff\(mergeReloadMessages\(filteredMessages, current\), data\.messagesCutoff, data\.messagesVisibleAfter\)\)/);
-  assert.match(conversationPage, /const replayEvents = data\.pendingInteractions\?\.length \? \[\.\.\.data\.pendingInteractions, \.\.\.data\.events\] : data\.events;/);
-  assert.match(conversationPage, /setEvents\(\(current\) => dropAfterCutoff\(mergeConversationItems\(replayEvents, current\), data\.messagesCutoff, data\.messagesVisibleAfter\)\)/);
+  assert.match(timelineSync, /setMessages\(\(current\) => dropAfterCutoff\(mergeReloadMessages\(filteredMessages, current\), data\.messagesCutoff, data\.messagesVisibleAfter\)\)/);
+  assert.match(timelineSync, /const replayEvents = data\.pendingInteractions\?\.length \? \[\.\.\.data\.pendingInteractions, \.\.\.data\.events\] : data\.events;/);
+  assert.match(timelineSync, /setEvents\(\(current\) => dropAfterCutoff\(mergeConversationItems\(replayEvents, current\), data\.messagesCutoff, data\.messagesVisibleAfter\)\)/);
   assert.match(stylesheet, /\.agent-execution-card\s*\{/);
   assert.match(stylesheet, /\.agent-execution-dialog\s*\{/);
 });

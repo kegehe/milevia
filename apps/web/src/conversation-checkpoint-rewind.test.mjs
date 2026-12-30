@@ -18,6 +18,7 @@ import test from "node:test";
 //   - 确认框的文案与"默认发哪个 mode"两端**共用一份**（lib/conversation-rewind），
 //     回退不可撤销，两端说岔了就是同一件事两种说法。
 const conversationPage = await readFile(new URL("./pages/ConversationPage.tsx", import.meta.url), "utf8");
+const timelineSync = await readFile(new URL("./features/conversation/use-conversation-timeline-sync.ts", import.meta.url), "utf8");
 const conversationMessage = await readFile(new URL("./components/ConversationMessage.tsx", import.meta.url), "utf8");
 const mobilePage = await readFile(new URL("./pages/MobileRemotePage.tsx", import.meta.url), "utf8");
 const stylesheet = await readFile(new URL("./conversation.css", import.meta.url), "utf8");
@@ -57,7 +58,7 @@ test("节点列表跟着回合刷新，否则刚跑完的那一轮永远不出�
   // 一直是灰的、老会话看不到最新节点。
   assert.match(conversationPage, /const refreshConversationCheckpoints = useCallback\(async \(conversationID\?: string\) => \{/);
   assert.match(conversationPage, /if \(conversationRef\.current\?\.id !== target\) return;/);
-  assert.match(conversationPage, /rememberFinishedRun\(event\.runId\);[\s\S]*?void refreshConversationCheckpoints\(conversation\.id\);/);
+  assert.match(timelineSync, /rememberFinishedRun\(event\.runId\);[\s\S]*?void refreshConversationCheckpoints\(conversation\.id\);/);
   // 手机端同理：它只在"这条会话不再在跑"之后重新读一次节点列表。
   assert.match(mobilePage, /const loadCheckpoints = useCallback\(async \(\) => \{/);
   assert.match(mobilePage, /rpcTransport\("conversation\.checkpoints", \{\}, checkpointRPCTimeoutMs\)/);

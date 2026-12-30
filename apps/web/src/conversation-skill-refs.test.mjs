@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { composeSkillMessage } from "./features/conversation/compose-skill-message.ts";
 
 // 点技能 = 挂一颗可删除的引用胶囊，发送那一刻才展开成完整引用指令。
 //
@@ -14,6 +15,8 @@ import test from "node:test";
 const normalize = (text) => text.replace(/\r\n/g, "\n");
 const conversationPage = normalize(await readFile(new URL("./pages/ConversationPage.tsx", import.meta.url), "utf8"));
 const mobilePage = normalize(await readFile(new URL("./pages/MobileRemotePage.tsx", import.meta.url), "utf8"));
+const mobileDelivery = normalize(await readFile(new URL("./features/remote/mobile-message-delivery.ts", import.meta.url), "utf8"));
+const mobileDeliveryHook = normalize(await readFile(new URL("./features/remote/use-mobile-message-delivery.ts", import.meta.url), "utf8"));
 const stylesheet = normalize(await readFile(new URL("./conversation.css", import.meta.url), "utf8"));
 const mobileStyles = normalize(await readFile(new URL("./pages/mobile-remote.css", import.meta.url), "utf8"));
 
@@ -23,7 +26,7 @@ test("clicking a skill attaches a reference chip instead of overwriting the draf
   const selectSkillBody = conversationPage.match(/const selectSkill = \(skill: Skill\) => \{[\s\S]*?\n  \};/)?.[0] ?? "";
   assert.ok(selectSkillBody, "找不到 selectSkill");
   assert.match(selectSkillBody, /addSkillRef\(skill\)/);
-  assert.doesNotMatch(selectSkillBody, /setComposerText|mergeSkillPrompt/);
+  assert.doesNotMatch(selectSkillBody, /setComposerText|composeSkillMessage/);
   assert.match(conversationPage, /const addSkillRef = \(skill: Skill\) => \{[\s\S]*?setSkillRefs\(/);
   assert.match(conversationPage, /const removeSkillRef = \(skill: Skill\) => \{/);
   // 同名同来源只挂一次：连点同一颗技能不该冒出两颗一模一样的胶囊。
@@ -32,41 +35,38 @@ test("clicking a skill attaches a reference chip instead of overwriting the draf
   const fillSkillBody = mobilePage.match(/function fillSkill\(skill: RemoteSkill\) \{[\s\S]*?\n  \}/)?.[0] ?? "";
   assert.ok(fillSkillBody, "找不到 fillSkill");
   assert.match(fillSkillBody, /setSkillRefs/);
-  assert.doesNotMatch(fillSkillBody, /fillComposer|skillPrompt/);
+  assert.doesNotMatch(fillSkillBody, /fillComposer|composeSkillMessage/);
 });
 
-test("the reference is expanded only at send time, and both ends agree on the text", () => {
-  // 拼接规则：引用在前、正文在后、中间空一行；只引用技能、一个字没写也允许发出去。
-  assert.match(conversationPage, /const composeSkillMessage = \(text: string, refs: Skill\[\]\) => \{/);
-  assert.match(conversationPage, /const body = refs\.map\(mergeSkillPrompt\)\.join\("\\n"\);/);
-  assert.match(conversationPage, /return text\.trim\(\) \? `\$\{body\}\\n\\n\$\{text\.trim\(\)\}` : body;/);
+test("skill references preserve the exact text sent to the CLI", () => {
+  const review = { name: "审核", description: "检查工作区" };
+  const format = { name: "格式化", description: "格式化" };
+  const explain = { name: "说明", description: "" };
+  assert.equal(composeSkillMessage("  正文\n下一行  ", []), "正文\n下一行");
+  assert.equal(composeSkillMessage(" \n ", [explain]), "请使用技能 <说明>");
+  assert.equal(composeSkillMessage("\n> 原话\n>\n> 第二段\n\n继续", [review, format]),
+    "请使用技能 <审核>：检查工作区\n请使用技能 <格式化>\n\n> 原话\n>\n> 第二段\n\n继续");
+});
+
+test("both composers expand skill references only on send", () => {
+  const sharedImport = /import \{ composeSkillMessage \} from "\.\.\/features\/conversation\/compose-skill-message";/;
+  assert.match(conversationPage, sharedImport);
+  assert.match(mobileDelivery, /import \{ composeSkillMessage \} from "\.\.\/conversation\/compose-skill-message";/);
   assert.match(conversationPage, /const content = composeSkillMessage\(draft, refs\);/);
   assert.match(conversationPage, /if \(!draft && refs\.length === 0 && files\.length === 0\) return false;/);
   // 点发送这条路径必须真的把引用带上（漏了它就是"输入框里有胶囊、发出去却没有引用"）。
   assert.match(conversationPage, /const send = \(event: FormEvent\) => \{\s*event\.preventDefault\(\);\s*if \(changingModel\) return;\s*setShowSendMenu\(false\);\s*void sendContent\(text, true, \{ skillRefs, attachments \}\);\s*\};/s);
-  // 两端必须逐字一致：同一个技能不能因为"在手机上点的"就让 Agent 收到另一句指令。
-  // headless 通道（-p --output-type stream-json）不解析交互式斜杠命令，所以发出去的
-  // 只能是这句自然语言引用 —— 能改的只有显示层，这条断言就是那道闸门。
-  const desktopPrompt = conversationPage.match(/const mergeSkillPrompt = \(skill: Skill\) =>[\s\S]*?;\n/)?.[0] ?? "";
-  const mobilePrompt = mobilePage.match(/function skillPrompt\(skill: RemoteSkill\): string \{[\s\S]*?\n\}/)?.[0] ?? "";
-  assert.ok(desktopPrompt && mobilePrompt, "找不到两端的技能文案");
-  for (const line of [/请使用技能 <\$\{skill\.name\}>：\$\{skill\.description\}/, /请使用技能 <\$\{skill\.name\}>/]) {
-    assert.match(desktopPrompt, line);
-    assert.match(mobilePrompt, line);
-  }
-  // 手机端也走同一条拼接规则。
-  assert.match(mobilePage, /function composeSkillMessage\(text: string, refs: RemoteSkill\[\]\): string \{/);
   // 2026-09-20 起正文还可能带着"引用某条消息"（消息操作面板的「引用到输入框」）：
   // 先由 withQuoteBlock 拼成「引用块 + 正文」，再交给 composeSkillMessage 加技能指令。
   // 顺序因此严格是 **技能 → 引用 → 正文**：技能那段文案仍由 composeSkillMessage 唯一生成
   // （在调用点重拼一次就等于把"两端逐字一致"那道闸门交给两个人守）。
-  assert.match(mobilePage, /const content = composeSkillMessage\(withQuoteBlock\(draft, quote\), refs\);/);
-  assert.match(mobilePage, /function withQuoteBlock\(text: string, quote: MessageQuote \| null\): string \{/);
+  assert.match(mobileDelivery, /const content = composeSkillMessage\(withQuoteBlock\(draft, quote\), skillRefs\);/);
+  assert.match(mobileDelivery, /function withQuoteBlock\(text: string, quote: MobileMessageQuote \| null\): string \{/);
   // 引用块的行前缀：**空行也要带 ">"**（markdown 把空行当作引用结束，不补就会被拆成两截）。
-  assert.match(mobilePage, /return body\.split\("\\n"\)\.map\(\(line\) => \(line \? `> \$\{line\}` : ">"\)\)\.join\("\\n"\);/);
+  assert.match(mobileDelivery, /return body\.split\("\\n"\)\.map\(\(line\) => \(line \? `> \$\{line\}` : ">"\)\)\.join\("\\n"\);/);
   // 超长引用必须显式写明已截断 —— 悄悄截断比不截断更糟（用户以为整段都发过去了）。
-  assert.match(mobilePage, /const QUOTE_MAX_CHARS = \d+;/);
-  assert.match(mobilePage, /（引用内容过长，已截断）/);
+  assert.match(mobileDelivery, /const QUOTE_MAX_CHARS = \d+;/);
+  assert.match(mobileDelivery, /（引用内容过长，已截断）/);
 });
 
 test("every write-back path keeps the draft and the reference separate", () => {
@@ -74,7 +74,10 @@ test("every write-back path keeps the draft and the reference separate", () => {
   assert.match(conversationPage, /const draft = rawContent\.trim\(\);/);
   assert.match(conversationPage, /setComposerText\(mergeDraftAndPending\(textRef\.current, rawContent\), conversationID\);\s*setSkillRefs\(\(current\) => \[\.\.\.current, \.\.\.refs\.filter/s);
   // 手机端失败回填：正文与引用一起还回去，且都带"用户已经打了新的字就不覆盖"的守卫。
-  assert.match(mobilePage, /setMessageDraft\(\(current\) => current\.trim\(\) \? current : draft\);\s*setSkillRefs\(\(current\) => current\.length > 0 \? current : refs\);/s);
+  const mobileRestore = mobileDeliveryHook.match(/function restoreDraft\([\s\S]*?\n  \}\n/)?.[0] ?? "";
+  assert.match(mobileRestore, /else composer\.setText\(\(current\) => current\.trim\(\) \? current : message\.draft\);/);
+  assert.match(mobileRestore, /if \(parts\) return mergeMobileSkillRefs\(message\.skillRefs, current\);/);
+  assert.match(mobileRestore, /return current\.length \? current : message\.skillRefs;/);
   // 撤回 / 上箭头重发恢复的是"用户自己写的东西"，不是拼好的上线文本。
   assert.match(conversationPage, /pendingUserDrafts\.current\.set\(data\.runId, draft\)/);
   assert.match(conversationPage, /if \(draft\) appendInputHistory\(draft\);/);
@@ -82,7 +85,7 @@ test("every write-back path keeps the draft and the reference separate", () => {
   // 否则用户关掉弹窗后剩一颗不知道从哪来的孤儿胶囊。
   assert.match(conversationPage, /if \(draft === "\/resume"\) \{[\s\S]{0,420}setSkillRefs\(\[\]\);[\s\S]{0,80}openConversationHistory\(\);/);
   const desktopWritesBackContent = /setComposerText\(content, conversationID\)/.test(conversationPage);
-  const mobileWritesBackContent = /setMessageDraft\(content\)/.test(mobilePage);
+  const mobileWritesBackContent = /composer\.setText\((?:message\.)?content\)/.test(mobileDeliveryHook);
   assert.equal(desktopWritesBackContent, false, "桌面端有一处把含引用的上线文本写回了输入框");
   assert.equal(mobileWritesBackContent, false, "手机端有一处把含引用的上线文本写回了输入框");
 });
@@ -112,10 +115,11 @@ test("skill references never leak across conversations", () => {
   // 分成两个 effect 的话，以后删掉任何一个都能让"引用跨会话漂移"重新出现。
   // 锚点取那个 effect 里的守卫（换 id 不等于换会话的那段），不取 effect 的第一行：
   // 守卫写在清草稿**之前**，用 `useEffect(() => { setMessageDraft("")` 作锚点会失配。
-  const mobileResetBody = mobilePage.match(/const swap = conversationIDSwapRef\.current;[\s\S]*?\n  \}, \[selectedProject, selectedConversation\]\);/)?.[0] ?? "";
+  const mobileResetBody = mobilePage.match(/const swap = conversationIDSwapRef\.current;[\s\S]*?\n  \}, \[selectedProject, selectedConversation, pendingConversations,[^\]]+\]\);/)?.[0] ?? "";
   assert.ok(mobileResetBody, "找不到手机端换会话时清草稿的 effect");
-  assert.match(mobileResetBody, /setMessageDraft\(""\);/);
-  assert.match(mobileResetBody, /setSkillRefs\(\[\]\);/);
+  assert.match(mobileResetBody, /recovery\?\.registry === pendingConversations && recovery\.conversationID === selectedConversation/);
+  assert.match(mobileResetBody, /setMessageDraft\(recoveredDraft\?\.draft \?\? ""\);/);
+  assert.match(mobileResetBody, /setSkillRefs\(recoveredDraft\?\.skillRefs \?\? \[\]\);/);
 });
 
 test("the chip renders on both ends and is actually removable", () => {

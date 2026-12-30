@@ -12,31 +12,21 @@
 // 内联多实例会串；原样引用保证"屏幕上的就是官方那张"。哪个服务用哪个图标的判据在
 // `features/mcp/mcp-model.ts` 的 `serviceLogoKey`（按预设名白名单，认不出回落示意图标）。
 
-import context7Logo from "../assets/mcp-context7.svg";
-import githubLogo from "../assets/mcp-github.svg";
-import jiraLogo from "../assets/mcp-jira.svg";
-import linearLogo from "../assets/mcp-linear.svg";
-import notionLogo from "../assets/mcp-notion.svg";
-import playwrightLogo from "../assets/mcp-playwright.svg";
-import sentryLogo from "../assets/mcp-sentry.svg";
-import slackLogo from "../assets/mcp-slack.svg";
-import stripeLogo from "../assets/mcp-stripe.svg";
 import { serviceLogoKey, type ServiceLogoKey } from "../features/mcp/mcp-model";
 import type { ReactNode } from "react";
 
-// 国内服务使用可核验的品牌资源：百度/Gitee 来自 Simple Icons CDN，其他服务使用官方站点图标。
-// 这些 URL 只用于品牌展示，连接配置本身不依赖它们。
-
+// 本地图标使用 Vite 可打包的静态 URL，供浏览器和 Node 组件测试共用。
+// 站点图标仅用于品牌展示，连接配置不依赖这些 URL。
 const LOGOS: Readonly<Record<ServiceLogoKey, string>> = {
-  github: githubLogo,
-  notion: notionLogo,
-  linear: linearLogo,
-  sentry: sentryLogo,
-  slack: slackLogo,
-  jira: jiraLogo,
-  stripe: stripeLogo,
-  playwright: playwrightLogo,
-  context7: context7Logo,
+  github: new URL("../assets/mcp-github.svg", import.meta.url).href,
+  notion: new URL("../assets/mcp-notion.svg", import.meta.url).href,
+  linear: new URL("../assets/mcp-linear.svg", import.meta.url).href,
+  sentry: new URL("../assets/mcp-sentry.svg", import.meta.url).href,
+  slack: new URL("../assets/mcp-slack.svg", import.meta.url).href,
+  jira: new URL("../assets/mcp-jira.svg", import.meta.url).href,
+  stripe: new URL("../assets/mcp-stripe.svg", import.meta.url).href,
+  playwright: new URL("../assets/mcp-playwright.svg", import.meta.url).href,
+  context7: new URL("../assets/mcp-context7.svg", import.meta.url).href,
   qqmail: "https://mail.qq.com/favicon.ico",
   feishu: "https://www.feishu.cn/favicon.ico",
   "tencent-docs": "https://docs.idqqimg.com/tim/docs/desktop/favicon.ico",

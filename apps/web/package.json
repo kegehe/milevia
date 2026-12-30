@@ -12,6 +12,7 @@
     "test:conversation-overlays": "node scripts/verify-conversation-overlays.mjs",
     "test:notification-retention": "node scripts/verify-notification-retention.mjs",
     "test:mobile-notifications": "node scripts/verify-mobile-notifications.mjs",
+    "test:mobile-pending-conversations": "node scripts/verify-mobile-pending-conversations.mjs",
     "test:mobile-project-drag": "node scripts/verify-mobile-project-drag.mjs",
     "test:mobile-insights": "node scripts/verify-mobile-insights.mjs",
     "test:add-all-dialog": "node scripts/verify-add-all-dialog.mjs",

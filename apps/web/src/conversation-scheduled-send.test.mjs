@@ -5,6 +5,7 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { mergeMessageAttachments, readAttachmentDraft } from "./features/files/message-attachment-model.ts";
+import { composeSkillMessage } from "./features/conversation/compose-skill-message.ts";
 
 // 执行页面中的原函数，模拟页面切换和 HTTP 回包，不需要浏览器或真实 CLI。
 const page = await readFile(new URL("./pages/ConversationPage.tsx", import.meta.url), "utf8");
@@ -17,7 +18,7 @@ const block = (start, end) => {
 const source = ts.transpileModule([
   block("function mergeDraftAndPending(", "// ---- 子组件"),
   block("const setComposerText = useCallback(", "// text →"),
-  block("// 回包可能来自已经卸载的会话页。", "const rememberFinishedRun ="),
+  block("// 回包可能来自已经卸载的会话页。", "const recordAssistantOutput ="),
   block("const sendContent = async (rawContent:", "const sendContentRef ="),
   block("const scheduleSend = () =>", "const clearScheduledSend ="),
   block("const fireScheduledSend = useCallback(", "const fireScheduledSendRef ="),
@@ -39,7 +40,7 @@ function setup({ drafts = new Map(), storage = new Map(), sharedDraftComposers =
       storage.set("milevia-attachments:p:a", JSON.stringify(files));
     },
     setSending: noop, setText: noop, setShowPermissionMenu: noop, setShowSendMenu: noop, setPendingSendContent: noop, setSkillRefs: noop,
-    composeSkillMessage: (value) => value, slashCommandName: () => "", isConversationIdle: () => true,
+    composeSkillMessage, slashCommandName: () => "", isConversationIdle: () => true,
     isConversationIdleRef: { current: () => true }, unavailableConversationIdsRef: { current: new Set() },
     conversationPageActiveRef: { current: true }, projectIDRef: { current: "p" },
     attachmentConversationRef: { current: "a" }, attachmentsRef: { current: [] },

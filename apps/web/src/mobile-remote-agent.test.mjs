@@ -8,6 +8,8 @@ import test from "node:test";
 // 根因是文件被换行改写，不是代码改了）。断言关心的是代码结构，不该被行尾格式左右。
 const normalize = (text) => text.replace(/\r\n/g, "\n");
 const page = normalize(await readFile(new URL("./pages/MobileRemotePage.tsx", import.meta.url), "utf8"));
+const mobileMessageDelivery = normalize(await readFile(new URL("./features/remote/mobile-message-delivery.ts", import.meta.url), "utf8"));
+const mobileMessageDeliveryHook = normalize(await readFile(new URL("./features/remote/use-mobile-message-delivery.ts", import.meta.url), "utf8"));
 const mobileNotificationProvider = normalize(await readFile(new URL("./components/MobileRemoteProvider.tsx", import.meta.url), "utf8"));
 const mobileNotificationDelivery = normalize(await readFile(new URL("./features/remote/mobile-notification-delivery.ts", import.meta.url), "utf8"));
 const mobileSessionControls = normalize(await readFile(new URL("./features/remote/mobile-session-controls.ts", import.meta.url), "utf8"));
@@ -231,7 +233,7 @@ test("mobile projects without a conversation open agent selection before creatin
   // 也照样绿（已实测）。所以先把函数体抠出来，再在函数体上断言。
   const openProjectBody = page.match(/async function openMobileProject\(projectValue: Project\) \{[\s\S]*?\n  \}/)?.[0] ?? "";
   assert.ok(openProjectBody, "找不到 openMobileProject");
-  assert.match(openProjectBody, /if \(existingConversation\) \{\s*setSelectedConversation\(existingConversation\.id\);\s*enterConversationView\(\);\s*return;\s*\}/);
+  assert.match(openProjectBody, /if \(existingConversation\) \{\s*setSelectedConversation\(existingConversation\.id\);\s*enterConversationView\(existingConversation\.id\);\s*return;\s*\}/);
   assert.match(openProjectBody, /openNewConversation\(projectValue\);/);
   assert.match(page, /if \(!agentId\) \{[\s\S]*?openNewConversation\(projectValue\);[\s\S]*?return;/);
 });
@@ -348,10 +350,7 @@ test("mobile + panel mirrors the desktop shortcut library instead of hardcoded p
   assert.match(page, /item\.enabled && \(item\.scope === "local" \|\| item\.projectIds\.includes\(project\?\.id \|\| ""\)\)/);
   assert.match(page, /item\.kind === "prompt" \|\| item\.kind === "snippet"/);
   assert.match(page, /item\.kind === "command_request"/);
-  // 技能文案必须与桌面端 mergeSkillPrompt 一字不差：同一个技能在两端要让 Agent 收到同一句指令。
-  assert.match(page, /function skillPrompt\(skill: RemoteSkill\): string \{/);
-  assert.match(page, /`请使用技能 <\$\{skill\.name\}>：\$\{skill\.description\}`/);
-  assert.match(page, /`请使用技能 <\$\{skill\.name\}>`/);
+  assert.match(mobileMessageDelivery, /import \{ composeSkillMessage \} from "\.\.\/conversation\/compose-skill-message";/);
   // 点技能只挂一颗可删除的胶囊，**不许再整段覆盖输入框**：技能描述动辄上百字，手机上会铺满整屏，
   // 而 setMessageDraft 是整体覆盖 —— 用户写到一半的草稿会被无声吃掉。
   // 断言锁在 fillSkill 的函数体内：文件里还有别的 setSkillRefs（发送、切会话），
@@ -359,33 +358,28 @@ test("mobile + panel mirrors the desktop shortcut library instead of hardcoded p
   const fillSkillBody = page.match(/function fillSkill\(skill: RemoteSkill\) \{[\s\S]*?\n  \}/)?.[0] ?? "";
   assert.ok(fillSkillBody, "找不到 fillSkill");
   assert.match(fillSkillBody, /setSkillRefs/);
-  assert.doesNotMatch(fillSkillBody, /fillComposer|skillPrompt/);
+  assert.doesNotMatch(fillSkillBody, /fillComposer|composeSkillMessage/);
   assert.match(page, /function removeSkillRef\(skill: RemoteSkill\) \{/);
-  // 展开推迟到发送那一刻，且与桌面端 composeSkillMessage 同构：引用在前、正文在后、中间空一行。
-  assert.match(page, /function composeSkillMessage\(text: string, refs: RemoteSkill\[\]\): string \{/);
-  assert.match(page, /const body = refs\.map\(skillPrompt\)\.join\("\\n"\);/);
-  assert.match(page, /return text\.trim\(\) \? `\$\{body\}\\n\\n\$\{text\.trim\(\)\}` : body;/);
   // 正文（draft）与上线文本（content）必须分开：所有"写回输入框"的路径只许用 draft，
   // 灌 content 会把整段技能描述重新铺满输入框，等于把这次修复原地撤销。
   assert.match(page, /const draft = messageDraft\.trim\(\);/);
   // 2026-09-20 起 content 先过 withQuoteBlock（「引用某条消息」的引用块），再交给
   // composeSkillMessage 加技能指令 —— 所以顺序严格是 技能 → 引用 → 正文。
-  assert.match(page, /const content = composeSkillMessage\(withQuoteBlock\(draft, quote\), refs\);/);
+  assert.match(mobileMessageDelivery, /const content = composeSkillMessage\(withQuoteBlock\(draft, quote\), skillRefs\);/);
   // 引用与技能同一条生命周期：发送时一起清、失败时一起还回来、切会话一起清掉。
   assert.match(page, /setSkillRefs\(\[\]\);\s*setQuoteRef\(null\);/);
-  assert.match(page, /setQuoteRef\(\(current\) => current \?\? quote\);/);
+  assert.match(mobileMessageDeliveryHook, /composer\.setQuote\(\(current\) => current \?\? message\.quote\);/);
   // 引用块的行前缀：逐行加 "> "，**空行也要带 ">"**（markdown 把空行当引用结束，
   // 不补的话一段带空行的长引用会被拆成「引用 + 普通段落」两截）。
   // 这条与超长引用的截断声明一起守"发出去的到底是什么"。
-  assert.match(page, /return body\.split\("\\n"\)\.map\(\(line\) => \(line \? `> \$\{line\}` : ">"\)\)\.join\("\\n"\);/);
-  assert.match(page, /const QUOTE_MAX_CHARS = \d+;/);
+  assert.match(mobileMessageDelivery, /const QUOTE_MAX_CHARS = \d+;/);
   // 收起是**唯一出口**：两处状态必须一起收。漏掉反馈的重置，下一条消息展开时会直接带着
   // 上一条的勾（探针里有"复制→收起→再展开另一条"那条用例）。
   assert.match(page, /function closeMessageActions\(\) \{[\s\S]*?setMessageCopyState\("idle"\);\s*setMessageActionId\(""\);\s*\}/);
   // 正文与引用**一起**回填，且都走"用户已经打了字就不覆盖"的守卫形式 —— 命令没发出去
   // 时把正文还回去、把技能胶囊还回去，两件事必须成对出现。
-  assert.match(page, /setMessageDraft\(\(current\) => current\.trim\(\) \? current : draft\);\s*setSkillRefs\(\(current\) => current\.length > 0 \? current : refs\);/s);
-  assert.doesNotMatch(page, /setMessageDraft\(content\)/);
+  assert.match(mobileMessageDeliveryHook, /function restoreDraft\([\s\S]*?else composer\.setText\(\(current\) => current\.trim\(\) \? current : message\.draft\);[\s\S]*?if \(parts\) return mergeMobileSkillRefs\(message\.skillRefs, current\);/);
+  assert.doesNotMatch(mobileMessageDeliveryHook, /composer\.setText\((?:message\.)?content\)/);
   // 胶囊本体：可删除的 × 必须在，且视觉 28px + ::after 外扩到 44 的触控热区。
   // 容器用 role="group" 而不是 role="list"：这一行里除了胶囊还有一句提示文字，
   // list 的直接子元素必须是 listitem，多一个 span 就是 a11y 违规。
@@ -713,7 +707,7 @@ test("mobile message bubbles reveal an icon action row instead of opening a shee
   const resendBody = page.match(/function resendMessage\(content: string\) \{[\s\S]*?\n  \}/)?.[0] ?? "";
   assert.ok(resendBody, "找不到 resendMessage");
   assert.match(resendBody, /setMessageDraft\(\(current\) => \(current\.trim\(\) \? `\$\{current\.replace\(\/\\s\+\$\/, ""\)\}\\n\$\{content\}` : content\)\)/);
-  assert.doesNotMatch(resendBody, /dispatchConversationMessage|sendConversationMessage|cloud\(/, "「重新发送」只许填回输入框，不许直接发出去");
+  assert.doesNotMatch(resendBody, /deliverConversationMessage|sendQueuedConversationMessage|sendConversationMessage|cloud\(/, "「重新发送」只许填回输入框，不许直接发出去");
 
   // ⑧ 清退两处都要有它（返回键链 + 侧滑那条链）：只写一处就会"退回项目列表、图标行还留着"，
   //    而它上面的三颗图标都还是可点的。
@@ -728,20 +722,9 @@ test("mobile message bubbles reveal an icon action row instead of opening a shee
     const leaveBlock = leaveAt > 0 ? page.slice(leaveAt, page.indexOf("\n  }", leaveAt)) : "";
     assert.ok(leaveBlock.includes("closeMessageActions();"), "侧滑返回那条链也要收消息动作图标行");
   }
-  // 会话创建失败那条回填路径：队列里每条消息都带着 `quote`，**必须一并还回来**。
-  // 只还 draft 的话，用户看到自己写的字回来了、以为引用还挂着 —— 实际那条引用已经随失败没了。
-  // ⚠️ 诚实标注：这条路上 `quote` 今天**基本恒为 null**（待建会话的线程里只有 `pending-*`
-  // 乐观气泡，引用对它们禁用），所以这两条断言守的是"漏掉就静默丢"的结构不变式，
-  // **不是**一条能在界面上跑出来的路径 —— 没有探针覆盖它，别把它当成行为已验证。
-  {
-    const failAt = page.indexOf("if (deferred.length > 0 && wasOnConversation) {");
-    const failBlock = failAt > 0 ? page.slice(failAt, failAt + 900) : "";
-    assert.ok(failBlock, "找不到会话创建失败的回填分支");
-    assert.match(failBlock, /const lastQuote = \[\.\.\.deferred\]\.reverse\(\)\.find\(\(message\) => message\.quote\)\?\.quote \?\? null;/);
-    assert.match(failBlock, /if \(lastQuote\) setQuoteRef\(\(current\) => current \?\? lastQuote\);/);
-  }
-  // 入队那一刻就把 quote 存进队列（它是"失败时要还回去的东西"的清单，不能只存 draft）。
-  assert.match(page, /queue\.push\(\{ requestId: clientRequestId, content, createdAt, draft, quote, attachments: files \}\);/);
+  // 入队时保留引用原值。恢复行为由待建会话的单测和浏览器回归覆盖。
+  assert.match(mobileMessageDeliveryHook, /const message = prepareConversationMessage\(/);
+  assert.match(mobileMessageDeliveryHook, /pendingConversations\.enqueue\(conversationID, message\)/);
 
   // ⑨ 收起与焦点：点图标行之外的任何地方、按 Esc 都收（顶栏 ⋯ 菜单同一套：document 上的
   //    pointerdown + closest，**不铺透明遮罩** —— 遮罩虽然也能"点外部收起"，但它是 inset:0
@@ -2311,7 +2294,7 @@ test("mobile conversation header collapses to one line with an overflow menu", (
   // 安卓返回键的第一优先级是收菜单：菜单是页面上最上层的一小块浮层，别一步退到项目列表。
   assert.match(page, /if \(headerMenuOpen\) \{ setHeaderMenuOpen\(false\); return true; \}/);
   // 换会话时收起菜单：菜单里的「历史会话 N / 任务队列 N」是当前项目的计数，留着会显示成旧数字。
-  const switchEffect = page.match(/setConversationHistoryOpen\(false\);\n    setComposerToolsOpen\(false\);[\s\S]*?\}, \[selectedProject, selectedConversation\]\);/);
+  const switchEffect = page.match(/setConversationHistoryOpen\(false\);\n    setComposerToolsOpen\(false\);[\s\S]*?\}, \[selectedProject, selectedConversation, pendingConversations,[^\]]+\]\);/);
   assert.ok(switchEffect, "找不到换会话时的清理 effect");
   assert.match(switchEffect[0], /setHeaderMenuOpen\(false\);/);
 
@@ -2404,7 +2387,7 @@ test("entering a project pushes a real history entry so the system back gesture 
   //
   // 用 >= 而不是 ==：将来**正确地**新增进入点（也调 helper）不该把测试判红，否则只会教人改数字；
   // 真正的不变式是下面那两条——setMobileView 只允许出现在两个 helper 里各一次，绕过 helper 必红。
-  assert.ok((page.match(/enterConversationView\(\);/g) ?? []).length >= 2, "两个进入点都要走 enterConversationView");
+  assert.ok((page.match(/enterConversationView\([^()\n]+\);/g) ?? []).length >= 2, "两个进入点都要走 enterConversationView");
   assert.ok((page.match(/exitConversationView\(\);/g) ?? []).length >= 4, "四个退出点都要走 exitConversationView");
   assert.equal((page.match(/setMobileView\("conversation"\)/g) ?? []).length, 1);
   assert.equal((page.match(/setMobileView\("projects"\)/g) ?? []).length, 1);
@@ -3345,13 +3328,14 @@ test("mobile conversation creation and message send never wait for the desktop",
   // 下面每条断言都对应一种会让它退回去的写法。
   const createBody = page.match(/async function createConversationForProject\(projectValue: Project, agentId\?: MobileAgentID, permissionMode\?: PermissionMode\) \{[\s\S]*?\n  \}\n/)?.[0] ?? "";
   assert.ok(createBody, "找不到 createConversationForProject");
-  const enterAt = createBody.indexOf("enterConversationView();");
-  const waitAt = createBody.indexOf("await waitForCommand(");
+  const enterAt = createBody.indexOf("enterConversationView(pendingID);");
+  const waitAt = createBody.indexOf("await waitForPendingConversationReceipt(");
   // ① 进会话必须发生在等命令**之前**。反过来写（先 await 再 enter）就是把用户按在
   //    "什么都还没发生"的那一屏上，最长 30 秒。
   assert.ok(enterAt >= 0 && waitAt >= 0 && enterAt < waitAt, "必须先切视图、再去等命令");
   // ② 本地那条会话要先登记再进视图，否则进去看到的是一条不在项目列表里的会话。
-  assert.ok(createBody.indexOf("pendingConversationsRef.current.set(pendingID") < enterAt, "本地会话要先登记");
+  const registerAt = createBody.indexOf("pendingConversations.register(");
+  assert.ok(registerAt >= 0 && registerAt < enterAt, "本地会话要先登记");
   // ③ 新建会话不许占全局 busy：占了之后任务面板、别的会话、扫码会一起被按住 ——
   //    那正是"一个操作把整页锁住"的形状。
   assert.doesNotMatch(createBody, /setBusy\(/);
@@ -3365,18 +3349,13 @@ test("mobile conversation creation and message send never wait for the desktop",
   // 投递本体（含"没有真 id 就排队"那条分支）2026-11 挪进 deliverConversationMessage：
   // 直发、待建会话补发、预约发送共用同一条路径。断言跟着走，语义仍是排队而不是丢掉。
   assert.match(sendBody, /await deliverConversationMessage\(conversation/);
-  const deliverBody = page.match(/async function deliverConversationMessage\(target: RemoteConversation,[\s\S]*?\n  \}\n/)?.[0] ?? "";
-  assert.ok(deliverBody, "找不到 deliverConversationMessage");
-  assert.doesNotMatch(deliverBody, /setBusy\(/);
-  assert.match(deliverBody, /if \(isPendingConversationID\(conversationID\)\) \{/);
-  assert.match(deliverBody, /deferredMessagesRef\.current\.set\(conversationID, queue\);/);
+  assert.doesNotMatch(mobileMessageDeliveryHook, /setBusy\(/);
+  assert.match(mobileMessageDeliveryHook, /if \(queued \|\| isPendingConversationID\(conversationID\)\) return;/);
 
   // ⑥ 「没拿到终态」（null）那一支**不许**撤气泡、不许回填输入框 —— 与任务那三条同一套策略。
-  const dispatchBody = page.match(/async function dispatchConversationMessage\([\s\S]*?\n  \}\n/)?.[0] ?? "";
-  assert.ok(dispatchBody, "找不到 dispatchConversationMessage");
-  const timeoutBranch = dispatchBody.match(/if \(!finalState\) \{[\s\S]*?\n        \}/)?.[0] ?? "";
+  const timeoutBranch = mobileMessageDeliveryHook.match(/if \(result\.kind === "receipt-unknown"\) \{[\s\S]*?\n        \}/)?.[0] ?? "";
   assert.ok(timeoutBranch, "找不到「没拿到终态」那一支");
-  assert.doesNotMatch(timeoutBranch, /dropOptimistic\(\)|onRejected\(/, "超时不等于失败：不许撤气泡、不许回填");
+  assert.doesNotMatch(timeoutBranch, /removeOptimistic\(|restoreDraft\(|delete\(/, "超时不等于失败：不许撤气泡、不许回填");
 
   // ⑦ 快捷方式只有 fill 需要等（正文是电脑端渲染的）；run / confirm 不许 await ——
   //    那等于让用户为一个他根本不看的返回值等最长 30 秒。
@@ -3387,45 +3366,14 @@ test("mobile conversation creation and message send never wait for the desktop",
   assert.doesNotMatch(nonFill, /await waitForCommand/);
   assert.match(nonFill, /void waitForCommand\(/);
 
-  // ⑧ 快照只能接替已确认的临时卡片，排队消息必须等待本条命令的回执，包括后台补查。
-  assert.equal((page.match(/matchPendingConversation\(/g) ?? []).length, 1, "认领判据只允许出现一处");
-  assert.match(page, /const realID = matchPendingConversation\(item, owning\.conversations\);/);
-  assert.doesNotMatch(page, /resolvePendingConversation\(item\.id,/);
-  assert.match(page, /settlePendingConversationInBackground\([\s\S]*?conversationIDFromCommandResult\(state\.result\)[\s\S]*?resolvePendingConversation\(pendingID, realID\);/);
-
-  // ⑨ 交棒必须是**两步**：认下真 id 只让本地卡改用真 id 继续顶着，摘掉它还要再等
-  //    「快照版本号真的前进过」。理由：SSE 的 conversation.created 会先把会话塞进当前
-  //    那版快照，紧随其后的刷新拿到的往往还是"创建之前"的那一版 —— 只看"出现了就交棒"，
-  //    那一刷就会把卡片连同用户刚打的消息整块盖掉（浏览器探针 ⑲ 实测复现过）。
-  assert.match(page, /if \(snapshot\.snapshotRevision > item\.seenRevision\) adoptPendingConversation\(item\.id, realID\);/);
-  // 登记时取的是**当前快照对象**的版本号，不是 ref：断网回落到 localStorage 缓存那条路
-  // 只 setSnapshot、不动 ref，两者会分叉，而 SSE 塞进会话的正是当前这份快照。
-  assert.match(page, /seenRevision: snapshot\?\.snapshotRevision \?\? snapshotRevisionRef\.current,/);
-  const resolveBody = page.match(/function resolvePendingConversation\(pendingID: string, realID: string\) \{[\s\S]*?\n  \}\n/)?.[0] ?? "";
-  assert.ok(resolveBody, "找不到 resolvePendingConversation");
-  assert.doesNotMatch(resolveBody, /registry\.delete\(/, "认下真 id 的那一步不许摘掉本地卡");
-  assert.match(resolveBody, /registry\.set\(pendingID, \{ \.\.\.item, resolvedId: realID \}\);/);
-  // 补发必须用**真 id**：用临时 id 发出去就是一条注定"找不到会话"的命令。
-  // 而且它挂在 resolve 上（回执丢了、只靠快照认回来那条路同样会经过这里），
-  // 漏掉就等于用户排队的消息永远发不出去，且界面上什么都不会说。
-  assert.match(resolveBody, /flushDeferredConversationMessages\(pendingID, realID\);/);
-  const flushBody = page.match(/function flushDeferredConversationMessages\(pendingID: string, realID: string\) \{[\s\S]*?\n  \}\n/)?.[0] ?? "";
-  assert.ok(flushBody, "找不到 flushDeferredConversationMessages");
-  // 逐条**按顺序**发。电脑端执行远程命令是串行的，而并发 POST 的到达顺序没有保证 ——
-  // 用户在会话还没建好时连发三条，并发补发会让电脑端乱序执行、回复也跟着乱序。
-  assert.match(flushBody, /for \(const message of deferred\) \{\n        await dispatchConversationMessage\(realID, message\.content, message\.requestId,/);
-  assert.doesNotMatch(flushBody, /void dispatchConversationMessage\(/);
-  const adoptBody = page.match(/function adoptPendingConversation\(pendingID: string, realID: string\) \{[\s\S]*?\n  \}\n/)?.[0] ?? "";
-  assert.ok(adoptBody, "找不到 adoptPendingConversation");
-  assert.match(adoptBody, /if \(!pendingConversationsRef\.current\.delete\(pendingID\)\) return;/);
-  // 本地卡退场的那一刻，气泡的顶替来源就从叠加层换成了快照 —— 而快照里那条很可能还是
-  // `conversation.created` 塞进去的空壳。不就地补上，用户的刚发出去的消息会消失到
-  // 电脑端下一次上传快照为止。
-  assert.match(adoptBody, /const messages = pendingMessageRef\.current\.get\(realID\);/);
-  assert.match(adoptBody, /const additions = bubbles\.filter\(\(bubble\) => !seen\.has\(bubble\.id\)\);/);
-
-  // ⑩ 本地卡退场后，气泡仍要有人顶：SSE 抢先塞进快照的那条是**空壳**，不把还没落地的
-  //    乐观气泡补上去，用户刚发出去的消息就会凭空消失一帧。
+  // 回执、串行队列与快照交接的完整时序由 mobile-pending-conversations.test.ts
+  // 和 verify-mobile-pending-conversations.mjs 直接覆盖。这里检查页面接线。
+  assert.match(createBody, /seenRevision: snapshot\?\.snapshotRevision \?\? snapshotRevisionRef\.current,/);
+  assert.match(createBody, /pendingConversations\.bindCommand\(pendingID, accepted\.commandId\)/);
+  assert.match(createBody, /pendingConversations\.acceptReceipt\(pendingID, accepted\.commandId, receipt\.realID\)/);
+  assert.match(createBody, /pendingConversations\.flushMessages\(realID, isCurrentMobileDevice,[\s\S]*?sendQueuedConversationMessage\(realID, message\)/);
+  assert.match(page, /for \(const realID of pendingConversations\.adoptSnapshot\(snapshot\)\) \{/);
+  assert.match(page, /const additions = bubbles\.filter\(\(bubble\) => !seen\.has\(bubble\.id\)\);/);
   assert.match(page, /\(conversationId\) => Array\.from\(pendingMessageRef\.current\.get\(conversationId\)\?\.values\(\) \|\| \[\]\),/);
 
   // ⑪ 换 id 不是换会话。`selectedConversation` 从临时 id 换成真 id 会触发那个"换会话就
@@ -3435,22 +3383,22 @@ test("mobile conversation creation and message send never wait for the desktop",
   //    就清空标记"的话第二遍就会误判成换会话。
   assert.match(page, /const conversationIDSwapRef = useRef<\{ projectId: string; from: string; to: string \} \| null>\(null\);/);
   assert.match(page, /conversationIDSwapRef\.current = \{ projectId, from: pendingID, to: realID \};/);
-  const resetBody = page.match(/useEffect\(\(\) => \{\n    \/\/ ⚠️ 新建会话那条链路上[\s\S]*?\n  \}, \[selectedProject, selectedConversation\]\);/)?.[0] ?? "";
+  const resetBody = page.match(/useEffect\(\(\) => \{\n    \/\/ ⚠️ 新建会话那条链路上[\s\S]*?\n  \}, \[selectedProject, selectedConversation, pendingConversations,[^\]]+\]\);/)?.[0] ?? "";
   assert.ok(resetBody, "找不到换会话复位的 effect");
   assert.match(resetBody, /const isIDSwap = Boolean\(swap && swap\.projectId === selectedProject && swap\.to === selectedConversation\);/);
-  assert.match(resetBody, /if \(!isIDSwap\) conversationIDSwapRef\.current = null;\n    if \(isIDSwap\) return;\n    setMessageDraft\(""\);/);
+  assert.match(resetBody, /if \(!isIDSwap\) conversationIDSwapRef\.current = null;\n    if \(isIDSwap\) return;/);
+  assert.match(resetBody, /setMessageDraft\(recoveredDraft\?\.draft \?\? ""\);/);
 
   // ⑫ 已经认下真 id 之后不许再回滚：那条会话在电脑端确实存在，撤卡 + 把已发出的正文塞回
   //    输入框 + 把用户踢回列表，等于当着用户的面删掉一条活着的会话。
   const failBody = page.match(/function failPendingConversation\(pendingID: string, reason: string\) \{[\s\S]*?\n  \}\n/)?.[0] ?? "";
   assert.ok(failBody, "找不到 failPendingConversation");
-  assert.match(failBody, /if \(item\.resolvedId\) \{ setError\(reason\); return; \}/);
-  // 回填正文只在"用户此刻就停在这条会话上"时做。输入框只有一个，用户已经走开到别的会话
-  // 时把他没读过的字灌进去，比丢掉这段字更糟（他会以为那是当前会话的草稿）。
+  assert.match(failBody, /if \(discarded\.kind === "already-resolved"\) \{\s*if \(wasOnConversation\) setError\(reason\);\s*return;/);
   assert.match(failBody, /const wasOnConversation = selectedConversationRef\.current === pendingID;/);
-  assert.match(failBody, /if \(deferred\.length > 0 && wasOnConversation\) \{/);
+  assert.match(failBody, /pendingConversations\.discard\(pendingID, reason, wasOnConversation && composer\?\.conversationID === pendingID \? composer : undefined\)/);
+  assert.match(createBody, /pendingConversations\.takeRecoveredDraft\(projectValue\.id\)/);
   assert.match(page, /\(\) => instanceID \? applyPendingConversations\(/);
-  assert.match(page, /\[instanceID, snapshot, pendingTaskRevision, pendingConversationRevision\],/);
+  assert.match(page, /\[instanceID, snapshot, pendingTaskRevision, pendingConversations, pendingConversationRevision\],/);
 });
 
 test("mobile event stream detects a dead connection instead of hanging forever", () => {
@@ -3576,7 +3524,7 @@ test("mobile file view is a sub-state of the conversation, wired to the relay ad
   //    建、缓存跟着那条会话）。留着会让用户看到另一条会话的文件树；而它一旦因为
   //    `project` 暂时为空而不渲染（令牌失效那条链会清空 selectedProject），状态仍在，
   //    下次进任何一个项目它又会自己冒出来 —— 与设置页那条「清理 effect 不重跑」同因。
-  assert.match(page, /setSessionSub\(null\);\n\s*setOptimizationOpen\(false\);\n\s*setFilesInitialPath\(null\);\n\s*filesGuardRef\.current = null;\n\s*\/\/ 扫描工具的选择跟着项目\/会话走[\s\S]{0,120}?setOptimizationAgent\(null\);\n\s*\}, \[selectedProject, selectedConversation\]\);/);
+  assert.match(page, /setSessionSub\(null\);\n\s*setOptimizationOpen\(false\);\n\s*setFilesInitialPath\(null\);\n\s*filesGuardRef\.current = null;\n\s*\/\/ 扫描工具的选择跟着项目\/会话走[\s\S]{0,120}?setOptimizationAgent\(null\);\n\s*\}, \[selectedProject, selectedConversation, pendingConversations,[^\]]+\]\);/);
   // ⑩ 退出会话视图那条链走的是 `setFilesOpen` 而不是 `closeFiles`，所以守卫要在这里
   //    再清一次（closeFiles 里那句管不到它）：留着会指向一个已卸载的面板，
   //    「放弃未保存的更改」那条链会拿着它去问一个不存在的编辑态。

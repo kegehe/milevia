@@ -33,7 +33,7 @@ import { priorityLabels, statusLabels, type Priority } from "../features/tasks/t
 import { desktopServiceView, heartbeatAgoText, refreshDesktopStatusMessage, shortInstanceID } from "../features/remote/desktop-service";
 import { cloudClientWaitMs } from "../features/remote/cloud-budget";
 import { snapshotRequestPath } from "../features/remote/snapshot-request";
-import { hasOtherPendingMessages, mergeSnapshotPendingMessages, pendingMessageMatches } from "../features/remote/snapshot-pending-message-merge";
+import { mergeSnapshotPendingMessages, pendingMessageMatches } from "../features/remote/snapshot-pending-message-merge";
 import { mergeSnapshotRealtimeMessages, preserveMessageMedia } from "../features/remote/snapshot-realtime-merge";
 import { mergeSnapshotStreamingMessages, updateSnapshotStreamingMessage } from "../features/remote/snapshot-streaming-merge";
 import { createStderrBatch, restoreCachedStderr } from "../features/remote/stderr-batch";
@@ -49,6 +49,11 @@ import { useMobilePairingClaim } from "../features/remote/use-mobile-pairing-cla
 import { useMobilePairingConfirmation } from "../features/remote/use-mobile-pairing-confirmation";
 import { useNativeBarcodeScanner } from "../features/remote/use-native-barcode-scanner";
 import { useMobilePendingTasks } from "../features/remote/use-mobile-pending-tasks";
+import { useMobilePendingConversations } from "../features/remote/use-mobile-pending-conversations";
+import { useMobileMessageDelivery } from "../features/remote/use-mobile-message-delivery";
+import type { MobileMessageDraft } from "../features/remote/mobile-message-delivery";
+import { useMobileMessageDraft, type RecoveredDraftPart } from "../features/remote/use-mobile-message-draft";
+import { waitForPendingConversationReceipt, type MobileComposerDraft, type MobileMessageQuote as MessageQuote, type RemoteSkill } from "../features/remote/mobile-pending-conversations";
 import { CloudRequestRejected, commandRetryKey, submitMobileCommand, type UnconfirmedCommand } from "../features/remote/mobile-command-retry";
 import { useMobileConversationHistory } from "../features/remote/use-mobile-conversation-history";
 import { useMobileCheckpointRewind } from "../features/remote/use-mobile-checkpoint-rewind";
@@ -72,7 +77,7 @@ import { conversationStopConfirmCopy, conversationStopIdleMessage, conversationS
 // 「新建会话」的乐观更新规则。会话先在**本机**建好（立刻能进去、能打字），命令只在后台
 // 发给电脑端 —— 手机端的操作不该等电脑端点头。规则的每一条分支在
 // src/lib/conversation-mutations.ts 里有独立的行为用例。
-import { applyPendingConversations, isPendingConversationID, matchPendingConversation, newPendingConversationID, type PendingConversation } from "../lib/conversation-mutations";
+import { applyPendingConversations, isPendingConversationID, newPendingConversationID } from "../lib/conversation-mutations";
 // 文件视图。它是**整块复用**桌面端那套文件工作台：适配器只负责把 REST 调用翻译成
 // 云端的中继请求（见 mobile-fs-request.ts），树/查看器/编辑器/JSON/SQLite 全部是同一份实现。
 import { FilesPanel, type FilesPanelHandle } from "../features/files/FilesPanel";
@@ -158,11 +163,10 @@ type RemoteAgentStatus = { id: string; status: "ready" | "unavailable" | "updati
 // 电脑端数据库里的「常用提示词 / 常用命令」条目。字段与 control-server 的 Shortcut 一一对应
 // （只少了手机端用不到的 createdAt/updatedAt）。
 type RemoteShortcut = { id: string; name: string; description: string; kind: string; template: string; scope: string; defaultAction: string; groupName?: string; pinned: boolean; enabled: boolean; sortOrder: number; projectIds: string[] };
-// 电脑端（或 SSH 远端）文件系统上扫出来的技能。source 决定分组标题（用户 / 项目 / 系统插件）。
-type RemoteSkill = { name: string; description: string; agent: string; env: string; source: string };
 type ProjectEnvironment = "windows" | "wsl" | "remote-linux";
 type Project = { id: string; name: string; runner: string; environment?: ProjectEnvironment; running?: boolean; gitBranch: string; tasks: Task[]; conversations: RemoteConversation[]; skills?: RemoteSkill[]; agentStatuses?: RemoteAgentStatus[]; agentProbeOk?: boolean; agentProbePending?: boolean; agentProbeError?: string };
 type Snapshot = { snapshotRevision: number; observedAt: string; projects: Project[]; shortcuts?: RemoteShortcut[] };
+type ScheduledMobileMessage = MobileMessageDraft & { id: string; projectID: string; conversationId: string };
 type DeviceSnapshot = { value: Snapshot; instanceID: string; deviceEpoch: number };
 type CommandState = { commandId: string; status: string; result?: unknown };
 type AcceptedCommand = { commandId: string; status: string };
@@ -446,50 +450,6 @@ const checkpointRPCTimeoutMs = 20_000;
 const skillSourceOrder = ["project", "user", "plugin"];
 const skillSourceLabels: Record<string, string> = { project: "项目", user: "用户", plugin: "系统/官方" };
 
-// 技能片段：与桌面端 mergeSkillPrompt 的文案**逐字一致**（见 docs/22）。技能本身只是文件系统上
-// 的一个 SKILL.md，手机端不可能去读它，只能把"名称 + 描述"拼成一句可引用的提示词让 CLI 自己去
-// 加载——所以这段文案必须和桌面端一字不差，否则同一个技能在两端会让 Agent 收到不同的指令。
-function skillPrompt(skill: RemoteSkill): string {
-  return skill.description && skill.description !== skill.name
-    ? `请使用技能 <${skill.name}>：${skill.description}`
-    : `请使用技能 <${skill.name}>`;
-}
-
-// 「用户写的正文」与「已引用的技能」拼成真正发出去的文本：引用在前、正文在后，中间空一行。
-// 这里是"输入框里显示什么"与"实际发什么"之间唯一的分界线 —— 手机端只显示一颗胶囊，
-// 电脑端 CLI 收到的仍是那句完整的自然语言引用（headless 通道不认 `/skill-name`，见 docs/22）。
-// 与桌面端 ConversationPage 的 composeSkillMessage 必须**逐字一致**，否则同一个技能两端发出的指令不同。
-function composeSkillMessage(text: string, refs: RemoteSkill[]): string {
-  if (refs.length === 0) return text.trim();
-  const body = refs.map(skillPrompt).join("\n");
-  return text.trim() ? `${body}\n\n${text.trim()}` : body;
-}
-
-// 「引用某条消息」的本地状态。**只留一条**（与微信 / DeepSeek 一致）：再点一条就换掉，
-// 不做多引用队列 —— 输入条上方那行胶囊一旦有两条，就会把输入框顶高一整行，
-// 而且用户很难看出"哪条引用会跟着这次发送走"。
-type MessageQuote = { id: string; role: "user" | "assistant"; content: string };
-
-// 引用块的行前缀。**空行也要带 ">"**：markdown 把空行当作引用结束，不补的话一段带空行的
-// 长引用会被拆成「引用 + 普通段落」两截，电脑端读起来像两件事。
-// 超长引用截断到 1200 字并**显式写明已截断** —— 悄悄截断比不截断更糟：用户以为整段都发过去了。
-const QUOTE_MAX_CHARS = 1200;
-function quoteBlock(quote: MessageQuote): string {
-  const clipped = quote.content.length > QUOTE_MAX_CHARS;
-  const body = clipped ? `${quote.content.slice(0, QUOTE_MAX_CHARS)}\n（引用内容过长，已截断）` : quote.content;
-  return body.split("\n").map((line) => (line ? `> ${line}` : ">")).join("\n");
-}
-
-// 「引用块 + 用户正文」拼成一段，再交给 composeSkillMessage 去加技能指令。
-// 顺序刻意是**技能 → 引用 → 正文**：技能指令是给 Agent 的命令，引用与正文都是它的宾语。
-// 复用 composeSkillMessage 而不是在这里再拼一次技能片段 —— 那段文案必须与桌面端逐字一致，
-// 只能有一个来源。
-function withQuoteBlock(text: string, quote: MessageQuote | null): string {
-  if (!quote) return text;
-  const body = text.trim();
-  return body ? `${quoteBlock(quote)}\n\n${body}` : quoteBlock(quote);
-}
-
 // 乐观气泡（`pending-*`）与流式占位（`stream-*`）这两种消息不能当"历史消息"对待：
 // 前者还没真的发出去（对它「重新发送」会重复发一条），后者内容还在变（引用它等于引用半句话）。
 // 两种都只留「复制」。
@@ -745,13 +705,6 @@ function taskDispatchConversationID(result: unknown): string {
   return "";
 }
 
-function conversationIDFromCommandResult(result: unknown): string {
-  if (!result || typeof result !== "object") return "";
-  const value = result as { id?: unknown; conversation?: { id?: unknown } };
-  if (typeof value.id === "string") return value.id;
-  return typeof value.conversation?.id === "string" ? value.conversation.id : "";
-}
-
 function commandFailureDetail(result: unknown): string {
   if (!result || typeof result !== "object") return "";
   const error = (result as { error?: unknown }).error;
@@ -767,23 +720,6 @@ function normalizeCommandState(value: unknown, fallbackCommandID = ""): CommandS
         : fallbackCommandID,
     status: typeof raw.status === "string" ? raw.status : "indeterminate",
     result: raw.result,
-  };
-}
-
-function conversationFromCommandResult(result: unknown): RemoteConversation | null {
-  if (!result || typeof result !== "object") return null;
-  const raw = (result as { conversation?: unknown }).conversation;
-  const value = raw && typeof raw === "object" ? raw : result;
-  const item = value as Partial<RemoteConversation> & { id?: unknown };
-  if (typeof item.id !== "string" || item.id.trim() === "") return null;
-  return {
-    id: item.id,
-    title: typeof item.title === "string" ? item.title : "新会话",
-    status: typeof item.status === "string" ? item.status : "idle",
-    agentId: typeof item.agentId === "string" ? item.agentId : "",
-    lastActivityAt: typeof item.lastActivityAt === "string" ? item.lastActivityAt : new Date().toISOString(),
-    isCurrent: item.isCurrent !== false,
-    messages: Array.isArray(item.messages) ? item.messages as Message[] : [],
   };
 }
 
@@ -1137,6 +1073,8 @@ export default function MobileRemotePage() {
   const [profileChoices, setProfileChoices] = useState<MobileProfileChoice[]>([]);
   const [newConversationProfile, setNewConversationProfile] = useState("");
   const [mobileView, setMobileView] = useState<"projects" | "conversation">("projects");
+  // 异步回执要区分仍在会话里和只保留了上一个会话的选择。
+  const mobileViewRef = useRef(mobileView);
   // 手机上的"侧滑返回"（Chrome/WebView 的返回手势、iOS 边缘手势）本质是**历史后退**。
   // 只在 React state 里切视图时历史里没有这一层，手势就什么也不做——所以进项目要真的压一层历史。
   // 这个 ref 记录"我们压过一层、还没退掉"：保证只压一次（HTTP 响应与 SSE 事件可能都触发进入），
@@ -1218,7 +1156,7 @@ export default function MobileRemotePage() {
   // 建不出「紧急」的任务，只能先建好、再进编辑弹层改一次 —— 而编辑弹层里那一格又是
   // 原生 select（见 MobilePriorityPicker）。两处一起补成一个可就地选择的分段选择器。
   const [createPriority, setCreatePriority] = useState("normal");
-  const [messageDraft, setMessageDraft] = useState("");
+  const { text: messageDraft, setText: setMessageDraft, restoreText: restoreMessageDraftText } = useMobileMessageDraft();
   // 已引用、尚未发送的技能。点技能**不再**把「技能名 + 描述」整段塞进输入框：技能描述动辄上百字，
   // 手机上会直接铺满整屏，而 setMessageDraft 是整体覆盖 —— 用户写到一半的草稿会被无声吃掉。
   // 现在记成一颗可删除的胶囊，发送那一刻才由 composeSkillMessage 展开成完整引用指令。
@@ -1235,7 +1173,18 @@ export default function MobileRemotePage() {
   // 已引用、尚未发送的那条消息（见 MessageQuote）。与技能引用同一条生命周期规则：
   // 发送时与草稿一起乐观清空、失败时一起还回来、换会话/换项目时一起清掉。
   const [quoteRef, setQuoteRef] = useState<MessageQuote | null>(null);
-  const [scheduledSend, setScheduledSend] = useState<{ id: string; conversationId: string; draft: string; skillRefs: RemoteSkill[]; quote: MessageQuote | null; attachments: MessageAttachment[] } | null>(null);
+  const composerDraftRef = useRef<(MobileComposerDraft & { conversationID: string }) | null>(null);
+  const recoveredComposerRef = useRef<{
+    registry: ReturnType<typeof useMobilePendingConversations>["pendingConversations"];
+    conversationID: string;
+    draft: MobileComposerDraft;
+    parts?: readonly RecoveredDraftPart[];
+    reason?: string;
+  } | null>(null);
+  useLayoutEffect(() => {
+    composerDraftRef.current = { conversationID: selectedConversation, draft: messageDraft, skillRefs, quote: quoteRef };
+  }, [selectedConversation, messageDraft, skillRefs, quoteRef]);
+  const [scheduledSends, setScheduledSends] = useState(() => new Map<string, ScheduledMobileMessage>());
   const [contextUsage, setContextUsage] = useState<{ scope: string; usage: ConversationUsageResponse | null; failed: boolean } | null>(null);
   const refreshContextUsage = useRef<((conversationId: string) => void) | null>(null);
   const [modelSheet, setModelSheet] = useState<ConversationModels | null | false>(false);
@@ -1244,7 +1193,7 @@ export default function MobileRemotePage() {
   const [sessionControlBusy, setSessionControlBusy] = useState("");
   const [handingOff, setHandingOff] = useState(false);
   const handoffTokenRef = useRef(0);
-  const flushingScheduledIdRef = useRef("");
+  const flushingScheduledIDsRef = useRef(new Map<string, string>());
   // 模型目录要等电脑端探测 CLI，回来时会话可能已经换过、弹层也可能被返回键关掉。
   // 序号对不上就丢掉那次回包，避免旧目录把新会话的弹层重新打开。
   const modelRequestRef = useRef(0);
@@ -1403,15 +1352,7 @@ export default function MobileRemotePage() {
   // 「命令回调」和「快照落地」两条异步链路读写；配套的 revision 只用来触发重渲染。
   const { pendingTaskRef, pendingTaskRevision, pendingTaskBusy, setPendingTaskBusy, markPendingTasksChanged, setTaskBusy, trackPendingTask, notePendingCommand, resolvePendingCreate, dropPendingTask, clearPendingTasks } = useMobilePendingTasks();
   const unconfirmedCommands = useRef(new Map<string, UnconfirmedCommand>());
-  // 还没被电脑端分配真 id 的新建会话（见 lib/conversation-mutations.ts）。和待确认任务同
-  // 一套写法：真实数据在 ref 里（两条异步链路都读写它），revision 只负责触发重渲染。
-  const pendingConversationsRef = useRef(new Map<string, PendingConversation>());
-  const [pendingConversationRevision, setPendingConversationRevision] = useState(0);
-  const markPendingConversationsChanged = useCallback(() => setPendingConversationRevision((current) => current + 1), []);
-  // 用户在"还没建成的会话"里发出的消息。真 id 一到就按原样的 clientRequestId 补发 ——
-  // 有了它，新建会话之后可以立刻打字发送，不必等那一次往返。
-  // 存 `draft` 与 `content` 两份：失败时要还回去的是用户自己写的正文，不是拼上技能描述的那一段。
-  const deferredMessagesRef = useRef(new Map<string, Array<PendingMessage & { draft: string; quote: MessageQuote | null }>>());
+  const unconfirmedMessagesByDevice = useRef(new Map<string, Map<string, UnconfirmedCommand>>());
   // 每一张卡片自己的"处理中"状态：老实现是一个全局 busy 把整屏按钮一起按住，
   // 用户在等一条命令时连别的任务都动不了。
   // revision 记录这条实时消息到达时的快照版本。快照一旦前进到更新的版本，
@@ -1710,6 +1651,11 @@ export default function MobileRemotePage() {
     },
     reportError: setError,
   });
+  const { pendingConversations, pendingConversationRevision, markPendingConversationsChanged, isCurrentMobileDevice } =
+    useMobilePendingConversations(instanceID, deviceEpoch, token);
+  // Returning to the same pairing restores its appointment and unconfirmed message identities.
+  const pairedDeviceScope = instanceID && token ? JSON.stringify([instanceID, token]) : "";
+  const scheduledSend = scheduledSends.get(pairedDeviceScope);
   // 设备切换和快照提交可能分开渲染。仅在选中同一设备时使用其项目数据。
   const snapshot = deviceSnapshot?.deviceEpoch === deviceEpoch && deviceSnapshot.instanceID === instanceID ? deviceSnapshot.value : null;
   snapshotRef.current = snapshot;
@@ -1826,14 +1772,8 @@ export default function MobileRemotePage() {
     // 还没被确认"的改动不能再叠到新电脑的快照上。
     clearPendingTasks();
     setTaskNotice(null);
+    setCommandState(null);
     unconfirmedCommands.current = new Map();
-    // 待确认的会话与排队的消息同理：本地那条临时会话只在**发起它的那台电脑**上才有意义，
-    // 换机器之后它永远等不到真身，留着就是一条点不动、发不出的幽灵会话。
-    if (pendingConversationsRef.current.size > 0 || deferredMessagesRef.current.size > 0) {
-      pendingConversationsRef.current.clear();
-      deferredMessagesRef.current.clear();
-      setPendingConversationRevision((current) => current + 1);
-    }
     setProcessingConversations({});
   }, [instanceID, deviceEpoch, resetSnapshotRevision, clearPendingTasks]);
   const applyRealtimeEvent = useCallback((raw: MessageEvent): boolean => {
@@ -2124,14 +2064,19 @@ export default function MobileRemotePage() {
     return () => window.clearTimeout(timer);
   }, [pairingNotice]);
   useEffect(() => {
-    if (!commandState || terminalCommandStatuses.includes(commandState.status)) return;
+    const commandID = commandState?.commandId;
+    const status = commandState?.status;
+    if (!commandID || !status || terminalCommandStatuses.includes(status)) return;
     const timer = window.setInterval(() => {
-      void cloud<CommandState & { command?: { commandId?: string } }>(`/v1/commands/${encodeURIComponent(commandState.commandId)}`)
-        .then((value) => setCommandState((current) => mergeCommandState(current, normalizeCommandState(value, commandState.commandId))))
+      if (!isCurrentMobileDevice()) return;
+      void cloud<CommandState & { command?: { commandId?: string } }>(`/v1/commands/${encodeURIComponent(commandID)}`)
+        .then((value) => {
+          if (isCurrentMobileDevice()) setCommandState((current) => mergeCommandState(current, normalizeCommandState(value, commandID)));
+        })
         .catch(() => undefined);
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [commandState?.commandId, commandState?.status]);
+  }, [commandState?.commandId, commandState?.status, isCurrentMobileDevice]);
   // 桌面端跟踪配对会话：云端只允许在手机提交校验码之后确认，提前点击必然被
   // 拒绝。让"确认绑定"跟着会话状态启用，用户就不必盲点并对着报错猜原因。
   useEffect(() => {
@@ -2332,11 +2277,11 @@ export default function MobileRemotePage() {
   const projects = useMemo(
     () => instanceID ? applyPendingConversations(
       applyPendingTaskMutations(snapshot?.projects || [], pendingTaskRef.current.values()),
-      pendingConversationsRef.current.values(),
+      pendingConversations.list(),
       (conversationId) => Array.from(pendingMessageRef.current.get(conversationId)?.values() || []),
     ) : [],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [instanceID, snapshot, pendingTaskRevision, pendingConversationRevision],
+    [instanceID, snapshot, pendingTaskRevision, pendingConversations, pendingConversationRevision],
   );
 
   // ---- 项目卡片排序（按住浮起 → 跟着手指走 → 邻居让位）----
@@ -2396,24 +2341,32 @@ export default function MobileRemotePage() {
     }
     if (changed) markPendingTasksChanged();
   }, [snapshot, markPendingTasksChanged]);
-  // 快照仅负责接替已拿到创建回执的临时卡片，不决定排队消息的去向。
+  // 接替临时卡片时，先把尚未落地的乐观消息补到快照上。快照也可能先于回执到达，
+  // 因此待建状态变化时同样要对账。
   useEffect(() => {
-    const registry = pendingConversationsRef.current;
-    if (registry.size === 0 || !snapshot) return;
-    for (const item of Array.from(registry.values())) {
-      const owning = snapshot.projects.find((entry) => entry.id === item.projectId);
-      if (!owning) continue;
-      const realID = matchPendingConversation(item, owning.conversations);
-      if (!realID) continue;
-      // 交棒要等**快照版本号真的前进过**，不能只看"快照里出现了这条会话"：
-      //    `conversation.created` 事件会先把会话塞进当前那版快照，而紧随其后的刷新拿到的
-      //    很可能还是"创建之前"的那一版（版本号没动、内容里没有它）。按"出现了就交棒"，
-      //    那一刷就会把卡片和用户刚打的消息整块盖掉（浏览器探针实测复现过）。
-      if (snapshot.snapshotRevision > item.seenRevision) adoptPendingConversation(item.id, realID);
+    if (!snapshot || !isCurrentMobileDevice()) return;
+    for (const realID of pendingConversations.adoptSnapshot(snapshot)) {
+      const messages = pendingMessageRef.current.get(realID);
+      if (messages && messages.size > 0) {
+        const bubbles = Array.from(messages.values()).map((message) => ({ id: `pending-${message.requestId}`, role: "user" as const, content: message.content, createdAt: message.createdAt, attachments: message.attachments }));
+        setSnapshot((current) => current ? {
+          ...current,
+          projects: current.projects.map((project) => ({
+            ...project,
+            conversations: project.conversations.map((entry) => {
+              if (entry.id !== realID) return entry;
+              const seen = new Set(entry.messages.map((message) => message.id));
+              const additions = bubbles.filter((bubble) => !seen.has(bubble.id));
+              return additions.length > 0 ? { ...entry, messages: [...entry.messages, ...additions] } : entry;
+            }),
+          })),
+        } : current);
+      }
     }
-    // 快照也可能先于回执到达，回执更新后要再对一次账。
-  }, [snapshot, pendingConversationRevision]);
+  }, [snapshot, pendingConversations, pendingConversationRevision, isCurrentMobileDevice, setSnapshot]);
   const project = projects.find((item) => item.id === selectedProject);
+  const failedCreation = pendingConversations.creationFailure(newConversationProject?.id ?? selectedProject);
+  const creationFailureText = failedCreation?.draft ? `${failedCreation.reason}。在原项目重新创建会话时会恢复草稿。` : failedCreation?.reason;
   const taskNoticeText = taskNotice && taskNotice.projectId === project?.id ? taskNotice.message : "";
   const taskPanelError = taskNoticeText || error;
   // Keep the agent visible wherever the mobile conversation title is shown.
@@ -2571,6 +2524,20 @@ export default function MobileRemotePage() {
   function addMessageAttachments(files: MessageAttachment[]) {
     if (attachmentConversationRef.current !== `${instanceID}:${project?.id || ""}:${conversation?.id || ""}`) return;
     updateMessageAttachments(mergeMessageAttachments(attachmentsRef.current, files));
+  }
+
+  function prepareMessageAttachmentRestore(conversationID: string, attachments: MessageAttachment[]) {
+    const ownerProjectID = projects.find((item) => item.conversations.some((entry) => entry.id === conversationID))?.id || project?.id || "";
+    const key = `${instanceID}:${ownerProjectID}:${conversationID}`;
+    return () => {
+      if (!attachments.length) return;
+      const saved = mergeMessageAttachments(attachmentDraftsRef.current.get(key) || [], attachments);
+      attachmentDraftsRef.current.set(key, saved);
+      if (attachmentConversationRef.current === key) {
+        attachmentsRef.current = saved;
+        setMessageAttachments(saved);
+      }
+    };
   }
   useEffect(() => () => filesAdapter.invalidateAll(), [filesAdapter]);
   // 优化建议适配器：与文件 / Git 同一条中继发信器（fs / git / conversation / insights
@@ -3397,6 +3364,56 @@ export default function MobileRemotePage() {
   // —— 否则清掉根元素底色之后会直接露出浏览器画布。
   const scanLiveNative = scanning && nativeScanPlatform;
 
+  const {
+    deliver: deliverConversationMessage, sendQueued: sendQueuedConversationMessage,
+    restoreOnReopen: restoreRejectedDraftOnReopen, showNotice: showMessageSendNotice, notice: messageSendNotice,
+  } = useMobileMessageDelivery({
+    pendingConversations,
+    transport: {
+      isCurrentDevice: isCurrentMobileDevice,
+      submit: submitCommand,
+      waitForReceipt: waitForCommand,
+      describeFailure: commandFailureDetail,
+      readUnconfirmed: messageRetriesForPairedDevice,
+      createRequestID: idempotencyKey,
+      onAccepted: setCommandState,
+    },
+    timeline: {
+      pendingMessages: pendingMessageRef.current,
+      // 键盘收起会改变视口高度，发送时重新启用贴底跟随。
+      followNewMessage: () => { stickToBottomRef.current = true; },
+      addOptimistic: (conversationID, { requestId, content, createdAt, attachments }) => {
+        const id = `pending-${requestId}`;
+        updateConversationMessages(conversationID, (messages) => messages.some((message) => message.id === id)
+          ? messages
+          : [...messages, { id, role: "user", content, createdAt, attachments }]);
+      },
+      removeOptimistic: (conversationID, requestID) => {
+        updateConversationMessages(conversationID, (messages) => messages.filter((message) => message.id !== `pending-${requestID}`));
+      },
+      markProcessing: (conversationID) => markConversationProcessing(conversationID, snapshotRevisionRef.current),
+      clearProcessing: clearConversationProcessing,
+      refresh: loadSnapshot,
+      refreshPendingCard: markPendingConversationsChanged,
+    },
+    composer: {
+      clear: () => {
+        updateMessageAttachments([]);
+        setMessageDraft("");
+        setSkillRefs([]);
+        setQuoteRef(null);
+      },
+      setText: setMessageDraft,
+      restoreText: restoreMessageDraftText,
+      setSkills: setSkillRefs,
+      setQuote: setQuoteRef,
+      prepareAttachmentRestore: prepareMessageAttachmentRestore,
+    },
+    openConversationID: mobileView === "conversation" ? selectedConversation : "",
+    isConversationOpen: (conversationID) => mobileViewRef.current === "conversation" && selectedConversationRef.current === conversationID,
+    reportError: setError,
+  });
+
   useEffect(() => {
     if (notificationProject || (!snapshot && notificationTarget)) return;
     if (!selectedProject || projects.some((item) => item.id === selectedProject)) return;
@@ -3406,7 +3423,7 @@ export default function MobileRemotePage() {
   }, [notificationProject, notificationTarget, projects, selectedProject, snapshot]);
   useEffect(() => {
     // ⚠️ 新建会话那条链路上，`selectedConversation` 会从**本地临时 id** 换成电脑端**真 id**
-    // （见 resolvePendingConversation）。那一次不是"换会话"：用户还停在同一条会话上，
+    // （见 movePendingConversationState）。此时用户还停在同一条会话上，
     // 输入框里正打的草稿、挂着的技能胶囊都该原样留着 —— 否则"新建会话之后立刻打字"
     // 这个最常见的动作会被一条后台回执无声地清掉。
     //
@@ -3417,14 +3434,24 @@ export default function MobileRemotePage() {
     const isIDSwap = Boolean(swap && swap.projectId === selectedProject && swap.to === selectedConversation);
     if (!isIDSwap) conversationIDSwapRef.current = null;
     if (isIDSwap) return;
-    setMessageDraft("");
+    const rejected = pendingConversations.takeRejectedDraft(selectedConversation);
+    const previousRecovery = recoveredComposerRef.current;
+    const recovery = rejected
+      ? { registry: pendingConversations, conversationID: selectedConversation, ...rejected }
+      : previousRecovery;
+    const matchesRecovery = recovery?.registry === pendingConversations && recovery.conversationID === selectedConversation;
+    const recoveredDraft = matchesRecovery ? recovery.draft : undefined;
+    recoveredComposerRef.current = matchesRecovery ? recovery : null;
+    if (matchesRecovery && recovery.reason) showMessageSendNotice(selectedConversation, recovery.reason);
+    if (matchesRecovery && recovery.parts) restoreMessageDraftText(recovery.parts, "replace");
+    else setMessageDraft(recoveredDraft?.draft ?? "");
     // 技能引用与草稿同一条规则：换会话 / 换项目就清掉。引用属于原来那个会话，
     // 留着会变成"新会话的输入框上挂着上一个会话的技能"，而且它比草稿更容易被忽略
     // （草稿至少还看得出内容不对）。
-    setSkillRefs([]);
+    setSkillRefs(recoveredDraft?.skillRefs ?? []);
     // 被引用的消息属于原来那条会话：留着会变成"新会话的输入框上挂着上一个会话的某条消息"，
     // 而它比技能胶囊更容易被忽略 —— 胶囊上写着技能名，引用胶囊上写着的是**新会话里也有**的一句话。
-    setQuoteRef(null);
+    setQuoteRef(recoveredDraft?.quote ?? null);
     // 展开着的图标行同样按 id 记着"另一条会话里的某条消息"。不清的话，返回键会被一次
     // "谁也收不掉"的状态吃掉一次（图标行已经因为找不到那条消息而不渲染了，状态却还在）。
     closeMessageActions();
@@ -3447,8 +3474,8 @@ export default function MobileRemotePage() {
     // 扫描工具的选择跟着项目/会话走：换项目不沿用上一个项目里选的工具，
     // 下次打开面板回落到那个项目当前会话的工具。
     setOptimizationAgent(null);
-  }, [selectedProject, selectedConversation]);
-  useEffect(() => {
+  }, [selectedProject, selectedConversation, pendingConversations, showMessageSendNotice, restoreMessageDraftText, setMessageDraft]);
+  useLayoutEffect(() => {
     selectedConversationRef.current = selectedConversation;
   }, [selectedConversation]);
   // 自增高上限必须与 CSS 的 max-height 一致（两者分叉会让输入框在某一侧被裁）。
@@ -4039,10 +4066,19 @@ export default function MobileRemotePage() {
   // 而桌面端其实晚几十秒才执行完。现在本地立刻改、立刻标「同步中」，命令在后台
   // 跑，成功/失败再回来收尾。见 PendingTaskMutation 那段注释。
 
+  function messageRetriesForPairedDevice() {
+    const existing = unconfirmedMessagesByDevice.current.get(pairedDeviceScope);
+    if (existing) return existing;
+    const retries = new Map<string, UnconfirmedCommand>();
+    unconfirmedMessagesByDevice.current.set(pairedDeviceScope, retries);
+    return retries;
+  }
+
   function submitCommand(scope: string, command: Record<string, unknown>, messageID?: string) {
     const body = JSON.stringify(command);
-    const key = messageID || commandRetryKey(unconfirmedCommands.current.get(scope), body, idempotencyKey);
-    return submitMobileCommand(unconfirmedCommands.current, scope, { body, key }, () =>
+    const retries = messageID ? messageRetriesForPairedDevice() : unconfirmedCommands.current;
+    const key = messageID || commandRetryKey(retries.get(scope), body, idempotencyKey);
+    return submitMobileCommand(retries, scope, { body, key }, () =>
       cloud<AcceptedCommand>(`/v1/instances/${encodeURIComponent(instanceID)}/commands`, {
         method: "POST",
         headers: { "Idempotency-Key": key },
@@ -4485,14 +4521,18 @@ export default function MobileRemotePage() {
     event.preventDefault();
     if (!conversation) return;
     if (attachmentBusy || rewinding) return;
-    await deliverConversationMessage(conversation, messageDraft.trim(), skillRefs, quoteRef, true, messageAttachments);
+    await deliverConversationMessage(conversation, {
+      draft: messageDraft.trim(), skillRefs, quote: quoteRef, attachments: messageAttachments,
+    }, true);
   }
 
   function scheduleConversationMessage() {
-    if (!conversation || !conversationProcessing || conversation.isOrchestration) return;
+    if (!pairedDeviceScope || !isCurrentMobileDevice() || scheduledSend || !project || !conversation || !conversationProcessing || conversation.isOrchestration) return;
     const draft = messageDraft.trim();
     if (attachmentBusy || (!draft && skillRefs.length === 0 && !quoteRef && messageAttachments.length === 0)) return;
-    setScheduledSend({ id: idempotencyKey(), conversationId: conversation.id, draft, skillRefs, quote: quoteRef, attachments: messageAttachments });
+    const job = { id: idempotencyKey(), projectID: project.id, conversationId: conversation.id,
+      draft, skillRefs, quote: quoteRef, attachments: messageAttachments };
+    setScheduledSends((current) => new Map(current).set(pairedDeviceScope, job));
     updateMessageAttachments([]);
     setMessageDraft("");
     setSkillRefs([]);
@@ -4501,110 +4541,67 @@ export default function MobileRemotePage() {
     setError("");
   }
 
+  const removeScheduledSend = useCallback((scope: string, id: string) => {
+    setScheduledSends((current) => {
+      if (current.get(scope)?.id !== id) return current;
+      const next = new Map(current);
+      next.delete(scope);
+      return next;
+    });
+  }, []);
+
   function cancelScheduledConversationMessage() {
-    if (!scheduledSend || scheduledSend.conversationId !== conversation?.id) return;
+    if (!isCurrentMobileDevice() || !scheduledSend || scheduledSend.projectID !== project?.id || scheduledSend.conversationId !== conversation?.id) return;
     const job = scheduledSend;
     setMessageDraft((current) => [current.trim(), job.draft].filter(Boolean).join("\n"));
     setSkillRefs((current) => [...current, ...job.skillRefs.filter((ref) => !current.some((item) => item.source === ref.source && item.name === ref.name))]);
     setQuoteRef((current) => current ?? job.quote);
     addMessageAttachments(job.attachments);
-    setScheduledSend(null);
-  }
-
-  async function deliverConversationMessage(target: RemoteConversation, draft: string, refs: RemoteSkill[], quote: MessageQuote | null, clearComposer: boolean, files: MessageAttachment[] = []) {
-    // draft = 用户自己在输入框里写的正文；content = 拼上技能引用 / 引用块之后真正上云的那条消息。
-    // 所有"写回输入框"的路径都只能用 draft —— 否则一次发送失败就会把整段技能描述重新灌回输入框。
-    // 「引用」与「技能」一样不计入 draft：它是一颗可以单独摘掉的胶囊，不是用户写的正文。
-    if (!draft && refs.length === 0 && !quote && files.length === 0) return;
-    if (target.isOrchestration) {
-      setError("历史系统会话只能查看");
-      return;
-    }
-    // 先拼引用块再交给 composeSkillMessage，得到的顺序是「技能指令 → 引用块 → 正文」：
-    // 技能那段文案必须与桌面端逐字一致，只能由 composeSkillMessage 生成（见 withQuoteBlock）。
-    const content = composeSkillMessage(withQuoteBlock(draft, quote), refs);
-    const conversationID = target.id;
-    const clientRequestId = commandRetryKey(unconfirmedCommands.current.get(`message:${conversationID}`),
-      JSON.stringify({ type: "conversation.message", payload: { conversationId: conversationID, content, attachments: files } }), idempotencyKey);
-    const createdAt = new Date().toISOString();
-    const optimisticID = `pending-${clientRequestId}`;
-    // 发送时无条件恢复贴底跟随：键盘弹出会因 adjustResize 缩小视口、把「贴底」
-    // 判定顶掉，若不在这里重置，用户发完消息不会自动跟随自己的新消息与回复。
-    stickToBottomRef.current = true;
-    const pending = pendingMessageRef.current.get(conversationID) || new Map<string, PendingMessage>();
-    pending.set(clientRequestId, { requestId: clientRequestId, content, createdAt, attachments: files });
-    pendingMessageRef.current.set(conversationID, pending);
-    // ⚠️ 「Agent 正在跑」的指示**不在这里**打：排队等真 id 的那条消息根本还没发出去，
-    // 先把指示亮起来就是在替电脑端许一个它还不知道的承诺。它由 dispatchConversationMessage
-    // 在命令真的交给云端那一刻点，两条路径（直发 / 补发）因此都只点一次。
-    setSnapshot((current) => current ? { ...current, projects: current.projects.map((item) => ({ ...item, conversations: item.conversations.map((entry) => entry.id === conversationID && !entry.messages.some((message) => message.id === optimisticID) ? { ...entry, messages: [...entry.messages, { id: optimisticID, role: "user", content, createdAt, attachments: files }] } : entry) })) } : current);
-    if (clearComposer) {
-      updateMessageAttachments([]);
-      setMessageDraft("");
-      // 引用与草稿一起乐观清空；下面每条失败回填分支都会把胶囊一并放回去。
-      setSkillRefs([]);
-      setQuoteRef(null);
-    }
-    setError("");
-    // 会话本身还没在电脑端建好（新建会话的乐观窗口，见 createConversationForProject）：
-    // 这条命令此刻发出去必然"找不到会话"。先把消息排队，真 id 一到立刻补发 ——
-    // 用户不必为了那次往返而写不了字。
-    // 会话还在由本地那张卡顶着（真 id 拿到之前，以及拿到之后快照追上之前）时，
-    // 气泡是画在那张卡上的（见 applyPendingConversations），得让叠加层重算一次。
-    const overlaid = isPendingConversationID(conversationID)
-      || Array.from(pendingConversationsRef.current.values()).some((item) => item.resolvedId === conversationID);
-    if (isPendingConversationID(conversationID)) {
-      const queue = deferredMessagesRef.current.get(conversationID) || [];
-      // draft / quote 与 content 分开存：失败时要还回去的是**用户自己写的正文与被引用的那条**，
-      // 不是拼上技能描述之后的那一整段。
-      // ⚠️ 老实说：这条路上 `quote` **今天基本恒为 null** —— 待建会话的线程里只有 `pending-*` 乐观气泡，
-      // 而引用对这类消息是禁用的（见 isTransientMessage）。留着它的理由不是"现在用得上"，而是
-      // "**漏掉它才是静默丢数据**"：一旦哪天允许引用，丢的就是用户刚挂上的那条引用，
-      // 而他只会看到自己写的字回来了、以为引用还在。三行代码换掉这一类不可见的错。
-      queue.push({ requestId: clientRequestId, content, createdAt, draft, quote, attachments: files });
-      deferredMessagesRef.current.set(conversationID, queue);
-      markPendingConversationsChanged();
-      return;
-    }
-    if (overlaid) markPendingConversationsChanged();
-    await dispatchConversationMessage(conversationID, content, clientRequestId, (reason) => {
-      setMessageDraft((current) => current.trim() ? current : draft);
-      setSkillRefs((current) => current.length > 0 ? current : refs);
-      setQuoteRef((current) => current ?? quote);
-      setError(reason);
-    }, files);
+    removeScheduledSend(pairedDeviceScope, job.id);
   }
 
   // 预约发送：这一轮还在跑时先收下，空闲后再走与「发送」同一条投递。
   // setTimeout(0) 是为了避开开发模式里 effect 执行两次时把同一条发出去两遍。
   useEffect(() => {
-    if (!scheduledSend) {
-      flushingScheduledIdRef.current = "";
-      return;
-    }
+    if (!scheduledSend) return;
     // 快照会不断换掉 projects 的身份，把这个 effect 重新跑一遍。超时回调若已经发出去，
     // 下一次跑到这里必须认出来，否则同一条预约会再发一次。
-    if (flushingScheduledIdRef.current === scheduledSend.id) return;
-    if (rewinding && scheduledSend.conversationId === conversation?.id) return;
-    const target = projects.flatMap((item) => item.conversations).find((item) => item.id === scheduledSend.conversationId);
+    if (flushingScheduledIDsRef.current.get(pairedDeviceScope) === scheduledSend.id) return;
+    if (rewinding && scheduledSend.projectID === project?.id && scheduledSend.conversationId === conversation?.id) return;
+    const ownerProject = projects.find((item) => item.id === scheduledSend.projectID);
+    const target = ownerProject?.conversations.find((item) => item.id === scheduledSend.conversationId);
     const processing = Boolean(processingConversations[scheduledSend.conversationId]);
     if (!target || !scheduledSendReady(target.status, processing, Boolean(target.isOrchestration))) return;
     const job = scheduledSend;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      if (cancelled || flushingScheduledIdRef.current === job.id) return;
-      flushingScheduledIdRef.current = job.id;
-      setScheduledSend((current) => current?.id === job.id ? null : current);
-      void deliverConversationMessage(target, job.draft, job.skillRefs, job.quote, false, job.attachments);
+      if (cancelled || !isCurrentMobileDevice() || flushingScheduledIDsRef.current.get(pairedDeviceScope) === job.id) return;
+      flushingScheduledIDsRef.current.set(pairedDeviceScope, job.id);
+      removeScheduledSend(pairedDeviceScope, job.id);
+      void deliverConversationMessage(target, job, false);
     }, 0);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [scheduledSend, processingConversations, projects, rewinding, conversation?.id]);
+  }, [scheduledSend, pairedDeviceScope, isCurrentMobileDevice, removeScheduledSend, processingConversations, projects, rewinding, project?.id, conversation?.id]);
 
   function patchConversationFields(conversationID: string, patch: Partial<RemoteConversation>) {
     setSnapshot((current) => current ? { ...current, projects: current.projects.map((item) => ({ ...item, conversations: item.conversations.map((entry) => entry.id === conversationID ? { ...entry, ...patch } : entry) })) } : current);
+  }
+
+  function updateConversationMessages(conversationID: string, update: (messages: Message[]) => Message[]) {
+    setSnapshot((current) => ({
+      ...current,
+      projects: current.projects.map((item) => ({
+        ...item,
+        conversations: item.conversations.map((entry) => {
+          if (entry.id !== conversationID) return entry;
+          const messages = update(entry.messages);
+          return messages === entry.messages ? entry : { ...entry, messages };
+        }),
+      })),
+    }));
   }
 
   function patchConversationNotice(conversationID: string, noticeID: string, patch: Partial<RemoteNotice>) {
@@ -4762,78 +4759,6 @@ export default function MobileRemotePage() {
     });
   }
 
-  // 把一条已经在本机摆好的消息交给云端的命令通道。乐观气泡由调用方先摆好（含"排队等真
-  // id"那条路径），这里只负责发命令与收尾；`onRejected` 只在**明确失败**时被调用一次。
-  //
-  // 这里**不碰全局 busy**：发消息完全是本机的操作，那条命令只是事后发给电脑端的一条通知。
-  async function dispatchConversationMessage(conversationID: string, content: string, clientRequestId: string, onRejected: (reason: string) => void, attachments: MessageAttachment[] = []) {
-    const ownerProjectID = projects.find((item) => item.conversations.some((entry) => entry.id === conversationID))?.id || project?.id || "";
-    const restoreAttachmentDraft = () => {
-      if (!attachments.length) return;
-      const key = `${instanceID}:${ownerProjectID}:${conversationID}`;
-      const saved = mergeMessageAttachments(attachmentDraftsRef.current.get(key) || [], attachments);
-      attachmentDraftsRef.current.set(key, saved);
-      if (attachmentConversationRef.current === key) {
-        attachmentsRef.current = saved;
-        setMessageAttachments(saved);
-      }
-    };
-    const optimisticID = `pending-${clientRequestId}`;
-    const dropOptimistic = () => setSnapshot((current) => current ? { ...current, projects: current.projects.map((item) => ({ ...item, conversations: item.conversations.map((entry) => entry.id === conversationID ? { ...entry, messages: entry.messages.filter((message) => message.id !== optimisticID) } : entry) })) } : current);
-    // 命令马上要交给云端了 —— 从这一刻起"电脑端在跑"才是句实话。
-    markConversationProcessing(conversationID, snapshotRevisionRef.current);
-    try {
-      const accepted = await submitCommand(`message:${conversationID}`, {
-        type: "conversation.message", payload: { conversationId: conversationID, content, attachments },
-      }, clientRequestId);
-      setCommandState(accepted);
-      const queued = pendingMessageRef.current.get(conversationID);
-      while (queued && queued.size > 50) {
-        const oldest = queued.keys().next().value;
-        if (!oldest) break;
-        queued.delete(oldest);
-      }
-      // The optimistic entry and SSE event are already visible. One background
-      // snapshot reconciles status/history without a polling storm when the
-      // Agent uploads its next snapshot.
-      void loadSnapshot();
-      void waitForCommand(accepted.commandId).then((finalState) => {
-        if (finalState?.status === "completed") {
-          void loadSnapshot();
-          return;
-        }
-        const stillOnConversation = selectedConversationRef.current === conversationID;
-        const anotherMessagePending = hasOtherPendingMessages(pendingMessageRef.current.get(conversationID), clientRequestId);
-        // ⚠️ 没拿到终态（null）**不等于**电脑端没做：命令已经被云端受理，只是我们没在
-        // 30 秒窗口里看到结果。这时候撤气泡、把正文放回输入框，就是删掉一条很可能已经
-        // 送达的消息、再诱导用户重发一次。与任务那三条同一套策略（见 settleTaskMutation）。
-        if (!finalState) {
-          if (stillOnConversation && !anotherMessagePending) setError("消息已发出，状态暂时无法确认；稍后会自动更新");
-          return;
-        }
-        // 明确失败（云端拒绝 / 命令过期 / 已取消）：撤气泡，把内容还回去。
-        clearConversationProcessing(conversationID);
-        const failed = pendingMessageRef.current.get(conversationID);
-        failed?.delete(clientRequestId);
-        if (failed?.size === 0) pendingMessageRef.current.delete(conversationID);
-        dropOptimistic();
-        restoreAttachmentDraft();
-        if (stillOnConversation && !anotherMessagePending) {
-          onRejected(`消息执行失败：${commandFailureDetail(finalState.result) || "输入内容仍保留在输入框"}`);
-        }
-      });
-    } catch (cause) {
-      // 无受理回执时回填。原样重试沿用客户端请求 ID，避免电脑端重复执行。
-      clearConversationProcessing(conversationID);
-      const failed = pendingMessageRef.current.get(conversationID);
-      failed?.delete(clientRequestId);
-      if (failed?.size === 0) pendingMessageRef.current.delete(conversationID);
-      dropOptimistic();
-      restoreAttachmentDraft();
-      if (selectedConversationRef.current === conversationID) onRejected(cause instanceof Error ? cause.message : "消息发送失败");
-    }
-  }
-
   // stopConversationRun 让电脑端停掉这条对话当前在跑的那一轮。
   //
   // 走中继（conversation.stop）而不是命令通道。判据是项目自己定的那条（docs/40 §0 决策 3，
@@ -4911,23 +4836,6 @@ export default function MobileRemotePage() {
     }
   }
 
-  // 电脑端的创建命令回执带回了真 id。
-  // 这一步只做三件事：认下这个 id（本地卡从这一刻起用真 id 渲染）、把按 id 索引的表搬过去、
-  // 补发排队的消息。
-  //
-  // ⚠️ 它**不**摘掉本地卡。摘卡（adoptPendingConversation）要等快照版本号真的前进过 ——
-  // 拿到 id 就摘会在一次迟到的刷新里把卡片连同用户刚打的消息一起抹掉，SSE 抢先塞进快照的
-  // 那条会话本身就是个空壳，顶不住。两条都实测复现过（见 .tmp/probe-conversation-optimistic.mjs）。
-  function resolvePendingConversation(pendingID: string, realID: string) {
-    const registry = pendingConversationsRef.current;
-    const item = registry.get(pendingID);
-    if (!item || item.resolvedId || !realID || isPendingConversationID(realID)) return;
-    registry.set(pendingID, { ...item, resolvedId: realID });
-    movePendingConversationState(pendingID, realID, item.projectId);
-    markPendingConversationsChanged();
-    flushDeferredConversationMessages(pendingID, realID);
-  }
-
   // 把按 id 索引的三张表从临时 id 搬到真 id 上。
   // 漏掉任何一个，用户眼前那条会话都会换一副样子：气泡没了、转圈停了、或者被弹回列表。
   // 幂等：搬过一次之后再调（源键已不存在）全是空操作。
@@ -4953,58 +4861,6 @@ export default function MobileRemotePage() {
       conversationIDSwapRef.current = { projectId, from: pendingID, to: realID };
       setSelectedConversation(realID);
     }
-  }
-
-  // 补发：会话在这一刻才真正存在，用户之前敲的消息现在才能送出去。
-  // 同一批只会被其中一条路径取走（取走即删表项），所以不会重复发。
-  function flushDeferredConversationMessages(pendingID: string, realID: string) {
-    const deferred = deferredMessagesRef.current.get(pendingID) || [];
-    if (deferred.length === 0) return;
-    deferredMessagesRef.current.delete(pendingID);
-    // ⚠️ **逐条按顺序发**，不许并发：电脑端执行远程命令是串行的，而并发 POST 的到达顺序
-    // 没有任何保证。用户在会话还没建好时连发三条（这正是本机先建会话要支持的用法），
-    // 并发补发就会让电脑端按乱序执行，回复也跟着乱序。
-    void (async () => {
-      for (const message of deferred) {
-        await dispatchConversationMessage(realID, message.content, message.requestId, (reason) => {
-          setMessageDraft((current) => (current.trim() ? current : message.draft));
-          // 引用比草稿更需要还回来：被引用的那条消息在列表里可能已经滚出屏幕，
-          // 用户没法"再点一次"把它找回来（技能胶囊至少还能在面板里重新点一遍）。
-          setQuoteRef((current) => current ?? message.quote);
-          setError(reason);
-        }, message.attachments);
-      }
-    })();
-  }
-
-  // 电脑端上传了一版**包含这条会话**的快照 —— 本地那张卡可以退场了，此后一切以快照为准。
-  // 挪表与补发是 resolvePendingConversation 的活（它一定先跑过），这里只做两件事。
-  function adoptPendingConversation(pendingID: string, realID: string) {
-    if (!pendingConversationsRef.current.delete(pendingID)) return;
-    // ① 把还没落地的乐观气泡就地补进快照里那条会话。
-    //
-    // 这一补不是多余的：本地卡之所以能顶着气泡，靠的是叠加层每帧按 `pendingMessageRef`
-    // 补一遍；卡一退场，那个来源就没了。而快照里那条会话很可能是 `conversation.created`
-    // 抢先塞进去的**空壳**（"补气泡"只在快照被**应用**时才跑，塞进去的那一刻不跑），
-    // 于是用户的刚发出去的消息会消失到电脑端下一次上传快照为止。
-    // 用同一套 `pending-<requestId>` id 并按 id 去重，因此与 loadSnapshot 的对账不打架。
-    const messages = pendingMessageRef.current.get(realID);
-    if (messages && messages.size > 0) {
-      const bubbles = Array.from(messages.values()).map((message) => ({ id: `pending-${message.requestId}`, role: "user" as const, content: message.content, createdAt: message.createdAt, attachments: message.attachments }));
-      setSnapshot((current) => current ? {
-        ...current,
-        projects: current.projects.map((project) => ({
-          ...project,
-          conversations: project.conversations.map((entry) => {
-            if (entry.id !== realID) return entry;
-            const seen = new Set(entry.messages.map((message) => message.id));
-            const additions = bubbles.filter((bubble) => !seen.has(bubble.id));
-            return additions.length > 0 ? { ...entry, messages: [...entry.messages, ...additions] } : entry;
-          }),
-        })),
-      } : current);
-    }
-    markPendingConversationsChanged();
   }
 
   // 30 秒窗口没等到终态之后，在后台继续**稀疏地**盯一会儿这条命令。
@@ -5041,43 +4897,17 @@ export default function MobileRemotePage() {
     return null;
   }
 
-  async function settlePendingConversationInBackground(pendingID: string, commandId: string) {
-    const stillWaiting = () => pendingConversationsRef.current.get(pendingID)?.commandId === commandId;
-    const state = await pollLateCommand(commandId, stillWaiting);
-    if (!stillWaiting()) return;
-    if (!state || state.status !== "completed") {
-      failPendingConversation(pendingID, state
-        ? `无法创建会话：${commandFailureDetail(state.result) || "请检查电脑端 Agent 状态"}`
-        : "仍未取得创建回执，排队消息未发送，请刷新后检查会话列表");
-    } else {
-      const realID = conversationIDFromCommandResult(state.result);
-      if (!realID) {
-        failPendingConversation(pendingID, "创建回执缺少会话 ID，排队消息未发送，请刷新后检查会话列表");
-        return;
-      }
-      resolvePendingConversation(pendingID, realID);
-      void loadSnapshot();
-    }
-  }
-
   // 创建失败或补查窗口结束仍没有可信 ID。撤掉本地占位，把排队内容还给用户。
   function failPendingConversation(pendingID: string, reason: string) {
-    const registry = pendingConversationsRef.current;
-    const item = registry.get(pendingID);
-    if (!item) return;
-    // 已经认下真 id 了就不再回滚。
-    //
-    // 命令回执已确认会话确实存在。这时候再撤掉本地卡、把已经发出去的正文塞回
-    // 输入框、还把用户踢回项目列表，就是当着用户的面删掉一条活着的会话 —— 而命令层面的
-    // 失败（后端的终态报告晚到、甚至自相矛盾）不该有这种后果。会话本身交给快照去对账。
-    if (item.resolvedId) { setError(reason); return; }
-    // 用户此刻是不是就停在这条会话上。回填正文只在这时候做：输入框只有**一个**，
-    // 用户已经走开到别的会话（甚至别的项目）时，把他没读过的这段字灌进别人家的输入框，
-    // 比丢掉这段字更糟 —— 他会以为是当前那条会话的草稿。
+    if (!isCurrentMobileDevice()) return;
     const wasOnConversation = selectedConversationRef.current === pendingID;
-    registry.delete(pendingID);
-    const deferred = deferredMessagesRef.current.get(pendingID) || [];
-    deferredMessagesRef.current.delete(pendingID);
+    const composer = composerDraftRef.current;
+    const discarded = pendingConversations.discard(pendingID, reason, wasOnConversation && composer?.conversationID === pendingID ? composer : undefined);
+    if (!discarded) return;
+    if (discarded.kind === "already-resolved") {
+      if (wasOnConversation) setError(reason);
+      return;
+    }
     pendingMessageRef.current.delete(pendingID);
     setProcessingConversations((current) => {
       if (!current[pendingID]) return current;
@@ -5085,25 +4915,11 @@ export default function MobileRemotePage() {
       delete next[pendingID];
       return next;
     });
-    markPendingConversationsChanged();
     if (wasOnConversation) {
       selectedConversationRef.current = "";
       setSelectedConversation("");
       exitConversationView();
     }
-    if (deferred.length > 0 && wasOnConversation) {
-      const text = deferred.map((message) => message.draft).join("\n\n");
-      setMessageDraft((current) => (current.trim() ? current : text));
-      // ⚠️ 引用**也必须还回来**（2026-09-20 复查抓出来的漏项）：它与草稿是同一次发送的两半。
-      // 只还正文的话，用户看到自己写的字回到输入框、以为引用还挂着 —— 实际那条引用已经随失败
-      // 一起没了，再发一次就少一段引用，而且他不会知道。
-      // 队列里可能有几条（会话没过门时连发过），而引用是**单槽**的：还**最后**那一条
-      // （＝失败那一刻输入条上挂着的那条），与"草稿拼起来还、单槽的东西还最后一个"同一口径。
-      // （同 queue.push 那条注释：`quote` 今天基本恒为 null，这里是防"漏掉就静默丢"。）
-      const lastQuote = [...deferred].reverse().find((message) => message.quote)?.quote ?? null;
-      if (lastQuote) setQuoteRef((current) => current ?? lastQuote);
-    }
-    setError(reason);
   }
 
   // 新建会话：**先在本地建好**，再把命令发给电脑端。用户点完立刻就在会话里，可以打字、
@@ -5120,9 +4936,10 @@ export default function MobileRemotePage() {
       setError(mobileAgentUnavailableReason(projectValue, agentId));
       return;
     }
+    if (!isCurrentMobileDevice()) return;
     const pendingID = newPendingConversationID();
     // ① 本地立刻建好并进去。这一步全是本机的：不 await、不占 busy、不等电脑端。
-    pendingConversationsRef.current.set(pendingID, {
+    pendingConversations.register({
       id: pendingID,
       projectId: projectValue.id,
       agentId,
@@ -5132,7 +4949,8 @@ export default function MobileRemotePage() {
       // 以用户发起操作时已经显示的快照为基线。
       seenRevision: snapshot?.snapshotRevision ?? snapshotRevisionRef.current,
     });
-    markPendingConversationsChanged();
+    const recoveredDraft = pendingConversations.takeRecoveredDraft(projectValue.id);
+    recoveredComposerRef.current = recoveredDraft ? { registry: pendingConversations, conversationID: pendingID, draft: recoveredDraft } : null;
     setError("");
     setSelectedProject(projectValue.id);
     setSelectedConversation(pendingID);
@@ -5140,7 +4958,7 @@ export default function MobileRemotePage() {
     setNewConversationProject(null);
     setTasksOpen(false);
     setPairingExpanded(false);
-    enterConversationView();
+    enterConversationView(pendingID);
     // ② 命令在后台走。成功/失败都只影响本地那条卡的位置与文案，不阻塞任何别的操作。
     try {
       const accepted = await submitCommand(`conversation.create:${projectValue.id}`, {
@@ -5148,37 +4966,26 @@ export default function MobileRemotePage() {
         // （派生只是兜底；默认值取自目录声明 MOBILE_AGENTS.defaultPermission）。
         type: "conversation.create", projectId: projectValue.id, payload: { agentId, permissionMode, ...(newConversationProfile ? { profileId: newConversationProfile } : {}) },
       });
+      if (!isCurrentMobileDevice() || !pendingConversations.bindCommand(pendingID, accepted.commandId)) return;
       setCommandState(accepted);
-      const tracked = pendingConversationsRef.current.get(pendingID);
-      if (!tracked) return; // 已切换设备
-      pendingConversationsRef.current.set(pendingID, { ...tracked, commandId: accepted.commandId });
-      const finalState = await waitForCommand(accepted.commandId);
-      const afterWait = pendingConversationsRef.current.get(pendingID);
-      if (!afterWait) return; // 同上
-      if (!finalState) {
-        // 没在窗口内拿到终态 ≠ 电脑端没建。不撤、也不报错，只如实说明：
-        // 只按这条命令的后续回执补发，不能从项目快照推断会话 ID。
-        // 同时挂一条有界的后台兜底，免得它真的失败时留下一条谁也清不掉的幽灵会话。
-        setError("会话已在本机建好，电脑端尚未回执；同步完成后会自动接上");
-        void settlePendingConversationInBackground(pendingID, accepted.commandId);
+      const stillWaiting = () => isCurrentMobileDevice() && pendingConversations.isWaitingForReceipt(pendingID, accepted.commandId);
+      const receipt = await waitForPendingConversationReceipt(accepted.commandId, {
+        stillWaiting, wait: waitForCommand, pollLate: pollLateCommand, describeFailure: commandFailureDetail,
+        onDelayed: () => pendingConversations.markAwaitingLateReceipt(pendingID, accepted.commandId),
+      });
+      if (!receipt || !stillWaiting()) return;
+      if (receipt.kind === "failed") {
+        failPendingConversation(pendingID, receipt.reason);
         return;
       }
-      if (finalState.status !== "completed") {
-        failPendingConversation(pendingID, `无法创建会话：${commandFailureDetail(finalState.result) || "请检查电脑端 Agent 状态"}`);
-        return;
+      const resolved = pendingConversations.acceptReceipt(pendingID, accepted.commandId, receipt.realID);
+      if (resolved) {
+        const { realID, projectID } = resolved;
+        movePendingConversationState(pendingID, realID, projectID);
+        // 逐条提交时核对设备。切换期间已经提交的命令仍由原电脑执行。
+        void pendingConversations.flushMessages(realID, isCurrentMobileDevice, (message) =>
+          sendQueuedConversationMessage(realID, message));
       }
-      // 回执里带回了真 id：认下它（本地那张卡改用真 id 渲染，并补发排队的消息）。
-      //
-      // **不**在这里把卡片塞进快照：塞进去也只是本地的一厢情愿，紧接着那次刷新
-      // （`loadSnapshot` 的判据是 `revision >= baseline`，服务端还没上传新一版时同版本号
-      // 也会被接受）会把它整份盖掉 —— 卡片和用户刚打的消息一起消失。
-      // 交棒只由认领 effect 收尾，判据是"快照版本号真的前进过、而且里面已经有这条会话"。
-      const realID = conversationFromCommandResult(finalState.result)?.id || conversationIDFromCommandResult(finalState.result);
-      if (!realID) {
-        failPendingConversation(pendingID, "创建回执缺少会话 ID，排队消息未发送，请刷新后检查会话列表");
-        return;
-      }
-      resolvePendingConversation(pendingID, realID);
       void loadSnapshot();
     } catch (cause) {
       failPendingConversation(pendingID, cause instanceof Error ? cause.message : "无法创建会话");
@@ -5194,7 +5001,7 @@ export default function MobileRemotePage() {
     const existingConversation = projectValue.conversations?.find((entry) => entry.isCurrent) || projectValue.conversations?.[0];
     if (existingConversation) {
       setSelectedConversation(existingConversation.id);
-      enterConversationView();
+      enterConversationView(existingConversation.id);
       return;
     }
     // 与顶栏「新会话」入口共用状态选择：默认工具不可用时自动回退到
@@ -5245,15 +5052,16 @@ export default function MobileRemotePage() {
     if (!busy) setNewConversationProject(null);
   }
 
-  async function waitForCommand(commandID: string) {
+  async function waitForCommand(commandID: string, isCurrentDevice: () => boolean = () => true) {
     const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
+    while (isCurrentDevice() && Date.now() < deadline) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       const requestController = new AbortController();
       const requestTimeout = window.setTimeout(() => requestController.abort(), Math.min(remaining, cloudClientWaitMs()));
       try {
         const response = await cloud<CommandState & { command?: { commandId?: string } }>(`/v1/commands/${encodeURIComponent(commandID)}`, { signal: requestController.signal });
+        if (!isCurrentDevice()) return null;
         const state = normalizeCommandState(response, commandID);
         if (state.commandId !== commandID) throw new Error("命令回执与请求不匹配");
         setCommandState((current) => mergeCommandState(current, state));
@@ -5264,6 +5072,7 @@ export default function MobileRemotePage() {
       } finally {
         window.clearTimeout(requestTimeout);
       }
+      if (!isCurrentDevice()) return null;
       await new Promise((resolve) => window.setTimeout(resolve, Math.min(500, Math.max(0, deadline - Date.now()))));
     }
     return null;
@@ -5344,6 +5153,7 @@ export default function MobileRemotePage() {
 
   // 只切视图、不动历史：给"历史已经退过了"的那条链路用。
   function leaveConversationView() {
+    mobileViewRef.current = "projects";
     setMobileView("projects");
     setTasksOpen(false);
     // 优化建议浮层的渲染条件含 mobileView === "conversation"，但状态要在这里一起收：
@@ -5405,7 +5215,11 @@ export default function MobileRemotePage() {
   }
 
   // 进入项目会话视图：压一层历史，让系统侧滑/浏览器返回键有东西可退。
-  function enterConversationView() {
+  function enterConversationView(conversationID: string) {
+    // 返回同一会话时选择 ID 没有变化，换会话的 effect 不会恢复这段草稿。
+    if (mobileViewRef.current === "projects" && selectedConversationRef.current === conversationID) {
+      restoreRejectedDraftOnReopen(conversationID);
+    }
     if (!conversationHistoryRef.current) {
       const current = window.history.state;
       const base = current && typeof current === "object" ? current : {};
@@ -5418,6 +5232,7 @@ export default function MobileRemotePage() {
       }, "");
       conversationHistoryRef.current = true;
     }
+    mobileViewRef.current = "conversation";
     setMobileView("conversation");
   }
 
@@ -5433,7 +5248,7 @@ export default function MobileRemotePage() {
       || projectValue.conversations?.[0];
     if (!target) return;
     setSelectedConversation(target.id);
-    enterConversationView();
+    enterConversationView(target.id);
   }
 
   // 离开项目会话视图（页内「←」、安卓返回键、项目消失、重新配对）：视图立刻切回项目列表，
@@ -5788,6 +5603,10 @@ export default function MobileRemotePage() {
         三态（等待/成功/失败）各自有视觉，不再是一行 12px 绿字。 */}
     {!showMobilePairing && pairingNotice && (!mobileApp || mobileView === "projects") && pairingNoticeBox}
     {error && <div className="mobile-error" role="alert">{error}</div>}
+    {messageSendNotice && <div className="mobile-error" role="alert">{messageSendNotice}</div>}
+    {mobileView === "projects" && !newConversationProject && creationFailureText && <div className="mobile-error" role="alert">{creationFailureText}</div>}
+    {mobileView === "conversation" && pendingConversations.isAwaitingLateReceipt(selectedConversation) &&
+      <div className="mobile-error" role="status">会话已在本机建好，电脑端尚未回执；同步完成后会自动接上</div>}
     {mobileView === "conversation" && snapshotError && <div className="mobile-error" role="alert">{snapshotError}</div>}
     {!tasksOpen && taskNoticeText && <div className="mobile-error" role="alert">{taskNoticeText}</div>}
     {rewindError?.scope === rewindScope && <div className="mobile-error" role="alert">{rewindError.message}</div>}
@@ -6173,7 +5992,7 @@ export default function MobileRemotePage() {
     />}<div className="mobile-composer-shell" ref={composerShellRef}>{pendingAskNotice && <MobileAskCard ask={pendingAskNotice} busy={sessionControlBusy === pendingAskNotice.askId} onSkip={() => void answerPendingAsk(pendingAskNotice, { action: "skip" })} onAnswer={(answers, notes) => void answerPendingAsk(pendingAskNotice, { answers, notes })} />}{pendingApprovalNotice && <MobileApprovalCard detail={pendingApprovalNotice.detail} busy={sessionControlBusy === pendingApprovalNotice.approvalId} onDecide={(decision) => void decidePendingApproval(pendingApprovalNotice.approvalId, decision)} />}{/* 2026-11-18 方案F：会话级控制的药丸行已整行收进顶栏 ⋯ 菜单的「会话设置」分组
     （切换模型 / 执行权限 / 交接上下文 / 优化建议）。这里不再渲染任何常驻控件，
     上下文用量的灰字读数也一并移除 —— 这是 F 方案明码标价的取舍。 */}
-{scheduledSend?.conversationId === conversation?.id && <p className="mobile-scheduled-send">已预约，本轮结束后发送<button type="button" onClick={cancelScheduledConversationMessage}>取消</button></p>}{composerToolsOpen && <section className="mobile-composer-tools" id="mobile-composer-tools" aria-label="工具">
+      {scheduledSend && scheduledSend.projectID === project?.id && scheduledSend.conversationId === conversation?.id && <p className="mobile-scheduled-send">已预约，本轮结束后发送<button type="button" onClick={cancelScheduledConversationMessage}>取消</button></p>}{composerToolsOpen && <section className="mobile-composer-tools" id="mobile-composer-tools" aria-label="工具">
 <div className="mobile-tool-group"><h3>常用提示词<span>{promptShortcuts.length}</span></h3>{promptShortcuts.length === 0 ? <p className="mobile-tool-empty">电脑端还没有添加常用提示词。</p> : <div className="mobile-tool-chips">{promptShortcuts.map((item) => <button type="button" key={item.id} disabled={busy || !conversation || Boolean(shortcutBusy)} onClick={() => void applyShortcut(item)} title={item.template}>{shortcutBusy === item.id ? "处理中" : item.name}</button>)}</div>}</div>
 <div className="mobile-tool-group"><h3>常用命令<span>{commandShortcuts.length}</span></h3>{commandShortcuts.length === 0 ? <p className="mobile-tool-empty">电脑端还没有添加常用命令。</p> : <div className="mobile-tool-chips">{commandShortcuts.map((item) => <button type="button" key={item.id} disabled={busy || !conversation || Boolean(shortcutBusy)} onClick={() => void applyShortcut(item)} title={item.template}>{shortcutBusy === item.id ? "处理中" : item.name}</button>)}</div>}</div>
 <div className="mobile-tool-group"><h3>技能<span>{projectSkills.length}</span></h3>{projectSkills.length === 0 ? <p className="mobile-tool-empty">电脑端未发现可用技能。</p> : <div className="mobile-tool-subgroups">{skillGroups.map((group) => <div className="mobile-tool-subgroup" key={group.source}><h4>{group.label}<span>{group.items.length}</span></h4><div className="mobile-tool-chips">{group.items.map((skill) => <button type="button" key={`${group.source}-${skill.name}`} disabled={busy || !conversation} onClick={() => fillSkill(skill)} title={skill.description}>{skill.name}</button>)}</div></div>)}</div>}</div>
@@ -6205,6 +6024,7 @@ export default function MobileRemotePage() {
     {newConversationProject && <div className="mobile-new-conversation-backdrop" role="dialog" aria-modal="true" aria-labelledby="mobile-new-conversation-title"><section className="mobile-new-conversation-dialog">
       <div className="mobile-sheet-grabber" aria-hidden="true"></div>
       <header><div><h2 id="mobile-new-conversation-title">新会话</h2><p>选择执行工具</p></div><button type="button" onClick={cancelNewConversation} disabled={busy} aria-label="关闭">×</button></header>
+      {creationFailureText && <div className="mobile-error" role="alert">{creationFailureText}</div>}
       {/* 方案 A（2026-09-24）：横向徽标大卡 —— 图形主导的"选应用"形态。
           真实官方图标来自与桌面端同一份资产（AgentLogo）；徽标类（CodeBuddy/Qoder，
           自带底色）由 data-logo-badge 铺满图位，裸图形（Claude/OpenAI/OpenCode/Cursor）

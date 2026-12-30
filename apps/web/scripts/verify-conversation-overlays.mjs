@@ -23,23 +23,30 @@ const project = {
   id: "p", name: "弹窗回归", runner: "local", environment: "windows", localRunner: true,
   fullPath: "fixture", pathDisplay: "fixture", claudeReady: true, agentReady: true,
 };
+const activeConversationByPage = new WeakMap();
 
 async function mockAPI(route) {
   const { pathname, searchParams } = new URL(route.request().url());
   const conversationRoute = /^\/api\/conversations\/([^/]+)(\/activate)?$/.exec(pathname);
+  const page = route.request().frame().page();
+  const activeID = activeConversationByPage.get(page) ?? current.id;
   let data;
   if (pathname === "/api/projects/p") {
     data = project;
   } else if (pathname === "/api/projects/p/conversations") {
-    data = { items: [current, ...history], nextCursor: "" };
+    data = { items: [current, ...history].map((item) => ({ ...item, isCurrent: item.id === activeID })), nextCursor: "" };
   } else if (conversationRoute) {
     const conversation = [current, ...history].find(({ id }) => id === conversationRoute[1]);
     if (!conversation) return route.fulfill({ status: 404, json: { error: "会话不存在" } });
     const hasError = conversation === current;
-    data = conversationRoute[2] ? { ...conversation, isCurrent: true } : {
-      conversation, messages: hasError ? messages : [], events: hasError ? events : [],
-      activeRunId: null, hasMore: false, hasMoreMessages: false, nextCursor: "",
-    };
+    if (conversationRoute[2]) {
+      if (activeConversationByPage.has(page)) activeConversationByPage.set(page, conversation.id);
+      data = { ...conversation, isCurrent: true };
+    } else {
+      data = { conversation: { ...conversation, isCurrent: conversation.id === activeID },
+        messages: hasError ? messages : [], events: hasError ? events : [],
+        activeRunId: null, hasMore: false, hasMoreMessages: false, nextCursor: "" };
+    }
   } else if (pathname.endsWith("/usage")) {
     data = { conversationId: pathname.split("/").at(-2), available: true, context: { model: "" }, session: { taskCount: 0 } };
   } else if (pathname.endsWith("/commands")) {
@@ -68,9 +75,99 @@ async function mockAPI(route) {
   await route.fulfill({ json: data });
 }
 
+async function verifyTimelineReplay(browser, base) {
+  const page = await browser.newPage({ serviceWorkers: "block" });
+  page.setDefaultTimeout(10_000);
+  const readCurrent = (url) => url.pathname === "/api/conversations/current";
+  const isOlderRead = (url) => readCurrent(url) && url.searchParams.has("cursor");
+  const releaseOlderRead = Promise.withResolvers();
+  const socketReady = Promise.withResolvers();
+  let socket;
+  let version = 1;
+  const anchor = { id: "anchor", role: "user", content: "回退保留的消息", createdAt };
+  const old = { id: "old", role: "user", content: "较早的历史消息", createdAt: "2026-11-21T01:59:00Z" };
+  const reply = { id: "reply", runId: "run", role: "assistant", content: "只显示一次的回复", createdAt: "2026-11-21T02:01:00Z" };
+  const missed = { id: "missed", role: "user", content: "断线期间持久化的消息", createdAt: "2026-11-21T02:02:00Z" };
+  const rewindMarker = { id: "after-rewind", role: "user", content: "回退后的新消息", createdAt: "2026-11-21T02:04:00Z" };
+  const cursors = [];
+
+  try {
+    await page.routeWebSocket((url) => url.pathname === "/ws/conversations/current", (connection) => {
+      socket = connection;
+      socketReady.resolve();
+    });
+    await page.route("**/api/**", mockAPI);
+    await page.route(readCurrent, async (route) => {
+      const { searchParams } = new URL(route.request().url());
+      const result = { conversation: current, messages: [anchor], events: [], activeRunId: null,
+        historyVersion: String(version), hasMore: true, hasMoreMessages: true, nextCursor: "older-1" };
+      const cursor = searchParams.get("cursor");
+      if (cursor) {
+        cursors.push(cursor);
+        if (cursor === "older-1") return route.fulfill({ json: { ...result, messages: [old], nextCursor: "older-2" } });
+        await releaseOlderRead.promise;
+        return route.fulfill({ json: { ...result, messages: [{ ...reply, id: "late", content: "已作废的分页回包" }] } }).catch(() => {});
+      }
+      if (version === 2) result.messages.push(reply, missed);
+      if (version === 3) Object.assign(result, {
+        messages: [anchor, rewindMarker], messagesCutoff: anchor.createdAt, messagesVisibleAfter: "2026-11-21T02:03:00Z",
+        hasMore: false, hasMoreMessages: false, nextCursor: "",
+      });
+      return route.fulfill({ json: result });
+    });
+
+    await page.goto(`${base}/projects/p/conversations/current`);
+    await page.getByText(anchor.content, { exact: true }).waitFor();
+    const earlier = page.getByRole("button", { name: "加载更早记录" });
+    await earlier.click();
+    await page.getByText(old.content, { exact: true }).waitFor();
+
+    const visibleReply = page.getByText(reply.content, { exact: true });
+    await Promise.race([socketReady.promise, page.waitForTimeout(5_000).then(() => { throw new Error("会话实时连接未建立"); })]);
+    socket.send(JSON.stringify({ id: "temporary", type: "assistant", runId: reply.runId, createdAt: reply.createdAt,
+      payload: { message: { content: reply.content } } }));
+    await visibleReply.waitFor();
+    socket.send(JSON.stringify({ id: "canonical", type: "assistant.message", runId: reply.runId, createdAt: reply.createdAt,
+      payload: reply }));
+    version = 2;
+    socket.close({ code: 1012 });
+    await page.getByText(missed.content, { exact: true }).waitFor();
+    assert.equal(await visibleReply.count(), 1);
+
+    const pendingRead = page.waitForRequest((request) => isOlderRead(new URL(request.url())));
+    await earlier.click();
+    await pendingRead;
+    assert.deepEqual(cursors, ["older-1", "older-2"], "重连读取最新页后仍要从上一页游标继续");
+
+    const abortedRead = page.waitForEvent("requestfailed", {
+      predicate: (request) => new URL(request.url()).searchParams.get("cursor") === "older-2",
+    });
+    version = 3;
+    socket.close({ code: 1012 });
+    await page.getByText(rewindMarker.content, { exact: true }).waitFor();
+    await abortedRead;
+    releaseOlderRead.resolve();
+    assert.equal(await visibleReply.count(), 0);
+    assert.equal(await page.getByText("已作废的分页回包", { exact: true }).count(), 0);
+    assert.equal(await earlier.count(), 0);
+    await page.getByText(anchor.content, { exact: true }).waitFor();
+    console.log("通过时间线回归：重连去重、分页游标保留、回退取消旧分页。");
+  } finally {
+    releaseOlderRead.resolve();
+    await page.close();
+  }
+}
+
 async function verifyModelCatalogRequests(browser, base) {
   const page = await browser.newPage({ serviceWorkers: "block" });
   page.setDefaultTimeout(15_000);
+  activeConversationByPage.set(page, current.id);
+  await page.addInitScript(({ currentID, targetID }) => {
+    sessionStorage.setItem("milevia.conversation-tabs.v1:p", JSON.stringify({
+      openConversationIds: [currentID, targetID], activeConversationId: currentID,
+      readPositions: {}, latestPositions: {}, unreadConversationIds: [],
+    }));
+  }, { currentID: current.id, targetID: target.id });
   const initial = Promise.withResolvers();
   const refresh = Promise.withResolvers();
   const currentCatalog = (url) => url.pathname === `/api/conversations/${current.id}/models`;
@@ -950,6 +1047,7 @@ try {
   await server.listen();
   const base = `http://127.0.0.1:${server.httpServer.address().port}`;
   browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined });
+  await verifyTimelineReplay(browser, base);
   await verifyModelCatalogRequests(browser, base);
   await verifyLiveContext(browser, base);
   await verifyPromptOptimizationUndoLifetime(browser, base);

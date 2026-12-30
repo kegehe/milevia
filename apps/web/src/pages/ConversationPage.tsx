@@ -1,5 +1,4 @@
-// 对话页 — 从 App.tsx Chat 组件提取
-// 完整保留了原 Chat 组件的全部功能：消息列表、WebSocket 实时事件、输入框、权限管理、会话切换、所有弹窗
+// 项目会话页。时间线的数据状态与同步逻辑由 features/conversation 管理。
 import CustomSelect from "../components/CustomSelect";
 
 import { FormEvent, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -9,7 +8,6 @@ import type { ProjectLayoutOutletContext } from "../components/ProjectLayout";
 import "../markdown.css";
 import "../components/conversation-media.css";
 import { ConversationMedia, ConversationMediaSource } from "../components/ConversationMedia";
-import { mediaParts } from "../lib/conversation-media";
 import "../permission.css";
 import "../conversation.css";
 import "../run-indicator.css";
@@ -18,6 +16,9 @@ import "../git.css";
 import "../run.css";
 import { uploadMessageFiles } from "../features/files/MessageAttachments";
 import { PromptOptimizationButton, PromptOptimizationNotice, usePromptOptimization } from "../features/conversation/PromptOptimization";
+import { composeSkillMessage } from "../features/conversation/compose-skill-message";
+import { useConversationTimeline, type ConversationReplayPage } from "../features/conversation/use-conversation-timeline";
+import { useConversationTimelineSync } from "../features/conversation/use-conversation-timeline-sync";
 import { attachmentMessageBody, looksLikeAttachmentPath, mergeMessageAttachments, normalizeAttachmentPath, readAttachmentDraft } from "../features/files/message-attachment-model";
 import { TaskQueue } from "../features/tasks/TaskQueue";
 import { ProjectAiConfigDialog } from "../features/run/ProjectAiConfigDialog";
@@ -33,7 +34,7 @@ import { agentLogoKey, formatToolVersion } from "../lib/cli-tools-view";
 import { useProjectContext } from "../stores/useProjectStore";
 import { useUIPreferences, type AppPreferences } from "../stores/useUIPreferences";
 import type {
-  Conversation, Message, MessageAttachment, Event, Shortcut, ShortcutEditorState,
+  Conversation, Message, MessageAttachment, Shortcut, ShortcutEditorState,
   ConversationWorkspace, ConversationWorkspaceCapabilities, ConversationWorkspaceList,
   ConversationCheckpoint,
   PermissionMode, AgentID, AgentStatus, TimelineItem, ToolAction, AgentNode, AgentLog,
@@ -48,17 +49,15 @@ import {
   permissionCopy, runnerAgentStatus, runnerAgentReady, useAgentCatalogState,
   withRunnerAgentStatus,
 } from "../lib/agent-registry";
-import { createWebSocket } from "../lib/runtime";
 import { caretTextBefore, hidePastePop, hidePastePopIfDetached, insertPasteCardAtSelection, isComposerBlankResidue, serializeComposer, shouldFoldPaste } from "../lib/composer-paste";
 import { attachmentPillName, hideAttPop, syncAttachmentPills, attachmentPillPaths } from "../lib/attachment-pills";
 import {
   formatTime, formatHistoryTime, formatTokens, formatDuration,
   formatCost, runDuration, usageInputWithoutCache, conversationContextView, requiredShortcutVariables,
-  isNarrowConversationLayout, websocketAssistantMessageID, isTemporaryMessage,
-  mergeConversationItems, mergeReloadMessages, agentStatusLabel,
+  isNarrowConversationLayout, agentStatusLabel,
 } from "../lib/utils";
 import {
-  buildTimeline, buildAgentExecutions, subagentTextIndex, eventMessageParts,
+  buildTimeline, buildAgentExecutions, subagentTextIndex,
   isSubagentMessage, flattenAgents, timelineContentVersion,
 } from "../lib/timeline";
 import { formatStageClock, indicatorClockStart, latestActiveStage, checkpointFinalizationStage, pickRunIndicatorVariant, pickRunTextVariant, splitLabelChars, type RunIndicatorVariant, type RunTextVariant } from "../lib/run-indicator";
@@ -71,8 +70,7 @@ import { useConversationLayout } from "../lib/use-conversation-layout";
 import { modelList } from "../lib/model-options";
 import { dialogParamURL } from "../lib/dialog-params";
 import { checkpointHasCode, countDiscardedTurns, rewindConfirmAction, rewindConfirmBody, rewindConfirmTitle, rewindPrimaryMode } from "../lib/conversation-rewind";
-import { checkpointVisibilityFilter, dropAfterCutoff } from "../lib/conversation-cutoff";
-import { isFinishedRunEvent, reconcileActiveRun, runStatusIsFinished } from "../lib/conversation-run-state";
+import { runStatusIsFinished } from "../lib/conversation-run-state";
 import { useDocumentVisible } from "../lib/useDocumentVisible";
 import { coalesceRefresh } from "../lib/refresh-coalesce";
 import { createTimelineEventSelector } from "../lib/timeline-events";
@@ -1370,22 +1368,6 @@ function HistorySearchIcon() {
 }
 
 type ConversationHistoryPage = { items: Conversation[]; nextCursor: string };
-type ConversationHistoryVisibility = { messagesCutoff?: string; messagesVisibleAfter?: string };
-type ConversationHistoryWindow = ConversationHistoryVisibility & { isVisible?: (createdAt: string) => boolean };
-type ConversationReplayPage = ConversationHistoryVisibility & {
-  messages: Message[];
-  events: Event[];
-  pendingInteractions?: Event[];
-  pendingInteractionIds?: string[];
-  activeRunId: string | null;
-  hasMore: boolean;
-  hasMoreMessages: boolean;
-  nextCursor: string;
-};
-
-function conversationHistoryWindow({ messagesCutoff, messagesVisibleAfter }: ConversationHistoryVisibility): ConversationHistoryWindow {
-  return { messagesCutoff, messagesVisibleAfter, isVisible: checkpointVisibilityFilter(messagesCutoff, messagesVisibleAfter) };
-}
 // 列表刷新的结果。`stale` 表示这次请求已被更晚的一次刷新超越、结果已丢弃，
 // 此时 `items` 的空白**不代表**"项目里没有会话"——调用方不能据此下结论。
 type ConversationHistoryResult = { items: Conversation[]; stale: boolean };
@@ -2189,9 +2171,9 @@ export default function ConversationPage() {
   const [conversationTabs, setConversationTabs] = useState<ConversationTabsState>({ openConversationIds: [], activeConversationId: null, readPositions: {}, latestPositions: {}, unreadConversationIds: [] });
   const [tabSummaries, setTabSummaries] = useState<Record<string, ConversationTabSummary>>({});
   const [loadingMoreConversationHistory, setLoadingMoreConversationHistory] = useState(false);
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [events, setEvents] = useState<Event[]>([]);
-  const [pendingInteractionIds, setPendingInteractionIds] = useState<ReadonlySet<string>>();
+  const { messages, events, run, pendingInteractionIds, hasMoreHistory, hasMoreMessageHistory,
+    historyCursor, loadingOlderHistory, updates: timelineUpdates } = useConversationTimeline();
+  const { historyVisibilityRef, finishedRunIds, rememberFinishedRun, setRun } = timelineUpdates;
 
   const discardedTurnsAfter = useCallback((checkpoint: ConversationCheckpoint) => countDiscardedTurns(messages, checkpoint), [messages]);
 
@@ -2419,13 +2401,7 @@ export default function ConversationPage() {
       const detail = await apiWithTimeout<ConversationReplayPage & { conversation: Conversation }>(`/api/conversations/${conversationID}?limit=400`, { cache: "no-store" }, undefined, 30_000);
       if (conversationRef.current?.id !== conversationID) return;
       resetConversationView(detail.conversation);
-      historyVisibilityRef.current = conversationHistoryWindow(detail);
-      setMessages(detail.messages || []);
-      setEvents(detail.events || []);
-      setRun(detail.activeRunId || "");
-      setHasMoreHistory(detail.hasMore);
-      setHasMoreMessageHistory(detail.hasMoreMessages);
-      setHistoryCursor(detail.nextCursor || "");
+      timelineUpdates.replaceRewindHistory(detail);
       // 这两样也是"回退之后该变了"的派生视图：↑ 的输入历史（服务端已按节点过滤）与
       // 上下文用量（否则环上还挂着被回退掉那一轮的 token）。
       setHistoryRefresh((version) => version + 1);
@@ -2447,7 +2423,6 @@ export default function ConversationPage() {
   const rewindFromTimeline = useCallback((target: ConversationCheckpoint, mode: "conversation" | "code" | "conversation_and_code") => { void rewindRef.current(target, mode); }, []);
   const [text, setText] = useState("");  const [inputHistory, setInputHistory] = useState<string[]>([]);
   const [historyRefresh, setHistoryRefresh] = useState(0);
-  const [run, setRun] = useState("");
   const savingCheckpoint = useMemo(() => Boolean(checkpointFinalizationStage(events, run)), [events, run]);
   const [sending, setSending] = useState(false);
   const [clearing, setClearing] = useState(false);
@@ -2637,14 +2612,6 @@ export default function ConversationPage() {
   const [shortcutEditor, setShortcutEditor] = useState<ShortcutEditorState | null>(null);
   const [shortcutVariables, setShortcutVariables] = useState<{ shortcut: Shortcut; variables: Record<string, string> } | null>(null);
   const [shortcutBusy, setShortcutBusy] = useState("");
-  const [hasMoreHistory, setHasMoreHistory] = useState(false);
-  const [hasMoreMessageHistory, setHasMoreMessageHistory] = useState(false);
-  const [historyCursor, setHistoryCursor] = useState("");
-  // 用户是否已经用"加载更早记录"往回翻过页。翻过之后游标就指向比第 1 页更早的位置，
-  // 而 reload / 轮询拿回来的永远是最新一页的回包 —— 拿它的 nextCursor 覆盖分页状态会把
-  // 游标倒回最新一页的边界：已经翻过的页要重翻一遍，按钮也会在明明已经到底之后重新亮起。
-  // messages / events 该合并照旧合并（按 id 去重），只有分页状态受这个标记保护。
-  const pagedBackRef = useRef(false);
   const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message?: React.ReactNode; confirmLabel?: string; busyLabel?: string; danger?: boolean; className?: string; icon?: React.ReactNode; holdMs?: number; holdLabel?: string; meta?: string; impact?: ConfirmImpactItem[]; alternateActions?: ConfirmDialogProps["alternateActions"]; onConfirm: () => void; onCancel: () => void } | null>(null);
   const [pendingConfirmBusy, setPendingConfirmBusy] = useState(false);
   // pendingConfirm 是全页共用的一格。每个打开者领一个递增令牌，清理时只清"还是自己的"那一格 ——
@@ -2688,7 +2655,6 @@ export default function ConversationPage() {
     // 旧的 finally 再置一次 false 也无害。
     stopRequestInFlightRef.current = "";
   }, [conversation?.id]);
-  const [loadingOlderHistory, setLoadingOlderHistory] = useState(false);
   const [currentUserMessageIndex, setCurrentUserMessageIndex] = useState(-1);
   const [pendingPreviousUserMessageID, setPendingPreviousUserMessageID] = useState<string | null>(null);
 
@@ -2705,17 +2671,11 @@ export default function ConversationPage() {
   const draftBeforeHistory = useRef("");
   const textRef = useRef("");
   const composerEditRef = useRef<HTMLDivElement | null>(null);
-  const finishedRunIds = useRef(new Set<string>());
-  const runSnapshotRequestVersion = useRef(0);
-  const historyVisibilityRef = useRef<ConversationHistoryWindow>({});
-  const olderHistoryRequestRef = useRef<AbortController | null>(null);
   const usageRequestVersion = useRef(0);
   const usageConversationID = useRef<string | null>(null);
   const conversationRef = useRef<Conversation | null>(null);
   conversationRef.current = conversation;
   textRef.current = text;
-  const runRef = useRef("");
-  runRef.current = run;
   const conversationTransitionRef = useRef(false);
   const conversationRouteVersion = useRef(0);
   const conversationHistoryRequestVersion = useRef(0);
@@ -2763,9 +2723,6 @@ export default function ConversationPage() {
   renderedMessages.current = messages;
   const userNearBottom = useRef(true);
   const [hasNewContent, setHasNewContent] = useState(false);
-  const lastReloadRequestedAt = useRef(0);
-  const lastReloadRunID = useRef<string | null>(null);
-  const pollHistoryRef = useRef<(() => Promise<boolean>) | null>(null);
   const addFileHandledRef = useRef<string | null>(null);
 
   const setComposerText = useCallback((value: string, conversationID = conversationRef.current?.id, persist = true) => {
@@ -3004,9 +2961,7 @@ export default function ConversationPage() {
     if (next.openConversationIds.length === 0) {
       suppressConversationRestoreRef.current = true;
       setConversation(null);
-      setMessages([]);
-      setEvents([]);
-      setRun("");
+      timelineUpdates.clearItems();
       setUsage(null);
       setText("");
       textRef.current = "";
@@ -3014,7 +2969,7 @@ export default function ConversationPage() {
     if (conversationID !== urlConversationId) return;
     const nextID = next.activeConversationId;
     void navigate(nextID ? `/projects/${projectId}/conversations/${nextID}` : `/projects/${projectId}/conversations`);
-  }, [navigate, projectId, urlConversationId]);
+  }, [navigate, projectId, urlConversationId, timelineUpdates]);
 
   const replaceConversationTab = useCallback((closedConversationID: string, nextConversationID: string) => {
     if (!projectId) return;
@@ -3055,9 +3010,7 @@ export default function ConversationPage() {
     if (conversationRef.current && unavailable.has(conversationRef.current.id)) {
       conversationRef.current = null;
       setConversation(null);
-      setMessages([]);
-      setEvents([]);
-      setRun("");
+      timelineUpdates.clearItems();
       setUsage(null);
       setText("");
       textRef.current = "";
@@ -3071,7 +3024,7 @@ export default function ConversationPage() {
         void navigate(conversationURL(next.activeConversationId || undefined), { replace: true });
       }
     }
-  }, [conversationURL, navigate, projectId]);
+  }, [conversationURL, navigate, projectId, timelineUpdates]);
 
   const isTimelineAtBottom = useCallback(() => {
     if (isNarrowConversationLayout()) {
@@ -3208,15 +3161,6 @@ export default function ConversationPage() {
     returnScheduledDraft();
   }, [flushConversationDraft, projectId, returnScheduledDraft, saveConversationDraft]);
 
-  const rememberFinishedRun = (runID: string) => {
-    const finished = finishedRunIds.current;
-    finished.add(runID);
-    if (finished.size > 128) {
-      const oldest = finished.values().next().value;
-      if (oldest !== undefined) finished.delete(oldest);
-    }
-  };
-
   const recordAssistantOutput = useCallback((runID: string, content: string, parts?: Message["parts"], parent?: string) => {
     if (!runID || (!content.trim() && (parent || !parts?.some((part) => !part.toolUseId)))) return;
     const outputs = assistantOutputRuns.current;
@@ -3257,11 +3201,21 @@ export default function ConversationPage() {
     setStopping(false);
     setStopNotice("");
     stopRequestInFlightRef.current = "";
-    historyVisibilityRef.current = {};
-    olderHistoryRequestRef.current?.abort();
-    olderHistoryRequestRef.current = null;
-    setPendingInteractionIds(undefined);
-    setMessages([]); setEvents([]); setRun(""); setUsage(null); historyIndex.current = null; draftBeforeHistory.current = ""; finishedRunIds.current.clear(); pendingUserDrafts.current.clear(); assistantOutputRuns.current.clear(); retractedMessageRuns.current.clear(); setShowPermissionMenu(false); setShowFullControlConfirmation(false); closeAgentExecution(); setHasMoreHistory(false); setHasMoreMessageHistory(false); setHistoryCursor(""); pagedBackRef.current = false; setLoadingOlderHistory(false); setCurrentUserMessageIndex(-1); setPendingPreviousUserMessageID(null); setHasNewContent(false); userNearBottom.current = true; setConversation(next);
+    timelineUpdates.reset();
+    setUsage(null);
+    historyIndex.current = null;
+    draftBeforeHistory.current = "";
+    pendingUserDrafts.current.clear();
+    assistantOutputRuns.current.clear();
+    retractedMessageRuns.current.clear();
+    setShowPermissionMenu(false);
+    setShowFullControlConfirmation(false);
+    closeAgentExecution();
+    setCurrentUserMessageIndex(-1);
+    setPendingPreviousUserMessageID(null);
+    setHasNewContent(false);
+    userNearBottom.current = true;
+    setConversation(next);
   };
 
   // 刷新函数。
@@ -3509,7 +3463,7 @@ export default function ConversationPage() {
       setUsageIsDetailed(detailed);
       setUsageLoadFailed(false);
     }
-  }), [conversation?.id, projectApi]);
+  }), [conversation?.id, projectApi, historyVisibilityRef]);
 
   useEffect(() => {
     usageConversationID.current = conversation?.id || null;
@@ -3542,9 +3496,7 @@ export default function ConversationPage() {
       try {
         if (!urlConversationId && suppressConversationRestoreRef.current) {
           setConversation(null);
-          setMessages([]);
-          setEvents([]);
-          setRun("");
+          timelineUpdates.clearItems();
           setUsage(null);
           setText("");
           textRef.current = "";
@@ -3613,9 +3565,7 @@ export default function ConversationPage() {
         if (!cancelled && !conversationTransitionRef.current) {
           if (!next) {
             setConversation(null);
-            setMessages([]);
-            setEvents([]);
-            setRun("");
+            timelineUpdates.clearItems();
             setUsage(null);
             setText("");
             textRef.current = "";
@@ -3644,7 +3594,7 @@ export default function ConversationPage() {
     }
     void loadConversation();
     return () => { cancelled = true; abort.abort(); };
-  }, [projectId, urlConversationId, readOnlyConversation, clearing, fail, refreshConversationHistory, projectApi, navigate, conversationURL, rememberConversationTab, removeUnavailableConversationTabs, reopenArchivedConversation]);
+  }, [projectId, urlConversationId, readOnlyConversation, clearing, fail, refreshConversationHistory, projectApi, navigate, conversationURL, rememberConversationTab, removeUnavailableConversationTabs, reopenArchivedConversation, timelineUpdates]);
 
   // refreshCommandCatalog 主动重取（含探针）：用户在命令选择器里点「刷新目录」时调用。
   const refreshCommandCatalog = useCallback(async () => {
@@ -3665,289 +3615,23 @@ export default function ConversationPage() {
     }
   }, [projectId, projectApi, fail]);
 
-  // WebSocket 连接
-  useEffect(() => {
-    if (!conversation) return undefined;
-    let cancelled = false;
-    let socket: WebSocket;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let reconnectAttempts = 0;
-    let hasOpenedSocket = false;
-    let historyVersion = "";
-    let historyActiveRunID: string | null = null;
-    let forceNext = false;
-    const abort = new AbortController();
-    const isCurrentConversation = () => !cancelled && conversationRef.current?.id === conversation.id;
-
-    // 历史请求可能因重连而排队。实时收到的待处理交互在服务端快照确认前必须保留，
-    // 否则后一个排队请求会用暂时为空的 pendingInteractionIds 把新审批或提问抹掉。
-    // 终态事件到达后再按交互 ID 清除，避免旧审批被重新显示。
-    const livePendingInteractions = new Map<string, string>();
-    const interactionKey = (event: Event): string => {
-      const payload = asRecord(event.payload);
-      if (event.type.startsWith("approval.") && typeof payload.approvalId === "string" && payload.approvalId) {
-        return `approval:${payload.approvalId}`;
-      }
-      if (event.type.startsWith("ask.") && typeof payload.askId === "string" && payload.askId) {
-        return `ask:${payload.askId}`;
-      }
-      return "";
-    };
-    const refreshHistory = coalesceRefresh(async () => {
-      if (!isCurrentConversation()) return;
-      const conditional = !forceNext;
-      forceNext = false;
-      const runAtRequest = runRef.current;
-      const runSnapshotVersion = ++runSnapshotRequestVersion.current;
-      const visibilityAtRequest = historyVisibilityRef.current;
-      const version = conditional ? encodeURIComponent(historyVersion) : "";
-      const data = await projectApi<
-        | { unchanged: true; historyVersion: string }
-        | (ConversationReplayPage & { unchanged?: false; historyVersion?: string })
-      >(`/api/conversations/${conversation.id}?limit=150&activeLimit=400&historyVersion=${version}`, { signal: abort.signal });
-      if (!isCurrentConversation() || historyVisibilityRef.current !== visibilityAtRequest) return;
-      if (!data.unchanged) {
-        const hadHistory = historyVersion !== "";
-        historyVersion = data.historyVersion || "";
-        historyActiveRunID = data.activeRunId;
-        const visibilityChanged = data.messagesCutoff !== visibilityAtRequest.messagesCutoff ||
-          data.messagesVisibleAfter !== visibilityAtRequest.messagesVisibleAfter;
-        if (visibilityChanged) {
-          historyVisibilityRef.current = conversationHistoryWindow(data);
-          olderHistoryRequestRef.current?.abort();
-          // 新的回退边界无法描述更早的分支和提前入队的消息。重新以服务端首屏为准。
-          if (data.messagesCutoff) {
-            setMessages([]);
-            setEvents([]);
-            setUsage(null);
-            pagedBackRef.current = false;
-          }
-        }
-        data.messages.forEach((message) => { if (message.role === "assistant") recordAssistantOutput(message.runId || "", message.content, mediaParts(message.parts), message.parentToolUseId); });
-        const filteredMessages = data.messages.filter((message) => !(message.role === "user" && message.runId && retractedMessageRuns.current.has(message.runId)));
-        // Merge live messages, then apply the server's rewind boundaries to both sources.
-        setMessages((current) => dropAfterCutoff(mergeReloadMessages(filteredMessages, current), data.messagesCutoff, data.messagesVisibleAfter));
-        const persistedFinishedRuns = data.events.filter((event) => isFinishedRunEvent(event.type)).map((event) => event.runId);
-        const latestFinishedRun = persistedFinishedRuns[persistedFinishedRuns.length - 1];
-        const recoveredFinish = latestFinishedRun && !finishedRunIds.current.has(latestFinishedRun);
-        for (const runID of persistedFinishedRuns) rememberFinishedRun(runID);
-        if (data.pendingInteractionIds) {
-          const pending = new Set(data.pendingInteractionIds);
-          for (const id of livePendingInteractions.keys()) pending.add(id);
-          for (const id of data.pendingInteractionIds) livePendingInteractions.delete(id);
-          setPendingInteractionIds(pending);
-        }
-        const replayEvents = data.pendingInteractions?.length ? [...data.pendingInteractions, ...data.events] : data.events;
-        setEvents((current) => dropAfterCutoff(mergeConversationItems(replayEvents, current), data.messagesCutoff, data.messagesVisibleAfter));
-        // Only the older-page loader may advance a cursor already moved back.
-        if (!pagedBackRef.current) {
-          setHasMoreHistory(data.hasMore); setHasMoreMessageHistory(data.hasMoreMessages); setHistoryCursor(data.nextCursor || "");
-        }
-        const recoveredStart = data.activeRunId && data.activeRunId !== runAtRequest && !finishedRunIds.current.has(data.activeRunId);
-        if (visibilityChanged || (conditional && hadHistory && (recoveredStart || recoveredFinish))) {
-          void refreshUsage();
-          if (recoveredFinish || visibilityChanged) void refreshConversationCheckpoints(conversation.id);
-        }
-      }
-      // The last run snapshot might have lost a race with WebSocket. A matching
-      // history version still confirms its active run, so reconcile it again.
-      const activeRunID = historyActiveRunID;
-      setRun((current) => reconcileActiveRun(current, runAtRequest, activeRunID, finishedRunIds.current, { version: runSnapshotVersion, latestVersion: runSnapshotRequestVersion.current }));
-      if (runSnapshotVersion === runSnapshotRequestVersion.current && runAtRequest && runRef.current === runAtRequest &&
-        (!activeRunID || finishedRunIds.current.has(runAtRequest))) {
-        setStopping(false);
-      }
-    });
-
-    const reload = async (runID?: string, conditional = false): Promise<boolean> => {
-      if (!isCurrentConversation()) return false;
-      if (!conditional) {
-        forceNext = true;
-        if (runID) lastReloadRunID.current = runID;
-        lastReloadRequestedAt.current = Date.now();
-      }
-      try {
-        await refreshHistory(!conditional);
-        return isCurrentConversation();
-      } catch (cause) {
-        if (!conditional && isCurrentConversation()) fail(cause instanceof Error ? cause.message : "无法刷新会话");
-        return false;
-      }
-    };
-
-    const connect = () => {
-      if (!isCurrentConversation()) return;
-      reconnectAttempts++;
-      socket = createWebSocket(`/ws/conversations/${conversation.id}`);
-      socket.onopen = () => {
-        if (!isCurrentConversation()) return;
-        reconnectAttempts = 0;
-        const reconnecting = hasOpenedSocket;
-        hasOpenedSocket = true;
-        if (reconnecting) {
-          void reload();
-          void refreshUsage();
-          void refreshConversationCheckpoints(conversation.id);
-          return;
-        }
-        // 首次 HTTP 加载失败时，实时连接建立后补试一次；成功时不重复请求相同历史。
-        void initialHistoryLoad.then((loaded) => {
-          if (!loaded && isCurrentConversation()) void reload();
-        });
-      };
-      socket.onmessage = (raw) => {
-        if (!isCurrentConversation()) return;
-        const event = JSON.parse(raw.data) as Event;
-        const isVisible = historyVisibilityRef.current.isVisible;
-        const eventVisible = !isVisible || isVisible(event.createdAt);
-        if (eventVisible && (event.type === "approval.pending" || event.type === "ask.pending")) {
-          const key = interactionKey(event);
-          if (key) livePendingInteractions.set(event.id, key);
-          setPendingInteractionIds((ids) => ids && !ids.has(event.id) ? new Set(ids).add(event.id) : ids);
-        }
-        if (eventVisible && event.type !== "approval.pending" && event.type !== "ask.pending" &&
-          (event.type.startsWith("approval.") || event.type.startsWith("ask."))) {
-          const key = interactionKey(event);
-          if (key) {
-            for (const [id, pendingKey] of livePendingInteractions) {
-              if (pendingKey === key) livePendingInteractions.delete(id);
-            }
-          }
-        }
-        if (eventVisible) setEvents((old) => old.some((item) => item.id === event.id) ? old : [...old, event]);
-        if (event.type === "assistant.message") {
-          const m = asRecord(event.payload);
-          if (typeof m.id === "string" && typeof m.content === "string") {
-            const canonicalID = String(m.id);
-            const canonicalContent = String(m.content);
-            const canonicalRunID = event.runId;
-            const canonicalParent = typeof m.parentToolUseId === "string" ? m.parentToolUseId : "";
-            const canonicalCreatedAt = typeof m.createdAt === "string" ? m.createdAt : event.createdAt;
-            if (isVisible && !isVisible(canonicalCreatedAt)) return;
-            const canonicalParts = mediaParts(m.parts);
-            recordAssistantOutput(canonicalRunID, canonicalContent, canonicalParts, canonicalParent);
-            setMessages((old) => {
-              const filtered = old.filter((item) => {
-                if (!isTemporaryMessage(item) || item.role !== "assistant") return true;
-                if (item.runId !== canonicalRunID) return true;
-                if ((item.parentToolUseId || "") !== canonicalParent) return true;
-                if (item.content !== canonicalContent) return true;
-                return false;
-              });
-              return mergeConversationItems(
-                filtered,
-                [{ id: canonicalID, runId: canonicalRunID, role: "assistant" as const, content: canonicalContent, parts: canonicalParts, parentToolUseId: canonicalParent, createdAt: canonicalCreatedAt }],
-              );
-            });
-          }
-          return;
-        }
-        if (!eventVisible) return;
-        if (event.type === "system" && asRecord(event.payload).subtype === "init" && conversation.agentId === "codebuddy") {
-          void projectApi<ProjectCommands>(`/api/projects/${projectId}/commands?agentId=codebuddy&probe=0`).then((catalog) => { if (isCurrentConversation()) setCommandCatalog(catalog); }).catch(() => {});
-        }
-        if (event.type === "assistant") {
-          const content = eventMessageParts(event);
-          const parentToolUseId = typeof asRecord(event.payload).parent_tool_use_id === "string" ? asRecord(event.payload).parent_tool_use_id : "";
-          for (const [index, part] of content.entries()) {
-            if (part?.type !== "text" || typeof part.text !== "string") continue;
-            const textPart = part.text;
-            recordAssistantOutput(event.runId, textPart);
-            setMessages((old) => {
-              const alreadyCanonical = old.some(
-                (item) =>
-                  item.role === "assistant" &&
-                  item.runId === event.runId &&
-                  (item.parentToolUseId || "") === parentToolUseId &&
-                  item.content === textPart &&
-                  !isTemporaryMessage(item),
-              );
-              if (alreadyCanonical) return old;
-              return mergeConversationItems(old, [
-                {
-                  id: websocketAssistantMessageID(event.id, index),
-                  runId: event.runId,
-                  role: "assistant" as const,
-                  content: textPart,
-                  parentToolUseId,
-                  createdAt: event.createdAt,
-                },
-              ]);
-            });
-          }
-        }
-        if (event.type === "usage.updated" || event.type.startsWith("run.")) {
-          void refreshUsage();
-        }
-        if (event.type === "run.finalizing" && !finishedRunIds.current.has(event.runId)) {
-          runSnapshotRequestVersion.current += 1; // Reject an idle HTTP response issued before this phase.
-          setRun(event.runId);
-          setStopping(false);
-        }
-        if (event.type === "run.started" && !finishedRunIds.current.has(event.runId)) {
-          setRun((active) => active || event.runId);
-        }
-        if (isFinishedRunEvent(event.type)) {
-          const runPayload = asRecord(event.payload);
-          if (typeof runPayload.interruptedMarker === "string" && runPayload.interruptedMarker) {
-            const markerMessage: Message = { id: `${event.id}:interrupted`, runId: event.runId, role: "assistant", content: runPayload.interruptedMarker, createdAt: event.createdAt };
-            setMessages((old) => mergeConversationItems(old, [markerMessage]));
-          }
-          pendingUserDrafts.current.delete(event.runId);
-          pendingUserAttachments.current.delete(event.runId);
-          assistantOutputRuns.current.delete(event.runId);
-          // 不在这里清理 retractedMessageRuns。
-          // 如果之前 stopRun 标记了撤回，需要在后续 reload 中过滤用户消息。
-          // reload 完成后 recordAssistantOutput 会根据情况清理（如果有助手输出），
-          // 否则 run 结束后 retractedMessageRuns 中的条目由大小限制或对话切换清理。
-          rememberFinishedRun(event.runId);
-          setRun((active) => active === event.runId ? "" : active);
-          setStopping(false);
-          // 节点就是这一轮跑完后生成的，终态一到就重新拉列表：否则"刚跑完的这一轮"永远不会
-          // 出现在回退入口里（新会话甚至因为列表为空而一直是灰按钮）。run.started 不必拉。
-          void refreshConversationCheckpoints(conversation.id);
-          const sameRun = lastReloadRunID.current === event.runId;
-          const recentReload = Date.now() - lastReloadRequestedAt.current < 500;
-          if (!sameRun || !recentReload) {
-            void reload(event.runId);
-          }
-        }
-      };
-      socket.onerror = () => {
-        // onclose fires after this, handling reconnection
-      };
-      socket.onclose = (closeEvent) => {
-        if (!isCurrentConversation()) return;
-        if (closeEvent.code === 1000) return;
-        const maxAttempts = 12;
-        if (reconnectAttempts >= maxAttempts) {
-          fail("实时连接已断开，请刷新页面重新建立连接。");
-          setStopping(false);
-          // 这里不能凭"连接断了"就清空 run：后端很可能还在跑，清掉会让停止按钮消失、
-          // 页面显示成空闲，用户除了刷新没有别的办法。reload 会按服务端 activeRunId
-          // 给出权威答案；它自己失败时保留旧值，至少停止按钮还在。
-          void reload();
-          return;
-        }
-        const delay = Math.min(500 * Math.pow(2, reconnectAttempts - 1), 15_000);
-        reconnectTimer = setTimeout(connect, delay);
-      };
-    };
-
-    // 历史消息不应依赖实时连接。WebSocket 建立慢或不可用时，仍要立即显示已持久化内容。
-    pollHistoryRef.current = () => reload(undefined, true);
-    const initialHistoryLoad = reload();
-    connect();
-
-    return () => {
-      cancelled = true;
-      pollHistoryRef.current = null;
-      abort.abort();
-      olderHistoryRequestRef.current?.abort();
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      try { socket.close(); } catch { /* already closed */ }
-    };
-  }, [conversation?.id, fail, recordAssistantOutput, refreshConversationCheckpoints, refreshUsage, projectApi]);
+  const clearStopping = useCallback(() => setStopping(false), []);
+  const clearRewoundUsage = useCallback(() => setUsage(null), []);
+  const clearFinishedRunDrafts = useCallback((runID: string) => {
+    pendingUserDrafts.current.delete(runID);
+    pendingUserAttachments.current.delete(runID);
+    assistantOutputRuns.current.delete(runID);
+  }, []);
+  const refreshCodeBuddyCommands = useCallback((projectID: string | undefined, isCurrent: () => boolean) => {
+    void projectApi<ProjectCommands>(`/api/projects/${projectID}/commands?agentId=codebuddy&probe=0`)
+      .then((catalog) => { if (isCurrent()) setCommandCatalog(catalog); }).catch(() => {});
+  }, [projectApi]);
+  const loadOlderTimelinePage = useConversationTimelineSync({
+    conversationID: conversation?.id, conversationRef, projectIDRef, projectApi, timeline: timelineUpdates,
+    documentVisible, retractedMessageRuns, fail, clearStopping, onRewindDetected: clearRewoundUsage,
+    onRunFinished: clearFinishedRunDrafts, recordAssistantOutput, refreshCodeBuddyCommands,
+    refreshConversationCheckpoints, refreshUsage,
+  });
 
   const loadShortcuts = useCallback(() => {
     void refreshShortcuts().catch((cause) => {
@@ -4052,23 +3736,6 @@ export default function ConversationPage() {
     if (conversation?.id && documentVisible) void refreshUsage();
   }, [conversation?.id, documentVisible, refreshUsage, showUsage]);
 
-  // HTTP 轮询回退
-  // 上一次的可见性，用来识别「由隐藏转为可见」那一跳：本效果在 setup 时不主动拉取
-  // （首次加载交给 WebSocket 那侧），所以回到前台必须显式补一次，否则运行指示会停在
-  // 后台的旧状态上，一直等到下个周期。
-  const prevRunPollVisible = useRef(documentVisible);
-  useEffect(() => {
-    const becameVisible = documentVisible && !prevRunPollVisible.current;
-    prevRunPollVisible.current = documentVisible;
-    if (!conversation?.id) return undefined;
-    if (!documentVisible) return undefined;
-    // A remote dispatch may be missed even when the local run appears idle.
-    const poll = () => pollHistoryRef.current?.();
-    if (becameVisible) void poll();
-    const interval = window.setInterval(() => { void poll(); }, 15_000);
-    return () => window.clearInterval(interval);
-  }, [documentVisible, conversation?.id]);
-
   // 对话切换时重置输入历史浏览状态（历史本身按项目保留，不清空）
   useEffect(() => {
     if (pendingSendConversationRef.current !== conversation?.id) returnScheduledDraft();
@@ -4118,48 +3785,21 @@ export default function ConversationPage() {
   }, [clearing, isEmptyConversation, sending, showAgentExecution, showHistory, showNewConversation, showUsage, stopping, text]);
 
   const loadOlderHistory = async (): Promise<boolean> => {
-    if (!conversation || !historyCursor || olderHistoryRequestRef.current || sending) return false;
-    const conversationID = conversation.id;
-    const visibilityAtRequest = historyVisibilityRef.current;
-    const abort = new AbortController();
-    olderHistoryRequestRef.current = abort;
-    const narrowLayout = isNarrowConversationLayout();
-    const container = timelineRef.current;
-    const scrollTop = container?.scrollTop || 0;
-    const scrollHeight = narrowLayout ? document.documentElement.scrollHeight : container?.scrollHeight || 0;
-    userNearBottom.current = false;
-    setLoadingOlderHistory(true);
-    try {
-      const data = await projectApi<ConversationReplayPage>(`/api/conversations/${conversationID}?limit=400&cursor=${encodeURIComponent(historyCursor)}`, { signal: abort.signal, cache: "no-store" });
-      if (abort.signal.aborted || conversationRef.current?.id !== conversationID || historyVisibilityRef.current !== visibilityAtRequest) return false;
-      data.messages.forEach((message) => { if (message.role === "assistant") recordAssistantOutput(message.runId || "", message.content, mediaParts(message.parts), message.parentToolUseId); });
-      // 过滤掉被撤回的用户消息
-      const olderMessages = data.messages.filter((message) => !(message.role === "user" && message.runId && retractedMessageRuns.current.has(message.runId)));
-      const { messagesCutoff, messagesVisibleAfter } = visibilityAtRequest;
-      setMessages((current) => mergeConversationItems(dropAfterCutoff(olderMessages, messagesCutoff, messagesVisibleAfter), current));
-      setEvents((current) => mergeConversationItems(dropAfterCutoff(data.events, messagesCutoff, messagesVisibleAfter), current));
-      setHasMoreHistory(data.hasMore);
-      setHasMoreMessageHistory(data.hasMoreMessages);
-      setHistoryCursor(data.nextCursor || "");
-      // 从这一刻起游标不再是"最新一页的边界"，最新页回包不许再覆盖它。
-      pagedBackRef.current = true;
-      requestAnimationFrame(() => {
-        if (conversationRef.current?.id !== conversationID || historyVisibilityRef.current !== visibilityAtRequest) return;
+    if (sending) return false;
+    return loadOlderTimelinePage(historyCursor, () => {
+      const narrowLayout = isNarrowConversationLayout();
+      const container = timelineRef.current;
+      const scrollTop = container?.scrollTop || 0;
+      const scrollHeight = narrowLayout ? document.documentElement.scrollHeight : container?.scrollHeight || 0;
+      userNearBottom.current = false;
+      return (isCurrent) => requestAnimationFrame(() => {
+        if (!isCurrent()) return;
         const heightDelta = (narrowLayout ? document.documentElement.scrollHeight : container?.scrollHeight || 0) - scrollHeight;
         if (heightDelta <= 0) return;
         if (narrowLayout) window.scrollBy({ top: heightDelta });
         else if (container) container.scrollTop = scrollTop + heightDelta;
       });
-      return true;
-    } catch (cause) {
-      if (!abort.signal.aborted && conversationRef.current?.id === conversationID) fail(cause instanceof Error ? cause.message : "无法加载更早的会话历史");
-      return false;
-    } finally {
-      if (olderHistoryRequestRef.current === abort) {
-        olderHistoryRequestRef.current = null;
-        setLoadingOlderHistory(false);
-      }
-    }
+    });
   };
 
   const pendingApproval = useMemo(() => {
@@ -4431,23 +4071,6 @@ export default function ConversationPage() {
     }
   }, [visibleContentVersion, run, autoFollowPaused, scrollToBottomNextFrame]);
 
-  // 技能的引用文案。与手机端 MobileRemotePage 的 skillPrompt 必须**逐字一致**（见 docs/22）：
-  // 同一个技能在两端要让 Agent 收到同一句指令。
-  const mergeSkillPrompt = (skill: Skill) =>
-    skill.description && skill.description !== skill.name
-      ? `请使用技能 <${skill.name}>：${skill.description}`
-      : `请使用技能 <${skill.name}>`;
-
-  // 「用户写的正文」与「已引用的技能」拼成真正发出去的文本：引用在前、正文在后，中间空一行。
-  // 这里是"输入框里显示什么"与"实际发什么"之间唯一的分界线 —— 输入框里只有一颗胶囊，
-  // 而 CLI 收到的仍是那句完整的自然语言引用（headless 通道不认 `/skill-name`，见 docs/22）。
-  // 只引用技能、没写正文也允许发送，与旧行为一致（点技能后直接回车就能发出这条引用）。
-  const composeSkillMessage = (text: string, refs: Skill[]) => {
-    if (refs.length === 0) return text.trim();
-    const body = refs.map(mergeSkillPrompt).join("\n");
-    return text.trim() ? `${body}\n\n${text.trim()}` : body;
-  };
-
   const addSkillRef = (skill: Skill) => {
     setSkillRefs((current) => current.some((item) => item.name === skill.name && item.source === skill.source) ? current : [...current, skill]);
     requestAnimationFrame(() => composerRef.current?.querySelector<HTMLElement>(".composer-edit")?.focus());
@@ -4528,7 +4151,10 @@ export default function ConversationPage() {
         pendingUserDrafts.current.set(data.runId, draft);
         pendingUserAttachments.current.set(data.runId, files);
       }
-      setMessages((old) => [...old, data.message]); if (draft) appendInputHistory(draft); setHistoryRefresh((version) => version + 1); setRun(finishedRunIds.current.has(data.runId) ? "" : data.runId);
+      timelineUpdates.appendMessage(data.message);
+      if (draft) appendInputHistory(draft);
+      setHistoryRefresh((version) => version + 1);
+      setRun(finishedRunIds.current.has(data.runId) ? "" : data.runId);
       // 新一轮开始：上一条停止失败/超时的提示已经过时，不能留在输入框上方。
       setStopNotice("");
       followAfterDispatch();
@@ -4776,7 +4402,7 @@ export default function ConversationPage() {
       const data = await projectApi<{ message: Message; runId: string }>(`/api/conversations/${conversationID}/shortcuts/${shortcut.id}/run`, { method: "POST", body: JSON.stringify({ variables, action }) });
       if (conversationRef.current?.id !== conversationID) return;
       if (!assistantOutputRuns.current.has(data.runId) && !finishedRunIds.current.has(data.runId)) pendingUserDrafts.current.set(data.runId, data.message.content);
-      setMessages((old) => [...old, data.message]);
+      timelineUpdates.appendMessage(data.message);
       appendInputHistory(data.message.content);
       setHistoryRefresh((version) => version + 1);
       setRun(finishedRunIds.current.has(data.runId) ? "" : data.runId);
@@ -5254,7 +4880,7 @@ export default function ConversationPage() {
         const oldest = retracted.values().next().value;
         if (oldest !== undefined) retracted.delete(oldest);
       }
-      setMessages((items) => items.filter((item) => !(item.role === "user" && item.runId === runID)));
+      timelineUpdates.retractUserMessage(runID);
     };
     try {
       const result = await stopRunInternal(false);
@@ -5559,7 +5185,7 @@ export default function ConversationPage() {
 
   const handleTaskDispatched = (message: Message, runID: string) => {
     if (!assistantOutputRuns.current.has(runID) && !finishedRunIds.current.has(runID)) pendingUserDrafts.current.set(runID, message.content);
-    setMessages((items) => [...items, message]);
+    timelineUpdates.appendMessage(message);
     appendInputHistory(message.content);
     setHistoryRefresh((version) => version + 1);
     setRun(finishedRunIds.current.has(runID) ? "" : runID);
