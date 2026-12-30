@@ -21,6 +21,8 @@ const TALK: &str = "Ctrl+Alt+Space";
 const STOP: &str = "Ctrl+Alt+Escape";
 const APPLY: &str = "Ctrl+Alt+Enter";
 const ACTION_LIFETIME: Duration = Duration::from_secs(45);
+// 首页、托盘和全局快捷键都可能从后台线程同时打开助手。
+static WINDOW_OPEN_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone)]
 struct Session {
@@ -248,9 +250,13 @@ pub fn shortcut(
 }
 
 fn open_window(app: &AppHandle, focus: bool) -> Result<(), String> {
+    let _opening = WINDOW_OPEN_LOCK
+        .lock()
+        .map_err(|_| "桌面助手窗口状态不可用")?;
     if let Some(window) = app.get_webview_window(LABEL) {
         window.show().map_err(|e| e.to_string())?;
         if focus {
+            window.unminimize().map_err(|e| e.to_string())?;
             window.set_focus().map_err(|e| e.to_string())?;
         }
         return Ok(());
@@ -278,6 +284,33 @@ fn open_window(app: &AppHandle, focus: bool) -> Result<(), String> {
         }
     });
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires an interactive Windows session with WebView2"]
+fn reopening_the_assistant_restores_its_minimized_window() {
+    let profile = tempfile::tempdir().unwrap();
+    let app = tauri::Builder::default()
+        .any_thread()
+        .build(tauri::generate_context!())
+        .unwrap();
+    let window = WebviewWindowBuilder::new(
+        &app,
+        LABEL,
+        WebviewUrl::External(url::Url::parse("about:blank").unwrap()),
+    )
+    .data_directory(profile.path().to_owned())
+    .build()
+    .unwrap();
+
+    window.minimize().unwrap();
+    assert!(window.is_minimized().unwrap());
+    open_window(app.handle(), true).unwrap();
+
+    let restored = app.get_webview_window(LABEL).unwrap();
+    assert_eq!(restored.hwnd().unwrap(), window.hwnd().unwrap());
+    assert!(!restored.is_minimized().unwrap());
 }
 
 #[tauri::command]

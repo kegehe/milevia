@@ -12,20 +12,18 @@ function deferred<T>() {
 }
 function setup(request: HistoryAdapters<string, string>["request"]) {
   let current = true;
-  const scheduled = new Set<() => void>();
   const controller = createMobileConversationHistory<string, string>({
     request,
     messages: (value) => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [],
     index: (value) => typeof value === "string" ? value : null,
     merge: (previous, next) => [...new Set([...previous, ...next])],
     isCurrent: () => current,
-    schedule: (callback) => { scheduled.add(callback); return () => { scheduled.delete(callback); }; },
   });
-  return { controller, scheduled, invalidate: () => { current = false; }, next: () => { for (const callback of [...scheduled]) { scheduled.delete(callback); callback(); } } };
+  return { controller, invalidate: () => { current = false; } };
 }
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-test("历史链在首屏落地后续取消息页，合并重复消息，并停止于消息专用标记", async () => {
+test("历史首屏立即结束加载，用户主动翻页时合并重复消息", async () => {
   const calls: Record<string, string>[] = [];
   const state = setup(async (_project, _conversation, _op, params) => {
     calls.push(params);
@@ -33,12 +31,11 @@ test("历史链在首屏落地后续取消息页，合并重复消息，并停�
       ? { messages: ["one", "two"], hasMore: true, hasMoreMessages: false, nextCursor: "events-only" }
       : { messages: ["two"], hasMoreMessages: true, nextCursor: "older" } };
   });
-  const loading = state.controller.load("p", "c");
-  await tick();
+  await state.controller.load("p", "c");
   assert.deepEqual(state.controller.getSnapshot().pages.c.messages, ["two"]);
-  assert.equal(state.controller.getSnapshot().pages.c.loading, true);
-  state.next();
-  await loading;
+  assert.equal(state.controller.getSnapshot().pages.c.loading, false);
+  assert.equal(calls.length, 1);
+  await state.controller.load("p", "c", state.controller.getSnapshot().pages.c.nextCursor);
   assert.deepEqual(calls, [{ limit: "50", messagesOnly: "true" }, { limit: "50", messagesOnly: "true", cursor: "older" }]);
   assert.deepEqual(state.controller.getSnapshot().pages.c.messages, ["two", "one"]);
   assert.equal(state.controller.getSnapshot().pages.c.hasMore, false);
@@ -55,18 +52,27 @@ test("同一会话只存在一条在途历史链，即使再次打开时传入�
   assert.equal(count, 1);
 });
 
-test("413 从同一游标折半重试，缩小后的大小沿用到后续页", async () => {
+test("413 从同一游标折半重试", async () => {
   const calls: Record<string, string>[] = [];
   const state = setup(async (_p, _c, _op, params) => {
     calls.push(params);
     if (params.limit === "50") return { ok: false, status: 413 };
     return { ok: true, data: { messages: [params.cursor || "first"], hasMoreMessages: !params.cursor, nextCursor: params.cursor ? "" : "next" } };
   });
-  const loading = state.controller.load("p", "c");
-  await tick();
-  state.next();
-  await loading;
-  assert.deepEqual(calls.map((params) => [params.limit, params.cursor || ""]), [["50", ""], ["25", ""], ["25", "next"]]);
+  await state.controller.load("p", "c", "next");
+  assert.deepEqual(calls.map((params) => [params.limit, params.cursor || ""]), [["50", "next"], ["25", "next"]]);
+});
+
+test("手动续页沿用已协商的消息数量", async () => {
+  const limits: string[] = [];
+  const state = setup(async (_p, _c, _op, params) => {
+    limits.push(params.limit);
+    if (params.limit === "50") return { ok: false, status: 413 };
+    return { ok: true, data: { messages: [], nextCursor: params.cursor ? "" : "older", hasMoreMessages: !params.cursor } };
+  });
+  await state.controller.load("p", "c");
+  await state.controller.load("p", "c", state.controller.getSnapshot().pages.c.nextCursor);
+  assert.deepEqual(limits, ["50", "25", "25"]);
 });
 
 test("设备或项目已切换时晚到的历史成功和失败均不能发布状态", async () => {
@@ -81,30 +87,49 @@ test("设备或项目已切换时晚到的历史成功和失败均不能发布�
     else pending.reject(new Error("old failure"));
     await loading;
     assert.equal(state.controller.getSnapshot(), before);
-    assert.equal(state.scheduled.size, 0);
   }
 });
 
-test("卸载会取消自动续页，StrictMode 重新激活后旧请求仍失效", async () => {
-  let count = 0;
-  const state = setup(async () => { count += 1; return { ok: true, data: { messages: [], hasMoreMessages: true, nextCursor: "next" } }; });
+test("卸载后，StrictMode 重新激活时旧请求仍失效", async () => {
+  const pending = deferred<Reply>();
+  let signal: AbortSignal | undefined;
+  const state = setup((_p, _c, _op, _params, _timeout, requestSignal) => {
+    signal = requestSignal;
+    return pending.promise;
+  });
   const loading = state.controller.load("p", "c");
   await tick();
-  assert.equal(state.scheduled.size, 1);
   state.controller.dispose();
+  assert.equal(signal?.aborted, true);
   state.controller.activate();
+  const before = state.controller.getSnapshot();
+  pending.resolve({ ok: true, data: { messages: ["old"] } });
   await loading;
-  state.next();
-  assert.equal(count, 1);
-  assert.equal(state.scheduled.size, 0);
+  assert.equal(state.controller.getSnapshot(), before);
+});
+
+test("错误格式仍可重试，保留已经载入的历史和翻页游标", async () => {
+  let attempts = 0;
+  const state = setup(async () => {
+    attempts += 1;
+    if (attempts === 1) return { ok: true, data: { messages: ["recent"], hasMoreMessages: true, nextCursor: "older" } };
+    if (attempts === 2) return { ok: true, data: {} };
+    return { ok: true, data: { messages: ["old"] } };
+  });
+  await state.controller.load("p", "c");
+  await state.controller.load("p", "c", "older");
+  const failed = state.controller.getSnapshot().pages.c;
+  assert.deepEqual(failed.messages, ["recent"]);
+  assert.match(failed.error, /无效/);
+  assert.equal(failed.nextCursor, "older");
+  await state.controller.load("p", "c", failed.nextCursor);
+  assert.deepEqual(state.controller.getSnapshot().pages.c.messages, ["recent", "old"]);
 });
 
 test("重复历史游标终止续页并保留已读消息与可见错误", async () => {
   const state = setup(async () => ({ ok: true, data: { messages: ["one"], hasMoreMessages: true, nextCursor: "same" } }));
-  const loading = state.controller.load("p", "c");
-  await tick();
-  state.next();
-  await loading;
+  await state.controller.load("p", "c");
+  await state.controller.load("p", "c", "same");
   assert.deepEqual(state.controller.getSnapshot().pages.c.messages, ["one"]);
   assert.match(state.controller.getSnapshot().pages.c.error, /重复/);
   assert.equal(state.controller.getSnapshot().pages.c.loading, false);
@@ -119,12 +144,15 @@ test("临时会话与空目标不发历史请求", async () => {
   assert.equal(count, 0);
 });
 
-test("目录按游标读全并过滤无效条目", async () => {
+test("目录先显示第一页，按需翻页并过滤无效条目", async () => {
   const state = setup(async (_p, _c, op, params) => {
     assert.equal(op, "conversation.list");
     return { ok: true, data: params.cursor ? { items: ["b", null] } : { items: ["a"], nextCursor: "next" } };
   });
   await state.controller.loadDirectory("p");
+  assert.deepEqual(state.controller.getSnapshot().directory, ["a"]);
+  assert.equal(state.controller.getSnapshot().directoryLoading, false);
+  await state.controller.loadDirectory("p", state.controller.getSnapshot().directoryCursor);
   assert.deepEqual(state.controller.getSnapshot().directory, ["a", "b"]);
   assert.equal(state.controller.getSnapshot().directoryProjectID, "p");
   assert.equal(state.controller.getSnapshot().directoryLoading, false);
@@ -172,7 +200,6 @@ test("历史页按会话回退节点的可见性过滤本地缓存", async () =>
       return messages.filter((message) => message !== "discarded");
     },
     isCurrent: () => current,
-    schedule: () => () => undefined,
   });
   await controller.load("p", "c");
   assert.deepEqual(seen, [{ cutoff: "cut", visibleAfter: "after" }]);
@@ -197,11 +224,10 @@ test("续页遇到回退时清理已缓存的首屏并从新首屏查询", async
     merge: (previous, next) => [...previous, ...next],
     filterRewound: (messages, cutoff) => cutoff ? messages.filter((message) => message !== "discarded") : messages,
     isCurrent: () => true,
-    schedule: (callback) => { const task = setImmediate(callback); return () => clearImmediate(task); },
   });
-  const loading = controller.load("p", "c");
-  await tick();
+  await controller.load("p", "c");
   assert.deepEqual(controller.getSnapshot().pages.c.messages, ["discarded"]);
+  const loading = controller.load("p", "c", "older");
   second.resolve({ ok: true, data: { ...boundary, messages: ["older"] } });
   await loading;
   assert.deepEqual(calls, ["", "older", ""]);
@@ -223,9 +249,8 @@ test("回退后的重新读取立即取首屏，迟到的旧分页不能覆盖�
         ? { ok: true, data: { messages: ["before"], hasMoreMessages: true, nextCursor: "older" } }
         : { ok: true, data: { messages: ["after"], messagesCutoff: "cut", messagesVisibleAfter: "rewound" } };
     });
-    const old = state.controller.load("p", "c");
-    await tick();
-    state.next();
+    await state.controller.load("p", "c");
+    const old = state.controller.load("p", "c", "older");
     await arrived.promise;
     await state.controller.reload("p", "c");
     const updated = state.controller.getSnapshot();
@@ -236,6 +261,5 @@ test("回退后的重新读取立即取首屏，迟到的旧分页不能覆盖�
     else pending.reject(new Error("stale error"));
     await old;
     assert.equal(state.controller.getSnapshot(), updated);
-    assert.equal(state.scheduled.size, 0);
   }
 });

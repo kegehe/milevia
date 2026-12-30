@@ -1374,23 +1374,35 @@ func (s *Server) profileRouteForNewConversationTx(ctx context.Context, tx *sql.T
 	return profileRouteSelection{ProfileRevisionID: revision.ID, RouteRevisionID: routeRevisionID}, nil
 }
 
+func checkPoolProjectConcurrencyTx(ctx context.Context, tx *sql.Tx, routeRevisionID string) error {
+	var full bool
+	err := tx.QueryRowContext(ctx, `select exists(
+		select 1 from project_agent_route_revisions rr join credential_pool_revisions pr on pr.id=rr.pool_revision_id
+		where rr.id=? and rr.mode='pool' and pr.project_max_concurrency>0 and (
+			select count(*) from runs where project_agent_route_revision_id=rr.id and status in ('queued','running')
+		)>=pr.project_max_concurrency
+	)`, routeRevisionID).Scan(&full)
+	if err != nil {
+		return err
+	}
+	if full {
+		return &quotaAdmissionError{retryAfter: 5 * time.Second}
+	}
+	return nil
+}
+
 func (s *Server) selectPoolProfileRevisionTx(ctx context.Context, tx *sql.Tx, routeRevisionID, runnerID, agentID string) (string, error) {
 	var poolRevisionID, strategy string
-	var projectMaxConcurrency int
-	err := tx.QueryRowContext(ctx, `select rr.pool_revision_id,pr.strategy,pr.project_max_concurrency from project_agent_route_revisions rr join credential_pool_revisions pr on pr.id=rr.pool_revision_id
-		where rr.id=? and rr.agent_id=? and rr.mode='pool' and rr.state='active' and pr.state='active'`, routeRevisionID, agentID).Scan(&poolRevisionID, &strategy, &projectMaxConcurrency)
+	err := tx.QueryRowContext(ctx, `select rr.pool_revision_id,pr.strategy from project_agent_route_revisions rr join credential_pool_revisions pr on pr.id=rr.pool_revision_id
+		where rr.id=? and rr.agent_id=? and rr.mode='pool' and rr.state='active' and pr.state='active'`, routeRevisionID, agentID).Scan(&poolRevisionID, &strategy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", errors.New("credential pool route is unavailable")
 	}
 	if err != nil {
 		return "", err
 	}
-	var projectActive int
-	if err := tx.QueryRowContext(ctx, `select count(*) from runs where project_agent_route_revision_id=? and status in ('queued','running')`, routeRevisionID).Scan(&projectActive); err != nil {
+	if err := checkPoolProjectConcurrencyTx(ctx, tx, routeRevisionID); err != nil {
 		return "", err
-	}
-	if projectMaxConcurrency > 0 && projectActive >= projectMaxConcurrency {
-		return "", &quotaAdmissionError{retryAfter: 5 * time.Second}
 	}
 	rows, err := tx.QueryContext(ctx, `select r.id from credential_pool_revision_members m join agent_profiles p on p.id=m.profile_id join agent_profile_revisions r on r.id=m.profile_revision_id
 		where m.pool_revision_id=? and m.enabled=1 and p.enabled=1 and p.runner_id=? and p.agent_id=? and r.state in ('active','deprecated')

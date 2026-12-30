@@ -23,6 +23,27 @@ test("Codex 用量构成只计一次已包含在输入中的缓存 Token", () =>
   assert.equal(usageInputWithoutCache("claude-code", usage), 1000);
 });
 
+test("Codex 上下文使用最近一次请求的占用并保留采样时间", () => {
+  const sampledAt = "2026-12-29T02:12:19Z";
+  const usage = {
+    context: { runId: "previous", status: "completed", inputTokens: 88_126_332, contextInputTokens: 145_180, contextUsedTokens: 146_404, contextWindow: 475_000, contextRecordedAt: sampledAt },
+  } as ConversationUsageResponse;
+  const previous = conversationContextView(usage, "next", false);
+  assert.equal(previous.tokens, 146_404);
+  assert.equal(previous.percent, 31);
+  assert.equal(previous.recordedAt, sampledAt);
+  assert.equal(previous.status, "最近一次读数");
+
+  const waiting = conversationContextView({
+    ...usage,
+    context: { ...usage.context, runId: "next", status: "running", contextInputTokens: 0, contextUsedTokens: undefined, contextWindow: 0 },
+    previousContext: { contextInputTokens: 145_180, contextUsedTokens: 146_404, contextWindow: 475_000, recordedAt: sampledAt },
+  }, "next", false);
+  assert.equal(waiting.tokens, 146_404);
+  assert.equal(waiting.previous, true);
+  assert.equal(waiting.recordedAt, sampledAt);
+});
+
 test("上下文在新一轮上报前保留上次读数，上报后使用当前读数", () => {
   const usage = {
     context: { runId: "current", status: "running", available: false, contextInputTokens: 0, contextWindow: 100000 },

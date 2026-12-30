@@ -102,7 +102,7 @@ func envNames(pairs []string) []string {
 func wslCodexEnvironment(environment []string) []string {
 	result := append([]string(nil), environment...)
 	for index, item := range result {
-		if home, found := strings.CutPrefix(item, "CODEX_HOME="); found {
+		if key, home, found := strings.Cut(item, "="); found && strings.EqualFold(key, "CODEX_HOME") {
 			result[index] = "CODEX_HOME=" + windowsToWSLMntPath(home)
 		}
 	}
@@ -419,15 +419,36 @@ func (r *wslAgentRunner) runCodexOnce(ctx context.Context, request AgentRunReque
 	environment = append(environment, request.MCPEnv...)
 	wslRequest := request
 	wslRequest.ProjectPath = linuxWorkDir
-	args := codexExecArgs(wslRequest, profileArgs, schemaPath, policy)
-	// WSL 通过命令参数传递提示词，本机 runner 的末尾参数是 stdin 标记。
-	args[len(args)-1] = request.Prompt
+	binary := r.codex.codexBinary()
+	if request.PromptOptimization {
+		probeCtx, cancel := context.WithTimeout(ctx, codexPromptOptimizationMCPBudget)
+		probe := r.wslNativeCommand(probeCtx, shellQuote(binary), []string{"mcp", "list", "--json"}, environment, linuxWorkDir)
+		output, _, probeErr := runProbeCommandStreamsLimit(probeCtx, probe, codexPromptOptimizationMCPLimit)
+		cancel()
+		wslRequest.CodexMCPArgs, err = codexPromptOptimizationMCPArgs(output, probeErr)
+		if err != nil {
+			return err
+		}
+	}
+	setup, effortArg := codexShellEffort(binary, "exec", request.ReasoningEffort)
+	args := codexExecArgs(wslRequest, profileArgs, nil, schemaPath, policy)
+	// 替换本机 runner 末尾的 stdin 标记，保留 WSL 的提示词传参语义。
+	promptInput, promptArgs := codexExecShellPrompt(request)
 
-	cmd, err := r.wslOrdinaryCLICommand(ctx, r.codex.codexBinary(), args, environment, linuxWorkDir, envNames(request.MCPEnv)...)
+	clock := ""
+	if _, ok := sink.(codexContextSink); ok {
+		clock = codexContextClockCommand
+	}
+	command := setup + clock + promptInput + "exec " + shellQuote(binary) + " exec" + effortArg +
+		codexShellArgs(args[1:len(args)-1]) + promptArgs
+	cmd, err := r.wslOrdinaryCLIScript(ctx, command, environment, linuxWorkDir, envNames(request.MCPEnv)...)
 	if err != nil {
 		return err
 	}
 	defer stopOrdinaryCLITransport(cmd)
+	if request.PromptOptimization {
+		cmd.Stdin = strings.NewReader(request.Prompt)
+	}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -437,6 +458,8 @@ func (r *wslAgentRunner) runCodexOnce(ctx context.Context, request AgentRunReque
 	if err != nil {
 		return fmt.Errorf("open Codex stderr: %w", err)
 	}
+	sink, finishContext := observeCodexContext(ctx, sink, r.codexRollouts(linuxWorkDir, codexHomeEnv(environment)), nil, true)
+	defer finishContext()
 	if err := startOrdinaryCLITransport(cmd); err != nil {
 		return fmt.Errorf("start Codex (wsl): %w", err)
 	}
@@ -475,12 +498,12 @@ func (r *wslAgentRunner) runCodexReview(ctx context.Context, request AgentRunReq
 	defer closeProfile()
 	environment = wslCodexEnvironment(environment)
 
-	request.ProjectPath = linuxWorkDir
-	args := codexReviewArgs(request, profileArgs)
-	if request.Prompt != "" {
-		args = append(args, "--", request.Prompt)
-	}
-	cmd, err := r.wslOrdinaryCLICommand(ctx, r.codex.codexBinary(), args, environment, linuxWorkDir)
+	binary := r.codex.codexBinary()
+	setup, effortArg := codexShellEffort(binary, "review", request.ReasoningEffort)
+	args := codexReviewArgs(request, profileArgs, nil)
+	promptInput, promptArgs := codexShellPrompt(request.Prompt, codexReviewTargetArgs(request.Prompt, false))
+	command := setup + promptInput + "exec " + shellQuote(binary) + codexShellArgs(args) + effortArg + promptArgs
+	cmd, err := r.wslOrdinaryCLIScript(ctx, command, environment, linuxWorkDir)
 	if err != nil {
 		return err
 	}

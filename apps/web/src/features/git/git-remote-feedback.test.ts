@@ -72,7 +72,7 @@ test("远端操作的三态都留下结果读数，失败不再走页面级红�
   // 三类远端操作都要带上自己的身份 —— 没有它就说不出"推给谁、推了几个"。
   assert.match(source, /mutate\("fetch", "fetch", \{ remote \},[\s\S]*?\{ kind: "fetch", remote, branch: "" \}\)/);
   assert.match(source, /mutate\("pull", "pull", \{ remote, branch \},[\s\S]*?\{ kind: "pull", remote, branch \}\)/);
-  assert.match(source, /mutate\("push", "push", \{ remote, branch, setUpstream \},[\s\S]*?\{ kind: "push", remote, branch \}\)/);
+  assert.match(source, /mutate\("push", "push", \{ remote, branch, setUpstream, expectedHead, expectedRepo \},[\s\S]*?\{ kind: "push", remote, branch \}\)/);
 
   // 进行中：操作一开始就把读数换成"正在对哪个远端做什么"。
   assert.match(mutate, /if \(remote\) setRemoteFeedback\(\{ kind: "running", op: remote\.kind, title: remoteOpRunningText\(remote\.kind, remote\.remote, remote\.branch\) \}\);/);

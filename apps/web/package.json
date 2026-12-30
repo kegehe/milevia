@@ -17,6 +17,7 @@
     "test:add-all-dialog": "node scripts/verify-add-all-dialog.mjs",
     "test:insights-scan-progress": "node scripts/verify-insights-scan-progress.mjs",
     "test:model-sheet": "node scripts/verify-model-sheet.mjs",
+    "test:conversation-media": "node scripts/verify-conversation-media.mjs",
     "test:message-attachments": "node scripts/verify-message-attachments.mjs",
     "test:git-commit-push": "node scripts/verify-git-commit-push.mjs",
     "build": "tsc -b && vite build",

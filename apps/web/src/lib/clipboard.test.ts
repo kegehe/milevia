@@ -58,6 +58,15 @@ test("falls back to execCommand when the async API rejects", async () => {
   assert.deepEqual(fake.removed, [fake.textarea]);
 });
 
+test("falls back when reading navigator.clipboard itself is blocked", async () => {
+  stubGlobal("navigator", { get clipboard() { throw new DOMException("denied", "SecurityError"); } });
+  const fake = stubDocument();
+  assert.equal(await copyToClipboard("first\n  second"), true);
+  assert.equal(fake.textarea.value, "first\n  second");
+  stubDocument({ execResult: false });
+  assert.equal(await copyToClipboard("retry"), false);
+});
+
 test("falls back to execCommand when the async API is missing (insecure context)", async () => {
   // 手机端经局域网 http 访问时 navigator.clipboard 不存在，只能走旧方案。
   stubGlobal("navigator", {});

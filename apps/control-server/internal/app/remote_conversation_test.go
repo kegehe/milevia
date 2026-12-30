@@ -28,12 +28,16 @@ import (
 func TestConversationRemoteOperationWhitelistIsExplicit(t *testing.T) {
 	server := &Server{}
 	operations := server.remoteConversationOperations()
-	if len(operations) != 14 {
-		t.Fatalf("conversation operation count = %d, want 14", len(operations))
+	if len(operations) != 16 {
+		t.Fatalf("conversation operation count = %d, want 16", len(operations))
 	}
 	list, ok := operations["conversation.list"]
 	if !ok || list.Method != http.MethodGet || list.Scope != relayScopeProject || list.Path != "/conversations" || !list.Query || list.Handle == nil {
 		t.Fatalf("conversation.list = %#v, want read-only project conversation directory operation", list)
+	}
+	media := operations["conversation.media"]
+	if media.Method != http.MethodGet || media.Scope != relayScopeConversation || !media.Query || media.Handle == nil || media.MaxBytes <= 0 || media.MaxBytes >= relayFrameBudget {
+		t.Fatalf("unsafe media relay: %#v", media)
 	}
 	history, ok := operations["conversation.history"]
 	if !ok || history.Method != http.MethodGet || history.Scope != relayScopeConversation || history.Path != "" || !history.Query || history.Handle == nil {

@@ -108,6 +108,8 @@ type remoteOperation struct {
 	// Label 是超限文案里的名词（"改动差异" / "提交历史" …）。
 	Label  string
 	Handle http.HandlerFunc
+	// CancelWithRequest links the operation to the Agent's HTTP request.
+	CancelWithRequest bool
 }
 
 // remoteOperations 是 relay 唯一的一张 op 表：把各领域的名单合成一份。
@@ -212,7 +214,13 @@ func (s *Server) relayRPCRequest(w http.ResponseWriter, r *http.Request) {
 		extraParams = append(extraParams, name, pathParams[name])
 	}
 
-	status, responseBody := invokeLocalHandler(r.Context(), operation.Method, target, input.ProjectID, "", "", operation.Handle, body, extraParams...)
+	ctx := r.Context()
+	if !operation.CancelWithRequest {
+		var finish func()
+		ctx, finish = s.detachedWriteContext(ctx)
+		defer finish()
+	}
+	status, responseBody := invokeLocalHandler(ctx, operation.Method, target, input.ProjectID, "", "", operation.Handle, body, extraParams...)
 	if status >= 400 {
 		writeJSON(w, http.StatusOK, relayErrorResponse(status, responseBody))
 		return

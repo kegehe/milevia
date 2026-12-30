@@ -200,6 +200,14 @@ func checkpointVisibilityClause(column string, hiddenAfter, rewoundAt *time.Time
 	return "checkpoint_hidden=0 and " + column + " <= ?", []any{*hiddenAfter}
 }
 
+// 比较回合结束时间，并用原始用户消息的隐藏标记保留历次回退效果。
+// 时间边界也覆盖缺少原始消息的旧回合。SQL 的别名沿用 conversations c 和 runs r。
+const visibleConversationRunSQL = `(c.checkpoint_hidden_after is null or (
+	(coalesce(r.completed_at,r.created_at)<=c.checkpoint_hidden_after or r.created_at>c.checkpoint_rewound_at)
+	and coalesce((select m.checkpoint_hidden from messages m
+		where m.run_id=r.id and m.role='user' order by m.created_at,m.id limit 1),0)=0
+))`
+
 // 排队消息在前一轮结束前就已入库，按同会话准入顺序识别后续 run（也包括没有节点的停止轮）。
 // 插话沿用原 run，不会被当成下一轮。没有 run 关联的旧数据仍按节点时间判断。
 const afterCheckpoint = `(created_at > ? or run_id in (
@@ -591,6 +599,7 @@ func (s *Server) applyCheckpointRewind(w http.ResponseWriter, requestCtx context
 			return
 		}
 		checkpoint.Status = "active"
+		s.broadcastConversationStateEvent(stEvConversationActivity, conversationID)
 	}
 	if restore != nil {
 		err = restore.apply()
@@ -952,13 +961,35 @@ func (s *Server) forkConversationAtCheckpoint(ctx context.Context, sourceID stri
 	if err != nil {
 		return Conversation{}, err
 	}
-	query := `insert into messages (id,conversation_id,run_id,role,content,client_request_id,parent_tool_use_id,created_at,attachments) select lower(hex(randomblob(16))),?, '',role,content,'',parent_tool_use_id,created_at,attachments from messages where conversation_id=? and not ` + afterCheckpoint
+	query := `insert into messages (id,conversation_id,run_id,role,content,client_request_id,parent_tool_use_id,created_at,attachments,parts) select lower(hex(randomblob(16))),?,run_id,role,content,'',parent_tool_use_id,created_at,attachments,parts from messages where conversation_id=? and checkpoint_hidden=0 and not ` + afterCheckpoint
 	args := []any{child.ID, sourceID, checkpoint.CreatedAt, checkpoint.RunID, sourceID}
 	if clause, values := checkpointVisibilityClause("created_at", cutoff, rewoundAt); clause != "" {
 		query += " and " + clause
 		args = append(args, values...)
 	}
 	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return Conversation{}, err
+	}
+	if err := detachForkMedia(ctx, tx, sourceID, child.ID); err != nil {
+		return Conversation{}, err
+	}
+	// A fork receives its own workspace row for the same physical directory.
+	// Rebind only those references whose original root is identical. Other
+	// worktrees retain their own IDs and cannot silently resolve in this one.
+	if _, err := tx.ExecContext(ctx, `update messages as m set parts=(
+		select json_group_array(json(case when original.path=child.path then
+			json_set(p.value,'$.artifact.workspaceId',child.id) else p.value end))
+		from json_each(m.parts) p
+		left join conversation_workspaces original on original.id=json_extract(p.value,'$.artifact.workspaceId')
+		join conversation_workspaces child on child.id=(select active_workspace_id from conversations where id=m.conversation_id)
+	) where m.conversation_id=? and m.parts<>'[]'`, child.ID); err != nil {
+		return Conversation{}, err
+	}
+	// Only copy ownership for media on messages that survived the visibility cut.
+	if _, err := tx.ExecContext(ctx, `insert into message_media(message_id,artifact_id)
+		select m.id,b.id from messages m, json_each(m.parts) p
+		join media_blobs b on b.id=json_extract(p.value,'$.artifact.id')
+		where m.conversation_id=? and json_extract(p.value,'$.artifact.source')='inline'`, child.ID); err != nil {
 		return Conversation{}, err
 	}
 	metadata := checkpoint.Metadata

@@ -4,6 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -73,6 +76,29 @@ func drainInto(t *testing.T, server *Server, instanceID string, cursor *int64, s
 		t.Fatal("drain reported a failure")
 	}
 	return delivered
+}
+
+func TestMobileStreamOverviewReadsCommittedEventCursor(t *testing.T) {
+	server, instanceID := newStreamRuntimeServer(t)
+	server.config.UserToken = "test-user-token"
+	// Simulate an event that committed before the instance activity update.
+	insertStreamTestEvents(t, server, instanceID, 40, 42)
+	request := httptest.NewRequest(http.MethodGet, "/v1/instances/"+instanceID+"/overview", nil)
+	request.Header.Set("Authorization", "Bearer "+server.config.UserToken)
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("overview returned %d: %s", response.Code, response.Body)
+	}
+	var overview struct {
+		LastAgentSequence int64 `json:"lastAgentSequence"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &overview); err != nil {
+		t.Fatal(err)
+	}
+	if overview.LastAgentSequence != 42 {
+		t.Fatalf("overview event cursor = %d, want 42", overview.LastAgentSequence)
+	}
 }
 
 // A committed notify must reach the dedicated listener and be published to a

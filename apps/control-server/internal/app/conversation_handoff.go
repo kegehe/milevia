@@ -180,7 +180,7 @@ func (s *Server) runConversationHandoff(id string) {
 		return
 	}
 	var summary string
-	err = s.db.QueryRowContext(ctx, `select content from messages where run_id=? and role='assistant' and parent_tool_use_id='' order by created_at desc,id desc limit 1`, runID).Scan(&summary)
+	err = s.db.QueryRowContext(ctx, `select content from messages where run_id=? and role='assistant' and parent_tool_use_id='' and content<>'' order by created_at desc,id desc limit 1`, runID).Scan(&summary)
 	summary = strings.TrimSpace(summary)
 	if err != nil || summary == "" || len(summary) > 8000 {
 		s.failConversationHandoff(id, "无法生成有效的上下文交接摘要")

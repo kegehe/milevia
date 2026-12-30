@@ -112,7 +112,7 @@ const (
 	wslProbeCommandCodexVer     = "codex --version"
 	wslProbeCommandCodexModel   = `codex_home="${CODEX_HOME:-$HOME/.codex}"; cat "$codex_home/config.toml" 2>/dev/null`
 	wslProbeCommandClaudeConfig = `claude_config_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; cat "$claude_config_dir/settings.json" 2>/dev/null`
-	wslProbeCommandCodexCat     = "codex debug models 2>/dev/null"
+	wslProbeCommandCodexCat     = "codex debug models"
 )
 
 // newWSLAgentRunner 构造 WSL runner。background 是后台刷新用的生命周期上下文，
@@ -242,15 +242,18 @@ func (r *wslAgentRunner) resolveZshNodeBin() string {
 // wslProbeFirstTimeout / wslProbeRefreshTimeout，跨端 MCP 检查走 mcpRuntimeCheckTimeout。
 // 这条兜底只防"忘了传超时"把请求挂死。
 func (r *wslAgentRunner) wslBridgeProbe(ctx context.Context, command string) (string, error) {
-	wslPath, err := wslExePath()
-	if err != nil {
-		return "", fmt.Errorf("无法访问 wsl.exe：%w", err)
-	}
 	probeCtx := ctx
 	if _, hasDeadline := probeCtx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		probeCtx, cancel = context.WithTimeout(probeCtx, 5*time.Second)
 		defer cancel()
+	}
+	if command == wslProbeCommandCodexCat {
+		return r.crossRunLimited(probeCtx, command, codexModelCatalogOutputLimit)
+	}
+	wslPath, err := wslExePath()
+	if err != nil {
+		return "", fmt.Errorf("无法访问 wsl.exe：%w", err)
 	}
 	prefix, err := r.wslPathPrefixContext(probeCtx)
 	if err != nil {

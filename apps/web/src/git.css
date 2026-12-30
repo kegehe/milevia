@@ -161,6 +161,55 @@
 .github-ci-pull small b { color: #3f6457; font-weight: 600; }
 .github-ci-toolbar small, .github-ci-statuses small { display: block; }
 .github-ci-load { justify-self: start; margin: 9px 12px; }
+.github-ci-card {
+  display: grid;
+  gap: 10px;
+  align-content: start;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid #dce9e1;
+  border-radius: 12px;
+  background: #fff;
+  overflow-wrap: anywhere;
+}
+.github-ci-card p { margin: 0; }
+.github-ci-card details { min-width: 0; }
+.github-ci-card summary { cursor: pointer; }
+.github-ci-card pre {
+  max-height: 360px;
+  overflow: auto;
+  margin: 8px 0 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: #f4f8f5;
+}
+.github-ci-form label { display: grid; gap: 5px; min-width: 0; }
+.github-ci-form .github-ci-inline { display: flex; gap: 8px; align-items: center; }
+.github-ci-form input:not([type="checkbox"]), .github-ci-form textarea, .github-ci-filters input {
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid #c6d8cd;
+  border-radius: 7px;
+  background: #fff;
+  color: #21483d;
+  font: inherit;
+}
+.github-ci-form textarea { resize: vertical; }
+.github-ci-form > button { justify-self: start; }
+.github-ci-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+}
+.github-ci-description { white-space: pre-wrap; overflow-wrap: anywhere; }
+.github-ci-check-row > .github-ci-actions { justify-content: flex-end; }
+.github-ci .secondary[aria-pressed="true"] { border-color: #76aa95; background: #eaf5ee; }
+@container github-ci (max-width: 670px) {
+  .github-ci-action-list > li { flex-wrap: wrap; }
+  .github-ci-action-main { min-width: 10rem; }
+}
 .github-ci-checks { container: github-ci-checks / inline-size; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; padding: 12px; }
 .github-ci-pr-heading { display: grid; gap: 4px; }
 .github-ci-statuses { padding: 0; margin: 0; list-style: none; }

@@ -1,12 +1,65 @@
 package cloud
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/gorilla/websocket"
 )
+
+func TestRPCDisconnectCancelsOptedInAgentRequest(t *testing.T) {
+	ctx, timeout := context.WithTimeout(t.Context(), 5*time.Second)
+	defer timeout()
+	server := &Server{connections: map[string]*agentConnection{}}
+	ready := make(chan *agentConnection, 1)
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
+			ready <- &agentConnection{conn: conn}
+		}
+	}))
+	defer relay.Close()
+	agent, _, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(relay.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agent.Close()
+	peer := <-ready
+	defer peer.Close()
+	server.connections["pc"] = peer
+	_ = agent.SetReadDeadline(time.Now().Add(5 * time.Second))
+	router := chi.NewRouter()
+	router.Post("/{instanceID}", server.mobileRPCRequest)
+	requestCtx, disconnect := context.WithCancel(ctx)
+	defer disconnect()
+	request := httptest.NewRequest(http.MethodPost, "/pc", strings.NewReader(`{"op":"conversation.optimizePrompt","projectId":"p","cancelOnDisconnect":true}`)).WithContext(requestCtx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		router.ServeHTTP(httptest.NewRecorder(), request)
+	}()
+	var frame map[string]any
+	if err := agent.ReadJSON(&frame); err != nil || frame["kind"] != "rpc.request" {
+		t.Fatalf("expected an RPC request, got %v, %v", frame, err)
+	}
+	requestID := frame["requestId"]
+	disconnect()
+	frame = nil
+	if err := agent.ReadJSON(&frame); err != nil || frame["kind"] != "rpc.cancel" || requestID == nil || frame["requestId"] != requestID {
+		t.Fatalf("expected cancellation for %v, got %v, %v", requestID, frame, err)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("RPC handler did not return after disconnect")
+	}
+}
 
 // 帧上限必须**远小于**云端读 Agent 帧的硬上限。
 //

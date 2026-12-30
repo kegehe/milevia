@@ -365,10 +365,15 @@ func waitOrdinaryCLICommand(cmd *exec.Cmd) error {
 }
 
 func (r *wslAgentRunner) wslOrdinaryCLICommand(ctx context.Context, cli string, args, env []string, directory string, extraForward ...string) (*exec.Cmd, error) {
-	script := r.wslPathPrefix() + "; cd " + shellQuote(directory) + " || exit 1; exec " + shellQuote(cli)
+	command := "exec " + shellQuote(cli)
 	for _, arg := range args {
-		script += " " + shellQuote(arg)
+		command += " " + shellQuote(arg)
 	}
+	return r.wslOrdinaryCLIScript(ctx, command, env, directory, extraForward...)
+}
+
+func (r *wslAgentRunner) wslOrdinaryCLIScript(ctx context.Context, command string, env []string, directory string, extraForward ...string) (*exec.Cmd, error) {
+	script := r.wslPathPrefix() + "; cd " + shellQuote(directory) + " || exit 1; " + command
 	wrapped, stop, err := ordinaryCLIRemoteScript(ctx, r.config, r, directory, script)
 	if err != nil {
 		return nil, err

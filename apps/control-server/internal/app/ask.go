@@ -71,6 +71,7 @@ type askWaiter struct {
 	runID          string
 	conversationID string
 	questions      []askQuestion
+	pendingEventID string
 	result         chan askOutcome
 }
 
@@ -115,6 +116,7 @@ func (s *Server) beginAsk(ctx context.Context, conversationID, runID string, que
 		runID:          runID,
 		conversationID: conversationID,
 		questions:      questions,
+		pendingEventID: uuid.NewString(),
 		result:         make(chan askOutcome, 1),
 	}
 	s.asks[waiter.askID] = waiter
@@ -126,7 +128,11 @@ func (s *Server) beginAsk(ctx context.Context, conversationID, runID string, que
 		"status":    "pending",
 		"questions": questions,
 	}
-	s.appendEvent(runID, conversationID, "ask.pending", mustJSON(pending))
+	s.appendConversationEvent(Event{
+		ID: waiter.pendingEventID, ConversationID: conversationID, RunID: runID,
+		Type: "ask.pending", Payload: mustJSON(pending), CreatedAt: time.Now().UTC(),
+	})
+	s.broadcastConversationStateEvent(stEvConversationActivity, conversationID)
 	s.notifyAskPending(conversationID, waiter.askID, questions)
 
 	timeout := s.config.UserAskTimeout
@@ -197,6 +203,7 @@ func (s *Server) appendAskTerminal(waiter *askWaiter, outcome askOutcome) {
 		payload["notes"] = outcome.notes
 	}
 	s.appendEvent(waiter.runID, waiter.conversationID, "ask."+outcome.status, mustJSON(payload))
+	s.broadcastConversationStateEvent(stEvConversationActivity, waiter.conversationID)
 	s.dismissAskNotification(waiter.askID)
 }
 

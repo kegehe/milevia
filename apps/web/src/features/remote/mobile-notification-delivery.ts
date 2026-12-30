@@ -21,6 +21,7 @@ export type PendingMobileNotification = {
    * 汇总窗口结束后由 `sendDigest` 合成一条。实时后台通知不带这个标记，仍逐条投递。
    */
   digest?: boolean;
+  olderResultsOmitted?: boolean;
 };
 
 type QueueState = {
@@ -52,6 +53,7 @@ export class MobileNotificationDelivery {
     /** 汇总窗口：最后一条结果后再等这么久，或从第一条起最多等这么久。 */
     digestQuietMs?: number;
     digestMaxWaitMs?: number;
+    waitForReplayUntil?: () => number;
   }) {
     this.key = `milevia.notification-delivery.v1:${options.scope}`;
     try {
@@ -60,7 +62,8 @@ export class MobileNotificationDelivery {
         this.state.pending = saved.pending.filter((item) => typeof item?.id === "string" && (item.eventType === undefined || typeof item.eventType === "string") && item.content &&
           (item.digest === undefined || typeof item.digest === "boolean") &&
           ["title", "body", "projectId", "conversationId", "taskId"].every((key) => typeof item.content[key as keyof MobileNotificationContent] === "string") &&
-          Number.isFinite(item.createdAt) && Number.isInteger(item.attempts) && item.attempts >= 0 && Number.isFinite(item.retryAt));
+          Number.isFinite(item.createdAt) && Number.isInteger(item.attempts) && item.attempts >= 0 && Number.isFinite(item.retryAt))
+          .map((item) => isRecoverableMobileNotification(item.eventType) ? { ...item, digest: true } : item);
         this.state.delivered = saved.delivered.filter((item) => typeof item?.id === "string" && Number.isFinite(item.at));
         if (saved.diagnostic && Number.isFinite(saved.diagnostic.at) &&
           ["scheduled", "failed"].includes(saved.diagnostic.status) && typeof saved.diagnostic.message === "string") this.state.diagnostic = saved.diagnostic;
@@ -73,7 +76,13 @@ export class MobileNotificationDelivery {
 
   private prune() {
     const oldest = this.now() - MOBILE_NOTIFICATION_MAX_AGE_MS;
-    this.state.pending = this.state.pending.filter((item) => item.createdAt >= oldest).slice(-MAX_PENDING);
+    const recent = this.state.pending.filter((item) => item.createdAt >= oldest);
+    const individual = recent.filter((item) => !item.digest).slice(-MAX_PENDING);
+    const results = recent.filter((item) => item.digest);
+    const digest = results.slice(-MAX_PENDING);
+    // 积压结果与单条提醒分别限量，避免结果太多挤掉待审批通知。
+    if (results.length > MAX_PENDING) digest[0] = { ...digest[0], olderResultsOmitted: true };
+    this.state.pending = [...individual, ...digest];
     this.state.delivered = this.state.delivered.filter((item) => item.at >= oldest).slice(-MAX_DELIVERED);
   }
 
@@ -131,14 +140,15 @@ export class MobileNotificationDelivery {
 
   private settleMany(items: PendingMobileNotification[], diagnostic = this.state.diagnostic): void {
     if (items.length === 0) return;
-    const settled = new Set(items);
+    const settled = new Set(items.map((item) => item.id));
     const next: QueueState = {
-      pending: this.state.pending.filter((entry) => !settled.has(entry)),
+      pending: this.state.pending.filter((entry) => !settled.has(entry.id)),
       delivered: [...this.state.delivered, ...items.map((item) => ({ id: item.id, at: this.now() }))].slice(-MAX_DELIVERED),
       diagnostic,
     };
-    this.options.store.setItem(this.key, JSON.stringify(next));
     this.state = next;
+    // 系统已接受的通知即使遇到本地写入失败，本次运行也不再调用原生投递。
+    this.options.store.setItem(this.key, JSON.stringify(next));
   }
 
   /** 还有重试次数的补发项；次数耗尽的项留在队列里但不再驱动定时器。 */
@@ -153,8 +163,9 @@ export class MobileNotificationDelivery {
   }
 
   private digestReadyAt(): number | null {
-    if (!this.digestWindow || this.sendableDigest.length === 0) return null;
-    return this.digestDeadline(this.digestWindow);
+    if (this.sendableDigest.length === 0) return null;
+    const deadline = Math.max(this.digestWindow ? this.digestDeadline(this.digestWindow) : 0, this.options.waitForReplayUntil?.() ?? 0);
+    return deadline || null;
   }
 
   /** 补发结果合成一条投递；实时通知不走这里。 */

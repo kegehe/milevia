@@ -358,13 +358,9 @@ type Server struct {
 	runnerMessageAdmissions       map[runnerAgentKey]int
 	conversationMessageAdmissions map[string]*conversationMessageAdmission
 	runnerUpdateExecuting         map[string]bool
-	// modelCatalogMu 保护 Codex 模型目录的单条缓存。探测要拉起 CLI（WSL/SSH 还要跨端），
-	// 而目录只随 CLI 版本变化，故按 runner+项目路径缓存一小段时间（见 conversation_models.go）。
-	modelCatalogMu      sync.Mutex
-	modelCatalogAt      time.Time
-	modelCatalogKey     string
-	modelCatalogOptions []AgentModelOption
-	modelCatalogNote    string
+	// Codex 模型目录按 runner 和项目路径缓存，同一个键共享一次探测。
+	modelCatalogMu sync.Mutex
+	modelCatalog   map[codexModelCatalogKey]*codexModelCatalogEntry
 	// agentReadingsMu 保护"这台机器上的工具状态"读数缓存（按 runnerID 一条），
 	// agentUpdateChecksMu 保护"最新版本"读数缓存（按 runner+agent 一条）。
 	// 两份都只活在内存里：它们是**读数**不是事实，重启后重新探一遍即可。
@@ -463,6 +459,8 @@ type Server struct {
 	gitStateTokens map[string]gitStateToken
 	githubEvidence map[string]githubCIEvidence
 	githubLogin    *githubLoginAttempt
+	githubAPI      githubAPI
+	githubWrites   sync.Map
 	sessions       map[string]*activeAgentSession
 	sessionManager *conversationSessionManager
 	sessionMu      sync.Mutex
@@ -489,6 +487,7 @@ type Server struct {
 	mcpLastInject          map[string]projectMCPStatus
 	usageMu                sync.Mutex
 	runUsage               map[string]*runUsageAccumulator
+	codexContextBackfills  map[string]codexContextBackfill
 	runManagers            map[string]projectRunnerInterface
 	runManagersMu          sync.RWMutex
 	runLogSubscribers      map[string]map[*websocket.Conn]*runLogSubscriber
@@ -585,6 +584,7 @@ func (sub *runLogSubscriber) closeWithStatus(code int, reason string) {
 type approvalWaiter struct {
 	runID          string
 	conversationID string
+	pendingEventID string
 	decision       chan string
 }
 
@@ -767,6 +767,7 @@ type runWorkspaceSnapshot struct {
 }
 
 type Message struct {
+	Parts           []ContentPart       `json:"parts,omitempty"`
 	ID              string              `json:"id"`
 	ConversationID  string              `json:"conversationId"`
 	RunID           string              `json:"runId,omitempty"`
@@ -859,7 +860,8 @@ const (
 // conversationActivityRequest is bounded to the tabs open in one browser
 // window. Full history is still read from getConversation when a tab activates.
 type conversationActivityRequest struct {
-	Cursors []conversationActivityCursor `json:"cursors"`
+	Cursors     []conversationActivityCursor `json:"cursors"`
+	SummaryOnly bool                         `json:"summaryOnly,omitempty"`
 }
 
 type conversationActivityCursor struct {
@@ -869,6 +871,7 @@ type conversationActivityCursor struct {
 
 type conversationActivityItem struct {
 	ConversationID string                    `json:"conversationId"`
+	Summary        *conversationTabSummary   `json:"summary,omitempty"`
 	Events         []Event                   `json:"events"`
 	LatestPosition *conversationPagePosition `json:"latestPosition,omitempty"`
 	Truncated      bool                      `json:"truncated"`
@@ -1386,8 +1389,9 @@ func (s *Server) slowRequestLogger(next http.Handler) http.Handler {
 //     进程一死，那次工具调用就该被判拒绝。脱开它会让被取消的会话永远挂着等待。
 //  3. **跳过 WebSocket 升级请求**（防御性）。升级之后这条连接被 hijack，它的生命周期
 //     就是整条 socket，脱开等于让处理器在 socket 关掉后继续跑。
-//  4. **不脱开 `POST …/tasks/draft`**。这是用户点「取消」就要停掉的只读分析：
-//     脱开之后 Agent 会继续占着工作区租约和凭据额度，直到自己的超时。它不写任务。
+//  4. **不脱开任务起草和提示词优化**。这是用户点「取消」就要停掉的只读分析：
+//     脱开之后 Agent 会继续占着工作区租约和凭据额度，直到自己的超时。
+//  5. **远程 RPC 在解析操作后决定是否脱开**。同一个中继端点既承载 Git 写操作，也承载可取消的分析。
 //
 // ── 脱开的是连接，不是服务端生命周期 ──────────────────────────────────────
 //
@@ -1397,27 +1401,26 @@ func (s *Server) detachWriteContext(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions ||
 			websocket.IsWebSocketUpgrade(r) || strings.HasPrefix(r.URL.Path, "/api/internal/") ||
-			taskDraftRequest(r) || githubPreviewRequest(r) {
+			taskDraftRequest(r) || optimizePromptRequest(r) || githubPreviewRequest(r) || r.URL.Path == "/api/remote/rpc" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		// runtimeCtx 为 nil 只可能出现在手工构造的测试 Server 上（New 一定会设），
-		// 而 `context.AfterFunc(nil, …)` 是**空指针崩溃** —— 崩在中间件里，报错完全
-		// 指不到原因。与其炸掉一个请求，不如如实退回"不脱开"。
-		if s.runtimeCtx == nil {
-			next.ServeHTTP(w, r)
-			return
-		}
-		ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
-		stop := context.AfterFunc(s.runtimeCtx, cancel)
-		// 处理器返回时就收回 ctx：与原先"ServeHTTP 返回即取消"的语义一致
-		// （否则 handler 里起的 goroutine 会用着一个永远不会被取消的 ctx 活下去）。
-		defer func() {
-			stop()
-			cancel()
-		}()
+		ctx, finish := s.detachedWriteContext(r.Context())
+		defer finish()
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+func (s *Server) detachedWriteContext(parent context.Context) (context.Context, func()) {
+	if s.runtimeCtx == nil {
+		return parent, func() {}
+	}
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
+	stop := context.AfterFunc(s.runtimeCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
 }
 
 func (s *Server) routes() http.Handler {
@@ -1547,7 +1550,20 @@ func (s *Server) routes() http.Handler {
 	r.Get("/api/projects/{projectID}/git/summary", s.gitSummary)
 	r.Get("/api/projects/{projectID}/github/remotes", s.githubProjectRemotes)
 	r.Get("/api/projects/{projectID}/github/pulls", s.githubProjectPulls)
+	r.Get("/api/projects/{projectID}/github/pull-creation", s.githubPullCreateContext)
+	r.Post("/api/projects/{projectID}/github/pulls", s.githubCreatePull)
+	r.Get("/api/projects/{projectID}/github/pulls/{number}", s.githubPullDetail)
+	r.Get("/api/projects/{projectID}/github/pulls/{number}/files", s.githubPullChanges)
+	r.Get("/api/projects/{projectID}/github/pulls/{number}/commits", s.githubPullChanges)
+	r.Get("/api/projects/{projectID}/github/pulls/{number}/comments", s.githubPullChanges)
+	r.Post("/api/projects/{projectID}/github/pulls/{number}/merge", s.githubMergePull)
+	r.Post("/api/projects/{projectID}/github/pulls/{number}/operation", s.githubPullOperation)
 	r.Get("/api/projects/{projectID}/github/actions/runs", s.githubProjectActionsRuns)
+	r.Get("/api/projects/{projectID}/github/actions/runs/{run}", s.githubActionsDetail)
+	r.Get("/api/projects/{projectID}/github/actions/runs/{run}/jobs/{job}/log", s.githubActionsJobLog)
+	r.Post("/api/projects/{projectID}/github/actions/runs/{run}/operation", s.githubActionsOperation)
+	r.Get("/api/projects/{projectID}/github/actions/workflows", s.githubActionsWorkflows)
+	r.Post("/api/projects/{projectID}/github/actions/workflows/{workflow}/dispatch", s.githubDispatchWorkflow)
 	r.Get("/api/projects/{projectID}/github/pulls/{number}/checks", s.githubProjectChecks)
 	r.Post("/api/projects/{projectID}/github/pulls/{number}/preview", s.githubPreviewFailure)
 	r.Post("/api/projects/{projectID}/github/send", s.githubSendFailure)
@@ -1675,6 +1691,8 @@ func (s *Server) routes() http.Handler {
 	r.Post("/api/conversations/{conversationID}/permission-mode", s.setConversationPermissionMode)
 	r.Post("/api/conversations/{conversationID}/model", s.setConversationModel)
 	r.Get("/api/conversations/{conversationID}/models", s.conversationModels)
+	r.Get("/api/conversations/{conversationID}/media", s.conversationMedia)
+	r.Post("/api/conversations/{conversationID}/media-ticket", s.conversationMediaTicket)
 	r.Post("/api/conversations/{conversationID}/reasoning-effort", s.setConversationReasoningEffort)
 	r.Get("/api/conversations/{conversationID}/workspaces", s.listConversationWorkspaces)
 	r.Post("/api/conversations/{conversationID}/workspaces", s.createConversationWorktree)
@@ -1683,6 +1701,7 @@ func (s *Server) routes() http.Handler {
 	r.Post("/api/projects/{projectID}/workspace-operations/{operationID}/reconcile", s.reconcileWorkspaceGuardOperationHTTP)
 	r.Delete("/api/conversations/{conversationID}/workspaces/{workspaceID}", s.archiveConversationWorkspace)
 	r.Post("/api/conversations/{conversationID}/messages", s.sendMessage)
+	r.Post("/api/conversations/{conversationID}/prompt-optimization", s.optimizePrompt)
 	r.Get("/api/conversations/{conversationID}/desktop-handoff", s.getDesktopHandoffTarget)
 	r.Post("/api/conversations/{conversationID}/desktop-handoff", s.sendDesktopHandoff)
 	r.Post("/api/conversations/{conversationID}/shortcuts/{shortcutID}/preview", s.previewShortcut)
@@ -1812,7 +1831,7 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 					return
 				}
 			}
-		} else if r.Header.Get("X-Milevia-Session") == s.config.SessionToken || s.validDownloadTicket(r) {
+		} else if r.Header.Get("X-Milevia-Session") == s.config.SessionToken || s.validDownloadTicket(r) || s.validMediaTicket(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -2032,6 +2051,9 @@ func (s *Server) migrateRunWorkspaceColumns(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `create index if not exists runs_conversation_completed on runs(conversation_id,completed_at desc)`); err != nil {
 		return fmt.Errorf("index runs by conversation: %w", err)
 	}
+	if _, err := s.db.ExecContext(ctx, `create index if not exists runs_conversation_queued on runs(conversation_id) where status='queued'`); err != nil {
+		return fmt.Errorf("index queued conversations: %w", err)
+	}
 	if _, err := s.db.ExecContext(ctx, `create index if not exists runs_conversation_running on runs(conversation_id,created_at desc) where status='running'`); err != nil {
 		return fmt.Errorf("index running conversations: %w", err)
 	}
@@ -2053,6 +2075,7 @@ create table if not exists runs (id text primary key, conversation_id text not n
 create table if not exists conversation_handoffs (id text primary key, source_conversation_id text not null references conversations(id) on delete cascade, target_conversation_id text references conversations(id) on delete set null, source_run_id text not null default '', target_run_id text not null default '', status text not null check(status in ('summarizing','initializing','completed','failed')), summary text not null default '', error_message text not null default '', created_at datetime not null, completed_at datetime);
 create table if not exists events (id text primary key, conversation_id text not null references conversations(id) on delete cascade, run_id text not null references runs(id) on delete cascade, type text not null, payload text not null, created_at datetime not null);
 create table if not exists run_usage (run_id text primary key references runs(id) on delete cascade, conversation_id text not null references conversations(id) on delete cascade, model text not null default '', context_window integer not null default 0, context_input_tokens integer not null default 0, input_tokens integer not null default 0, output_tokens integer not null default 0, cache_read_tokens integer not null default 0, cache_creation_tokens integer not null default 0, estimated_cost_usd real not null default 0, agent_turns integer not null default 0, model_steps integer not null default 0, tool_calls integer not null default 0, subagent_count integer not null default 0, duration_ms integer not null default 0, ttft_ms integer not null default 0, terminal_reason text not null default '', has_result integer not null default 0, completed_at datetime not null);
+create table if not exists run_codex_context (run_id text primary key references runs(id) on delete cascade, input_tokens integer not null, used_tokens integer not null, context_window integer not null, recorded_at datetime not null);
 create table if not exists run_model_usage (run_id text not null references runs(id) on delete cascade, model text not null, input_tokens integer not null default 0, output_tokens integer not null default 0, cache_read_tokens integer not null default 0, cache_creation_tokens integer not null default 0, estimated_cost_usd real not null default 0, context_window integer not null default 0, primary key (run_id,model));
 create table if not exists shortcuts (id text primary key, name text not null, description text not null default '', kind text not null, template text not null, scope text not null, default_action text not null, group_name text not null default '', pinned integer not null default 0, enabled integer not null default 1, sort_order integer not null default 0, created_at datetime not null, updated_at datetime not null);
 create table if not exists shortcut_projects (shortcut_id text not null references shortcuts(id) on delete cascade, project_id text not null references projects(id) on delete cascade, primary key (shortcut_id,project_id));
@@ -2355,6 +2378,17 @@ create index if not exists conversation_handoffs_source_status on conversation_h
 	if _, err := s.db.ExecContext(ctx, `create index if not exists messages_run_user_created on messages(run_id,created_at,id) where role='user'`); err != nil {
 		return fmt.Errorf("index user messages by run: %w", err)
 	}
+	if err := ensureColumn(ctx, s.db, "messages", "parts", "text not null default '[]'"); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, `create table if not exists media_blobs (id text primary key, data blob not null);
+create table if not exists message_media (message_id text not null references messages(id) on delete cascade, artifact_id text not null references media_blobs(id), primary key(message_id,artifact_id));
+create index if not exists message_media_artifact on message_media(artifact_id);
+create trigger if not exists delete_unreferenced_media after delete on message_media begin
+ delete from media_blobs where id=old.artifact_id and not exists(select 1 from message_media where artifact_id=old.artifact_id);
+end;`); err != nil {
+		return fmt.Errorf("create conversation media storage: %w", err)
+	}
 	if err := ensureColumn(ctx, s.db, "messages", "attachments", "text not null default '[]'"); err != nil {
 		return err
 	}
@@ -2429,7 +2463,13 @@ create index if not exists messages_conversation_primary_created on messages(con
 	if _, err := s.db.ExecContext(ctx, `create table if not exists conversation_model_settings (conversation_id text primary key references conversations(id) on delete cascade, reasoning_effort text not null default '')`); err != nil {
 		return fmt.Errorf("create conversation model settings: %w", err)
 	}
-	return s.migrateGit(ctx)
+	if err := s.migrateGit(ctx); err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `create table if not exists github_action_requests (
+		key text primary key, scope text not null, state text not null default 'pending'
+	)`)
+	return err
 }
 
 // ensureShortcutProjectID verifies the shortcut_projects table has the
@@ -3588,7 +3628,7 @@ func pruneConversationHistoryTx(ctx context.Context, tx *sql.Tx, projectID strin
 	// （maxImportedConversationsPerProject）。托管内部角色会话同样不参与裁剪
 	// （删除 SQL 已排除它们）。count 与删除 SQL 必须同一口径——只豁免删除却把
 	// 这些会话计入 count，会让一次新建会话就把正常历史删光（docs/59 §9）。
-	if err := tx.QueryRowContext(ctx, `select count(*) from conversations where project_id=? and import_source_path='' and not exists(select 1 from supervision_conversation_links l where l.conversation_id=conversations.id)`, projectID).Scan(&count); err != nil {
+	if err := tx.QueryRowContext(ctx, `select count(*) from conversations where project_id=? and import_source_path='' and id not like 'insight-quota-%' and not exists(select 1 from supervision_conversation_links l where l.conversation_id=conversations.id)`, projectID).Scan(&count); err != nil {
 		return false, err
 	}
 	excess := count - maxConversationHistoryPerProject
@@ -3748,10 +3788,10 @@ func (s *Server) listProjectStatuses(w http.ResponseWriter, r *http.Request) {
 			p.id,
 			case when exists(select 1 from conversations c where c.project_id = p.id and c.status = 'running'
 				and not exists(select 1 from supervision_conversation_links l where l.conversation_id = c.id)) then 1 else 0 end,
-			(select count(*) from conversations c where c.project_id = p.id and not exists(select 1 from supervision_conversation_links l where l.conversation_id = c.id)),
+			(select count(*) from conversations c where c.project_id = p.id and c.id not like 'insight-quota-%' and not exists(select 1 from supervision_conversation_links l where l.conversation_id = c.id)),
 			coalesce((select c.title from conversations c where c.project_id = p.id and c.status = 'running'
 				and not exists(select 1 from supervision_conversation_links l where l.conversation_id = c.id) order by c.last_activity_at desc,c.id desc limit 1),
-				(select c.title from conversations c where c.project_id = p.id and not exists(select 1 from supervision_conversation_links l where l.conversation_id = c.id) order by c.last_activity_at desc,c.id desc limit 1), ''),
+				(select c.title from conversations c where c.project_id = p.id and c.id not like 'insight-quota-%' and not exists(select 1 from supervision_conversation_links l where l.conversation_id = c.id) order by c.last_activity_at desc,c.id desc limit 1), ''),
 			case when exists(select 1 from project_insight_scans sc where sc.project_id = p.id and sc.status = 'running')
 				or exists(select 1 from project_insight_verification_runs vr where vr.project_id = p.id and vr.status = 'running') then 1 else 0 end,
 			coalesce((select e.message from project_insight_events e join project_insight_scans sc on e.scan_id = sc.id
@@ -4045,7 +4085,7 @@ func (s *Server) listConversations(w http.ResponseWriter, r *http.Request) {
 	// 托管（supervision）内部角色会话不属于用户的普通对话目录：它们的 user 消息是
 	// 100–370KB 的决策 JSON，混进来会让会话列表/搜索/预览全部失效（且前端渲染会卡死主线程）。
 	// 托管页自己按 session 读取这些会话，不走这里。
-	statement := `select c.id,c.project_id,c.claude_session_id,c.agent_id,c.agent_session_id,c.agent_runtime_id,c.agent_profile_revision_id,c.execution_policy,c.status,c.permission_mode,c.model_override,c.title,c.last_activity_at,c.claude_initialized,c.agent_initialized,c.is_current,c.created_at,coalesce((select content from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and m.checkpoint_hidden=0 and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) order by m.created_at desc limit 1),''),exists(select 1 from git_task_records r where r.conversation_id=c.id) from conversations c where c.project_id=? and not exists(select 1 from supervision_conversation_links l where l.conversation_id=c.id) and (?='' or lower(c.title) like '%' || lower(?) || '%' or exists(select 1 from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and m.checkpoint_hidden=0 and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) and lower(m.content) like '%' || lower(?) || '%'))`
+	statement := `select c.id,c.project_id,c.claude_session_id,c.agent_id,c.agent_session_id,c.agent_runtime_id,c.agent_profile_revision_id,c.execution_policy,c.status,c.permission_mode,c.model_override,c.title,c.last_activity_at,c.claude_initialized,c.agent_initialized,c.is_current,c.created_at,coalesce((select case when m.content='' and m.parts<>'[]' then json_extract(m.parts,'$[0].artifact.filename') else m.content end from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and m.checkpoint_hidden=0 and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) order by m.created_at desc limit 1),''),exists(select 1 from git_task_records r where r.conversation_id=c.id) from conversations c where c.project_id=? and c.id not like 'insight-quota-%' and not exists(select 1 from supervision_conversation_links l where l.conversation_id=c.id) and (?='' or lower(c.title) like '%' || lower(?) || '%' or exists(select 1 from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and m.checkpoint_hidden=0 and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) and lower(m.content) like '%' || lower(?) || '%'))`
 	args := []any{chi.URLParam(r, "projectID"), query, query, query}
 	if cursor.ID != "" {
 		statement += ` and (c.last_activity_at < ? or (c.last_activity_at = ? and c.id < ?))`
@@ -4096,7 +4136,7 @@ func (s *Server) recentConversations(w http.ResponseWriter, r *http.Request) {
 	}
 	// 列顺序与 listConversations 一致，末尾追加项目名；按最后活跃时间倒序取全项目最新会话。
 	// 同样排除托管内部角色会话（与 listConversations 同口径）。
-	statement := `select c.id,c.project_id,c.claude_session_id,c.agent_id,c.agent_session_id,c.agent_runtime_id,c.agent_profile_revision_id,c.execution_policy,c.status,c.permission_mode,c.model_override,c.title,c.last_activity_at,c.claude_initialized,c.agent_initialized,c.is_current,c.created_at,coalesce((select content from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and m.checkpoint_hidden=0 and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) order by m.created_at desc limit 1),''),exists(select 1 from git_task_records r where r.conversation_id=c.id),coalesce(p.name,'') from conversations c left join projects p on p.id=c.project_id where exists(select 1 from messages mf where mf.conversation_id=c.id and mf.parent_tool_use_id='') and not exists(select 1 from supervision_conversation_links l where l.conversation_id=c.id) order by c.last_activity_at desc,c.id desc limit ?`
+	statement := `select c.id,c.project_id,c.claude_session_id,c.agent_id,c.agent_session_id,c.agent_runtime_id,c.agent_profile_revision_id,c.execution_policy,c.status,c.permission_mode,c.model_override,c.title,c.last_activity_at,c.claude_initialized,c.agent_initialized,c.is_current,c.created_at,coalesce((select case when m.content='' and m.parts<>'[]' then json_extract(m.parts,'$[0].artifact.filename') else m.content end from messages m where m.conversation_id=c.id and m.parent_tool_use_id='' and m.checkpoint_hidden=0 and (m.created_at <= coalesce(c.checkpoint_hidden_after, m.created_at) or m.created_at > coalesce(c.checkpoint_rewound_at, m.created_at)) order by m.created_at desc limit 1),''),exists(select 1 from git_task_records r where r.conversation_id=c.id),coalesce(p.name,'') from conversations c left join projects p on p.id=c.project_id where exists(select 1 from messages mf where mf.conversation_id=c.id and mf.parent_tool_use_id='') and not exists(select 1 from supervision_conversation_links l where l.conversation_id=c.id) order by c.last_activity_at desc,c.id desc limit ?`
 	rows, err := s.db.QueryContext(r.Context(), statement, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -4613,9 +4653,17 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 		limit = activeLimit
 	}
 	var historyVersion string
-	if r.URL.Query().Has("historyVersion") && r.URL.Query().Get("cursor") == "" && !messagesOnly {
+	firstPage := r.URL.Query().Get("cursor") == "" && !messagesOnly
+	var pendingIDs []string
+	if firstPage {
+		pendingIDs = []string{}
+		if activeRunID != nil {
+			pendingIDs = s.pendingInteractionIDs(id)
+		}
+	}
+	if r.URL.Query().Has("historyVersion") && firstPage {
 		w.Header().Set("Cache-Control", "no-store")
-		historyVersion, err = s.conversationHistoryVersion(r.Context(), c, activeRunID, cutoff, rewoundAt, limit)
+		historyVersion, err = s.conversationHistoryVersion(r.Context(), c, activeRunID, cutoff, rewoundAt, limit, pendingIDs)
 		if err != nil {
 			writeError(w, 500, err)
 			return
@@ -4625,7 +4673,7 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	messageQuery := `select id,conversation_id,run_id,role,content,parent_tool_use_id,created_at,attachments,client_request_id from messages where conversation_id=?`
+	messageQuery := `select id,conversation_id,run_id,role,content,parent_tool_use_id,created_at,attachments,client_request_id,parts,` + legacyMediaWorkspaceSQL + ` from messages where conversation_id=?`
 	messageArgs := []any{id}
 	if clause, clauseArgs := checkpointVisibilityClause("created_at", cutoff, rewoundAt); clause != "" {
 		messageQuery += " and " + clause
@@ -4646,12 +4694,13 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 	messages := []Message{}
 	for rows.Next() {
 		var m Message
-		var rawAttachments string
-		if err := rows.Scan(&m.ID, &m.ConversationID, &m.RunID, &m.Role, &m.Content, &m.ParentToolUseID, &m.CreatedAt, &rawAttachments, &m.ClientRequestID); err != nil {
+		var rawAttachments, rawParts, legacyWorkspace string
+		if err := rows.Scan(&m.ID, &m.ConversationID, &m.RunID, &m.Role, &m.Content, &m.ParentToolUseID, &m.CreatedAt, &rawAttachments, &m.ClientRequestID, &rawParts, &legacyWorkspace); err != nil {
 			writeError(w, 500, err)
 			return
 		}
 		m.Attachments = decodeAttachments(rawAttachments)
+		m.Parts = historyMediaParts(rawParts, legacyWorkspace, m.Content)
 		messages = append(messages, m)
 	}
 	if err := rows.Err(); err != nil {
@@ -4742,6 +4791,19 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 	if historyVersion != "" {
 		response["historyVersion"] = historyVersion
 	}
+	if firstPage {
+		response["pendingInteractionIds"] = pendingIDs
+	}
+	if hasMoreEvents && len(pendingIDs) > 0 {
+		pending, err := s.pendingInteractionsBefore(r.Context(), id, *nextCursor.Event, pendingIDs)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		if len(pending) != 0 {
+			response["pendingInteractions"] = pending
+		}
+	}
 	writeJSON(w, http.StatusOK, response)
 }
 
@@ -4749,7 +4811,7 @@ func (s *Server) getConversation(w http.ResponseWriter, r *http.Request) {
 // can cause another refresh, but the page never claims to have seen that write.
 // SQLite's conversation-only indexes include rowid as the implicit tie breaker,
 // so out-of-order event timestamps still advance the version in insertion order.
-func (s *Server) conversationHistoryVersion(ctx context.Context, c Conversation, activeRunID *string, cutoff, rewoundAt *time.Time, limit int) (string, error) {
+func (s *Server) conversationHistoryVersion(ctx context.Context, c Conversation, activeRunID *string, cutoff, rewoundAt *time.Time, limit int, pendingIDs []string) (string, error) {
 	pruneRevision := s.historyPruneRevision.Load()
 	var messageID, eventID sql.NullString
 	err := s.db.QueryRowContext(ctx, `select
@@ -4758,7 +4820,7 @@ func (s *Server) conversationHistoryVersion(ctx context.Context, c Conversation,
 	if err != nil {
 		return "", err
 	}
-	version := sha256.Sum256(mustJSON([]any{c, activeRunID, cutoff, rewoundAt, limit, messageID.String, eventID.String, pruneRevision}))
+	version := sha256.Sum256(mustJSON([]any{c, activeRunID, cutoff, rewoundAt, limit, messageID.String, eventID.String, pruneRevision, pendingIDs}))
 	return base64.RawURLEncoding.EncodeToString(version[:]), nil
 }
 
@@ -4814,6 +4876,20 @@ func (s *Server) listConversationActivity(w http.ResponseWriter, r *http.Request
 		}
 
 		item := conversationActivityItem{ConversationID: cursor.ConversationID, Events: []Event{}}
+		if input.SummaryOnly {
+			item.Summary, err = s.conversationTabSummary(r.Context(), cursor)
+			if errors.Is(err, sql.ErrNoRows) {
+				missingConversationIDs = append(missingConversationIDs, cursor.ConversationID)
+				continue
+			}
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err)
+				return
+			}
+			items = append(items, item)
+			continue
+		}
+
 		var latest conversationPagePosition
 		latestQuery := `select created_at,id from events where conversation_id=?`
 		latestArgs := []any{cursor.ConversationID}
@@ -6357,7 +6433,7 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	// the WSL-side one.
 	target := s.resolveAgentTargetEnv(projectRunner, projectPath)
 	if (record == nil || record.Handoff == nil) && !codexReview {
-		prompt = withCodexEncodingHint(conversation.AgentID, target, prompt)
+		prompt = withCodexWindowsHints(conversation.AgentID, target, prompt)
 	}
 	isSSH := strings.HasPrefix(projectRunner, "ssh-")
 	runnerObj := s.runner // default to the server-level runner (tests may replace it)
@@ -6669,6 +6745,7 @@ func (s *Server) startMessage(ctx context.Context, conversationID, content, clie
 	// 从"已就绪"切到"正在执行"。少了这条广播，卡片只能等 30 秒兜底轮询，短任务甚至
 	// 整个生命周期都不会被显示成"正在执行"。
 	s.broadcastStateEvent(stEvProjects, conversation.ProjectID)
+	s.broadcastConversationStateEvent(stEvConversationActivity, conversation.ID)
 	s.registerRunWorkspace(runID, releaseWorkspace)
 	workspaceAdmitted = true
 	if !queuedNonStreaming {
@@ -7508,6 +7585,7 @@ func (s *Server) startNextNonStreamingRun(conversationID string) {
 	s.runContexts[runID] = conversationID
 	s.registerProfileRunCancelLocked(launch.conversation.AgentProfileRevisionID, runID, cancel)
 	s.mu.Unlock()
+	s.broadcastConversationStateEvent(stEvConversationActivity, conversationID)
 
 	// This registers its own lifecycle lock and must run after the admission
 	// critical section above is released.
@@ -7536,6 +7614,7 @@ type agentRunSink struct {
 	// that one relay event per token never reaches the outbox or the cloud.
 	deltaBuffer    strings.Builder
 	deltaEmittedAt time.Time
+	deltaMedia     mediaDeltaGuard
 	// touch 喂一次"无输出看门狗"（见 agentRunIdleWatchdog）。只有一次性运行
 	// （runAgent 那条路径）会设置它：流式会话有自己的三档超时，不该被第二套计时器
 	// 抢着收尾。
@@ -7553,6 +7632,7 @@ type assistantMessageEvent struct {
 // SetAssistantMessageID adopts the CLI's id for the reply that is starting.
 func (sink *agentRunSink) SetAssistantMessageID(messageID string) {
 	sink.assistantMessageID = messageID
+	sink.deltaMedia = mediaDeltaGuard{}
 	// A new message starts clean: anything buffered belonged to the previous one.
 	sink.deltaBuffer.Reset()
 	sink.deltaEmittedAt = time.Time{}
@@ -7565,7 +7645,7 @@ func (sink *agentRunSink) AssistantDelta(delta string) {
 	if delta != "" && sink.touch != nil {
 		sink.touch()
 	}
-	if sink.assistantMessageID == "" || delta == "" {
+	if sink.assistantMessageID == "" || delta == "" || !sink.deltaMedia.allow(delta) {
 		return
 	}
 	sink.deltaBuffer.WriteString(delta)
@@ -7618,8 +7698,12 @@ func (sink *agentRunSink) AssistantText(content, parentToolUseID string) {
 	sink.assistantMessageID = ""
 	sink.deltaBuffer.Reset()
 	sink.deltaEmittedAt = time.Time{}
-	m := Message{ID: uuid.NewString(), ConversationID: sink.conversationID, RunID: sink.runID, Role: "assistant", Content: content, ParentToolUseID: parentToolUseID, CreatedAt: time.Now().UTC()}
-	if _, err := sink.server.db.ExecContext(context.Background(), `insert into messages (id,conversation_id,run_id,role,content,parent_tool_use_id,created_at) values ($1,$2,$3,$4,$5,$6,$7)`, m.ID, m.ConversationID, m.RunID, m.Role, m.Content, m.ParentToolUseID, m.CreatedAt); err != nil {
+	sink.persistAssistant(content, parentToolUseID, agentMessageID, sink.workspaceParts(mediaPaths(content), ""), nil)
+}
+
+func (sink *agentRunSink) persistAssistant(content, parentToolUseID, agentMessageID string, parts []ContentPart, blobs map[string][]byte) {
+	m := Message{ID: uuid.NewString(), ConversationID: sink.conversationID, RunID: sink.runID, Role: "assistant", Content: content, Parts: parts, ParentToolUseID: parentToolUseID, CreatedAt: time.Now().UTC()}
+	if err := sink.server.insertAssistantMessage(m, blobs); err != nil {
 		log.Printf("persist assistant message for run %s: %v", sink.runID, err)
 		sink.server.appendEvent(sink.runID, sink.conversationID, "stream.error", mustJSON(map[string]string{"error": "无法保存助手输出，刷新后该段内容可能不可用。"}))
 		return
@@ -7630,6 +7714,9 @@ func (sink *agentRunSink) AssistantText(content, parentToolUseID string) {
 	// Raw CLI events differ by runtime. Broadcast the durable message as a
 	// runtime-neutral event so every client can render it immediately.
 	sink.server.appendEvent(sink.runID, sink.conversationID, "assistant.message", mustJSON(assistantMessageEvent{Message: m, AgentMessageID: agentMessageID}))
+	if parentToolUseID == "" && (content != "" || len(parts) > 0 && parts[0].ToolUseID == "") {
+		sink.server.broadcastConversationStateEvent(stEvConversationReply, sink.conversationID)
+	}
 }
 
 func (sink *agentRunSink) SessionIdentified(sessionID string) {
@@ -7675,6 +7762,7 @@ func (sink *agentRunSink) TurnStarted() {
 		session.activeRunID = sink.runID
 	}
 	sink.server.mu.Unlock()
+	sink.server.broadcastConversationStateEvent(stEvConversationActivity, sink.conversationID)
 }
 
 func (sink *agentRunSink) TurnFinished(err error) {
@@ -7837,6 +7925,7 @@ func (s *Server) finishRun(runID, conversationID, status string, runErr error) {
 	if finishFinalization != nil {
 		finishFinalization()
 	}
+	s.broadcastConversationStateEvent(stEvConversationActivity, conversationID)
 	s.releaseRunWorkspace(runID)
 	if committed {
 		s.startNextNonStreamingRun(conversationID)
@@ -8482,7 +8571,7 @@ func (s *Server) waitForApproval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	approvalID := uuid.NewString()
-	waiter := &approvalWaiter{runID: runID, decision: make(chan string, 1)}
+	waiter := &approvalWaiter{runID: runID, pendingEventID: uuid.NewString(), decision: make(chan string, 1)}
 	s.mu.Lock()
 	if conversationID != "" {
 		session := s.sessions[conversationID]
@@ -8553,7 +8642,11 @@ func (s *Server) waitForApproval(w http.ResponseWriter, r *http.Request) {
 	// 事件会撑大数据库并拖慢前端。command 键保留原文，前端靠它锚定审批横幅（docs/34 §9）。
 	truncatedInput := truncateApprovalToolInput(input.ToolInput)
 	pending := map[string]any{"approvalId": approvalID, "status": "pending", "toolName": input.ToolName, "toolInput": truncatedInput, "toolUseId": input.ToolUseID}
-	s.appendEvent(runID, conversationID, "approval.pending", mustJSON(pending))
+	s.appendConversationEvent(Event{
+		ID: waiter.pendingEventID, ConversationID: conversationID, RunID: runID,
+		Type: "approval.pending", Payload: mustJSON(pending), CreatedAt: time.Now().UTC(),
+	})
+	s.broadcastConversationStateEvent(stEvConversationActivity, conversationID)
 	// 窗口缩在托盘里时，会话事件到不了人眼前。通知中心和系统弹窗走这一条。
 	s.notifyApprovalPending(conversationID, approvalID, input.ToolName, truncatedInput)
 	decision := "deny"
@@ -8574,6 +8667,7 @@ func (s *Server) waitForApproval(w http.ResponseWriter, r *http.Request) {
 	s.recordMCPCallStart(r.Context(), conversationID, runID, input.ToolUseID, input.ToolName, auditDecision, input.ToolInput)
 	result := map[string]any{"approvalId": approvalID, "status": decision, "toolName": input.ToolName, "toolInput": truncateApprovalToolInput(input.ToolInput), "toolUseId": input.ToolUseID}
 	s.appendEvent(runID, conversationID, "approval."+decision, mustJSON(result))
+	s.broadcastConversationStateEvent(stEvConversationActivity, conversationID)
 	reason := "Command " + decision + " by the project operator."
 	if strings.HasPrefix(input.ToolName, "mcp__") {
 		reason = "MCP tool call " + decision + " by the project operator."
@@ -8672,35 +8766,38 @@ func (s *Server) announceSessionStarting(runID, conversationID string, resume bo
 }
 
 func (s *Server) appendEvent(runID, conversationID, typ string, payload []byte) {
-	e := Event{ID: uuid.NewString(), ConversationID: conversationID, RunID: runID, Type: typ, Payload: payload, CreatedAt: time.Now().UTC()}
+	s.appendConversationEvent(Event{ID: uuid.NewString(), ConversationID: conversationID, RunID: runID, Type: typ, Payload: payload, CreatedAt: time.Now().UTC()})
+}
+
+func (s *Server) appendConversationEvent(e Event) {
 	// thinking_tokens are high-frequency telemetry. Keep them out of SQLite and
 	// the remote outbox; usage aggregation still runs from agentRunSink.Event.
-	if isThinkingTokensEvent(typ, payload) {
+	if isThinkingTokensEvent(e.Type, e.Payload) {
 		data, _ := json.Marshal(e)
 		s.enqueueConversationEvent(e.ConversationID, data)
 		return
 	}
 	tx, err := s.db.BeginTx(context.Background(), nil)
 	if err != nil {
-		log.Printf("begin persist %s event for run %s: %v", typ, runID, err)
+		log.Printf("begin persist %s event for run %s: %v", e.Type, e.RunID, err)
 		return
 	}
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(context.Background(), `insert into events (id,conversation_id,run_id,type,payload,created_at) values ($1,$2,$3,$4,$5,$6)`, e.ID, e.ConversationID, e.RunID, e.Type, e.Payload, e.CreatedAt); err != nil {
-		log.Printf("persist %s event for run %s: %v", typ, runID, err)
+		log.Printf("persist %s event for run %s: %v", e.Type, e.RunID, err)
 		return
 	}
 	relayed := false
 	if s.remoteRelayConfigured() {
 		// 带上会话标识：手机端要按会话归属"重试中 / 上下文压缩 / 执行失败"这类状态事件。
 		if err := s.enqueueRemoteEventTxWithConversation(context.Background(), tx, e.ID, "", e.RunID, e.ConversationID, e.Type, e.Payload, e.CreatedAt); err != nil {
-			log.Printf("queue remote %s event for run %s: %v", typ, runID, err)
+			log.Printf("queue remote %s event for run %s: %v", e.Type, e.RunID, err)
 			return
 		}
 		relayed = true
 	}
 	if err := tx.Commit(); err != nil {
-		log.Printf("commit persist %s event for run %s: %v", typ, runID, err)
+		log.Printf("commit persist %s event for run %s: %v", e.Type, e.RunID, err)
 		return
 	}
 	if relayed {

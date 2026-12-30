@@ -14,10 +14,6 @@ export function useMobileConversationHistory<M, I>(options: HistoryAdapters<M, I
   const controller = useMemo(() => createMobileConversationHistory({
     ...options,
     isCurrent: () => Boolean(options.instanceID) && scopeRef.current === scope && options.readToken() === options.activeToken,
-    schedule: (callback) => {
-      const timer = window.setTimeout(callback, 0);
-      return () => window.clearTimeout(timer);
-    },
     // 设备/实例/项目不变时保留同一控制器，避免内联适配器导致重复加载。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [scope]);

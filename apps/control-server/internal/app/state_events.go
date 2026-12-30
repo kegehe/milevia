@@ -22,7 +22,9 @@ const (
 	stEvAll = "all"
 	// stEvProjects 表示某项目的状态聚合已变化（列表页 running / 会话数 /
 	// 活跃标题 / 优化建议分析）。ProjectID 为空表示所有项目都可能变化。
-	stEvProjects = "projects"
+	stEvProjects             = "projects"
+	stEvConversationActivity = "conversation-activity"
+	stEvConversationReply    = "conversation-reply"
 	// stEvScheduledTasks 表示某项目的定时任务集合已变化（增删改、暂停/恢复、
 	// 运行状态流转）。
 	stEvScheduledTasks = "scheduled-tasks"
@@ -35,9 +37,10 @@ const (
 
 // StateEvent 是推送给 /ws/events 订阅者的粗粒度失效信号。
 type StateEvent struct {
-	ID        string `json:"id,omitempty"`
-	Type      string `json:"type"`
-	ProjectID string `json:"projectId,omitempty"`
+	ID             string `json:"id,omitempty"`
+	Type           string `json:"type"`
+	ProjectID      string `json:"projectId,omitempty"`
+	ConversationID string `json:"conversationId,omitempty"`
 }
 
 type stateEventSubscriber struct {
@@ -145,7 +148,15 @@ func (s *Server) addStateEventSubscriber(conn *websocket.Conn, sub *stateEventSu
 // 慢客户端满队列即断连（与现有 WS 通道约定一致）。
 func (s *Server) broadcastStateEvent(typ, projectID string) {
 	// 一次广播在所有 WS/跨窗口转发中保留同一 ID，客户端可精确去重。
-	event := StateEvent{ID: uuid.NewString(), Type: typ, ProjectID: projectID}
+	s.publishStateEvent(StateEvent{ID: uuid.NewString(), Type: typ, ProjectID: projectID})
+}
+
+// 只通知受影响的会话，不附带问题、审批参数或回复正文。
+func (s *Server) broadcastConversationStateEvent(typ, conversationID string) {
+	s.publishStateEvent(StateEvent{ID: uuid.NewString(), Type: typ, ConversationID: conversationID})
+}
+
+func (s *Server) publishStateEvent(event StateEvent) {
 	toClose := make([]*stateEventSubscriber, 0)
 	s.stateEventSubMu.Lock()
 	for conn, sub := range s.stateEventSubs {

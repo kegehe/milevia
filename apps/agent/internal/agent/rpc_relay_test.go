@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 // newFSRelayAgent 造一个 Agent，把它的"本机 control-server"指向一个测试服务。
@@ -188,16 +192,17 @@ func TestDispatchRPCRequestRepliesBusyInsteadOfBlocking(t *testing.T) {
 	}))
 	writeCh := make(chan any, 32)
 	ctx := context.Background()
+	var pending sync.Map
 
 	// 先把并发闸门占满。
 	for index := 0; index < rpcRequestConcurrency; index++ {
-		agent.dispatchRPCRequest(ctx, rpcRequest{RequestID: "busy-" + string(rune('a'+index)), Op: "fs.open", ProjectID: "p1"}, writeCh)
+		agent.dispatchRPCRequest(ctx, rpcRequest{RequestID: "busy-" + string(rune('a'+index)), Op: "fs.open", ProjectID: "p1"}, writeCh, &pending)
 	}
 	// 再发一条：它必须**立刻**回一句忙，而不是等待。
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		agent.dispatchRPCRequest(ctx, rpcRequest{RequestID: "overflow", Op: "fs.open", ProjectID: "p1"}, writeCh)
+		agent.dispatchRPCRequest(ctx, rpcRequest{RequestID: "overflow", Op: "fs.open", ProjectID: "p1"}, writeCh, &pending)
 	}()
 	select {
 	case <-done:
@@ -239,7 +244,7 @@ func TestFSResponsesCarryTheirKind(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true,"status":200,"data":{}}`))
 	}))
 	writeCh := make(chan any, 4)
-	agent.dispatchRPCRequest(context.Background(), rpcRequest{RequestID: "rpc-6", Op: "fs.tree", ProjectID: "p1"}, writeCh)
+	agent.dispatchRPCRequest(context.Background(), rpcRequest{RequestID: "rpc-6", Op: "fs.tree", ProjectID: "p1"}, writeCh, &sync.Map{})
 	select {
 	case message := <-writeCh:
 		response, ok := message.(rpcResponse)
@@ -251,5 +256,51 @@ func TestFSResponsesCarryTheirKind(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("no response was written")
+	}
+}
+
+func TestRPCCancelFrameStopsTheLocalHTTPRequest(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	stopped := make(chan struct{})
+	agent := newFSRelayAgent(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		close(started)
+		<-r.Context().Done()
+		close(stopped)
+	}))
+	cloudPeer := make(chan *websocket.Conn, 1)
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		peer, err := upgrader.Upgrade(w, r, nil)
+		if err == nil {
+			cloudPeer <- peer
+		}
+	}))
+	defer cloud.Close()
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, "ws"+strings.TrimPrefix(cloud.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	peer := <-cloudPeer
+	defer peer.Close()
+	go func() { _ = agent.readCommands(ctx, conn, make(chan any, 1), nil) }()
+	if err := peer.WriteJSON(rpcRequest{Kind: "rpc.request", RequestID: "rewrite-1", Op: "conversation.optimizePrompt", ProjectID: "p1"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("Agent never forwarded the RPC")
+	}
+	if err := peer.WriteJSON(map[string]string{"kind": "rpc.cancel", "requestId": "rewrite-1"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal("local request kept running after the cancellation frame")
 	}
 }

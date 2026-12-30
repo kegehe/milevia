@@ -107,7 +107,8 @@ func TestCodexReviewUsesNativeSubcommandAndReturnsReport(t *testing.T) {
 	if strings.Contains(strings.Join(invocation.Args, " "), "exec") {
 		t.Fatalf("review used codex exec: %q", invocation.Args)
 	}
-	if !containsArgument(invocation.Args, "review") || !containsArgument(invocation.Args, "--uncommitted") || !containsArgument(invocation.Args, "-") {
+	if !containsArgument(invocation.Args, "review") || invocation.Args[len(invocation.Args)-1] != "-" ||
+		containsArgument(invocation.Args, "--uncommitted") {
 		t.Fatalf("review invocation is missing native flags: %q", invocation.Args)
 	}
 	if !containsArgument(invocation.Args, `sandbox_mode="read-only"`) || !containsArgument(invocation.Args, codexExecApprovalOverride) {
@@ -161,7 +162,7 @@ func TestBuildSSHCodexReviewCommandQuotesInstructions(t *testing.T) {
 		Prompt:          "--commit untrusted $HOME and 'quoted' content",
 	}
 	command := buildSSHCodexReviewCommand(request, "-c model_provider=milevia")
-	if !strings.Contains(command, "codex -c model_provider=milevia ") || !strings.Contains(command, shellQuote("review")+" "+shellQuote("--uncommitted")) {
+	if !strings.Contains(command, "codex -c model_provider=milevia ") || !strings.Contains(command, `'review' "$@"`) {
 		t.Fatalf("missing review command or provider config: %q", command)
 	}
 	if !strings.HasSuffix(command, shellQuote("--")+" "+shellQuote(request.Prompt)) {
@@ -169,6 +170,9 @@ func TestBuildSSHCodexReviewCommandQuotesInstructions(t *testing.T) {
 	}
 	if !strings.Contains(command, shellQuote(`sandbox_mode="read-only"`)) {
 		t.Fatalf("review command did not force read-only mode: %q", command)
+	}
+	if strings.Contains(command, "--uncommitted") {
+		t.Fatalf("custom review must use only the positional target: %q", command)
 	}
 }
 

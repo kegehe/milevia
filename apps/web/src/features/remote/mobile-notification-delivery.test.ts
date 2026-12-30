@@ -255,6 +255,69 @@ test("补发持续涌入时，最迟窗口到点仍然发送", async (t) => {
   assert.deepEqual(digests, [["r0", "r1", "r2", "r3"]]);
 });
 
+test("冷启动补发跨越多个汇总窗口时，等追上云端序号后只投递一次", async (t) => {
+  let clock = 100_000;
+  let replayUntil = clock + 30_000;
+  const digests: string[][] = [];
+  const store = memoryStore();
+  const previous = new MobileNotificationDelivery({ scope: "a", store, enabled: () => false, now: () => clock, send: async () => {} });
+  previous.enqueue("saved", content, clock, "run.completed");
+  previous.stop();
+  const delivery = new MobileNotificationDelivery({ scope: "a", store, enabled: () => true, now: () => clock,
+    waitForReplayUntil: () => replayUntil, send: async () => assert.fail("不应逐条补发"),
+    sendDigest: async (items) => { digests.push(items.map((item) => item.id)); } });
+  t.after(() => delivery.stop());
+  await delivery.resume();
+  for (const id of ["first", "last"]) {
+    clock += 6000;
+    delivery.enqueue(id, content, clock, "run.completed", { digest: true });
+    await delivery.flush();
+    assert.deepEqual(digests, []);
+  }
+  replayUntil = 0;
+  clock += 1300;
+  await delivery.flush();
+  assert.deepEqual(digests, [["saved", "first", "last"]]);
+});
+
+test("过多补发结果不会挤掉待审批通知，重启仍能标记截断的汇总", async (t) => {
+  const store = memoryStore();
+  const previous = new MobileNotificationDelivery({ scope: "a", store, enabled: () => false, send: async () => {} });
+  previous.enqueue("approval", content, Date.now(), "approval.pending");
+  for (let i = 0; i < 120; i++) previous.enqueue(`result-${i}`, content, Date.now(), "run.completed", { digest: true });
+  previous.stop();
+  const singles: string[] = [];
+  const digests: string[][] = [];
+  const delivery = new MobileNotificationDelivery({ scope: "a", store, enabled: () => true,
+    send: async (item) => { singles.push(item.id); }, sendDigest: async (items) => {
+      digests.push(items.map((item) => item.id));
+      assert.ok(items.some((item) => item.olderResultsOmitted));
+    } });
+  t.after(() => delivery.stop());
+  await delivery.resume();
+  assert.deepEqual(singles, ["approval"]);
+  assert.equal(digests.length, 1);
+  assert.equal(digests[0].length, 100);
+  assert.equal(digests[0][0], "result-20");
+});
+
+test("系统接收通知后发生存储故障，本次运行也不会再弹一次", async (t) => {
+  const store = memoryStore();
+  const save = store.setItem;
+  let sends = 0;
+  const delivery = new MobileNotificationDelivery({ scope: "a", store, enabled: () => true, send: async () => {
+    sends++;
+    store.setItem = () => { throw new Error("quota"); };
+  } });
+  t.after(() => delivery.stop());
+  delivery.enqueue("sent", content);
+  await assert.rejects(delivery.flush(), /quota/);
+  store.setItem = save;
+  delivery.enqueue("sent", content);
+  await delivery.flush();
+  assert.equal(sends, 1);
+});
+
 test("补发汇总失败保留整批，重试成功后不再补发", async (t) => {
   let attempts = 0;
   let failing = true;
@@ -429,23 +492,23 @@ test("第一次建立最新基线，重新启动保留已有断点，不重新�
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     calls++;
     assert.equal(new Headers(init.headers).get("Authorization"), "Bearer test-token");
-    return new Response(JSON.stringify([{ agentSequence: 8 }, { agentSequence: 10 }]));
+    return new Response(JSON.stringify({ lastAgentSequence: calls === 1 ? 10 : 50 }));
   });
-  const first = await initializeMobileStreamCursor(store, "pc1", "/v1/events", "test-token", new AbortController().signal);
-  assert.equal(first, "10");
+  const first = await initializeMobileStreamCursor(store, "pc1", "/overview", "test-token", new AbortController().signal);
+  assert.deepEqual(first, { cursor: "10", replayThrough: 10 });
   assert.equal(readMobileNotificationBaseline(store, "pc1"), "10");
   assert.equal(calls, 1);
   saveMobileStreamCursor(store, "pc1", "15");
-  assert.equal(await initializeMobileStreamCursor(store, "pc1", "/v1/events", "test-token", new AbortController().signal), "15");
+  assert.deepEqual(await initializeMobileStreamCursor(store, "pc1", "/overview", "test-token", new AbortController().signal), { cursor: "15", replayThrough: 50 });
   assert.equal(readMobileNotificationBaseline(store, "pc1"), "10", "首次基线不随断点推进");
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
 });
 
-test("已有断点迁移时以该断点建立通知基线，不请求最新历史", async (t) => {
+test("概览读取失败时仍用已有断点建立通知基线", async (t) => {
   const store = memoryStore();
   saveMobileStreamCursor(store, "pc1", "15");
-  t.mock.method(globalThis, "fetch", async () => { throw new Error("不应请求历史"); });
-  assert.equal(await initializeMobileStreamCursor(store, "pc1", "/v1/events", "test-token", new AbortController().signal), "15");
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("概览读取失败"); });
+  assert.deepEqual(await initializeMobileStreamCursor(store, "pc1", "/overview", "test-token", new AbortController().signal), { cursor: "15", replayThrough: 15 });
   assert.equal(readMobileNotificationBaseline(store, "pc1"), "15");
 });
 
@@ -454,27 +517,27 @@ test("基线写入后断点保存失败，重试仍从原基线恢复而不跳�
   let calls = 0;
   t.mock.method(globalThis, "fetch", async () => {
     calls++;
-    return new Response(JSON.stringify([{ agentSequence: calls === 1 ? 10 : 200 }]));
+    return new Response(JSON.stringify({ lastAgentSequence: calls === 1 ? 10 : 200 }));
   });
   const save = store.setItem;
   store.setItem = (key, value) => { if (key.startsWith("milevia.stream-cursor")) throw new Error("quota"); save(key, value); };
-  await assert.rejects(initializeMobileStreamCursor(store, "pc1", "/v1/events", "test-token", new AbortController().signal), /quota/);
+  await assert.rejects(initializeMobileStreamCursor(store, "pc1", "/overview", "test-token", new AbortController().signal), /quota/);
   assert.equal(readMobileNotificationBaseline(store, "pc1"), "10");
   assert.equal(readMobileStreamCursor(store, "pc1"), null);
   store.setItem = save;
-  assert.equal(await initializeMobileStreamCursor(store, "pc1", "/v1/events", "test-token", new AbortController().signal), "10");
-  assert.equal(calls, 1);
+  assert.deepEqual(await initializeMobileStreamCursor(store, "pc1", "/overview", "test-token", new AbortController().signal), { cursor: "10", replayThrough: 200 });
+  assert.equal(calls, 2);
 });
 
 test("空实例保存零断点，基线请求失败或返回无效格式时不写断点", async (t) => {
   const store = memoryStore();
   let mode = "empty";
-  t.mock.method(globalThis, "fetch", async () => mode === "error" ? new Response("error", { status: 503 }) : new Response(JSON.stringify(mode === "empty" ? [] : {})));
-  assert.equal(await initializeMobileStreamCursor(store, "empty", "/v1/events", "test-token", new AbortController().signal), "0");
+  t.mock.method(globalThis, "fetch", async () => mode === "error" ? new Response("error", { status: 503 }) : new Response(JSON.stringify(mode === "empty" ? { lastAgentSequence: 0 } : {})));
+  assert.deepEqual(await initializeMobileStreamCursor(store, "empty", "/overview", "test-token", new AbortController().signal), { cursor: "0", replayThrough: 0 });
   mode = "error";
-  await assert.rejects(initializeMobileStreamCursor(store, "failure", "/v1/events", "test-token", new AbortController().signal), /503/);
+  await assert.rejects(initializeMobileStreamCursor(store, "failure", "/overview", "test-token", new AbortController().signal), /503/);
   assert.equal(readMobileStreamCursor(store, "failure"), null);
   mode = "invalid";
-  await assert.rejects(initializeMobileStreamCursor(store, "invalid", "/v1/events", "test-token", new AbortController().signal), /格式无效/);
+  await assert.rejects(initializeMobileStreamCursor(store, "invalid", "/overview", "test-token", new AbortController().signal), /格式无效/);
   assert.equal(readMobileStreamCursor(store, "invalid"), null);
 });

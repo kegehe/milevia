@@ -805,17 +805,28 @@ func TestProjectBotChatOpensNewBaseline(t *testing.T) {
 }
 
 func TestProjectBotAgentSettings(t *testing.T) {
+	t.Setenv("CODEX_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("OPENAI_BASE_URL", "")
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
 	s := projectBotTestServer(t, t.TempDir())
 	binary := filepath.Join(t.TempDir(), "claude.exe")
 	if err := os.WriteFile(binary, []byte("fixture"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	s.runner = &claudeCLIRunner{config: Config{ClaudePath: binary}}
-	setAuth := func(state agentAuthState) {
+	codex := filepath.Join(t.TempDir(), "codex.exe")
+	if err := os.WriteFile(codex, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.codexRunner = &codexCLIRunner{config: Config{CodexPath: codex}}
+	setAuth := func(claudeState, codexState agentAuthState) {
 		s.agentAuthMu.Lock()
 		defer s.agentAuthMu.Unlock()
 		s.agentAuths = map[agentAuthKey]agentAuthReading{
-			{runnerID: s.localRunnerID(), agentID: projectBotDefaultAgent}: {state: state, at: time.Now()},
+			{runnerID: s.localRunnerID(), agentID: projectBotDefaultAgent}: {state: claudeState, at: time.Now()},
+			{runnerID: s.localRunnerID(), agentID: projectBotCodexAgent}:   {state: codexState, at: time.Now()},
 		}
 	}
 	h := s.routes()
@@ -840,37 +851,58 @@ func TestProjectBotAgentSettings(t *testing.T) {
 		}
 		return byID
 	}
-	setAuth(agentAuthLoggedIn)
+	setAuth(agentAuthLoggedIn, agentAuthLoggedIn)
 	options := readOptions()
-	if len(options) != len(agentCatalog()) || !options[projectBotDefaultAgent].Available {
-		t.Fatalf("catalog or Claude availability is invalid: %+v", options)
+	if len(options) != 2 || !options[projectBotDefaultAgent].Available || !options[projectBotCodexAgent].Available {
+		t.Fatalf("unexpected Bot Agent options: %+v", options)
 	}
-	for id, option := range options {
-		if id != projectBotDefaultAgent && (option.Available || option.Reason == "") {
-			t.Fatalf("unintegrated Agent %q = %+v", id, option)
-		}
-	}
-	request(http.MethodPut, "/settings", `{"agentId":"codex"}`, 409)
 	request(http.MethodPut, "/settings", `{"agentId":"qoder"}`, 409)
 	request(http.MethodPut, "/settings", `{"agentId":"unknown"}`, 400)
-	setAuth(agentAuthLoggedOut)
+	setAuth(agentAuthLoggedIn, agentAuthLoggedOut)
+	request(http.MethodPut, "/settings", `{"agentId":"codex"}`, 409)
+	t.Setenv("OPENAI_API_KEY", "fixture-key")
+	if option := readOptions()[projectBotCodexAgent]; !option.Available {
+		t.Fatalf("Codex with an environment key was not selectable: %+v", option)
+	}
+	request(http.MethodPut, "/settings", `{"agentId":"codex"}`, 200)
+	t.Setenv("OPENAI_API_KEY", "")
+	setAuth(agentAuthLoggedOut, agentAuthConfigured)
 	if option := readOptions()[projectBotDefaultAgent]; option.Available || !strings.Contains(option.Reason, "登录") {
 		t.Fatalf("logged-out Claude was selectable: %+v", option)
 	}
 	request(http.MethodPut, "/settings", `{"agentId":"claude-code"}`, 409)
-	setAuth(agentAuthConfigured)
-	request(http.MethodPut, "/settings", `{"enabled":true,"agentId":"claude-code"}`, 200)
+	request(http.MethodPut, "/settings", `{"enabled":true,"agentId":"codex"}`, 200)
 	request(http.MethodPut, "/settings", `{"rules":"format results"}`, 200)
 	var assignment projectBotAssignment
 	w := request(http.MethodPost, "/assignments", `{"text":"Read README","clientRequestId":"agent-selection"}`, 202)
-	if err := json.Unmarshal(w.Body.Bytes(), &assignment); err != nil || assignment.AgentID != projectBotDefaultAgent {
+	if err := json.Unmarshal(w.Body.Bytes(), &assignment); err != nil || assignment.AgentID != projectBotCodexAgent {
 		t.Fatalf("new conversation did not retain its Agent: %+v %v", assignment, err)
+	}
+	setAuth(agentAuthLoggedIn, agentAuthConfigured)
+	request(http.MethodPut, "/settings", `{"agentId":"claude-code"}`, 200)
+	w = request(http.MethodGet, "/assignments/"+assignment.ID, "", 200)
+	var detail struct{ Assignment projectBotAssignment }
+	if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil || detail.Assignment.AgentID != projectBotCodexAgent {
+		t.Fatalf("existing conversation Agent changed: %+v %v", detail.Assignment, err)
 	}
 	if err := os.Remove(binary); err != nil {
 		t.Fatal(err)
 	}
 	if option := readOptions()[projectBotDefaultAgent]; option.Available || !strings.Contains(option.Reason, "安装") {
 		t.Fatalf("missing Claude was selectable: %+v", option)
+	}
+	if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte(`model_provider = 'custom'`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if option := readOptions()[projectBotCodexAgent]; option.Available || !strings.Contains(option.Reason, "自定义服务商") {
+		t.Fatalf("custom provider could silently fall back: %+v", option)
+	}
+	request(http.MethodPut, "/settings", `{"agentId":"codex"}`, 409)
+	if err := os.Remove(codex); err != nil {
+		t.Fatal(err)
+	}
+	if option := readOptions()[projectBotCodexAgent]; option.Available || !strings.Contains(option.Reason, "安装") {
+		t.Fatalf("missing Codex was selectable: %+v", option)
 	}
 }
 

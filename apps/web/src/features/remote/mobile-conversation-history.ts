@@ -2,16 +2,17 @@ import { asRecord } from "../../lib/api";
 import { latestCheckpointVisibility, type CheckpointVisibility } from "../../lib/conversation-cutoff";
 import { isPendingConversationID } from "../../lib/conversation-mutations";
 
-export type ConversationHistoryPage<M> = CheckpointVisibility & { messages: M[]; nextCursor: string; hasMore: boolean; loading: boolean; error: string };
+export type ConversationHistoryPage<M> = CheckpointVisibility & { messages: M[]; nextCursor: string; pageSize?: number; hasMore: boolean; loading: boolean; error: string };
 export type HistoryState<M, I> = {
   pages: Record<string, ConversationHistoryPage<M>>;
   directory: I[] | null;
   directoryProjectID: string;
+  directoryCursor: string;
   directoryLoading: boolean;
   directoryError: string;
 };
 export type HistoryAdapters<M, I> = {
-  request: (projectID: string, conversationID: string, op: string, params: Record<string, string>, timeoutMs: number) => Promise<{ ok: boolean; status?: number; error?: string; data?: unknown }>;
+  request: (projectID: string, conversationID: string, op: string, params: Record<string, string>, timeoutMs: number, signal?: AbortSignal) => Promise<{ ok: boolean; status?: number; error?: string; data?: unknown }>;
   messages: (value: unknown) => M[];
   index: (value: unknown) => I | null;
   merge: (previous: M[], next: M[]) => M[];
@@ -25,15 +26,14 @@ export type HistoryAdapters<M, I> = {
 // 一个控制器只服务一台设备上的一个项目。请求不能在 await 后换用新设备的适配器。
 export function createMobileConversationHistory<M, I>(options: HistoryAdapters<M, I> & {
   isCurrent: () => boolean;
-  schedule: (callback: () => void) => () => void;
 }) {
-  let state: HistoryState<M, I> = { pages: {}, directory: null, directoryProjectID: "", directoryLoading: false, directoryError: "" };
+  let state: HistoryState<M, I> = { pages: {}, directory: null, directoryProjectID: "", directoryCursor: "", directoryLoading: false, directoryError: "" };
   let active = true;
   let generation = 0;
   let directoryGeneration = 0;
   const listeners = new Set<() => void>();
-  const loads = new Map<string, { promise: Promise<void>; cancelContinuation?: () => void }>();
-  const scheduled = new Set<() => void>();
+  const loads = new Map<string, { controller: AbortController; promise: Promise<void> }>();
+  let directoryRequest: AbortController | undefined;
   const current = (epoch: number) => active && generation === epoch && options.isCurrent();
   const publish = (patch: Partial<HistoryState<M, I>>) => {
     state = { ...state, ...patch };
@@ -46,22 +46,21 @@ export function createMobileConversationHistory<M, I>(options: HistoryAdapters<M
   const load = (projectID: string, conversationID: string, cursor = "", initialPageSize = 50, restart = false): Promise<void> => {
     const epoch = generation;
     if (!current(epoch) || !projectID || !conversationID || isPendingConversationID(conversationID)) return Promise.resolve();
-    // 整条会话链只有一个所有者，缩页重试与自动续页都在这条链内完成。
+    // 同一会话的缩页重试共用一个请求。回退后的首屏可以取代在途旧页。
     const key = JSON.stringify([projectID, conversationID]);
     const pending = loads.get(key);
     if (pending && !restart) return pending.promise;
-    pending?.cancelContinuation?.();
-    const flight: { promise: Promise<void>; cancelContinuation?: () => void } = { promise: Promise.resolve() };
+    pending?.controller.abort();
+    const controller = new AbortController();
     const valid = () => current(epoch) && loads.get(key) === flight;
     const run = async () => {
       let next = cursor;
-      let pageSize = initialPageSize;
-      const visited = new Set<string>();
+      let pageSize = cursor ? state.pages[conversationID]?.pageSize ?? initialPageSize : initialPageSize;
       try {
         while (valid()) {
           const params: Record<string, string> = { limit: String(pageSize), messagesOnly: "true" };
           if (next) params.cursor = next;
-          const reply = await options.request(projectID, conversationID, "conversation.history", params, 30_000);
+          const reply = await options.request(projectID, conversationID, "conversation.history", params, 30_000, controller.signal);
           if (!valid()) return;
           if (!reply.ok && reply.status === 413 && pageSize > 1) {
             pageSize = Math.max(1, Math.floor(pageSize / 2));
@@ -69,6 +68,7 @@ export function createMobileConversationHistory<M, I>(options: HistoryAdapters<M
           }
           if (!reply.ok) throw new Error(reply.error || "无法读取会话历史");
           const page = asRecord(reply.data);
+          if (!Array.isArray(page.messages)) throw new Error("电脑端返回了无效的会话历史");
           const receivedBoundary = {
             messagesCutoff: typeof page?.messagesCutoff === "string" ? page.messagesCutoff : undefined,
             messagesVisibleAfter: typeof page?.messagesVisibleAfter === "string" ? page.messagesVisibleAfter : undefined,
@@ -82,7 +82,6 @@ export function createMobileConversationHistory<M, I>(options: HistoryAdapters<M
             previous?.messagesCutoff !== boundary.messagesCutoff)) {
             // 旧游标可能已经跨过新版的首屏，必须从首屏重新查询。
             updatePage(conversationID, { ...boundary, messages: [], nextCursor: "", hasMore: false });
-            visited.clear();
             next = "";
             continue;
           }
@@ -90,62 +89,54 @@ export function createMobileConversationHistory<M, I>(options: HistoryAdapters<M
           const messages = options.filterRewound ? options.filterRewound(merged, boundary?.messagesCutoff, boundary?.messagesVisibleAfter) : merged;
           const nextCursor = typeof page?.nextCursor === "string" ? page.nextCursor : "";
           const hasMore = page?.hasMoreMessages === true && Boolean(nextCursor);
-          visited.add(next);
+          if (hasMore && nextCursor === next) throw new Error("电脑端返回了重复的历史游标，请稍后重试");
           updatePage(conversationID, {
             messages,
             messagesCutoff: boundary?.messagesCutoff,
             messagesVisibleAfter: boundary?.messagesVisibleAfter,
-            nextCursor, hasMore, loading: hasMore, error: "",
+            nextCursor, pageSize, hasMore, loading: false, error: "",
           });
-          if (!hasMore) return;
-          if (visited.has(nextCursor)) throw new Error("电脑端返回了重复的历史游标，请稍后重试");
-          next = nextCursor;
-          // 首屏先落地，再给浏览器一次绘制机会。取消后唤醒等待者以释放整条链。
-          await new Promise<void>((resolve) => {
-            const finish = () => { scheduled.delete(cancel); flight.cancelContinuation = undefined; resolve(); };
-            const stop = options.schedule(finish);
-            const cancel = () => { stop(); finish(); };
-            scheduled.add(cancel);
-            flight.cancelContinuation = cancel;
-          });
+          return;
         }
       } catch (cause) {
         if (valid()) updatePage(conversationID, { loading: false, error: cause instanceof Error ? cause.message : "无法读取会话历史" });
       }
     };
-    flight.promise = Promise.resolve().then(run).finally(() => { if (loads.get(key) === flight) loads.delete(key); });
+    const flight = { controller, promise: Promise.resolve().then(run).finally(() => { if (loads.get(key) === flight) loads.delete(key); }) };
     loads.set(key, flight);
-    updatePage(conversationID, { loading: true, error: "" });
+    updatePage(conversationID, { loading: true, error: "", nextCursor: cursor });
     return flight.promise;
   };
-  const loadDirectory = async (projectID: string) => {
+  const loadDirectory = async (projectID: string, cursor = "") => {
     const epoch = generation;
     if (!current(epoch) || !projectID) return;
+    directoryRequest?.abort();
+    const controller = new AbortController();
+    directoryRequest = controller;
     const requestGeneration = ++directoryGeneration;
     const valid = () => current(epoch) && directoryGeneration === requestGeneration;
     publish({ directoryLoading: true, directoryError: "" });
     try {
-      const collected: I[] = [];
-      const visited = new Set<string>();
-      let cursor = "";
-      do {
-        visited.add(cursor);
-        const reply = await options.request(projectID, "", "conversation.list", cursor ? { limit: "100", cursor } : { limit: "100" }, 20_000);
-        if (!valid()) return;
-        if (!reply.ok) throw new Error(reply.error || "无法读取电脑端会话目录");
-        const page = asRecord(reply.data);
-        for (const entry of Array.isArray(page?.items) ? page.items : []) {
-          const item = options.index(entry);
-          if (item) collected.push(item);
-        }
-        cursor = typeof page?.nextCursor === "string" ? page.nextCursor : "";
-        if (cursor && visited.has(cursor)) throw new Error("电脑端返回了重复的会话目录游标，请稍后重试");
-      } while (cursor);
-      publish({ directory: collected, directoryProjectID: projectID });
+      const reply = await options.request(projectID, "", "conversation.list", cursor ? { limit: "100", cursor } : { limit: "100" }, 20_000, controller.signal);
+      if (!valid()) return;
+      if (!reply.ok) throw new Error(reply.error || "无法读取电脑端会话目录");
+      const page = asRecord(reply.data);
+      if (!Array.isArray(page.items)) throw new Error("电脑端返回了无效的会话目录");
+      const nextCursor = typeof page?.nextCursor === "string" ? page.nextCursor : "";
+      if (nextCursor && nextCursor === cursor) throw new Error("电脑端返回了重复的会话目录游标，请稍后重试");
+      const collected = cursor && state.directoryProjectID === projectID ? [...(state.directory ?? [])] : [];
+      for (const entry of page.items) {
+        const item = options.index(entry);
+        if (item) collected.push(item);
+      }
+      publish({ directory: collected, directoryProjectID: projectID, directoryCursor: nextCursor });
     } catch (cause) {
       if (valid()) publish({ directoryError: cause instanceof Error ? cause.message : "无法读取电脑端会话目录" });
     } finally {
-      if (valid()) publish({ directoryLoading: false });
+      if (valid()) {
+        directoryRequest = undefined;
+        publish({ directoryLoading: false });
+      }
     }
   };
   return {
@@ -156,8 +147,9 @@ export function createMobileConversationHistory<M, I>(options: HistoryAdapters<M
     dispose: () => {
       active = false;
       generation += 1;
-      scheduled.forEach((cancel) => cancel());
-      scheduled.clear();
+      directoryRequest?.abort();
+      directoryRequest = undefined;
+      for (const { controller } of loads.values()) controller.abort();
       loads.clear();
     },
   };

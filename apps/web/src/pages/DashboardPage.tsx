@@ -1,6 +1,7 @@
 // 项目列表页 — 从 App.tsx ProjectDashboard 提取
 
 import { useEffect, useState, useRef, useCallback, useMemo, type DragEvent } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
 import { useNavigate } from "react-router-dom";
 import { useProjectContext } from "../stores/useProjectStore";
@@ -72,6 +73,7 @@ export default function DashboardPage() {
   const [query, setQuery] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<Project | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [openingAssistant, setOpeningAssistant] = useState(false);
 
   useEffect(() => {
     void refreshProjects().catch(() => undefined);
@@ -275,6 +277,19 @@ export default function DashboardPage() {
     }
   };
 
+  const openDesktopAssistant = async () => {
+    if (openingAssistant) return;
+    setOpeningAssistant(true);
+    try {
+      await invoke("open_desktop_assistant");
+    } catch (cause) {
+      const description = cause instanceof Error ? cause.message : typeof cause === "string" ? cause : undefined;
+      toast.error("无法打开桌面助手", { description });
+    } finally {
+      setOpeningAssistant(false);
+    }
+  };
+
   // onDragOver 挂在 <main>（不是 grid）上：拖拽途中指针常常落在页头或留白里，
   // 只有挂在整页上才记得到那些位置的纵坐标，贴边滚动才不会在半路「断线」。
   return <main className="app-shell" onDragOver={trackDragPointer}>
@@ -282,8 +297,7 @@ export default function DashboardPage() {
     <header className={`dashboard-bar${desktop ? " dashboard-bar-fixed" : ""}`}>
       <a className="brand" href="/"><img className="brand-mark" src="/milevia-mark.svg" width="42" height="42" alt="" /><span className="brand-word"><strong>Mile</strong><em>via</em></span></a>
       <div className="dashboard-actions">
-        {/* 方案 A 图标化降噪：桌面端（>820px）次要入口只露图标（.action-label 由 CSS 收起，
-            title 承担悬停提示）；≤820px 标签重新显示，触屏上不依赖悬停。 */}
+        {/* 桌面端的次要入口使用图标，窄屏网页保留文字供触屏用户识别。 */}
         <NotificationCenter />
         <button type="button" className="dashboard-action dashboard-action-settings secondary" title="设置" aria-label="设置" onClick={() => navigate("/settings")}><SettingsIcon /></button>
         <button type="button" className="dashboard-action dashboard-action-remote secondary" title="远程控制" aria-label="远程控制" onClick={() => navigate("/mobile")}><RemotePairingIcon /><span className="action-label">远程控制</span></button>
@@ -291,7 +305,10 @@ export default function DashboardPage() {
         <button className="dashboard-action dashboard-action-mcp secondary" title="MCP连接" aria-label="MCP连接" onClick={() => navigate("/mcp-manager")}><McpIcon /><span className="action-label">MCP连接</span></button>
         <button className="dashboard-action dashboard-action-cli-tools secondary" title="Cli管理" aria-label="Cli管理" onClick={() => navigate("/cli-tools")}><CliToolsIcon /><span className="action-label">Cli管理</span></button>
         <button type="button" className="dashboard-action dashboard-action-plugins secondary" title="插件" aria-label="插件" onClick={() => navigate("/plugins")}><PluginsIcon /><span className="action-label">插件</span></button>
-        <button className="dashboard-action dashboard-action-import primary" onClick={() => navigate("/projects/import")}><ImportProjectIcon /><span>加载项目</span></button>
+        <div className="dashboard-launch-actions">
+          {desktop && <button type="button" className="dashboard-action secondary" aria-disabled={openingAssistant} onClick={openDesktopAssistant}>桌面助手</button>}
+          <button className="dashboard-action dashboard-action-import primary" onClick={() => navigate("/projects/import")}><ImportProjectIcon /><span>加载项目</span></button>
+        </div>
       </div>
     </header>
     <section className="project-dashboard command-dashboard">

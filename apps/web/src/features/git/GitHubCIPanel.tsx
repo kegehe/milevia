@@ -4,31 +4,11 @@ import { ExternalLink } from "../../components/ExternalLink";
 import type { APIError } from "../../lib/api";
 import { isDesktop, openExternal } from "../../lib/runtime";
 import CustomSelect from "../../components/CustomSelect";
+import { GitHubActionsDetail, GitHubWorkflowDispatch } from "./GitHubActionsDetail";
+import { GitHubCreatePullForm, GitHubPullDetailPanel } from "./GitHubPullWorkbench";
+import type { GitHubRequest as Request, GitHubRemote as Remote, GitHubPull as Pull, GitHubRun as WorkflowRun, GitHubRunTarget, GitHubSourcePush } from "./github-workbench-model";
 
-type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
-type Remote = { name: string; repo: string };
-type Pull = {
-  number: number;
-  title: string;
-  draft: boolean;
-  head: { ref: string; sha: string; repo?: { full_name: string } | null };
-  base: { ref: string };
-};
-type Check = { id: string; name: string; status: string; conclusion?: string; app?: string; url?: string };
-type WorkflowRun = {
-  id: number;
-  name: string;
-  displayTitle?: string;
-  event: string;
-  status: string;
-  conclusion?: string;
-  headBranch?: string;
-  headSHA?: string;
-  htmlURL?: string;
-  createdAt?: string;
-  runNumber: number;
-  runAttempt: number;
-};
+type Check = { id: string; name: string; status: string; conclusion?: string; app?: string; url?: string; required?: boolean; runId?: number; jobId?: number };
 type Target = { conversationId: string; title: string; branch: string; head: string; dirty: boolean; blocked: string };
 type Preview = {
   check: Check;
@@ -76,15 +56,21 @@ function checkURL(value?: string) {
   }
 }
 
-export function GitHubCIPanel({ projectID, conversationId, localBranch, request }: {
+export function GitHubCIPanel({ view, pushRevision, projectID, conversationId, localBranch, request, onViewChange, onPush }: {
+  view: "pr" | "ci";
+  pushRevision: number;
   projectID: string;
   conversationId?: string;
   localBranch?: string;
   request: Request;
+  onViewChange: (view: "pr" | "ci") => void;
+  onPush: (push: GitHubSourcePush) => void;
 }) {
   const apiRoot = `/api/projects/${encodeURIComponent(projectID)}/github`;
   const [remotes, setRemotes] = useState<Remote[] | null>(null);
   const [remoteName, setRemoteName] = useState("");
+  const [run, setRun] = useState<GitHubRunTarget>();
+  const [pullNumber, setPullNumber] = useState<number>();
   const [revision, setRevision] = useState(0);
   const [remoteError, setRemoteError] = useState<APIError | null>(null);
 
@@ -105,25 +91,25 @@ export function GitHubCIPanel({ projectID, conversationId, localBranch, request 
 
   function refresh() {
     setRemotes(null);
+    setRun(undefined);
+    setPullNumber(undefined);
     setRemoteError(null);
     setRevision((value) => value + 1);
   }
 
   const remote = remotes?.find((remote) => remote.name === remoteName);
-  return <section id="git-view-github" className="github-ci" role="tabpanel" aria-labelledby="git-tab-github">
+  return <section id={`git-view-${view}`} className="github-ci" role="tabpanel" aria-labelledby={`git-tab-${view}`}>
     <div className="github-ci-toolbar github-ci-repository">
       {remotes && remotes.length > 1 ? <label><span>GitHub 仓库</span>
-        <CustomSelect value={remoteName} onChange={value => setRemoteName(value)} options={remotes.map((item) => ({ value: item.name, label: (item.name) + ("· ") + (item.repo) }))} />
+        <CustomSelect value={remoteName} onChange={(value) => { setRemoteName(value); setRun(undefined); setPullNumber(undefined); }} options={remotes.map((item) => ({ value: item.name, label: (item.name) + ("· ") + (item.repo) }))} />
       </label> : <strong>{remote?.repo || "GitHub"}</strong>}
       <button type="button" className="secondary" onClick={refresh} disabled={!remotes && !remoteError}>刷新仓库</button>
     </div>
     {remoteError ? <p className="github-ci-note" role="alert">{remoteError.message}</p>
       : !remotes ? <p className="github-ci-note" role="status">正在识别 GitHub 仓库…</p>
       : !remote ? <p className="github-ci-note">当前项目没有 GitHub 远端。添加 github.com 的远端后刷新。</p>
-      : <>
-        <GitHubActions key={`actions:${apiRoot}:${remote.name}:${remote.repo}`} request={request} apiRoot={apiRoot} remote={remote} />
-        <GitHubPulls key={`pulls:${apiRoot}:${remote.name}:${remote.repo}`} request={request} apiRoot={apiRoot} projectID={projectID} remote={remote} localBranch={localBranch} conversationId={conversationId} />
-      </>}
+      : view === "ci" ? <GitHubActions key={`actions:${apiRoot}:${remote.name}:${remote.repo}`} request={request} apiRoot={apiRoot} remote={remote} localBranch={localBranch} conversationId={conversationId} target={run} onRun={setRun} onPull={(number) => { setPullNumber(number); onViewChange("pr"); }} />
+      : <GitHubPulls key={`pulls:${apiRoot}:${remote.name}:${remote.repo}`} request={request} apiRoot={apiRoot} projectID={projectID} remote={remote} conversationId={conversationId} selection={pullNumber} onSelect={setPullNumber} onRun={(target) => { setRun(target); onViewChange("ci"); }} onPush={onPush} pushRevision={pushRevision} />}
   </section>;
 }
 
@@ -164,20 +150,69 @@ function formatActionRunTime(value?: string) {
   return new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" }).format(timestamp);
 }
 
-function GitHubActions({ request, apiRoot, remote }: { request: Request; apiRoot: string; remote: Remote }) {
+function GitHubActions({ request, apiRoot, remote, localBranch, conversationId, target, onRun, onPull }: {
+  request: Request;
+  apiRoot: string;
+  remote: Remote;
+  localBranch?: string;
+  conversationId?: string;
+  target?: GitHubRunTarget;
+  onRun: (target?: GitHubRunTarget) => void;
+  onPull: (number: number) => void;
+}) {
   const [runs, setRuns] = useState<WorkflowRun[] | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [page, setPage] = useState(1);
   const [error, setError] = useState<APIError | null>(null);
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [event, setEvent] = useState("");
+  const [workflow, setWorkflow] = useState("");
+  const [workflowPage, setWorkflowPage] = useState(0);
+  const [workflowLoading, setWorkflowLoading] = useState(false);
+  const [workflowRevision, setWorkflowRevision] = useState(0);
+  const [workflowOptions, setWorkflowOptions] = useState<{ id: number; name: string }[]>([]);
+  const [moreWorkflows, setMoreWorkflows] = useState(false);
+  const [workflowNotice, setWorkflowNotice] = useState("");
+  const [status, setStatus] = useState("");
+  const [branchInput, setBranchInput] = useState("");
+  const [branch, setBranch] = useState("");
+  const [dispatch, setDispatch] = useState(false);
+  const [feedback, setFeedback] = useState("");
   const repoQuery = new URLSearchParams({ remote: remote.name, repo: remote.repo }).toString();
+  const filterQuery = new URLSearchParams();
+  if (event) filterQuery.set("event", event);
+  if (workflow) filterQuery.set("workflow", workflow);
+  if (status) filterQuery.set("status", status);
+  if (branch) filterQuery.set("branch", branch);
+  const filters = filterQuery.toString();
+  const runListOpen = !target && !dispatch;
 
   useEffect(() => {
+    if (!workflowPage || !runListOpen) return;
+    const controller = new AbortController();
+    setWorkflowLoading(true);
+    setWorkflowNotice("");
+    const url = apiRoot + "/actions/workflows?" + repoQuery + "&page=" + workflowPage;
+    void request<{ items: { id: number; name: string }[]; hasMore: boolean }>(url, { signal: controller.signal }).then((result) => {
+      if (controller.signal.aborted) return;
+      setWorkflowOptions((previous) => workflowPage === 1 ? result.items : [...previous, ...result.items.filter((item) => !previous.some((entry) => item.id === entry.id))]);
+      setMoreWorkflows(result.hasMore);
+    }).catch((cause) => {
+      if (!controller.signal.aborted) setWorkflowNotice(asError(cause).message);
+    }).finally(() => {
+      if (!controller.signal.aborted) setWorkflowLoading(false);
+    });
+    return () => controller.abort();
+  }, [apiRoot, repoQuery, request, runListOpen, workflowPage, workflowRevision]);
+
+  useEffect(() => {
+    if (!runListOpen) return;
     const controller = new AbortController();
     setLoading(true);
     setError(null);
-    void request<{ runs: WorkflowRun[]; hasMore: boolean }>(`${apiRoot}/actions/runs?${repoQuery}&page=${page}`, { signal: controller.signal }).then((response) => {
+    const url = apiRoot + "/actions/runs?" + repoQuery + "&page=" + page + (filters ? "&" + filters : "");
+    void request<{ runs: WorkflowRun[]; hasMore: boolean }>(url, { signal: controller.signal }).then((response) => {
       if (controller.signal.aborted) return;
       setRuns((previous) => {
         if (page === 1) return response.runs;
@@ -193,7 +228,7 @@ function GitHubActions({ request, apiRoot, remote }: { request: Request; apiRoot
       }
     });
     return () => controller.abort();
-  }, [apiRoot, page, repoQuery, request, revision]);
+  }, [apiRoot, filters, page, repoQuery, request, revision, runListOpen]);
 
   function refresh() {
     setRuns(null);
@@ -204,26 +239,65 @@ function GitHubActions({ request, apiRoot, remote }: { request: Request; apiRoot
     setRevision((value) => value + 1);
   }
 
+  if (target) {
+    return <GitHubActionsDetail key={target.runId} request={request} apiRoot={apiRoot}
+      query={repoQuery} repo={remote.repo} target={target} conversationId={conversationId} onBack={() => { onRun(); refresh(); }}
+      onPull={onPull} onOperation={() => { onRun({ runId: target.runId }); refresh(); }} />;
+  }
+  if (dispatch) {
+    return <GitHubWorkflowDispatch request={request} url={apiRoot + "/actions/workflows"} query={repoQuery} repo={remote.repo}
+      defaultRef={localBranch} onClose={() => setDispatch(false)}
+      onDispatched={() => { setDispatch(false); setFeedback("GitHub 已接收触发请求。运行出现后可在列表中查看。"); refresh(); }} />;
+  }
+  if (error?.code === "github_auth_required" || error?.code === "github_permission" || error?.code === "github_not_found") {
+    return <GitHubConnect request={request} problem={error} reload={refresh} />;
+  }
+  if (error?.code === "github_cli_missing") return <GitHubCLISetup problem={error} reload={refresh} />;
+
   return <section className="github-ci-actions-panel" aria-labelledby="github-ci-actions-heading">
     <header className="github-ci-toolbar">
-      <div><h2 id="github-ci-actions-heading">最近的 GitHub Actions</h2><small>{remote.repo} · 包含 push、PR 和手动运行</small></div>
-      <button type="button" className="secondary" onClick={refresh} disabled={loading && !runs}>刷新 Actions</button>
+      <h2 id="github-ci-actions-heading">GitHub Actions</h2>
+      <div className="github-ci-actions">
+        <button type="button" className="secondary" onClick={refresh} disabled={loading && !runs}>刷新 Actions</button>
+        <button type="button" className="secondary" onClick={() => { setFeedback(""); setDispatch(true); }}>手动触发</button>
+      </div>
     </header>
+    <form className="github-ci-filters" onSubmit={(event) => {
+      event.preventDefault();
+      setBranch(branchInput.trim()); refresh();
+    }}>
+      <CustomSelect aria-label="触发事件" value={event} onChange={(value) => { setEvent(value); refresh(); }}
+        options={[{ value: "", label: "所有事件" }, { value: "push", label: "推送" }, { value: "pull_request", label: "PR" },
+          { value: "workflow_dispatch", label: "手动运行" }, { value: "schedule", label: "定时运行" }]} />
+      <CustomSelect aria-label="运行状态" value={status} onChange={(value) => { setStatus(value); refresh(); }}
+        options={[{ value: "", label: "所有状态" }, { value: "in_progress", label: "运行中" }, { value: "success", label: "成功" },
+          { value: "failure", label: "失败" }, { value: "queued", label: "排队中" }, { value: "cancelled", label: "已取消" }]} />
+      {workflowPage ? <CustomSelect aria-label="按工作流筛选" value={workflow}
+        options={[{ value: "", label: "所有工作流" }, ...workflowOptions.map((item) => ({ value: String(item.id), label: item.name }))]}
+        onChange={(value) => { setWorkflow(value); refresh(); }} />
+        : <button className="secondary" type="button" onClick={() => setWorkflowPage(1)}>按工作流筛选</button>}
+      {moreWorkflows && !workflowNotice && <button className="secondary" type="button" disabled={workflowLoading} onClick={() => setWorkflowPage((value) => value + 1)}>更多工作流</button>}
+      <input aria-label="按分支筛选" placeholder="分支名" maxLength={250} value={branchInput} onChange={(event) => setBranchInput(event.target.value)} />
+      <button type="submit" className="secondary">筛选分支</button>
+    </form>
+    {workflowNotice && <p className="github-ci-note" role="alert">{workflowNotice} <button className="secondary"
+      type="button" onClick={() => setWorkflowRevision((value) => value + 1)}>重试工作流列表</button></p>}
+    {feedback && <p className="github-ci-note" role="status">{feedback}</p>}
     {runs?.length ? <ul className="github-ci-action-list">{runs.map((run) => <li key={run.id}>
-          <div className="github-ci-action-main">
-            <span className={`github-ci-action-status ${actionRunTone(run)}`}>{actionRunLabel(run)}</span>
-            <strong title={run.displayTitle || run.name}>{run.name || run.displayTitle || "GitHub Actions"}</strong>
-            <small>{actionRunEventLabel(run.event)} · {run.headBranch || "分离 HEAD"} · #{run.runNumber} · {formatActionRunTime(run.createdAt)}</small>
-          </div>
-          {run.htmlURL ? <ExternalLink href={run.htmlURL} rel="noopener noreferrer">查看运行</ExternalLink> : null}
-        </li>)}</ul> : null}
+      <div className="github-ci-action-main">
+        <span className={"github-ci-action-status " + actionRunTone(run)}>{actionRunLabel(run)}</span>
+        <strong title={run.displayTitle || run.name}>{run.name || run.displayTitle || "GitHub Actions"}</strong>
+        <small>{actionRunEventLabel(run.event)} · {run.headBranch || "分离 HEAD"} · #{run.runNumber} · {formatActionRunTime(run.createdAt)}</small>
+      </div>
+      <button type="button" className="secondary" onClick={() => onRun({ runId: run.id })}>查看运行详情</button>
+    </li>)}</ul> : null}
     {error ? <p className="github-ci-note" role="alert">{error.message} <button className="secondary" type="button" onClick={() => {
       setLoading(true);
       setError(null);
       setRevision((value) => value + 1);
     }}>重试 Actions</button></p>
       : runs === null ? <p className="github-ci-note" role="status">正在读取 Actions 运行记录…</p>
-      : runs.length === 0 ? <p className="github-ci-note">这个仓库还没有可显示的 Actions 运行记录。</p>
+      : runs.length === 0 ? <p className="github-ci-note">没有符合条件的 Actions 运行记录。</p>
       : hasMore && <button className="secondary github-ci-load" type="button" disabled={loading} onClick={() => {
         setLoading(true);
         setPage((value) => value + 1);
@@ -231,26 +305,34 @@ function GitHubActions({ request, apiRoot, remote }: { request: Request; apiRoot
   </section>;
 }
 
-function GitHubPulls({ request, apiRoot, projectID, remote, localBranch, conversationId }: {
+function GitHubPulls({ request, apiRoot, projectID, remote, conversationId, selection, onSelect, onRun, onPush, pushRevision }: {
   request: Request;
   apiRoot: string;
   projectID: string;
   remote: Remote;
-  localBranch?: string;
   conversationId?: string;
+  selection?: number;
+  onSelect: (number?: number) => void;
+  onRun: (target: GitHubRunTarget) => void;
+  onPush: (push: GitHubSourcePush) => void;
+  pushRevision: number;
 }) {
   const repoQuery = new URLSearchParams({ remote: remote.name, repo: remote.repo }).toString();
+  const createQuery = new URLSearchParams(repoQuery);
+  if (conversationId) createQuery.set("conversationId", conversationId);
   const [pulls, setPulls] = useState<Pull[]>([]);
-  const [selection, setSelection] = useState<Pull | null>(null);
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(false);
   const [version, setVersion] = useState(0);
   const [pullError, setPullError] = useState<APIError | null>(null);
   const [loading, setLoading] = useState(true);
+  const [filter, setFilter] = useState("open");
+  const [creating, setCreating] = useState(false);
+  const [feedback, setFeedback] = useState("");
 
   useEffect(() => {
     const controller = new AbortController();
-    void request<{ pulls: Pull[]; hasMore: boolean }>(`${apiRoot}/pulls?${repoQuery}&page=${page}`, { signal: controller.signal }).then((response) => {
+    void request<{ pulls: Pull[]; hasMore: boolean }>(apiRoot + "/pulls?" + repoQuery + "&page=" + page + "&state=" + filter, { signal: controller.signal }).then((response) => {
       if (controller.signal.aborted) return;
       setPulls((previous) => page === 1 ? response.pulls : [...previous, ...response.pulls.filter((pull) => !previous.some((seen) => seen.number === pull.number))]);
       setHasMore(response.hasMore);
@@ -261,14 +343,12 @@ function GitHubPulls({ request, apiRoot, projectID, remote, localBranch, convers
       setLoading(false);
     });
     return () => controller.abort();
-  }, [apiRoot, page, repoQuery, request, version]);
+  }, [apiRoot, page, filter, repoQuery, request, version]);
 
   function reload() {
-    setSelection(null);
     setPage(1);
     retryPage();
   }
-
   function retryPage() {
     setPullError(null);
     setLoading(true);
@@ -278,35 +358,53 @@ function GitHubPulls({ request, apiRoot, projectID, remote, localBranch, convers
   if (pullError?.code === "github_auth_required" || pullError?.code === "github_permission" || pullError?.code === "github_not_found") {
     return <GitHubConnect request={request} problem={pullError} reload={reload} />;
   }
-  if (pullError?.code === "github_cli_missing") {
-    return <div className="github-ci-setup" role="alert">
-      <p>{pullError.message}</p>
-      <div className="github-ci-actions">
-        <ExternalLink href="https://cli.github.com/" rel="noopener noreferrer">安装 GitHub CLI</ExternalLink>
-        <button className="secondary" type="button" onClick={reload}>重新检查</button>
-      </div>
-    </div>;
-  }
+  if (pullError?.code === "github_cli_missing") return <GitHubCLISetup problem={pullError} reload={reload} />;
 
-  const ordered = [...pulls].sort((a, b) => Number(b.head.ref === localBranch) - Number(a.head.ref === localBranch));
-  if (!loading && !pullError && ordered.length === 0) {
-    return <p className="github-ci-placeholder">这个仓库目前没有开放的 PR。</p>;
-  }
-  return <div className="github-ci-grid">
-    <section className="github-ci-pulls" aria-labelledby="github-ci-pull-heading">
-      <h2 id="github-ci-pull-heading">开放的 PR</h2>
-      {ordered.length > 0 && <ul className="github-ci-list">
-        {ordered.map((pull) => <li key={pull.number}><button className="github-ci-pull" type="button" aria-pressed={selection?.number === pull.number} onClick={() => setSelection(pull)}>
-          <strong title={`#${pull.number} ${pull.title}`}>#{pull.number} {pull.title}</strong>
-          <small title={`${pull.head.ref} → ${pull.base.ref}`}><span>{pull.head.ref} → {pull.base.ref}</span>{pull.draft && <b>草稿</b>}{pull.head.ref === localBranch && <b>当前分支</b>}</small>
-        </button></li>)}
-      </ul>}
-      {pullError ? <p className="github-ci-note" role="alert">{pullError.message} {pullError.code !== "github_remote_changed" && <button className="secondary" type="button" onClick={retryPage}>重试</button>}</p>
-        : loading ? <p className="github-ci-note" role="status">正在读取 PR…</p>
-        : hasMore ? <button className="secondary github-ci-load" type="button" onClick={() => { setLoading(true); setPage((value) => value + 1); }}>加载更多 PR</button> : null}
-    </section>
-    {selection ? <GitHubChecks key={`${selection.number}:${selection.head.sha}`} request={request} apiRoot={apiRoot} projectID={projectID} repoQuery={repoQuery} repo={remote.repo} pull={selection} conversationId={conversationId} reloadPulls={reload} />
-      : ordered.length > 0 && <p className="github-ci-placeholder">选择一个 PR 查看 checks。</p>}
+  return <>
+    <div className="github-ci-toolbar">
+      <div className="github-ci-actions">
+        <CustomSelect aria-label="PR 状态" value={filter} onChange={(value) => { setFilter(value); onSelect(); setPulls([]); reload(); }}
+          options={[{ value: "open", label: "开放的 PR" }, { value: "closed", label: "已结束的 PR" }, { value: "all", label: "全部 PR" }]} disabled={creating} />
+        <button className="secondary" type="button" onClick={reload} disabled={loading}>刷新 PR 列表</button>
+      </div>
+      {!creating && <button type="button" className="primary" onClick={() => { setCreating(true); setFeedback(""); }}>新建 PR</button>}
+    </div>
+    {feedback && <p className="github-ci-note" role="status">{feedback}</p>}
+    {creating ? <GitHubCreatePullForm request={request} url={apiRoot + "/pulls?" + createQuery} repo={remote.repo}
+      onCancel={() => setCreating(false)} onPush={onPush} pushRevision={pushRevision} onCreated={(pull, message) => {
+        setCreating(false); setFeedback(message); setFilter("open"); onSelect(pull.number); reload();
+      }} />
+      : <div className="github-ci-grid">
+        <section className="github-ci-pulls" aria-label="PR 列表">
+          {pulls.length > 0 && <ul className="github-ci-list">
+            {pulls.map((pull) => <li key={pull.number}>
+              <button className="github-ci-pull" type="button" aria-pressed={selection === pull.number} onClick={() => { onSelect(pull.number); setFeedback(""); }}>
+                <strong title={"#" + pull.number + " " + pull.title}>#{pull.number} {pull.title}</strong>
+                <small><span>{pull.head.ref} → {pull.base.ref}</span>{pull.merged_at ? <b>已合并</b> : pull.state === "closed" ? <b>已关闭</b> : pull.draft ? <b>草稿</b> : null}</small>
+              </button>
+            </li>)}
+          </ul>}
+          {pullError ? <p className="github-ci-note" role="alert">{pullError.message} {pullError.code !== "github_remote_changed" && <button className="secondary" type="button" onClick={retryPage}>重试</button>}</p>
+            : loading ? <p className="github-ci-note" role="status">正在读取 PR…</p>
+            : pulls.length === 0 ? <p className="github-ci-note">{filter === "open" ? "这个仓库目前没有开放的 PR。" : "没有符合条件的 PR。"}</p>
+            : hasMore ? <button className="secondary github-ci-load" type="button" onClick={() => { setLoading(true); setPage((value) => value + 1); }}>加载更多 PR</button> : null}
+        </section>
+        {selection ? <GitHubPullDetailPanel key={selection} request={request} path={apiRoot + "/pulls/" + selection}
+          query={repoQuery} number={selection} repo={remote.repo} onChanged={reload}
+          renderChecks={(pull, refresh) => <GitHubChecks key={pull.head.sha} request={request} apiRoot={apiRoot} projectID={projectID}
+            repoQuery={repoQuery} pull={pull} conversationId={conversationId} reloadPulls={() => { reload(); refresh(); }} onRun={onRun} />} />
+          : pulls.length > 0 && <p className="github-ci-placeholder">选择一个 PR 查看详情。</p>}
+      </div>}
+  </>;
+}
+
+function GitHubCLISetup({ problem, reload }: { problem: APIError; reload: () => void }) {
+  return <div className="github-ci-setup" role="alert">
+    <p>{problem.message}</p>
+    <div className="github-ci-actions">
+      <ExternalLink href="https://cli.github.com/" rel="noopener noreferrer">安装 GitHub CLI</ExternalLink>
+      <button className="secondary" type="button" onClick={reload}>重新检查</button>
+    </div>
   </div>;
 }
 
@@ -418,15 +516,15 @@ function GitHubConnect({ request, problem, reload }: { request: Request; problem
   </div>;
 }
 
-function GitHubChecks({ request, apiRoot, projectID, repoQuery, repo, pull, conversationId, reloadPulls }: {
+function GitHubChecks({ request, apiRoot, projectID, repoQuery, pull, conversationId, reloadPulls, onRun }: {
   request: Request;
   apiRoot: string;
   projectID: string;
   repoQuery: string;
-  repo: string;
   pull: Pull;
   conversationId?: string;
   reloadPulls: () => void;
+  onRun: (target: GitHubRunTarget) => void;
 }) {
   const path = `${apiRoot}/pulls/${pull.number}`;
   const query = `${repoQuery}&head=${encodeURIComponent(pull.head.sha)}`;
@@ -460,9 +558,8 @@ function GitHubChecks({ request, apiRoot, projectID, repoQuery, repo, pull, conv
   const ordered = checks?.slice().sort((a, b) => Number(checkFailed(b)) - Number(checkFailed(a)));
   return <div className="github-ci-checks">
     <header className="github-ci-toolbar" ref={heading}>
-      <div className="github-ci-pr-heading"><h2>#{pull.number} {pull.title}</h2><small>{pull.head.repo?.full_name || repo}:{pull.head.ref} · <code>{pull.head.sha.slice(0, 10)}</code></small></div>
+      <h2>提交检查</h2>
       <div className="github-ci-actions">
-        <ExternalLink href={`https://github.com/${repo}/pull/${pull.number}`} rel="noopener noreferrer">在 GitHub 查看</ExternalLink>
         <button type="button" className="secondary" onClick={refreshChecks} disabled={!checks && !checksError}>刷新 checks</button>
       </div>
     </header>
@@ -475,9 +572,10 @@ function GitHubChecks({ request, apiRoot, projectID, repoQuery, repo, pull, conv
         return <li key={check.id}>
           <div className="github-ci-check-row">
             <span className={checkFailed(check) ? "github-ci-failed" : undefined}>{checkLabel(check)}</span>
-            <span title={check.name}>{check.name}{check.app && <small>{check.app}</small>}</span>
+            <span title={check.name}>{check.name}{check.required && <small>必需检查</small>}{check.app && <small>{check.app}</small>}</span>
+            <div className="github-ci-actions">{check.runId ? <button className="secondary" type="button" onClick={() => onRun({ runId: check.runId!, jobId: check.jobId })}>在 CI 查看</button> : null}
             {checkFailed(check) ? <button type="button" className="secondary" aria-expanded={expanded} aria-controls={selected ? "github-ci-failure" : undefined} onClick={() => setFailure({ checkId: check.id, expanded: !expanded })}>{expanded ? "收起" : "查看失败"}</button>
-              : checkURL(check.url) ? <ExternalLink href={checkURL(check.url)} rel="noopener noreferrer">详情</ExternalLink> : null}
+              : checkURL(check.url) ? <ExternalLink href={checkURL(check.url)} rel="noopener noreferrer">详情</ExternalLink> : null}</div>
           </div>
           {selected && <GitHubFailure key={conversationId || ""} expanded={expanded} request={request} url={`${path}/preview?${query}`} sendURL={`${apiRoot}/send`} projectID={projectID} conversationId={conversationId} check={check} reloadPulls={reloadPulls} />}
         </li>;

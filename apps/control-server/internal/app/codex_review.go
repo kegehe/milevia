@@ -26,7 +26,7 @@ func codexReviewInstructions(agentID, content string) (string, bool) {
 	return strings.TrimSpace(strings.TrimPrefix(trimmed, fields[0])), true
 }
 
-func codexReviewArgs(request AgentRunRequest, profileArgs []string) []string {
+func codexReviewArgs(request AgentRunRequest, profileArgs, effortArgs []string) []string {
 	args := append([]string(nil), profileArgs...)
 	args = append(args,
 		"-c", `sandbox_mode="read-only"`,
@@ -35,8 +35,18 @@ func codexReviewArgs(request AgentRunRequest, profileArgs []string) []string {
 	if request.Model != "" {
 		args = append(args, "-c", fmt.Sprintf("model=%q", request.Model))
 	}
-	if request.ReasoningEffort != "" {
-		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", request.ReasoningEffort))
+	args = append(args, "review")
+	return append(args, effortArgs...)
+}
+
+func codexReviewTargetArgs(prompt string, stdin bool) []string {
+	if prompt == "" {
+		return []string{"--uncommitted"}
 	}
-	return append(args, "review", "--uncommitted")
+	// Codex review uses mutually exclusive targets for uncommitted changes
+	// and custom instructions.
+	if stdin {
+		return []string{"-"}
+	}
+	return []string{"--", prompt}
 }

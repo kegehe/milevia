@@ -6,11 +6,44 @@ export type ConversationActivityPosition = {
   id: string;
 };
 
+export type ConversationTabSummary = {
+  title: string;
+  agentId: string;
+  phase: string;
+  queuedCount: number;
+  latestReply?: ConversationActivityPosition;
+  hasUnreadReply: boolean;
+};
+
+const tabPhases: Record<string, { icon: string; label: string }> = {
+  waiting_answer: { icon: "?", label: "待回答" },
+  waiting_approval: { icon: "…", label: "待审批" },
+  running: { icon: "▶", label: "运行中" },
+  queued: { icon: "◷", label: "排队中" },
+  finalizing: { icon: "◩", label: "收尾中" },
+  completed: { icon: "✓", label: "已完成" },
+  failed: { icon: "!", label: "执行失败" },
+  stopped: { icon: "■", label: "已停止" },
+  interrupted: { icon: "Ⅱ", label: "已中断" },
+  cancelled: { icon: "×", label: "已取消" },
+  archived: { icon: "▣", label: "已归档" },
+  idle: { icon: "○", label: "空闲" },
+  syncing: { icon: "…", label: "同步中" },
+};
+
+export function conversationTabStatus(summary: ConversationTabSummary | undefined, fallback?: string) {
+  const phase = summary?.phase ?? (fallback === "running" || fallback === "archived" ? fallback : "syncing");
+  const status = tabPhases[phase] ?? tabPhases.syncing;
+  const queued = summary?.queuedCount ?? 0;
+  const detail = queued > 0 && phase !== "queued" ? `${status.label}，另有 ${queued} 条排队中` : status.label;
+  return { ...status, phase, detail };
+}
+
 export type ConversationTabsState = {
   openConversationIds: string[];
   activeConversationId: string | null;
   readPositions: Record<string, ConversationActivityPosition>;
-  latestPositions: Record<string, ConversationActivityPosition>;
+  latestPositions: Record<string, ConversationActivityPosition | null>;
   unreadConversationIds: string[];
 };
 
@@ -55,8 +88,14 @@ function validState(value: unknown): ConversationTabsState | null {
   const activeConversationId = typeof record.activeConversationId === "string" && openConversationIds.includes(record.activeConversationId)
     ? record.activeConversationId
     : openConversationIds[0] || null;
+  // 旧版本保存的是任意事件的位置。保留打开顺序和选择，用第一份回复摘要重新建立基线。
+  if (record.cursorKind !== "reply") return { ...emptyState(), openConversationIds, activeConversationId };
   const readPositions = positionsForOpenTabs(record.readPositions, openConversationIds);
-  const latestPositions = positionsForOpenTabs(record.latestPositions, openConversationIds);
+  const latestPositions: ConversationTabsState["latestPositions"] = positionsForOpenTabs(record.latestPositions, openConversationIds);
+  const savedPositions = record.latestPositions as Record<string, unknown> | undefined;
+  for (const id of openConversationIds) {
+    if (savedPositions?.[id] === null) latestPositions[id] = null;
+  }
   const unreadConversationIds = Array.isArray(record.unreadConversationIds)
     ? [...new Set(record.unreadConversationIds.filter((id): id is string => typeof id === "string" && openConversationIds.includes(id)))]
     : [];
@@ -74,7 +113,7 @@ export function readConversationTabs(projectId: string, storage: StorageLike | n
 
 export function writeConversationTabs(projectId: string, state: ConversationTabsState, storage: StorageLike | null = typeof window === "undefined" ? null : window.sessionStorage): void {
   if (!storage || !projectId) return;
-  storage.setItem(storageKey(projectId), JSON.stringify(state));
+  storage.setItem(storageKey(projectId), JSON.stringify({ ...state, cursorKind: "reply" }));
   tabListeners.get(projectId)?.forEach((listener) => listener());
 }
 
@@ -136,18 +175,23 @@ export function closeConversationTab(state: ConversationTabsState, conversationI
   return { ...state, openConversationIds, activeConversationId, readPositions, latestPositions, unreadConversationIds: state.unreadConversationIds.filter((id) => id !== conversationId) };
 }
 
-export function recordConversationActivity(state: ConversationTabsState, conversationId: string, latestPosition: ConversationActivityPosition | null, hasNewActivity: boolean, readImmediately: boolean): ConversationTabsState {
-  if (!latestPosition || !state.openConversationIds.includes(conversationId)) return state;
-  const samePosition = (position: ConversationActivityPosition | undefined) => position?.createdAt === latestPosition.createdAt && position.id === latestPosition.id;
+export function recordConversationActivity(state: ConversationTabsState, conversationId: string, latestPosition: ConversationActivityPosition | null, hasUnreadReply: boolean, readImmediately: boolean): ConversationTabsState {
+  if (!state.openConversationIds.includes(conversationId)) return state;
+  const previous = state.latestPositions[conversationId];
   const alreadyUnread = state.unreadConversationIds.includes(conversationId);
-  if ((!readImmediately && !hasNewActivity && samePosition(state.latestPositions[conversationId])) || (readImmediately && samePosition(state.latestPositions[conversationId]) && samePosition(state.readPositions[conversationId]) && !alreadyUnread)) return state;
+  const sameReply = previous === latestPosition || (previous != null && previous.id === latestPosition?.id);
+  if (sameReply && (!readImmediately || !alreadyUnread)) return state;
+
+  // undefined 表示尚未同步，null 表示已经同步过且没有回复。首次同步用历史回复建立已读位置。
+  const firstSnapshot = previous === undefined && !state.readPositions[conversationId];
   const latestPositions = { ...state.latestPositions, [conversationId]: latestPosition };
   const readPositions = { ...state.readPositions };
   const unread = new Set(state.unreadConversationIds);
-  if (readImmediately) {
-    readPositions[conversationId] = latestPosition;
+  if (!latestPosition || firstSnapshot || readImmediately || !hasUnreadReply) {
+    if (latestPosition) readPositions[conversationId] = latestPosition;
+    else delete readPositions[conversationId];
     unread.delete(conversationId);
-  } else if (hasNewActivity) {
+  } else {
     unread.add(conversationId);
   }
   return { ...state, readPositions, latestPositions, unreadConversationIds: [...unread] };
@@ -155,7 +199,7 @@ export function recordConversationActivity(state: ConversationTabsState, convers
 
 export function markConversationTabRead(state: ConversationTabsState, conversationId: string): ConversationTabsState {
   const latestPosition = state.latestPositions[conversationId];
-  if (!latestPosition && !state.unreadConversationIds.includes(conversationId)) return state;
+  if (!state.unreadConversationIds.includes(conversationId)) return state;
   const readPositions = latestPosition ? { ...state.readPositions, [conversationId]: latestPosition } : state.readPositions;
   return { ...state, readPositions, unreadConversationIds: state.unreadConversationIds.filter((id) => id !== conversationId) };
 }

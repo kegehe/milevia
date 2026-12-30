@@ -3,8 +3,11 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +33,41 @@ func TestNativeModelCatalogSeparatesSSHDiagnostics(t *testing.T) {
 	models := s.nativeModelCatalog(context.Background(), "qoder", meta.ID, "/project with spaces")
 	if len(models) != 1 || models[0].ID != "auto" {
 		t.Fatalf("stderr contaminated structured model list: %+v", models)
+	}
+}
+
+func TestCodexModelCatalogUsesNewSSHRunnerAfterReplacement(t *testing.T) {
+	server := newTestServer(t)
+	seedModelConversation(t, server, "codex", "idle")
+	const runnerID = "ssh-model-replacement"
+	if _, err := server.db.Exec(`update projects set runner=?, runner_id=? where id='model-project'`, runnerID, runnerID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.db.Exec(`update conversations set model_override='selected' where id='model-conversation'`); err != nil {
+		t.Fatal(err)
+	}
+	handler := server.routes()
+	for _, model := range []string{"old-host-model", "new-host-model"} {
+		catalog, err := json.Marshal(map[string][]map[string]string{"models": {{"slug": model}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := workspaceSSHClientForTest(t, func(channel ssh.Channel, req *ssh.Request) {
+			_ = req.Reply(true, nil)
+			_, _ = channel.Stderr().Write([]byte("SSH startup diagnostic\n"))
+			_, _ = channel.Write(catalog)
+			_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{0}))
+		})
+		server.runnerRegistry.register(runnerID, &sshRunner{client: client}, RunnerMeta{ID: runnerID})
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/conversations/model-conversation/models", nil))
+		var view ConversationModelsView
+		if err := json.Unmarshal(response.Body.Bytes(), &view); err != nil {
+			t.Fatal(err)
+		}
+		if response.Code != http.StatusOK || len(view.Models) != 1 || view.Models[0].ID != model {
+			t.Fatalf("catalog after registering %q = %v (HTTP %d)", model, view.Models, response.Code)
+		}
 	}
 }
 

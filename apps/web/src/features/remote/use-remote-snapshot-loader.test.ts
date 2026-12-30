@@ -49,6 +49,72 @@ test("remote snapshot loader ignores a superseded request", async () => {
   assert.deepEqual(state.applied, [{ snapshotRevision: 2, projects: ["new", "merged"] }]);
 });
 
+test("a burst of background refreshes shares a slow first snapshot without discarding it", async () => {
+  const pending = deferred<Snapshot>();
+  const state = setup(() => pending.promise);
+  const first = state.loader();
+  for (let index = 0; index < 100; index++) assert.equal(state.loader({ background: true, silent: true }), first);
+  assert.equal(state.paths.length, 1);
+  pending.resolve({ snapshotRevision: 1, projects: ["visible"] });
+  assert.equal((await first).outcome, "updated");
+  assert.deepEqual(state.applied[0].projects, ["visible", "merged"]);
+});
+
+test("a forced background refresh waits behind the conditional read and runs once", async () => {
+  const pending = deferred<Snapshot>();
+  let calls = 0;
+  const state = setup(() => ++calls === 1 ? pending.promise : Promise.resolve({ snapshotRevision: 2, projects: ["probe ready"] }));
+  const first = state.loader();
+  const forced = state.loader({ background: true, force: true });
+  assert.equal(state.loader({ background: true, force: true }), forced);
+  assert.equal(calls, 1);
+  pending.resolve({ snapshotRevision: 1, projects: ["visible"] });
+  await first;
+  assert.equal((await forced).outcome, "updated");
+  assert.deepEqual(state.paths, ["/snapshots/instance-a?revision=-1&force=false", "/snapshots/instance-a?revision=1&force=true"]);
+});
+
+test("invalidating a request also invalidates its queued forced refresh", async () => {
+  const pending = deferred<Snapshot>();
+  const state = setup(() => pending.promise);
+  const first = state.loader();
+  const forced = state.loader({ background: true, force: true });
+  state.generation.current++;
+  pending.resolve({ snapshotRevision: 1, projects: ["previous device"] });
+  assert.equal((await first).outcome, "skipped");
+  assert.equal((await forced).outcome, "skipped");
+  assert.equal(state.paths.length, 1);
+});
+
+test("cached projects render while the first authoritative snapshot is still in flight", async () => {
+  const pending = deferred<Snapshot>();
+  const state = setup(() => pending.promise, JSON.stringify({ snapshotRevision: 1, projects: ["cached"] }));
+  const request = state.loader({ cacheFirst: true });
+  assert.deepEqual(state.applied[0].projects, ["cached", "merged"]);
+  pending.resolve({ snapshotRevision: 2, projects: ["current"] });
+  assert.equal((await request).outcome, "updated");
+  assert.deepEqual(state.applied[1].projects, ["current", "merged"]);
+});
+
+test("an older network response keeps cached projects and reports the synchronization delay", async () => {
+  const state = setup(async () => ({ snapshotRevision: 0, projects: [] }), JSON.stringify({ snapshotRevision: 3, projects: ["cached"] }));
+  await state.loader({ cacheOnly: true });
+  const stale = await state.loader({ force: true });
+  assert.equal(stale.outcome, "failed");
+  assert.equal(stale.snapshot, null);
+  assert.match(stale.reason || "", /正在等待电脑重新同步/);
+  assert.equal(state.revision.current, 3);
+  assert.deepEqual(state.applied, [{ snapshotRevision: 3, projects: ["cached", "merged"] }]);
+});
+
+test("a failed refresh does not replace equal-revision live state with cached data", async () => {
+  const cached = JSON.stringify({ snapshotRevision: 3, projects: ["cached"] });
+  const state = setup(async () => { throw new Error("offline"); }, cached);
+  await state.loader({ cacheOnly: true });
+  assert.equal((await state.loader()).outcome, "failed");
+  assert.equal(state.applied.length, 1);
+});
+
 test("remote snapshot loader ignores an old device epoch even when its token is reused", async () => {
   const pending = deferred<Snapshot>();
   let scope = 1;
@@ -105,7 +171,7 @@ test("remote snapshot loader can restore cached data immediately after instance 
   const result = await state.loader({ cacheOnly: true });
   assert.deepEqual(state.paths, []);
   assert.deepEqual(result, { outcome: "failed", snapshot: { snapshotRevision: 3, projects: ["cached", "merged"] }, reason: "unavailable" });
-  assert.equal(state.revision.current, -1);
+  assert.equal(state.revision.current, 3);
 });
 
 test("remote snapshot loader keeps the successful response if local storage is full", async () => {

@@ -60,6 +60,13 @@ type projectBotBridge struct {
 }
 
 func (s *Server) projectBotAgentBinary(agentID string) (string, error) {
+	if agentID == projectBotCodexAgent {
+		runner, ok := s.codexRunner.(*codexCLIRunner)
+		if !ok {
+			return "", errors.New("找不到本机 Codex，请先安装")
+		}
+		return projectBotCodexBinary(runner.codexBinary())
+	}
 	if agentID != projectBotDefaultAgent {
 		return "", errors.New("尚未接入 Bot 执行")
 	}
@@ -227,26 +234,19 @@ func (s *Server) executeProjectBotTurn(ctx context.Context, turn projectBotTurn)
 		return "", true, err
 	}
 	defer os.RemoveAll(dir)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	bridge.ctx = runCtx
 	bridge.token = uuid.NewString() + uuid.NewString()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return "", true, err
 	}
 	toolTimeout := turn.toolTimeout()
-	httpServer := &http.Server{Handler: bridge, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: toolTimeout + 10*time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
+	httpServer := &http.Server{Handler: bridge, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: toolTimeout + 10*time.Second, BaseContext: func(net.Listener) context.Context { return runCtx }}
 	defer httpServer.Close()
 	go httpServer.Serve(listener)
-	mcp, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{"project_bot": map[string]any{"type": "http", "url": "http://" + listener.Addr().String() + "/mcp", "headers": map[string]string{"Authorization": "Bearer " + bridge.token}}}})
-	config := dir + string(os.PathSeparator) + "mcp.json"
-	if err := os.WriteFile(config, mcp, 0600); err != nil {
-		return "", true, err
-	}
-	env := managedCLIEnvironment(nil, projectBotCLIEnvironment(), "CLAUDE_CODE_SAFE_MODE=", "ENABLE_TOOL_SEARCH=false")
-	env = managedCLIEnvironment(nil, env, fmt.Sprintf("MCP_TOOL_TIMEOUT=%d", (toolTimeout+time.Minute).Milliseconds()))
-	settings, err := projectBotClaudeSettings(ctx, binary, dir, env)
-	if err != nil {
-		return "", true, fmt.Errorf("%w：%w", errProjectBotClaudeSetup, err)
-	}
+	mcpURL := "http://" + listener.Addr().String() + "/mcp"
 	tools := bridge.tools()
 	allowed := make([]string, 0, len(tools))
 	for _, tool := range tools {
@@ -281,16 +281,38 @@ func (s *Server) executeProjectBotTurn(ctx context.Context, turn projectBotTurn)
 			rolePrompt += "\n复核出现重复结论。请从用户原话和当前候选重新诊断。检查断言能否覆盖目标，找出不同的可验证假设，必要时 update_task 修复。确实需要用户时，用 ask 给出具体证据和问题。"
 		}
 	}
-	args := []string{"--print", "--verbose", "--output-format", "stream-json", "--tools", "",
-		"--strict-mcp-config", "--mcp-config", config, "--setting-sources", "user", "--disable-slash-commands", "--no-chrome",
-		"--settings", settings, "--permission-mode", "dontAsk", "--permission-prompts", "none",
-		"--no-session-persistence", "--system-prompt", projectBotCommonPrompt + "\n" + rolePrompt,
-		"--allowedTools", strings.Join(allowed, ",")}
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	output := &projectBotCLIOutput{bridge: bridge, allowed: allowed, cancel: cancel}
+	instructions := projectBotCommonPrompt + "\n" + rolePrompt
+	var args, env []string
+	if a.AgentID == projectBotCodexAgent {
+		settings, err := readProjectBotCodexSettings()
+		if err != nil {
+			return "", true, err
+		}
+		args, env = projectBotCodexLaunch(settings, dir, mcpURL, bridge.token, instructions, toolTimeout)
+	} else {
+		mcp, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{"project_bot": map[string]any{"type": "http", "url": mcpURL, "headers": map[string]string{"Authorization": "Bearer " + bridge.token}}}})
+		config := filepath.Join(dir, "mcp.json")
+		if err := os.WriteFile(config, mcp, 0600); err != nil {
+			return "", true, err
+		}
+		env = managedCLIEnvironment(nil, projectBotCLIEnvironment(), "CLAUDE_CODE_SAFE_MODE=", "ENABLE_TOOL_SEARCH=false",
+			fmt.Sprintf("MCP_TOOL_TIMEOUT=%d", (toolTimeout+time.Minute).Milliseconds()))
+		settings, err := projectBotClaudeSettings(ctx, binary, dir, env)
+		if err != nil {
+			return "", true, fmt.Errorf("%w：%w", errProjectBotClaudeSetup, err)
+		}
+		args = []string{"--print", "--verbose", "--output-format", "stream-json", "--tools", "",
+			"--strict-mcp-config", "--mcp-config", config, "--setting-sources", "user", "--disable-slash-commands", "--no-chrome",
+			"--settings", settings, "--permission-mode", "dontAsk", "--permission-prompts", "none",
+			"--no-session-persistence", "--system-prompt", instructions, "--allowedTools", strings.Join(allowed, ",")}
+	}
+	output := &projectBotCLIOutput{bridge: bridge, allowed: allowed, cancel: cancel, codex: a.AgentID == projectBotCodexAgent}
 	cmd := exec.Command(binary, args...)
 	cmd.Dir, cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = dir, env, bytes.NewReader(prompt), output, io.Discard
+	var stderr bytes.Buffer
+	if output.codex {
+		cmd.Stderr = &cappedWriter{buf: &stderr, limit: 8 << 10}
+	}
 	cmd.WaitDelay = agentProcessTeardownGrace
 	started, _, quiet, err := runSupervisionContainedCommand(runCtx, cmd, turn.Container, func(identity supervisionProcessIdentity, resume func() error) error {
 		return s.registerProjectBotProcess(runCtx, turn, identity, resume)
@@ -298,12 +320,17 @@ func (s *Server) executeProjectBotTurn(ctx context.Context, turn projectBotTurn)
 	if quiet {
 		output.flush()
 	}
+	cancel()
 	bridge.ready.Store(false)
 	_ = httpServer.Close()
 	bridge.codeMu.Lock()
 	bridge.codeMu.Unlock()
 	if ctx.Err() != nil {
 		return "", quiet || !started, ctx.Err()
+	}
+	// An unconfirmed exit can leave the pipe readers writing to these buffers.
+	if !quiet && started {
+		return "", false, errors.New("尚未确认 Bot 进程退出")
 	}
 	if output.err != nil {
 		if output.unexpectedPlugins {
@@ -314,7 +341,16 @@ func (s *Server) executeProjectBotTurn(ctx context.Context, turn projectBotTurn)
 	if errors.Is(err, errBotConflict) {
 		return "", quiet || !started, err
 	}
-	if err != nil || !output.complete || !quiet {
+	if err != nil || !output.complete {
+		if output.codex {
+			if output.diagnostic == "" {
+				output.diagnostic = output.codexDiagnostic(stderr.String())
+			}
+			if output.diagnostic != "" {
+				return "", quiet || !started, errors.New("Codex 回合失败：" + output.diagnostic)
+			}
+			return "", quiet || !started, errors.New("Codex 未返回已确认的成功结果。请检查本机 Codex 版本、登录及 Bot 工具连接")
+		}
 		return "", quiet || !started, errors.New("Claude 未返回已确认的成功结果。请检查本机登录、用量及 Bot 工具兼容性")
 	}
 	return output.result, true, nil
@@ -427,10 +463,12 @@ type projectBotCLIOutput struct {
 	bridge            *projectBotBridge
 	allowed           []string
 	cancel            context.CancelFunc
+	codex             bool
 	buffer            []byte
 	complete          bool
 	unexpectedPlugins bool
 	result            string
+	diagnostic        string
 	err               error
 }
 
@@ -447,7 +485,7 @@ func (o *projectBotCLIOutput) Write(p []byte) (int, error) {
 		i := bytes.IndexByte(o.buffer, '\n')
 		if i > 3<<20 || (i < 0 && len(o.buffer) > 3<<20) {
 			o.buffer = nil
-			o.fail("Claude 的单条运行事件过大")
+			o.fail("Bot 的单条运行事件过大")
 			break
 		}
 		if i < 0 {
@@ -466,6 +504,14 @@ func (o *projectBotCLIOutput) line(line []byte) {
 		return
 	}
 	clean, err := sanitizeAgentJSONL(line)
+	if o.codex {
+		if err != nil {
+			o.fail("Codex 返回了无效的运行事件")
+			return
+		}
+		o.codexLine(clean)
+		return
+	}
 	var event struct {
 		Type    string                          `json:"type"`
 		Subtype string                          `json:"subtype"`
@@ -505,11 +551,7 @@ func (o *projectBotCLIOutput) line(line []byte) {
 				return
 			}
 		}
-		if o.bridge.ready.Swap(true) {
-			return
-		}
-		o.bridge.noteActivity(projectBotRunningPhase(o.bridge.turn.ChatThrough != 0, o.bridge.turn.TaskID))
-		o.bridge.recordAppliedTaskRequirements()
+		o.bridge.markReady()
 	}
 	if event.Type == "system" && (strings.HasPrefix(event.Subtype, "hook_") || strings.HasPrefix(event.Subtype, "task_")) {
 		o.fail("Claude 意外启动了钩子或后台任务")
@@ -538,6 +580,14 @@ func (o *projectBotCLIOutput) line(line []byte) {
 	if o.bridge.ready.Load() && (event.Type == "assistant" || event.Type == "user" || event.Type == "stream_event") {
 		o.bridge.noteActivity("")
 	}
+}
+
+func (b *projectBotBridge) markReady() {
+	if b.ready.Swap(true) {
+		return
+	}
+	b.noteActivity(projectBotRunningPhase(b.turn.ChatThrough != 0, b.turn.TaskID))
+	b.recordAppliedTaskRequirements()
 }
 
 func (b *projectBotBridge) recordAppliedTaskRequirements() {
@@ -707,6 +757,10 @@ func (b *projectBotBridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		result["result"] = map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]string{"name": "Milevia Project Bot", "version": "1"}}
 	case "tools/list":
 		result["result"] = map[string]any{"tools": b.tools()}
+		// Codex exec 没有 Claude 的 MCP init 事件。收到经过鉴权的工具清单请求后才开放调用。
+		if b.turn.Assignment.AgentID == projectBotCodexAgent && r.Context().Err() == nil && b.ctx.Err() == nil {
+			b.markReady()
+		}
 	case "ping":
 		result["result"] = map[string]any{}
 	case "tools/call":

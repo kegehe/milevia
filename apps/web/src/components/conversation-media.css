@@ -1,0 +1,85 @@
+.chat-media-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  width: min(100%, 640px);
+  min-width: 0;
+  gap: 10px;
+  margin-block: 8px;
+}
+.chat-media {
+  box-sizing: border-box;
+  overflow: hidden;
+  min-width: 0;
+  border: 1px solid #8295af47;
+  border-radius: 12px;
+  background: #f7f9fc;
+  color: #40506b;
+  font-size: 13px;
+}
+.chat-media-head, .chat-media-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+}
+.chat-media-head > span, .chat-media-controls > small {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chat-media-head > span { white-space: nowrap; }
+.chat-media small { color: #54627a; font-size: 12px; }
+.chat-media > small { display: block; padding: 0 12px 12px; }
+.chat-media button:not(.markdown-code-copy) {
+  border: 0;
+  background: transparent;
+  color: #186359;
+  font: inherit;
+  cursor: pointer;
+  padding: 4px;
+}
+.chat-media button:not(.markdown-code-copy):hover { text-decoration: underline; }
+.chat-media button.chat-media-image {
+  display: block;
+  width: 100%;
+  padding: 0;
+  background: #fff;
+  cursor: zoom-in;
+  overflow: auto;
+  max-height: 75vh;
+}
+.chat-media .chat-media-image[aria-expanded="true"] { cursor: zoom-out; }
+.chat-media img, .chat-media video {
+  display: block;
+  max-width: 100%;
+  max-height: min(50vh, 480px);
+  margin-inline: auto;
+  object-fit: contain;
+}
+.chat-media .chat-media-image[aria-expanded="true"] img { max-width: none; max-height: none; min-width: 100%; }
+.chat-media video { width: 100%; background: #111; }
+.chat-media audio { display: block; width: 100%; }
+.chat-media iframe {
+  display: block;
+  border: 0;
+  width: 100%;
+  height: min(42vh, 360px);
+  background: white;
+}
+.chat-media iframe.expanded { height: 75vh; }
+.chat-media .markdown-code-block pre { max-height: 50vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mobile-message .chat-media-list { max-width: 100%; }
+.mobile-message .chat-media-head button, .mobile-message .chat-media-controls button { min-height: 36px; }
+
+.markdown button.chat-media-link {
+  border: 0;
+  background: none;
+  padding: 0;
+  font: inherit;
+  color: #0d7253;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}

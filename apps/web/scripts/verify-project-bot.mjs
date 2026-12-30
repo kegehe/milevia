@@ -42,6 +42,8 @@ try {
   let acceptedMessage;
   let taskQuestion = true;
   let rules = "";
+  let botAgentId = "claude-code";
+  let holdNextBotList;
   let cursor = 0;
   let active = false;
   let chatQueued = false;
@@ -61,11 +63,7 @@ try {
   const firstSendGate = new Promise(resolve => { finishFirstSend = resolve; });
   const agentOptions = [
     { id: "claude-code", name: "Claude Code", available: true },
-    { id: "codex", name: "Codex", available: false, reason: "尚未接入 Bot 执行" },
-    { id: "qoder", name: "Qoder CLI", available: false, reason: "尚未接入 Bot 执行" },
-    { id: "codebuddy", name: "CodeBuddy Code", available: false, reason: "尚未接入 Bot 执行" },
-    { id: "opencode", name: "OpenCode", available: false, reason: "尚未接入 Bot 执行" },
-    { id: "cursor", name: "Cursor CLI", available: false, reason: "尚未接入 Bot 执行" },
+    { id: "codex", name: "Codex", available: true },
   ];
   const previousConversation = { id: "old", title: "旧对话 · " + "很长的项目标题".repeat(8), state: "stopped", resultVersion: 0 };
   const patch = "diff --git a/math.cjs b/math.cjs\n-exports.beta = () => 0;\n+exports.beta = () => 7;\n";
@@ -115,18 +113,28 @@ try {
       { id: "source-1", title: "修复计算", description: "修复桌面端计算", status: "todo" },
       ...(sameTitleTaskPresent ? [{ id: "source-2", title: "修复计算", description: "修复手机端计算", status: "todo" }] : []),
     ] : []);
-    if (pathname === bot) return send({ supported: true, enabled, rules, agentId: "claude-code", code: true, source: projectSource, sourceError: projectSourceError, homeId: freshConversation?.id ?? assignment?.id ?? "",
-      assignments: assignment ? [freshConversation, assignment, previousConversation].filter(Boolean) : [] });
+    if (pathname === bot) {
+      const value = { supported: true, enabled, rules, agentId: botAgentId, code: true, source: projectSource, sourceError: projectSourceError, homeId: freshConversation?.id ?? assignment?.id ?? "",
+        assignments: assignment ? [freshConversation, assignment, previousConversation].filter(Boolean) : [] };
+      if (holdNextBotList) {
+        const hold = holdNextBotList;
+        holdNextBotList = undefined;
+        hold.started();
+        await hold.until;
+      }
+      return send(value);
+    }
     if (pathname === `${bot}/agents`) return send(agentOptions);
     if (pathname === `${bot}/settings`) {
       const settings = request.postDataJSON();
       enabled = settings.enabled ?? enabled;
       rules = settings.rules ?? rules;
-      return send({ enabled, rules, agentId: "claude-code" });
+      botAgentId = settings.agentId ?? botAgentId;
+      return send({ enabled, rules, agentId: botAgentId });
     }
     if (pathname === `${bot}/assignments`) {
       acceptedMessage = request.postDataJSON();
-      assignment = { id: "a1", state: "open", version: 2, title: acceptedMessage.text, revision: "12345678", code: true, resultVersion: 0 };
+      assignment = { id: "a1", state: "open", version: 2, title: acceptedMessage.text, revision: "12345678", code: true, resultVersion: 0, agentId: botAgentId };
       add("chat", acceptedMessage.text);
       add("question", "期望值是什么？", { taskId: "t1" });
       stateSocket.send(JSON.stringify({ type: "project-bot", projectId: "p" }));
@@ -264,19 +272,38 @@ try {
   assert.equal((await agentPicker.textContent()).trim(), "Claude Code");
   await agentPicker.click();
   const agentOptionsList = page.getByRole("listbox").getByRole("option");
-  await agentOptionsList.filter({ hasText: "Qoder CLI" }).waitFor();
-  assert.equal(await agentOptionsList.filter({ hasText: "Claude Code" }).isDisabled(), false);
-  for (const agent of agentOptions.filter(option => !option.available)) {
-    const option = agentOptionsList.filter({ hasText: agent.name });
-    assert.equal(await option.isDisabled(), true);
-    assert.match(await option.innerText(), /Bot/);
+  const codexOption = agentOptionsList.filter({ hasText: /^Codex$/ });
+  await codexOption.waitFor();
+  assert.equal(await agentOptionsList.count(), 2);
+  assert.equal(await agentOptionsList.filter({ hasText: "Claude Code" }).count(), 1);
+  await codexOption.click();
+  const rulesInput = page.getByRole("textbox", { name: "项目规则和偏好" });
+  await rulesInput.fill("优先运行项目内的检查脚本");
+  function holdBotList() {
+    let release, started;
+    const requested = new Promise(resolve => { started = resolve; });
+    const until = new Promise(resolve => { release = resolve; });
+    holdNextBotList = { started, until };
+    return { requested, release };
   }
-  await page.keyboard.press("Escape");
-  await page.getByRole("textbox", { name: "项目规则和偏好" }).fill("优先运行项目内的检查脚本");
+  const staleSettings = holdBotList();
+  stateSocket.send(JSON.stringify({ type: "project-bot", projectId: "p" }));
+  await staleSettings.requested;
   const saveRules = page.waitForResponse(response => response.url().endsWith("/settings") && response.request().method() === "PUT");
   await page.getByRole("button", { name: "保存设置" }).click();
-  await saveRules;
+  const savedSettingsResponse = await saveRules;
+  assert.equal(savedSettingsResponse.ok(), true);
   assert.equal(rules, "优先运行项目内的检查脚本");
+  assert.equal(botAgentId, "codex");
+  const freshSettings = holdBotList();
+  staleSettings.release();
+  try {
+    await freshSettings.requested;
+    assert.equal((await agentPicker.textContent()).trim(), "Codex", "旧列表响应覆盖了刚保存的 Agent");
+    assert.equal(await rulesInput.inputValue(), rules, "旧列表响应覆盖了刚保存的项目规则");
+  } finally {
+    freshSettings.release();
+  }
   await page.keyboard.press("Escape");
   const referenceTrigger = page.getByRole("button", { name: "引用任务", exact: true });
   const referencePicker = page.getByRole("group", { name: "选择看板任务" });

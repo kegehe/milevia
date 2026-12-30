@@ -247,7 +247,6 @@ export default function ScheduledTasksPage() {
     <section className="scheduled-workspace" aria-label="定时任务">
       <header className="scheduled-workspace-head">
         <div>
-          <span className="scheduled-eyebrow">AUTOMATION</span>
           <h2>定时任务</h2>
         </div>
         <button ref={createTaskRef} className="task-toolbar-action task-toolbar-create" type="button" onClick={() => setEditor("new")}><span className="scheduled-new-icon">+</span>新建定时任务</button>
@@ -331,7 +330,7 @@ function ScheduledTaskEditor({ projectId, task, request, onClose, onSaved, onFai
   return <>
   <div className="backdrop" role="dialog" aria-modal="true" aria-label={task ? "编辑定时任务" : "新建定时任务"}>
     <section className="modal schedule-task-dialog">
-      <header className="schedule-task-dialog-head"><div><span>{task ? "EDIT SCHEDULE" : "NEW SCHEDULE"}</span><h2>{task ? "编辑定时任务" : "新建定时任务"}</h2></div><button className="task-editor-close" type="button" title="关闭" aria-label="关闭" disabled={saving} onClick={onClose}>×</button></header>
+      <header className="schedule-task-dialog-head"><div><h2>{task ? "编辑定时任务" : "新建定时任务"}</h2></div><button className="task-editor-close" type="button" title="关闭" aria-label="关闭" disabled={saving} onClick={onClose}>×</button></header>
       <form className="schedule-task-form" onSubmit={submit}>
         <div className="schedule-form-scroll">
           <section><h3>任务内容</h3><label>名称<input value={form.title} maxLength={120} required placeholder="例如：工作日晚间代码检查" onChange={(event) => setForm((current) => ({ ...current, title: event.target.value }))} /></label><label>提示词<textarea value={form.prompt} required placeholder="描述需要 Agent 完成的检查、分析或维护工作。" onChange={(event) => setForm((current) => ({ ...current, prompt: event.target.value }))} /></label></section>

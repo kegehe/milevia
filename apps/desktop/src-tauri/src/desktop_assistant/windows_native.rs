@@ -877,6 +877,7 @@ impl WindowFrames {
         stop: Arc<CancellationToken>,
     ) -> Result<(), String> {
         target.validate()?;
+        let target_closed = target.binding.closed.clone();
         let cursor = if GraphicsCaptureApi::is_cursor_settings_supported().unwrap_or(false) {
             CursorCaptureSettings::WithoutCursor
         } else {
@@ -902,11 +903,12 @@ impl WindowFrames {
         );
         let capture = FrameHandler::start_free_threaded(settings)
             .map_err(|error| format!("无法捕获窗口：{error}"))?;
-        while !stop.is_cancelled() && !capture.is_finished() {
+        // The window lifetime hook can report destruction without a capture Closed event.
+        while !stop.is_cancelled() && !target_closed.is_cancelled() && !capture.is_finished() {
             thread::sleep(Duration::from_millis(25));
         }
-        let _ = capture.stop();
         stop.cancel();
+        let _ = capture.stop();
         Ok(())
     }
 }
@@ -1033,6 +1035,7 @@ $form.Controls.Add($button)
         assert!(target.validate().is_err());
         assert!(listed_only.binding.closed.is_cancelled());
         assert!(listed_only.validate().is_err());
+        assert!(next_stop.is_cancelled());
         assert!(!next_frames.observed());
         Ok(())
     }

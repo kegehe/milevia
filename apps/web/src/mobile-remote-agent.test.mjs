@@ -217,7 +217,8 @@ test("mobile snapshots normalize missing revisions for offline recovery", () => 
 test("mobile snapshots retain realtime messages until the snapshot contains them", () => {
   // 快捷命令完成后，快照版本可能先前进、消息稍后才落库。实时消息不能因为版本更大而被丢掉，
   // 否则界面会出现“先显示、再消失、下一轮快照又出现”的闪烁。
-  assert.match(page, /import \{ mergeSnapshotRealtimeMessages \} from "\.\.\/features\/remote\/snapshot-realtime-merge";/);
+  assert.match(page, /import \{[^}]*\bmergeSnapshotRealtimeMessages\b[^}]*\} from "\.\.\/features\/remote\/snapshot-realtime-merge";/);
+  assert.match(page, /preserveMessageMedia\(message, byID\.get\(message\.id\)\)/);
   assert.match(page, /merged = mergeSnapshotRealtimeMessages\(merged, realtimeMessagesRef\.current, baseline\);/);
 });
 
@@ -411,10 +412,11 @@ test("mobile + panel mirrors the desktop shortcut library instead of hardcoded p
 });
 
 test("mobile retries a pending CLI probe without waiting for a business event", () => {
-  const pendingRefresh = page.match(/useEffect\(\(\) => \{\s*if \(!snapshot\?\.projects\.some\(\(item\) => mobileAgentProbePending\(item\)\)\) return;[\s\S]*?\}, \[loadSnapshot, snapshot\]\);/)?.[0] ?? "";
+  const pendingRefresh = page.match(/useEffect\(\(\) => \{\s*if \(!agentProbePending \|\| !documentVisible \|\| !instanceResolved\) return;[\s\S]*?\}, \[agentProbePending, deviceEpoch, documentVisible, instanceID, instanceResolved, loadSnapshot\]\);/)?.[0] ?? "";
   assert.ok(pendingRefresh, "找不到 CLI 探测中的快照刷新");
-  assert.match(pendingRefresh, /loadSnapshot\(\{ force: true, silent: true \}\)/);
-  assert.match(pendingRefresh, /3000/);
+  assert.match(pendingRefresh, /loadSnapshot\(\{ force: true, silent: true, background: true \}\)/);
+  assert.match(pendingRefresh, /window\.setInterval\([^\n]+3000\)/);
+  assert.match(pendingRefresh, /window\.clearInterval\(timer\)/);
   assert.match(page, /import \{ useRemoteSnapshotLoader \} from "\.\.\/features\/remote\/use-remote-snapshot-loader";/);
   assert.match(page, /reportError: setError,/);
 });
@@ -1445,7 +1447,7 @@ test("mobile never loses its device entry points when the instance read fails", 
   assert.match(mobileNotificationDelivery, /await api\.createChannel\(/);
   assert.match(mobileNotificationDelivery, /await api\.schedule\(/);
   assert.match(mobileNotificationProvider, /LocalNotifications\.addListener\("localNotificationActionPerformed"/);
-  assert.match(page, /pickNotificationProject\(projects, target\)/);
+  assert.match(page, /snapshot && notificationTarget\?\.instanceId === instanceID\s*\? pickNotificationProject\(projects, notificationTarget\)/);
   assert.match(page, /function applyNotificationTarget\(projectValue: Project, _conversationId: string\) \{/);
   assert.match(page, /projectValue\.conversations\?\.find\(\(entry\) => entry\.isCurrent\)/);
   assert.match(mobileNotificationProvider, /CapacitorApp\.addListener\("appStateChange"/);
@@ -1479,10 +1481,8 @@ test("mobile one-phone-many-desktops: device bar, switcher sheet and per-device 
   // ⚠️ 电脑端那一屏（`!mobileApp`）在 2026-09-17 改成方案 B 的两栏工作台之后**不再有**
   // 「N 项目 / N 任务」统计卡：它取的是云端快照，而电脑端没有云端令牌 ⇒ 数字恒为 0/0，
   // 下面还会跟着一句永远转不完的「加载中」。这是本轮审计的 A1/A2。
-  assert.match(page, /<h2>选择项目<\/h2><span>\{snapshot \? `\$\{projects\.length\} 个项目` : "加载中"\}<\/span>/);
+  assert.match(page, /<h2>选择项目<\/h2><span>\{snapshot \? `\$\{projects\.length\} 个项目` : snapshotError \|\| error \? "同步失败" : "加载中"\}<\/span>/);
   assert.doesNotMatch(page, /className="mobile-summary"/);
-  // 还没拿到快照时必须写"加载中" —— 不能把"还没回来"写成"0 个项目"。
-  assert.match(page, /snapshot \? `\$\{projects\.length\} 个项目` : "加载中"/);
   // 按区块切片断言"手机端卡片里没有事件序号"，而不是全文 doesNotMatch ——
   // 桌面端那张卡**仍然**保留它（信息密度需求不同）。
   const cardAt = page.indexOf('className="mobile-device-card"');
@@ -2615,7 +2615,7 @@ test("mobile refresh actually re-fetches and reports the outcome", () => {
   assert.match(page, /requestPath: snapshotRequestPath,/);
   assert.match(page, /cacheFailureMessage: "无法连接云端",/);
   assert.match(page, /resetSnapshotRevision\(\);/);
-  assert.match(page, /useEffect\(\(\) => \{ void loadSnapshot\(\{ cacheOnly: !instanceResolved \}\); \}, \[instanceID, instanceResolved, deviceEpoch, loadSnapshot\]\);/);
+  assert.match(page, /useEffect\(\(\) => \{ void loadSnapshot\(\{ cacheOnly: !instanceResolved, cacheFirst: !snapshotRef\.current \}\); \}, \[instanceID, instanceResolved, deviceEpoch, loadSnapshot\]\);/);
 
   // 实例列表请求的三态、令牌隔离与错误语义由 useRemoteInstances 的独立行为用例覆盖；
   // 页面只提供云端适配器和本地设备摘要回填。
@@ -3457,7 +3457,7 @@ test("mobile event stream detects a dead connection instead of hanging forever",
   assert.match(mobileEventStream, /export const streamIdleTimeoutMs = 45_000;/);
   assert.match(mobileEventStream, /const controller = new AbortController\(\)/);
   assert.match(mobileEventStream, /window\.setTimeout\(\(\) => controller\.abort\(\), streamIdleTimeoutMs\)/);
-  assert.match(mobileEventStream, /const next = await reader\.read\(\);\s*armIdleWatchdog\(\);/);
+  assert.match(mobileEventStream, /if \(next\.done \|\| controller\.signal\.aborted\) break;\s*armIdleWatchdog\(\);/);
   assert.match(mobileEventStream, /finally \{\s*controller\.abort\(\);/);
 });
 
@@ -3498,7 +3498,7 @@ test("mobile file view is a sub-state of the conversation, wired to the relay ad
   //    每次渲染换一个 = 缓存清零，用户在目录里点两下就会不停重新拉取。
   assert.match(page, /const filesAdapter = useMemo\(\(\) => createMobileFsRequest\(\{ transport: rpcTransport, prefetch: true \}\), \[rpcTransport\]\);/);
   assert.match(page, /const projectRPC = useCallback\([^\n]+\n\s*cloud<MobileRpcReply>\(`\/v1\/instances\/\$\{encodeURIComponent\(instanceID\)\}\/rpc`, \{[\s\S]*?\n\s*signal,\n\s*\}, undefined, timeoutMs\)/);
-  assert.match(page, /return \(op: string, params: unknown, timeoutMs\?: number, signal\?: AbortSignal\) =>\n\s*projectRPC\(op, params, timeoutMs, signal, conversationID\)/);
+  assert.match(page, /return \(op: string, params: unknown, timeoutMs\?: number, signal\?: AbortSignal, cancelOnDisconnect\?: boolean\) =>\n\s*projectRPC\(op, params, timeoutMs, signal, conversationID, cancelOnDisconnect\)/);
   assert.match(page, /request=\{filesAdapter\.request\}/);
   // 图片字节的入口同样是记忆化对象：面板里的 useMobileMedia 把它写进依赖，
   // 每次渲染换一个新对象会让每张图重新解析（自造的死循环）。

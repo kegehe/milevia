@@ -225,7 +225,11 @@ struct UpdateCheckState {
 impl UpdateCheckState {
     /// 丢弃与当前公告版本不符的下载成果 / 任务 / 错误。
     fn prune_download(&mut self) {
-        let advertised = self.info.update.as_ref().map(|update| update.version.clone());
+        let advertised = self
+            .info
+            .update
+            .as_ref()
+            .map(|update| update.version.clone());
         let matches = |version: &str| advertised.as_deref() == Some(version);
         if self
             .pending
@@ -255,19 +259,19 @@ impl UpdateCheckState {
     fn sync_download(&mut self) {
         self.prune_download();
         let repr = {
-            let advertised = self.info.update.as_ref().map(|update| update.version.as_str());
+            let advertised = self
+                .info
+                .update
+                .as_ref()
+                .map(|update| update.version.as_str());
             download_repr(
                 advertised,
                 self.pending
                     .as_ref()
                     .map(|pending| (pending.version.as_str(), pending.bytes.len() as u64)),
-                self.downloading.as_ref().map(|progress| {
-                    (
-                        progress.version.as_str(),
-                        progress.received,
-                        progress.total,
-                    )
-                }),
+                self.downloading
+                    .as_ref()
+                    .map(|progress| (progress.version.as_str(), progress.received, progress.total)),
                 self.download_error
                     .as_ref()
                     .map(|(version, error)| (version.as_str(), error.as_str())),
@@ -427,8 +431,11 @@ fn localize_update_error(stage: UpdateStage, raw: impl std::fmt::Display) -> Str
     let lower = text.to_lowercase();
     let action = stage.prefix();
     // 三类判据都取插件文案里稳定出现的词，不做语义猜测；认不出就走最后那条兜底。
-    if lower.contains("timed out") || lower.contains("timeout") || lower.contains("dns")
-        || lower.contains("connect") || lower.contains("network")
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("dns")
+        || lower.contains("connect")
+        || lower.contains("network")
     {
         return format!("{action}失败：网络不可用（{text}）");
     }
@@ -690,7 +697,10 @@ async fn take_pending_update(app: &tauri::AppHandle, expected_version: &str) -> 
                 return PendingSlot::Unavailable;
             };
             let advertised = state.info.update.as_ref().map(|info| info.version.as_str());
-            let package = state.pending.as_ref().map(|p| p.update.version.as_str())
+            let package = state
+                .pending
+                .as_ref()
+                .map(|p| p.update.version.as_str())
                 .or_else(|| state.downloading.as_ref().map(|p| p.version.as_str()));
             if !matches_install_target(expected_version, advertised, package) {
                 return PendingSlot::Changed;
@@ -807,7 +817,12 @@ async fn install_update_inner(
             // 更新源换版或撤回时，只更新公告。其他入口已刷新过就沿用其结果。
             let update_check = app.state::<UpdateCheck>();
             if let Ok(mut state) = update_check.state.lock() {
-                if state.info.update.as_ref().is_some_and(|info| info.version == expected_version) {
+                if state
+                    .info
+                    .update
+                    .as_ref()
+                    .is_some_and(|info| info.version == expected_version)
+                {
                     state.generation = state.generation.wrapping_add(1);
                     state.info.status = "complete".to_string();
                     state.info.update = changed.map(|update| UpdateInfo {
@@ -1014,7 +1029,9 @@ fn load_agent_env(
     // 的本地令牌继续跑 —— 那个令牌对新 control-server 必然无效，而云端仍会把手机的命令投给它，
     // 结果是一律 401 invalid agent token（见 apps/agent/internal/agent/parent_watch_windows.go）。
     // control-server 一直有这个参数（见 start_sidecar），Agent 这边过去漏了。
-    command.arg("--parent-pid").arg(std::process::id().to_string());
+    command
+        .arg("--parent-pid")
+        .arg(std::process::id().to_string());
     if let Some(token) = enrollment_token.filter(|token| !token.trim().is_empty()) {
         // 仅注入这个新建 Agent 子进程；不得写入磁盘或继承到 sidecar。
         command.env("MILEVIA_AGENT_ENROLLMENT_TOKEN", token.trim());
@@ -1073,10 +1090,7 @@ fn enroll_remote_agent(app: tauri::AppHandle, enrollment_token: String) -> Resul
     }
     // 持锁到新 Agent 登记完，避免控制服务退出时监视器漏停刚创建的中继。
     let state = app.state::<ManagedSidecar>();
-    let guard = state
-        .0
-        .lock()
-        .map_err(|_| "无法读取桌面服务状态")?;
+    let guard = state.0.lock().map_err(|_| "无法读取桌面服务状态")?;
     let sidecar = guard.as_ref().ok_or("本地控制服务尚未启动")?;
     stop_agent(&app);
     let agent = start_agent(&app, &sidecar.local_agent_token, Some(token))
@@ -1233,14 +1247,9 @@ fn show_explorer_entry(entry: ExplorerEntry) -> Result<(), String> {
         } else {
             // An absolute item ID with no child list opens its parent and selects the item.
             let mut item = std::ptr::null_mut();
-            let result = SHParseDisplayName(
-                PCWSTR(path.as_ptr()),
-                None::<&IBindCtx>,
-                &mut item,
-                0,
-                None,
-            )
-            .and_then(|()| SHOpenFolderAndSelectItems(item, None, 0));
+            let result =
+                SHParseDisplayName(PCWSTR(path.as_ptr()), None::<&IBindCtx>, &mut item, 0, None)
+                    .and_then(|()| SHOpenFolderAndSelectItems(item, None, 0));
             CoTaskMemFree(Some(item.cast()));
             result.map_err(|error| format!("无法在资源管理器中选中文件：{error}"))
         };
@@ -1572,7 +1581,7 @@ fn wait_for_health_or_stop(
 /// Directly launched debug binaries do not pass through `scripts/dev.mjs`.
 /// Load the local Agent env as a fallback so pairing still has Cloud Control
 /// settings, while preserving explicitly configured process variables.
-fn apply_debug_remote_env(command: &mut Command) {
+fn apply_debug_remote_env(_command: &mut Command) {
     #[cfg(debug_assertions)]
     {
         let env_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1584,6 +1593,7 @@ fn apply_debug_remote_env(command: &mut Command) {
             return;
         };
         let mut values = std::collections::HashMap::new();
+        let command = _command;
         for line in contents.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -1713,7 +1723,10 @@ fn start_sidecar(
 
 fn request_graceful_shutdown(sidecar: &RunningSidecar) -> bool {
     let Ok(url) = Url::parse(&sidecar.api_base) else {
-        eprintln!("[control-server] graceful shutdown skipped: invalid endpoint {}", sidecar.api_base);
+        eprintln!(
+            "[control-server] graceful shutdown skipped: invalid endpoint {}",
+            sidecar.api_base
+        );
         return false;
     };
     let Some(host) = url.host_str() else {
@@ -1733,7 +1746,10 @@ fn request_graceful_shutdown(sidecar: &RunningSidecar) -> bool {
         return false;
     };
     let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_secs(1)) else {
-        eprintln!("[control-server] graceful shutdown connection failed at {sidecar_api}", sidecar_api = sidecar.api_base);
+        eprintln!(
+            "[control-server] graceful shutdown connection failed at {sidecar_api}",
+            sidecar_api = sidecar.api_base
+        );
         return false;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
@@ -1807,7 +1823,11 @@ fn stop_running_sidecar(sidecar: &mut RunningSidecar) {
     eprintln!(
         "[control-server] graceful shutdown timed out after {}s{}; forcing process termination",
         SIDECAR_SHUTDOWN_TIMEOUT.as_secs(),
-        if requested { "" } else { " (request was not delivered)" }
+        if requested {
+            ""
+        } else {
+            " (request was not delivered)"
+        }
     );
     let _ = sidecar.child.kill();
     let _ = sidecar.child.wait();
@@ -2176,10 +2196,14 @@ fn xml_escape(value: &str) -> String {
     out
 }
 
-fn activated_argument(value: windows::core::Ref<'_, windows::core::IInspectable>) -> Option<String> {
+fn activated_argument(
+    value: windows::core::Ref<'_, windows::core::IInspectable>,
+) -> Option<String> {
     use windows::core::Interface;
     let inspectable = value.as_ref()?;
-    let args = inspectable.cast::<windows::UI::Notifications::ToastActivatedEventArgs>().ok()?;
+    let args = inspectable
+        .cast::<windows::UI::Notifications::ToastActivatedEventArgs>()
+        .ok()?;
     let arguments = args.Arguments().ok()?;
     if arguments.is_empty() {
         None
@@ -2189,42 +2213,60 @@ fn activated_argument(value: windows::core::Ref<'_, windows::core::IInspectable>
 }
 
 /// 弹出一条带编号的系统通知。编号非空时，之后可以用同一个编号把它收掉。
-fn show_windows_toast<F>(app_id: &str, xml: &str, tag: &str, mut on_activated: F) -> Result<(), String>
+fn show_windows_toast<F>(
+    app_id: &str,
+    xml: &str,
+    tag: &str,
+    mut on_activated: F,
+) -> Result<(), String>
 where
     F: FnMut(Option<String>) + Send + 'static,
 {
+    use windows::core::{IInspectable, HSTRING};
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
-    use windows::core::{HSTRING, IInspectable};
 
     let document = XmlDocument::new().map_err(|error| error.to_string())?;
-    document.LoadXml(&HSTRING::from(xml)).map_err(|error| error.to_string())?;
-    let toast = ToastNotification::CreateToastNotification(&document).map_err(|error| error.to_string())?;
+    document
+        .LoadXml(&HSTRING::from(xml))
+        .map_err(|error| error.to_string())?;
+    let toast =
+        ToastNotification::CreateToastNotification(&document).map_err(|error| error.to_string())?;
     if !tag.is_empty() {
-        toast.SetTag(&HSTRING::from(tag)).map_err(|error| error.to_string())?;
-        toast.SetGroup(&HSTRING::from(TOAST_GROUP)).map_err(|error| error.to_string())?;
+        toast
+            .SetTag(&HSTRING::from(tag))
+            .map_err(|error| error.to_string())?;
+        toast
+            .SetGroup(&HSTRING::from(TOAST_GROUP))
+            .map_err(|error| error.to_string())?;
     }
     let handler = TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, args| {
         on_activated(activated_argument(args));
         Ok(())
     });
-    toast.Activated(&handler).map_err(|error| error.to_string())?;
+    toast
+        .Activated(&handler)
+        .map_err(|error| error.to_string())?;
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app_id))
         .map_err(|error| error.to_string())?;
     notifier.Show(&toast).map_err(|error| error.to_string())
 }
 
 fn remove_windows_toast(app_id: &str, tag: &str) -> Result<(), String> {
-    use windows::UI::Notifications::ToastNotificationManager;
     use windows::core::HSTRING;
+    use windows::UI::Notifications::ToastNotificationManager;
 
     if tag.is_empty() {
         return Ok(());
     }
     let history = ToastNotificationManager::History().map_err(|error| error.to_string())?;
     history
-        .RemoveGroupedTagWithId(&HSTRING::from(tag), &HSTRING::from(TOAST_GROUP), &HSTRING::from(app_id))
+        .RemoveGroupedTagWithId(
+            &HSTRING::from(tag),
+            &HSTRING::from(TOAST_GROUP),
+            &HSTRING::from(app_id),
+        )
         .map_err(|error| error.to_string())
 }
 
@@ -2278,7 +2320,11 @@ fn show_system_notification(
         }
     }
     let sticky = sticky.unwrap_or(false);
-    let duration = if sticky { "duration=\"long\"" } else { "duration=\"short\"" };
+    let duration = if sticky {
+        "duration=\"long\""
+    } else {
+        "duration=\"short\""
+    };
     let scenario = if sticky { "scenario=\"reminder\"" } else { "" };
     let mut texts = format!("<text id=\"1\">{}</text>", xml_escape(&title));
     if !line1.is_empty() {
@@ -2480,7 +2526,8 @@ fn purge_stale_webview_cache(app: &tauri::AppHandle) {
     }
     // 发布版是 GUI 子系统，没有控制台：这条线索必须落到日志文件里，
     // 否则线上再出白屏时我们手上什么都没有。
-    const MESSAGE: &str = "未能清理上一版本残留的 WebView2 缓存（可能仍被上个进程占用），下次启动重试";
+    const MESSAGE: &str =
+        "未能清理上一版本残留的 WebView2 缓存（可能仍被上个进程占用），下次启动重试";
     eprintln!("[webview-cache] {MESSAGE}");
     if let Ok(mut log) = std::fs::OpenOptions::new()
         .create(true)
@@ -2557,9 +2604,11 @@ fn main() {
                 let _ = window.set_focus();
             }
         }))
-        .plugin(tauri_plugin_autostart::Builder::new()
-            .args(["--autostart"])
-            .build())
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .args(["--autostart"])
+                .build(),
+        )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(
@@ -2809,7 +2858,10 @@ mod tests {
         for name in WEBVIEW_CACHE_DIRS {
             assert!(!default.join(name).exists(), "{name} 应当被清掉");
         }
-        assert!(default.join("Local Storage").join("keep").exists(), "应用数据不能被动");
+        assert!(
+            default.join("Local Storage").join("keep").exists(),
+            "应用数据不能被动"
+        );
         assert_eq!(
             std::fs::read_to_string(root.join(WEBVIEW_CACHE_MARKER)).unwrap(),
             "0.1.8"
@@ -2838,7 +2890,10 @@ mod tests {
 
         assert!(purge_webview_cache(&root, "0.1.8"));
 
-        assert!(!default.join("Service Worker").exists(), "换版本必须重新清一次");
+        assert!(
+            !default.join("Service Worker").exists(),
+            "换版本必须重新清一次"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -2925,7 +2980,10 @@ mod tests {
         let download = localize_update_error(UpdateStage::Download, network);
         let install = localize_update_error(UpdateStage::Install, network);
         assert!(check.starts_with("检查更新失败：网络不可用"), "{check}");
-        assert!(download.starts_with("下载更新失败：网络不可用"), "{download}");
+        assert!(
+            download.starts_with("下载更新失败：网络不可用"),
+            "{download}"
+        );
         assert!(install.starts_with("安装更新失败：网络不可用"), "{install}");
         assert!(
             !download.contains("检查"),
@@ -2939,7 +2997,10 @@ mod tests {
         assert!(missing.starts_with("下载更新失败：更新源上没有这个版本的文件"));
         for stage in [UpdateStage::Check, UpdateStage::Download] {
             let text = localize_update_error(stage, "signature verification failed");
-            assert!(text.starts_with("更新包校验失败：签名与当前应用不匹配"), "{text}");
+            assert!(
+                text.starts_with("更新包校验失败：签名与当前应用不匹配"),
+                "{text}"
+            );
         }
 
         // 认不出的原文也必须套中文外壳，绝不能原样英文直出。
@@ -2968,7 +3029,8 @@ mod tests {
         assert_eq!(ready.received, 1024);
         assert_eq!(ready.total, Some(1024));
 
-        let downloading = download_repr(Some("0.1.8"), None, Some(("0.1.8", 512, Some(2048))), None);
+        let downloading =
+            download_repr(Some("0.1.8"), None, Some(("0.1.8", 512, Some(2048))), None);
         assert_eq!(downloading.phase, "downloading");
         assert_eq!(downloading.received, 512);
         assert_eq!(downloading.total, Some(2048));
@@ -3059,7 +3121,10 @@ mod tests {
         assert_eq!(snapshot.status, "failed");
         assert_eq!(snapshot.error.as_deref(), Some("网络不可达"));
         assert_eq!(
-            snapshot.update.as_ref().map(|update| update.version.as_str()),
+            snapshot
+                .update
+                .as_ref()
+                .map(|update| update.version.as_str()),
             Some("0.1.8"),
         );
         assert!(state.downloading.is_some(), "正在跑的预下载不该被掐掉");
@@ -3081,7 +3146,10 @@ mod tests {
         assert_eq!(state.info.status, "complete");
         assert_eq!(state.info.download.phase, "downloading");
         assert_eq!(
-            state.downloading.as_ref().map(|progress| progress.version.as_str()),
+            state
+                .downloading
+                .as_ref()
+                .map(|progress| progress.version.as_str()),
             Some("0.1.8"),
         );
     }
@@ -3137,7 +3205,10 @@ mod tests {
 
         assert!(start, "换版本要重下");
         assert_eq!(
-            state.downloading.as_ref().map(|progress| progress.version.as_str()),
+            state
+                .downloading
+                .as_ref()
+                .map(|progress| progress.version.as_str()),
             Some("0.1.9"),
         );
     }

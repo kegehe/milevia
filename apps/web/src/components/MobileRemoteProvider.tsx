@@ -24,6 +24,7 @@ type MobileNotifications = {
 };
 
 const MobileNotificationsContext = createContext<MobileNotifications | null>(null);
+const replayIdleTimeoutMs = 30_000;
 export function useMobileNotifications() { return useContext(MobileNotificationsContext); }
 
 function initialPermission(): NotificationPermission | "unsupported" {
@@ -59,8 +60,10 @@ export function MobileRemoteProvider({ children }: { children: ReactNode }) {
   const awaySinceRef = useRef<number | null>(document.hidden ? Date.now() : null);
   const awayIntervalsRef = useRef<Array<{ start: number; end: number }>>([]);
   const visible = useDocumentVisible();
+  const [resumeEpoch, setResumeEpoch] = useState(0);
   const startedAtRef = useRef(Date.now());
   const queueRef = useRef<MobileNotificationDelivery | null>(null);
+  const replayRef = useRef({ through: 0, until: 0, checkingUntil: 0 });
   const handlersRef = useRef(new Set<(message: SharedMobileEvent) => void>());
   const sharedStream = useMemo(() => ({ subscribe: (handler: (message: SharedMobileEvent) => void) => {
     handlersRef.current.add(handler);
@@ -164,15 +167,19 @@ export function MobileRemoteProvider({ children }: { children: ReactNode }) {
     const instanceId = connection.instanceID;
     const token = connection.activeToken;
     let cancelled = false;
+    replayRef.current = { through: 0, until: 0, checkingUntil: Date.now() + 3_000 };
+    const canSend = () => !cancelled && preferencesRef.current.systemNotificationsEnabled && isCurrentMobileToken(token);
+    const allowsItem = (item: { eventType?: string }) => !item.eventType || allowsNotification(item.eventType);
     const queue = new MobileNotificationDelivery({
       scope, store: localStorage,
+      waitForReplayUntil: () => Math.max(replayRef.current.until, replayRef.current.checkingUntil),
       enabled: () => preferencesRef.current.systemNotificationsEnabled && isCurrentMobileToken(token),
       // 旧队列未保存事件类型，保留原投递语义；新事件在每次重试时重新检查用户偏好。
-      shouldSend: (item) => !item.eventType || allowsNotification(item.eventType),
+      shouldSend: allowsItem,
       send: async (item) => {
         const id = notificationIDFromEventID(`${scope}:${item.id}`);
         if (Capacitor.isNativePlatform()) await sendNativeMobileNotification(LocalNotifications, id, item.content, instanceId,
-          () => !cancelled && preferencesRef.current.systemNotificationsEnabled && isCurrentMobileToken(token) && (!item.eventType || allowsNotification(item.eventType)));
+          () => canSend() && allowsItem(item));
         else {
           if (typeof Notification === "undefined" || Notification.permission !== "granted") throw new Error("浏览器尚未允许系统通知。");
           new Notification(item.content.title, { body: item.content.body, tag: `${scope}:${item.id}` });
@@ -181,10 +188,13 @@ export function MobileRemoteProvider({ children }: { children: ReactNode }) {
       // 断线/关 App 期间的补发结果合成一条；否则打开 App 会把之前跑过的任务逐条重弹。
       sendDigest: async (items) => {
         const single = items.length === 1 ? items[0] : null;
-        const content = mobileNotificationDigest(items);
+        const digest = mobileNotificationDigest(items);
+        const content = items.some((item) => item.olderResultsOmitted === true)
+          ? { ...digest, title: "近期任务结果", body: `较早的结果未纳入汇总。${digest.body}` }
+          : digest;
         const id = notificationIDFromEventID(single ? `${scope}:${single.id}` : `${scope}:digest:${items[0].id}:${items[items.length - 1].id}:${items.length}`);
         if (Capacitor.isNativePlatform()) await sendNativeMobileNotification(LocalNotifications, id, content, instanceId,
-          () => !cancelled && preferencesRef.current.systemNotificationsEnabled && isCurrentMobileToken(token));
+          () => canSend() && items.every(allowsItem));
         else {
           if (typeof Notification === "undefined" || Notification.permission !== "granted") throw new Error("浏览器尚未允许系统通知。");
           new Notification(content.title, { body: content.body, tag: single ? `${scope}:${single.id}` : `${scope}:digest:${items[0].id}:${items[items.length - 1].id}:${items.length}` });
@@ -217,6 +227,11 @@ export function MobileRemoteProvider({ children }: { children: ReactNode }) {
       if (!away && awaySinceRef.current !== null) {
         awayIntervalsRef.current = [...awayIntervalsRef.current, { start: awaySinceRef.current, end: Date.now() }].slice(-20);
         awaySinceRef.current = null;
+        // WebView 解冻时旧连接可能仍在读积压。用已保存断点重连，先确定这次补发边界。
+        if (connectionRef.current.instanceID) {
+          replayRef.current.checkingUntil = Date.now() + 3_000;
+          setResumeEpoch((epoch) => epoch + 1);
+        }
       }
     };
     const onVisible = () => { recordAwayState(); if (!document.hidden) resume(); };
@@ -258,11 +273,26 @@ export function MobileRemoteProvider({ children }: { children: ReactNode }) {
   }, [reportError, syncPermission]);
 
   useMobileRemoteEventStream({
-    ...connection, deviceEpoch: 0, visible, streamURL,
+    ...connection, deviceEpoch: 0, reconnectEpoch: resumeEpoch, visible, streamURL,
     isCurrentToken: isCurrentMobileToken,
-    initialCursor: (signal) => initializeMobileStreamCursor(localStorage, scope,
-      `${cloudURL}/v1/events?${new URLSearchParams({ instanceId: connection.instanceID })}`, connection.activeToken, signal),
-    onCursor: (cursor) => saveMobileStreamCursor(localStorage, scope, cursor),
+    prepareCursor: async (signal, resumeCursor) => {
+      const { cursor, replayThrough } = await initializeMobileStreamCursor(localStorage, scope,
+        `${cloudURL}/v1/instances/${encodeURIComponent(connection.instanceID)}/overview`, connection.activeToken, signal, resumeCursor);
+      if (!signal.aborted && isCurrentMobileToken(connection.activeToken)) {
+        const through = Math.max(replayRef.current.through, replayThrough);
+        replayRef.current = { through, until: through > Number(cursor) ? Date.now() + replayIdleTimeoutMs : 0, checkingUntil: 0 };
+        void queueRef.current?.flush().catch(reportError);
+      }
+      return cursor;
+    },
+    onCursor: (cursor) => {
+      saveMobileStreamCursor(localStorage, scope, cursor);
+      const replay = replayRef.current;
+      if (replay.until && Number(cursor) >= replay.through) {
+        replay.until = 0;
+        void queueRef.current?.flush().catch(reportError);
+      }
+    },
     onError: (error) => {
       reportError(error);
       if (error instanceof Error && /\(401\)|\(403\)/.test(error.message)) {
@@ -274,20 +304,25 @@ export function MobileRemoteProvider({ children }: { children: ReactNode }) {
       const value = JSON.parse(String(event.data)) as { eventId?: string; type?: string; createdAt?: string; taskId?: string; payload?: unknown };
       const baseline = readMobileNotificationBaseline(localStorage, scope);
       if (baseline === null) throw new Error("通知接收基线不可用，请检查本地存储。");
-      const afterBaseline = Number(event.lastEventId) > Number(baseline);
+      const sequence = Number(event.lastEventId);
+      const afterBaseline = sequence > Number(baseline);
+      const replayed = sequence > 0 && sequence <= replayRef.current.through;
+      if (replayed && replayRef.current.until > Date.now()) replayRef.current.until = Date.now() + replayIdleTimeoutMs;
       const createdAt = Date.parse(value.createdAt || "");
       const recent = !Number.isFinite(createdAt) || createdAt >= Date.now() - MOBILE_NOTIFICATION_MAX_AGE_MS;
       const away = shouldNotifyWhileAway({ isNative: Capacitor.isNativePlatform(), nativeInBackground: backgroundRef.current, documentHidden: document.hidden });
       // 锁屏期间积压、回前台才被 JS 处理的完成事件，也属于补发，不能按“此刻在前台”丢弃。
       const missedWhileAway = awayIntervalsRef.current.some((interval) => createdAt >= interval.start && createdAt <= interval.end);
-      const recovered = Number.isFinite(createdAt) && (createdAt < startedAtRef.current || missedWhileAway) && isRecoverableMobileNotification(value.type);
+      const recoverable = isRecoverableMobileNotification(value.type);
+      const recovered = (replayed || (Number.isFinite(createdAt) && (createdAt < startedAtRef.current || missedWhileAway))) && recoverable;
       // 解冻/重连时 SSE 读循环可能先于前后台回调处理积压，那时 away 为真、离场区间未闭合，
       // recovered 兜不住；"事件已经放了多久"是独立于回调顺序的判据。
       // 只汇总结果类事件：审批/提问这类可操作状态即使积压也要单独弹，不能埋进结果摘要。
-      const backlog = isBackloggedMobileEvent(createdAt) && isRecoverableMobileNotification(value.type);
+      const backlog = isBackloggedMobileEvent(createdAt) && recoverable;
       const content = mobileNotificationContent(value);
       if (content && value.eventId && afterBaseline) {
-        if (recent && (away || recovered) && allowsNotification(value.type || "")) {
+        const actionable = value.type === "approval.pending" || value.type === "ask.pending" || value.type === "task.action_required";
+        if (recent && (away || recovered) && (!replayed || recoverable || actionable) && allowsNotification(value.type || "")) {
           // 补发（断线/关 App/锁屏积压）的结果聚合成一条，避免打开 App 时逐条重弹。
           queueRef.current?.enqueue(value.eventId, content, Number.isFinite(createdAt) ? createdAt : Date.now(), value.type, { digest: recovered || backlog });
           void queueRef.current?.flush().catch(reportError);

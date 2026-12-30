@@ -5,6 +5,7 @@ export function contentToText(value: unknown): string {
   if (Array.isArray(value)) return value.map(contentToText).filter(Boolean).join("\n");
   if (value && typeof value === "object") {
     const data = value as Record<string, unknown>;
+    if (data.type === "image" || data.type === "image_url" || data.type === "output_image") return "";
     if (typeof data.text === "string") return data.text;
     if (typeof data.content === "string") return data.content;
     return JSON.stringify(value, null, 2);
@@ -85,10 +86,10 @@ export function conversationContextView(
 ) {
   const context = usage?.context;
   const current = !run || (typeof run === "string" ? context?.runId === run : context?.status === "running");
-  const reading = context?.contextInputTokens ? context : usage?.previousContext;
+  const reading = (context?.contextUsedTokens ?? context?.contextInputTokens) ? context : usage?.previousContext;
   const previous = Boolean(reading && (reading !== context || !current || loadFailed));
-  const recordedAt = previous ? (reading === context ? context?.completedAt : usage?.previousContext?.recordedAt) : undefined;
-  const tokens = reading?.contextInputTokens ?? 0;
+  const recordedAt = previous ? (reading === context ? context?.contextRecordedAt ?? context?.completedAt : usage?.previousContext?.recordedAt) : undefined;
+  const tokens = reading?.contextUsedTokens ?? reading?.contextInputTokens ?? 0;
   const window = reading?.contextWindow ?? context?.contextWindow ?? 0;
   const ratio = tokens > 0 && window > 0 ? tokens / window * 100 : null;
   const percent = ratio === null ? null : Math.min(100, Math.round(ratio));
@@ -98,6 +99,7 @@ export function conversationContextView(
   else if (ratio !== null) status = level === "danger" ? "上下文即将用尽" : level === "warning" ? "上下文接近上限" : "余量充足";
   else if (tokens) status = "窗口大小未知";
   else if (loadFailed) status = "上下文读取失败";
+  else if (run && !current) status = "等待工具上报";
   else if (usage?.contextReason) status = usage.contextReason;
   else if (run || context?.status === "running") status = "等待工具上报";
   else if (!usage) status = "正在读取上下文";
@@ -140,6 +142,7 @@ export function mergeConversationItems<T extends { id: string; createdAt: string
 function sameMessage(left: import("./types").Message, right: import("./types").Message): boolean {
   return left.id === right.id && left.runId === right.runId && left.clientRequestId === right.clientRequestId &&
     left.role === right.role && left.content === right.content && left.parentToolUseId === right.parentToolUseId && left.createdAt === right.createdAt &&
+    (left.parts === right.parts || JSON.stringify(left.parts) === JSON.stringify(right.parts)) &&
     (left.attachments === right.attachments || Boolean(left.attachments && right.attachments && left.attachments.length === right.attachments.length &&
       left.attachments.every((item, index) => {
         const other = right.attachments![index];

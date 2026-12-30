@@ -12,6 +12,14 @@ const streams = new Set();
 const requests = [];
 const events = [{ eventId: "baseline", instanceId: "pc1", agentSequence: 10, type: "run.completed", createdAt: new Date(Date.now() - 60_000).toISOString(), payload: { status: "completed" } }];
 let sequence = 10;
+let slowSnapshot = false;
+let snapshotReads = 0;
+let pacedReplay = false;
+const historyReads = [];
+let releaseActivation;
+let holdActivation = false;
+const historyTargets = [];
+let switchTargetProject = "project1";
 const nativeCode = `
   const state = window.__mobileNative = { active: true, attempts: 0, fail: 0, sent: [], listeners: new Map(), stateWaiters: [] };
   function listen(name, handler) {
@@ -102,17 +110,45 @@ const server = await createServer({
         }
         if (/^\/v1\/instances\/[^/]+\/snapshot$/.test(url.pathname)) {
           const instanceId = url.pathname.split("/")[3];
+          snapshotReads++;
           res.setHeader("Content-Type", "application/json");
-          res.end(JSON.stringify({ snapshotRevision: sequence, observedAt: new Date().toISOString(), projects: [{
-            id: "project1", name: `通知定位项目-${instanceId}`, runner: "codex", gitBranch: "main", tasks: [],
+          const snapshot = JSON.stringify({ snapshotRevision: sequence, observedAt: new Date().toISOString(), projects: [{
+            id: instanceId === "pc1" ? switchTargetProject : "project1", name: `通知定位项目-${instanceId}`, runner: "codex", gitBranch: "main", tasks: [],
             conversations: [{ id: "conversation1", title: "当前会话", status: "idle", agentId: "codex", isCurrent: true, lastActivityAt: new Date().toISOString(), messages: [] }],
-          }] }));
+          }] });
+          if (slowSnapshot) setTimeout(() => res.end(snapshot), 2200);
+          else res.end(snapshot);
           return;
         }
-        if (url.pathname === "/v1/events") {
+        if (/^\/v1\/instances\/[^/]+\/overview$/.test(url.pathname)) {
+          const instanceId = url.pathname.split("/")[3];
           res.setHeader("Content-Type", "application/json");
           // 首次启动以前的历史不应弹通知。
-          res.end(JSON.stringify(events.filter(item => item.instanceId === url.searchParams.get("instanceId")).slice(-500).reverse()));
+          res.end(JSON.stringify({ lastAgentSequence: events.findLast(item => item.instanceId === instanceId)?.agentSequence ?? 0 }));
+          return;
+        }
+        if (/^\/v1\/instances\/[^/]+\/rpc$/.test(url.pathname)) {
+          const parts = [];
+          req.on("data", chunk => parts.push(chunk));
+          req.on("end", () => {
+            const { op, params, conversationId } = JSON.parse(Buffer.concat(parts));
+            const cursor = params?.cursor || "";
+            let data = {};
+            if (op === "conversation.history") {
+              historyReads.push({ op, cursor });
+              historyTargets.push(conversationId);
+              const message = { id: cursor || "recent", role: "assistant", content: cursor ? "更早的回复" : "最近的回复", createdAt: new Date(cursor ? 1000 : 2000).toISOString() };
+              data = { messages: [message], hasMoreMessages: !cursor, nextCursor: cursor ? "" : "older" };
+            } else if (op === "conversation.list") {
+              historyReads.push({ op, cursor });
+              const current = { id: "conversation1", title: "当前会话", status: "idle", agentId: "codex" };
+              data = { items: cursor ? [current, { ...current, id: "older-conversation", title: "更早的会话" }] : [current], nextCursor: cursor ? "" : "older" };
+            }
+            res.setHeader("Content-Type", "application/json");
+            const reply = () => res.end(JSON.stringify({ ok: true, data }));
+            if (holdActivation && op === "conversation.activate") releaseActivation = reply;
+            else reply();
+          });
           return;
         }
         if (url.pathname !== "/v1/stream") return next();
@@ -125,13 +161,23 @@ const server = await createServer({
         res.write(": connected\n\n");
         let cursor = Number(req.headers["last-event-id"] || 0);
         const sent = new Set();
+        const replay = [];
         // 对齐生产服务：先追赶，再回扫断点前100条，兜底乱序上传。
         for (const event of events) if (event.instanceId === entry.instanceId && event.agentSequence > cursor) {
-          write(res, event);
+          replay.push(event);
           cursor = event.agentSequence;
           sent.add(event.agentSequence);
         }
-        for (const event of events) if (event.instanceId === entry.instanceId && event.agentSequence <= cursor && event.agentSequence > cursor - 100 && !sent.has(event.agentSequence)) write(res, event);
+        for (const event of events) if (event.instanceId === entry.instanceId && event.agentSequence <= cursor && event.agentSequence > cursor - 100 && !sent.has(event.agentSequence)) replay.push(event);
+        if (!pacedReplay) for (const event of replay) write(res, event);
+        else {
+          const sendPage = (from) => {
+            if (res.destroyed) return;
+            for (const event of replay.slice(from, from + 30)) write(res, event);
+            if (from + 30 < replay.length) setTimeout(() => sendPage(from + 30), 800);
+          };
+          sendPage(0);
+        }
       });
     },
   }],
@@ -366,6 +412,108 @@ try {
   await page.waitForFunction(count => window.__mobileNative.sent.length === count + 1, actualSends);
   assert.deepEqual(errors, []);
   console.log("PASS: 真实项目页挂载期间跨电脑通知可切换目标，共享流仍能投递后台完成通知。");
+
+  // 清除项目缓存，保留之前的通知断点。网络持续回放期间，首份快照也必须能落地。
+  await page.evaluate(() => localStorage.removeItem("milevia.snapshot.pc2"));
+  await page.goto("about:blank");
+  await until(() => streams.size === 0);
+  send("bulk-first", "pc2", false, "task.done", "one");
+  const streamHead = send("bulk-stream-start", "pc2", false, "assistant.delta");
+  Object.assign(streamHead.payload, { messageId: "more-output", delta: "前半段" });
+  for (let i = 0; i < 180; i++) send(`bulk-change-${i}`, "pc2", false, "task.updated");
+  send("bulk-last", "pc2", false, "task.done", "two");
+  slowSnapshot = true;
+  pacedReplay = true;
+  const readsBeforeReplay = snapshotReads;
+  const historyBeforeReplay = historyReads.length;
+  await page.goto(`${base}/mobile-notifications-probe?projects-actual=1`, { waitUntil: "domcontentloaded", timeout: 60_000 });
+  await page.locator(".mobile-project-choice").filter({ hasText: "通知定位项目-pc2" }).waitFor();
+  assert.ok(snapshotReads - readsBeforeReplay <= 2, "积压事件不应抢占首份快照");
+  assert.equal(await page.evaluate(() => window.__mobileNative.sent.length), 0, "追赶积压结果时不应提前弹出部分汇总");
+  await page.waitForFunction(() => window.__mobileNative.sent.length === 1);
+  assert.equal(await page.evaluate(() => window.__mobileNative.sent[0].title), "2 条任务结果");
+  assert.equal(historyReads.length, historyBeforeReplay, "项目首屏不应读取会话历史");
+  assert.deepEqual(errors, []);
+  console.log("PASS: 慢快照在积压回放期间显示项目，分批到达的结果只弹一次汇总。");
+
+  await page.locator(".mobile-project-choice").filter({ hasText: "通知定位项目-pc2" }).click();
+  await page.getByText("最近的回复", { exact: true }).waitFor();
+  const streamTail = send("bulk-stream-continued", "pc2", false, "assistant.delta");
+  Object.assign(streamTail.payload, { messageId: "more-output", delta: "后半段" });
+  for (const stream of streams) if (stream.instanceId === "pc2") write(stream.res, streamTail);
+  await page.getByText("前半段后半段", { exact: true }).waitFor();
+  assert.deepEqual(historyReads.slice(historyBeforeReplay), [{ op: "conversation.history", cursor: "" }]);
+  await page.getByRole("button", { name: "加载更早的消息" }).click();
+  await page.getByText("更早的回复", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "更多操作", exact: true }).click();
+  await page.getByRole("menuitem", { name: /历史会话/ }).click();
+  await page.getByRole("button", { name: "加载更多会话" }).click();
+  await page.getByRole("button", { name: /更早的会话/ }).waitFor();
+  assert.equal(await page.getByRole("dialog", { name: "历史会话" }).getByRole("button", { name: /当前会话/ }).count(), 1);
+  assert.deepEqual(historyReads.slice(historyBeforeReplay), [
+    { op: "conversation.history", cursor: "" }, { op: "conversation.history", cursor: "older" },
+    { op: "conversation.list", cursor: "" }, { op: "conversation.list", cursor: "older" },
+  ]);
+  assert.deepEqual(errors, []);
+  console.log("PASS: 会话正文和目录首屏落地后只在点击时加载下一页。");
+
+  // App 保持打开，断线期间新增的近期结果也要按重连时的云端断点聚合。
+  for (const stream of streams) stream.res.end();
+  await until(() => streams.size === 0);
+  send("reconnect-first", "pc2", false, "task.done", "three");
+  for (let i = 0; i < 130; i++) send(`reconnect-change-${i}`, "pc2", false, "task.updated");
+  send("reconnect-last", "pc2", false, "task.done", "four");
+  await page.waitForFunction(() => window.__mobileNative.sent.length === 2);
+  assert.equal(await page.evaluate(() => window.__mobileNative.sent.at(-1).title), "2 条任务结果");
+  console.log("PASS: App 保持打开时断线重连，分批回放的最新结果仍只弹一次汇总。");
+
+  const beforeSuspend = send("live-before-suspend", "pc2", false, "assistant.delta");
+  Object.assign(beforeSuspend.payload, { messageId: "suspended-output", delta: "锁屏前的片段" });
+  for (const stream of streams) if (stream.instanceId === "pc2") write(stream.res, beforeSuspend);
+  await page.getByText("锁屏前的片段", { exact: true }).waitFor();
+  await page.evaluate(() => window.__mobileNative.fire("appStateChange", { isActive: false }));
+  send("suspended-first", "pc2", false, "task.done", "five");
+  // 留在服务端的 100 个序号回扫范围内，旧片段会在新连接中再到一次。
+  for (let i = 0; i < 70; i++) send(`suspended-change-${i}`, "pc2", false, "task.updated");
+  send("suspended-last", "pc2", false, "task.done", "six");
+  const beforeResume = requests.length;
+  assert.equal(streams.size, 1, "回前台前旧连接仍然存在");
+  await page.evaluate(() => window.__mobileNative.fire("appStateChange", { isActive: true }));
+  await until(() => requests.length === beforeResume + 1 && streams.size === 1);
+  await page.waitForFunction(() => window.__mobileNative.sent.length === 3);
+  assert.equal(await page.evaluate(() => window.__mobileNative.sent.at(-1).title), "2 条任务结果");
+  const afterSuspend = send("live-after-suspend", "pc2", false, "assistant.delta");
+  Object.assign(afterSuspend.payload, { messageId: "suspended-output", delta: "解锁后的片段" });
+  for (const stream of streams) if (stream.instanceId === "pc2") write(stream.res, afterSuspend);
+  const resumedReply = page.locator(".mobile-message.assistant").filter({ hasText: "解锁后的片段" }).locator(".mobile-message-markdown");
+  await resumedReply.waitFor();
+  assert.equal(await resumedReply.textContent(), "锁屏前的片段解锁后的片段", "重连回扫不能把已显示的流式片段追加第二次");
+  console.log("PASS: 旧连接仍在时回到前台，从断点合并补发锁屏期间的结果。");
+
+  holdActivation = true;
+  await page.getByRole("dialog", { name: "历史会话" }).getByRole("button", { name: /更早的会话/ }).click();
+  await until(() => typeof releaseActivation === "function");
+  switchTargetProject = "switch-project";
+  await page.evaluate((projectId) => {
+    localStorage.removeItem("milevia.snapshot.pc1");
+    window.__mobileNative.fire("localNotificationActionPerformed", { notification: { extra: { instanceId: "pc1", projectId, conversationId: "conversation1", taskId: "" } } });
+  }, switchTargetProject);
+  await page.locator(".mobile-remote-header").filter({ hasText: "通知定位项目-pc1" }).waitFor({ timeout: 8000 }).catch(async (cause) => {
+    console.error("激活回执跨电脑用例状态", await page.evaluate(() => ({
+      route: location.pathname,
+      title: document.querySelector(".mobile-remote-header h1")?.textContent,
+      projects: [...document.querySelectorAll(".mobile-project-choice > strong")].map((node) => node.textContent),
+      error: document.querySelector(".mobile-error")?.textContent,
+    })));
+    throw cause;
+  });
+  const activationReply = page.waitForResponse((response) => response.url().endsWith("/rpc") && response.request().postDataJSON()?.op === "conversation.activate");
+  releaseActivation();
+  await (await activationReply).finished();
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.ok(!historyTargets.includes("older-conversation"), "旧电脑的激活回执不能让新电脑读取旧会话");
+  assert.deepEqual(errors, []);
+  console.log("PASS: 切换电脑后忽略旧电脑迟到的历史会话激活回执。");
 } finally {
   await browser?.close();
   for (const stream of streams) stream.res.end();

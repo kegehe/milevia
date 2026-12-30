@@ -1,9 +1,11 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -70,6 +72,161 @@ func TestStateEventsWebSocketContract(t *testing.T) {
 	if err := second.ReadJSON(&secondChange); err != nil || secondChange.ID != raw["id"] || secondChange.Type != stEvScheduledTasks {
 		t.Fatalf("second connection did not receive the same live change: event=%+v err=%v", secondChange, err)
 	}
+}
+
+func TestConversationActivitySignalsAndReplaysPendingInteractions(t *testing.T) {
+	s := newTestServer(t)
+	runID := seedConversation(t, s, "project", "conversation")
+	if _, err := s.db.Exec("update runs set status='running' where id=?", runID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("update conversations set status='running' where id='conversation'"); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.runContexts[runID] = "conversation"
+	s.runTokens[runID] = "test-approval-token"
+	s.mu.Unlock()
+	httpServer := httptest.NewServer(s.routes())
+	defer httpServer.Close()
+	wsURL := "ws" + strings.TrimPrefix(httpServer.URL, "http") + "/ws/events"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Origin": []string{httpServer.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	expect := func(phase string) {
+		t.Helper()
+		if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			var event StateEvent
+			if err := conn.ReadJSON(&event); err != nil {
+				t.Fatalf("waiting for %s: %v", phase, err)
+			}
+			if event.Type != stEvConversationActivity {
+				continue
+			}
+			if event.ConversationID != "conversation" || event.ID == "" {
+				t.Fatalf("wrong activity event: %+v", event)
+			}
+			tab, err := s.conversationTabSummary(context.Background(), conversationActivityCursor{ConversationID: event.ConversationID})
+			if err != nil || tab.Phase != phase {
+				t.Fatalf("expected %s, got %+v, err=%v", phase, tab, err)
+			}
+			return
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	approvalRequest := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/internal/approvals/wait", strings.NewReader(`{"hook_event_name":"PreToolUse","tool_name":"mcp__example__status","tool_use_id":"tool-1","tool_input":null}`))
+	approvalRequest.Header.Set("X-Auto-Run-ID", runID)
+	approvalRequest.Header.Set("X-Auto-Approval-Token", "test-approval-token")
+	approvalResponse := httptest.NewRecorder()
+	approvalDone := make(chan struct{})
+	go func() {
+		defer close(approvalDone)
+		s.routes().ServeHTTP(approvalResponse, approvalRequest)
+	}()
+	defer func() {
+		cancel()
+		<-approvalDone
+	}()
+	expect("waiting_approval")
+	if _, err := s.db.Exec("insert into runs(id,conversation_id,status,created_at) values ('queued','conversation','queued',?)", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.beginAsk(ctx, "conversation", runID, askFixtureQuestions())
+		done <- err
+	}()
+	expect("waiting_answer")
+	seedEvents(t, s, "conversation", runID, "assistant", "newer-", 6, time.Now().UTC().Add(time.Minute))
+	assertPendingIDs := func(want ...string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/conversations/conversation?limit=4&historyVersion=", nil))
+		var page struct {
+			PendingInteractionIDs []string
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || page.PendingInteractionIDs == nil || len(page.PendingInteractionIDs) != len(want) {
+			t.Fatalf("pending IDs = %#v, want %v (%v)", page.PendingInteractionIDs, want, err)
+		}
+		for _, id := range want {
+			if !slices.Contains(page.PendingInteractionIDs, id) {
+				t.Fatalf("missing live event %s in %v", id, page.PendingInteractionIDs)
+			}
+		}
+	}
+	readPage := func(cursor string) ([]Event, []Event, string) {
+		t.Helper()
+		response := httptest.NewRecorder()
+		s.routes().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/conversations/conversation?limit=4&cursor="+cursor, nil))
+		var page struct {
+			Events              []Event
+			PendingInteractions []Event
+			NextCursor          string
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil || response.Code != http.StatusOK {
+			t.Fatalf("read conversation: %d %s (%v)", response.Code, response.Body.String(), err)
+		}
+		return page.Events, page.PendingInteractions, page.NextCursor
+	}
+	first, pending, next := readPage("")
+	var approvalID string
+	foundAsk := false
+	for _, event := range pending {
+		switch event.Type {
+		case "ask.pending":
+			foundAsk = true
+		case "approval.pending":
+			var payload struct{ ApprovalID string }
+			if err := json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			approvalID = payload.ApprovalID
+		}
+	}
+	if !foundAsk || approvalID == "" || len(first) != 4 || len(pending) != 2 {
+		t.Fatalf("pending interactions: %+v (history length %d)", pending, len(first))
+	}
+	assertPendingIDs(pending[0].ID, pending[1].ID)
+	cursor, err := decodeConversationPageCursor(next)
+	if err != nil || cursor.Event == nil || cursor.Event.ID != "newer-"+padIndex(2) {
+		t.Fatalf("pending events changed the page cursor: %+v (%v)", cursor, err)
+	}
+	second, supplemental, _ := readPage(next)
+	if len(supplemental) != 0 || len(second) != 4 || second[2].ID != "newer-"+padIndex(0) || second[3].ID != "newer-"+padIndex(1) {
+		t.Fatalf("older page skipped by supplemental events: %+v", second)
+	}
+	askID := waitForAskID(t, s, "conversation")
+	if response := answer(t, s, askID, `{"answers":{"q1":"SQLite"}}`); response.Code != http.StatusAccepted {
+		t.Fatalf("answer: %s", response.Body.String())
+	}
+	expect("waiting_approval")
+	resolved := httptest.NewRecorder()
+	s.routes().ServeHTTP(resolved, httptest.NewRequest(http.MethodPost, "/api/approvals/"+approvalID, strings.NewReader(`{"decision":"allow"}`)))
+	if resolved.Code != http.StatusAccepted {
+		t.Fatalf("approval: %d %s", resolved.Code, resolved.Body.String())
+	}
+	expect("running")
+	<-approvalDone
+	if approvalResponse.Code != http.StatusOK || !strings.Contains(approvalResponse.Body.String(), `"permissionDecision":"allow"`) {
+		t.Fatalf("hook result: %d %s", approvalResponse.Code, approvalResponse.Body.String())
+	}
+	_, after, _ := readPage("")
+	if len(after) != 0 {
+		t.Fatalf("resolved interactions still supplemented: %+v", after)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	seedEvents(t, s, "conversation", runID, "assistant", "latest-", 8, time.Now().UTC().Add(2*time.Minute))
+	assertPendingIDs()
 }
 
 func TestStateEventBroadcastIDsAreSharedAndUnique(t *testing.T) {

@@ -593,42 +593,47 @@ func stripInsightCodeFences(s string) string {
 // profileRouteForNewConversationTx); no matching route/profile falls back to
 // the CLI's own credentials.
 func (s *Server) projectRuntimeProfile(ctx context.Context, project Project, agentID string) (*AgentRuntimeProfile, error) {
+	profile, _, err := s.projectRuntimeProfileWithRoute(ctx, project, agentID)
+	return profile, err
+}
+
+func (s *Server) projectRuntimeProfileWithRoute(ctx context.Context, project Project, agentID string) (*AgentRuntimeProfile, string, error) {
 	runnerID := project.RunnerID
 	if runnerID == "" {
 		runnerID = project.Runner
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer tx.Rollback() //nolint:errcheck // harmless after commit; cleans up error paths
 	selection, err := s.profileRouteForNewConversationTx(ctx, tx, nil, runnerID, agentID, project.ID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	revisionID := selection.ProfileRevisionID
 	if revisionID == "" && selection.RouteRevisionID != "" {
 		var mode string
 		if err := tx.QueryRowContext(ctx, `select mode from project_agent_route_revisions where id=? and agent_id=?`, selection.RouteRevisionID, agentID).Scan(&mode); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if mode == "pool" {
 			revisionID, err = s.selectPoolProfileRevisionTx(ctx, tx, selection.RouteRevisionID, runnerID, agentID)
 			if err != nil {
-				return nil, err
+				return nil, "", err
 			}
 		}
 	}
 	profile, err := s.runtimeProfileTx(ctx, tx, revisionID, runnerID, agentID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	// Pool selection advances credential_pool_state in this transaction. A
 	// rollback here would make round-robin selection restart at the same member.
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return profile, nil
+	return profile, selection.RouteRevisionID, nil
 }
 
 // runReadOnlyAgent 封装「选 runner → 解析项目代理路由档案 → sink → 超时 → Run →
@@ -923,11 +928,16 @@ func (sink *insightTurnSink) TurnFinished(err error) {
 // deliberately not exposed to the conversation history and is removed after
 // the agent call, while quota_reservations remains auditable during execution.
 func (s *Server) reserveInsightQuota(ctx context.Context, project Project, agentID string, profile *AgentRuntimeProfile) (func(), error) {
+	return s.reserveInsightQuotaForRun(ctx, project, agentID, profile, "insight-quota-"+uuid.NewString(), nil)
+}
+
+// A non-nil selectedRouteID preserves the route used for credential selection.
+// An empty selected route represents a profile without an associated route.
+func (s *Server) reserveInsightQuotaForRun(ctx context.Context, project Project, agentID string, profile *AgentRuntimeProfile, runID string, selectedRouteID *string) (func(), error) {
 	if profile == nil {
 		return func() {}, nil
 	}
 	conversationID := "insight-quota-" + uuid.NewString()
-	runID := "insight-quota-" + uuid.NewString()
 	now := time.Now().UTC()
 	routeRevisionID := ""
 	runnerID := project.RunnerID
@@ -940,7 +950,15 @@ func (s *Server) reserveInsightQuota(ctx context.Context, project Project, agent
 	}
 	cleanupTx := func() { _ = tx.Rollback() }
 	defer cleanupTx()
-	_ = tx.QueryRowContext(ctx, `select current_revision_id from project_agent_routes where project_id=? and agent_id=?`, project.ID, agentID).Scan(&routeRevisionID)
+	if selectedRouteID == nil {
+		_ = tx.QueryRowContext(ctx, `select current_revision_id from project_agent_routes where project_id=? and agent_id=?`, project.ID, agentID).Scan(&routeRevisionID)
+	} else {
+		routeRevisionID = *selectedRouteID
+		// Check capacity and create the run in one transaction.
+		if err := checkPoolProjectConcurrencyTx(ctx, tx, routeRevisionID); err != nil {
+			return nil, err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `insert into conversations
 		(id,project_id,claude_session_id,agent_id,agent_session_id,agent_runtime_id,agent_profile_revision_id,project_agent_route_revision_id,execution_policy,status,permission_mode,title,last_activity_at,claude_initialized,agent_initialized,is_current,created_at)
 		values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -969,6 +987,9 @@ func (s *Server) reserveInsightQuota(ctx context.Context, project Project, agent
 		}
 		if cleanupErr = s.releaseQuotaReservations(cleanupCtx, cleanup, runID); cleanupErr == nil {
 			_, cleanupErr = cleanup.ExecContext(cleanupCtx, `update runs set status='completed',completed_at=? where id=?`, time.Now().UTC(), runID)
+		}
+		if cleanupErr == nil {
+			cleanupErr = s.completeRevocationJobsForRunTx(cleanupCtx, cleanup, runID)
 		}
 		if cleanupErr == nil {
 			_, cleanupErr = cleanup.ExecContext(cleanupCtx, `delete from runs where id=?`, runID)

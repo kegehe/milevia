@@ -23,7 +23,7 @@ const types = normalize(await readFile(new URL("./lib/types.ts", import.meta.url
 test("the picker reads the catalog and writes a session-scoped override", () => {
   const picker = conversationPage.match(/function ComposerModelPicker\([\s\S]*?\n\}/)?.[0] ?? "";
   assert.ok(picker, "找不到 ComposerModelPicker");
-  assert.match(picker, /api<ConversationModels>\(`\/api\/conversations\/\$\{conversationID\}\/models`\)/);
+  assert.match(picker, /api<ConversationModels>\(`\/api\/conversations\/\$\{conversationID\}\/models`, \{ signal: controller\.signal \}\)/);
   assert.doesNotMatch(picker, /agent-profiles/, "模型选择器不得去改项目级档案");
 
   const selectBody = conversationPage.match(/const selectConversationModel = async \(model: string\)[\s\S]*?\n  \};/)?.[0] ?? "";
@@ -79,9 +79,9 @@ test("scrolling inside the menu does not dismiss it", () => {
 
 test("switching conversations drops the previous catalog", () => {
   // 相邻的两个会话可能是不同 Agent，残留目录会把上一个会话的模型列给下一个人看。
-  assert.match(conversationPage, /useEffect\(\(\) => \{ requestSeq\.current \+= 1; setView\(null\); setCustom\(""\); setOpen\(false\); \}, \[conversationID\]\);/);
+  assert.match(conversationPage, /useEffect\(\(\) => \{\s*const seq = \(requestSeq\.current \+= 1\);\s*setView\(null\);/);
   // 切换会话正好发生在 /models 飞行途中时，旧响应必须被丢弃，否则它会把旧目录写回来。
-  assert.match(conversationPage, /const seq = \(requestSeq\.current \+= 1\);/);
+  assert.match(conversationPage, /requestSeq\.current \+= 1;\s*pendingCatalog\.current\?\.controller\.abort\(\);/);
   assert.match(conversationPage, /if \(seq !== requestSeq\.current\) return;\n      setView\(data\);/);
 });
 

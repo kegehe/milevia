@@ -158,6 +158,7 @@ type remoteSnapshotConversation struct {
 }
 
 type remoteSnapshotMessage struct {
+	Parts           []ContentPart       `json:"parts,omitempty"`
 	ID              string              `json:"id"`
 	RunID           string              `json:"runId,omitempty"`
 	Role            string              `json:"role"`
@@ -1558,7 +1559,7 @@ func (s *Server) remoteSnapshot(w http.ResponseWriter, r *http.Request) {
 		project.Conversations = make([]remoteSnapshotConversation, 0) // The active conversation is enough to make a project immediately usable
 		// on mobile. Do not turn a recovery snapshot into a full history export.
 		// 与桌面 /api/projects/{id}/conversations 同口径：托管内部角色会话不进入普通会话目录。
-		conversationRows, err := tx.QueryContext(r.Context(), `select id,title,status,agent_id,permission_mode,model_override,last_activity_at,is_current from conversations where project_id=? and not exists(select 1 from supervision_conversation_links l where l.conversation_id=conversations.id) order by is_current desc,last_activity_at desc,id desc limit ?`, project.ID, remoteSnapshotConversationsPerProject)
+		conversationRows, err := tx.QueryContext(r.Context(), `select id,title,status,agent_id,permission_mode,model_override,last_activity_at,is_current from conversations where project_id=? and id not like 'insight-quota-%' and not exists(select 1 from supervision_conversation_links l where l.conversation_id=conversations.id) order by is_current desc,last_activity_at desc,id desc limit ?`, project.ID, remoteSnapshotConversationsPerProject)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
@@ -1604,7 +1605,7 @@ func (s *Server) remoteSnapshot(w http.ResponseWriter, r *http.Request) {
 			conversation.MessagesVisibleAfter = checkpointCutoffValue(rewoundAt)
 			// 消息从最新往回装，装到预算用尽为止（详见 remoteSnapshotMessageBudget）。
 			// 每条最多吃掉「预算 - reserve」，超出的部分截断并留下标记。
-			messageQuery := `select id,run_id,role,content,created_at,attachments,client_request_id from messages where conversation_id=? and parent_tool_use_id=''`
+			messageQuery := `select id,run_id,role,content,created_at,attachments,client_request_id,parts,` + legacyMediaWorkspaceSQL + ` from messages where conversation_id=? and parent_tool_use_id=''`
 			messageArgs := []any{conversation.ID}
 			if clause, clauseArgs := checkpointVisibilityClause("created_at", cutoff, rewoundAt); clause != "" {
 				messageQuery += " and " + clause
@@ -1621,8 +1622,8 @@ func (s *Server) remoteSnapshot(w http.ResponseWriter, r *http.Request) {
 			messageIndex := 0
 			for messageRows.Next() {
 				var message remoteSnapshotMessage
-				var rawAttachments string
-				if err := messageRows.Scan(&message.ID, &message.RunID, &message.Role, &message.Content, &message.CreatedAt, &rawAttachments, &message.ClientRequestID); err != nil {
+				var rawAttachments, rawParts, legacyWorkspace string
+				if err := messageRows.Scan(&message.ID, &message.RunID, &message.Role, &message.Content, &message.CreatedAt, &rawAttachments, &message.ClientRequestID, &rawParts, &legacyWorkspace); err != nil {
 					messageRows.Close()
 					writeError(w, http.StatusInternalServerError, err)
 					return
@@ -1632,17 +1633,31 @@ func (s *Server) remoteSnapshot(w http.ResponseWriter, r *http.Request) {
 				if len(message.Attachments) > 0 {
 					attachmentBytes = len(attachmentJSON(message.Attachments))
 				}
-				if attachmentBytes > remaining {
+				message.Parts = historyMediaParts(rawParts, legacyWorkspace, message.Content)
+				mediaBytes := 0
+				if len(message.Parts) > 0 {
+					// Escaped paths can exceed the entire snapshot. Keep the newest
+					// message and reserve space for text and preceding messages.
+					partLimit := min(remaining, remoteSnapshotMessageBudget-remoteSnapshotMessageReserve) - attachmentBytes - min(len(message.Content), remoteSnapshotMessageMinBytes)
+					for len(message.Parts) > 0 {
+						if n := len(mustJSON(message.Parts)); n <= partLimit {
+							mediaBytes = n
+							break
+						}
+						message.Parts = message.Parts[:len(message.Parts)-1]
+					}
+					if len(message.Parts) == 0 && message.Content == "" {
+						break
+					}
+				}
+				if attachmentBytes+mediaBytes > remaining {
 					break
 				}
-				remaining -= attachmentBytes
+				remaining -= attachmentBytes + mediaBytes
 				// 任何一条消息最多吃掉 预算 - reserve（见 remoteSnapshotMessageReserve）：
 				// 既让最新那条能完整显示（只要它没超这个数），也保证无论**哪一条**特别长，
 				// 窗口都不会被它挤空。其余按剩余预算裁到装不下为止。
-				allowance := remaining
-				if allowance > remoteSnapshotMessageBudget-remoteSnapshotMessageReserve {
-					allowance = remoteSnapshotMessageBudget - remoteSnapshotMessageReserve
-				}
+				allowance := min(remaining, remoteSnapshotMessageBudget-remoteSnapshotMessageReserve-mediaBytes)
 				if len(message.Content) > allowance {
 					// 预算不够就到此为止：再往前的更旧，一条都不带了。
 					// 手机端目前没有"翻更早的消息"这条路（它只看快照），所以这里的取舍是

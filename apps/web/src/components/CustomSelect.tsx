@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 
 type SelectOption = { value: string; label: string; disabled?: boolean; description?: string };
 
@@ -8,13 +8,15 @@ type CustomSelectProps = {
   onChange: (value: string) => void;
   disabled?: boolean;
   placeholder?: string;
+  leading?: ReactNode;
+  tooltip?: string;
   id?: string;
   "aria-label"?: string;
   "aria-labelledby"?: string;
   "aria-describedby"?: string;
 };
 
-export default function CustomSelect({ value, options, onChange, disabled, placeholder = "暂无选项", id, ...aria }: CustomSelectProps) {
+export default function CustomSelect({ value, options, onChange, disabled, placeholder = "暂无选项", leading, tooltip, id, ...aria }: CustomSelectProps) {
   const listID = useId();
   const root = useRef<HTMLSpanElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -138,7 +140,9 @@ export default function CustomSelect({ value, options, onChange, disabled, place
   return <span className="custom-select" ref={root}>
     <button ref={trigger} id={id} type="button" className="custom-select-trigger" role="combobox" aria-haspopup="listbox"
       aria-expanded={expanded} aria-controls={listID} aria-activedescendant={expanded ? activeID : undefined} disabled={inactive}
+      data-tooltip={expanded ? undefined : tooltip}
       onClick={() => expanded ? setOpen(false) : show()} onKeyDown={handleKey} {...aria}>
+      {leading}
       <span className="custom-select-value">{selected?.label ?? options[0]?.label ?? placeholder}</span>
       <span className="custom-select-chevron" aria-hidden="true" />
     </button>
@@ -146,7 +150,19 @@ export default function CustomSelect({ value, options, onChange, disabled, place
       aria-label={aria["aria-label"]} aria-labelledby={aria["aria-labelledby"]}>
       {options.map((option, index) => <span id={`${listID}-${index}`} key={`${option.value}-${index}`} role="option"
         aria-selected={option === selected} aria-disabled={option.disabled || undefined} data-active={option === active || undefined}
-        className="custom-select-option" onPointerDown={event => { if (event.button === 0) { event.preventDefault(); choose(option); } }} onClick={() => choose(option)}>
+        className="custom-select-option"
+        onPointerDown={event => {
+          // 鼠标按下时收起浮层，触屏滑动列表时等到 click 再选中。
+          if (event.pointerType === "mouse" && event.button === 0) {
+            event.preventDefault();
+            choose(option);
+          }
+        }}
+        onClick={event => {
+          // 选项嵌在 label 中时，阻止浏览器把点击转发给触发按钮。
+          event.preventDefault();
+          choose(option);
+        }}>
         <span className="custom-select-option-mark" aria-hidden="true">{option === selected ? "✓" : ""}</span>
         <span className="custom-select-option-label">{option.label}{option.description && <small>{option.description}</small>}</span>
       </span>)}

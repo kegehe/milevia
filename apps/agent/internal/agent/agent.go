@@ -760,6 +760,7 @@ func cloudHTTPURL(rawURL string) (string, error) {
 }
 
 func (a *Agent) readCommands(ctx context.Context, conn *websocket.Conn, writeCh chan<- any, acks *outboxAckQueue) error {
+	var rpcCancels sync.Map
 	for {
 		var raw json.RawMessage
 		if err := conn.ReadJSON(&raw); err != nil {
@@ -782,7 +783,18 @@ func (a *Agent) readCommands(ctx context.Context, conn *websocket.Conn, writeCh 
 				if err := conn.SetReadDeadline(time.Now().Add(45 * time.Second)); err != nil {
 					return err
 				}
-				a.dispatchRPCRequest(ctx, request, writeCh)
+				a.dispatchRPCRequest(ctx, request, writeCh, &rpcCancels)
+			}
+			continue
+		}
+		if kind.Kind == "rpc.cancel" {
+			var request struct {
+				RequestID string `json:"requestId"`
+			}
+			if json.Unmarshal(raw, &request) == nil {
+				if cancel, ok := rpcCancels.Load(request.RequestID); ok {
+					cancel.(context.CancelFunc)()
+				}
 			}
 			continue
 		}

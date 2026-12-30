@@ -58,16 +58,31 @@ func TestCodexStdinHelperProcess(t *testing.T) {
 			time.Sleep(time.Hour)
 		}
 	}
-	prompt, err := io.ReadAll(os.Stdin)
-	if err != nil {
-		os.Exit(2)
-	}
 	var args []string
 	for index, arg := range os.Args {
 		if arg == "--" {
 			args = os.Args[index+1:]
 			break
 		}
+	}
+	if len(args) == 2 && args[0] == "debug" && args[1] == "models" {
+		_, _ = io.WriteString(os.Stderr, "Codex startup diagnostic\n")
+		if os.Getenv("MILEVIA_CODEX_FIXTURE_LARGE_CATALOG") == "1" {
+			_, _ = io.WriteString(os.Stdout, strings.Repeat(" ", codexModelCatalogOutputLimit+1))
+		}
+		_, _ = io.WriteString(os.Stdout, `{"models":[{"slug":"fixture-model"}]}`)
+		os.Exit(0)
+	}
+	if len(args) == 2 && args[1] == "--help" {
+		_, _ = fmt.Fprintf(os.Stdout, "Usage: codex %s [OPTIONS]\n", args[0])
+		if os.Getenv("MILEVIA_CODEX_FIXTURE_SUPPORTS_EFFORT") == "1" {
+			_, _ = io.WriteString(os.Stdout, "      --effort <LEVEL>\n")
+		}
+		os.Exit(0)
+	}
+	prompt, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		os.Exit(2)
 	}
 	captured, _ := json.Marshal(struct {
 		Args   []string `json:"args"`
@@ -80,6 +95,13 @@ func TestCodexStdinHelperProcess(t *testing.T) {
 		_, _ = io.WriteString(os.Stdout, "Codex review fixture\n")
 		os.Exit(0)
 	}
+	if thread := os.Getenv("MILEVIA_CODEX_CONTEXT_FIXTURE_THREAD"); thread != "" {
+		_, _ = fmt.Fprintf(os.Stdout, "{\"type\":\"thread.started\",\"thread_id\":%q}\n", thread)
+		file := os.Getenv("MILEVIA_CODEX_CONTEXT_FIXTURE_FILE")
+		if err := os.WriteFile(file, []byte(codexRolloutFixtureSample(time.Now().UTC(), 145_180, 146_404, 475_000)), 0o600); err != nil {
+			os.Exit(2)
+		}
+	}
 	event, _ := json.Marshal(map[string]any{
 		"type": "item.completed",
 		"item": map[string]string{"type": "agent_message", "text": string(captured)},
@@ -87,6 +109,62 @@ func TestCodexStdinHelperProcess(t *testing.T) {
 	_, _ = os.Stdout.Write(append(event, '\n'))
 	_, _ = io.WriteString(os.Stdout, "{\"type\":\"turn.completed\"}\n")
 	os.Exit(0)
+}
+
+func TestCodexModelCatalogBoundsLocalCLIOutput(t *testing.T) {
+	path := writeCodexStdinFixture(t)
+	runner := &codexCLIRunner{config: Config{CodexPath: path}}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if options, err := runner.codexModelCatalog(ctx); err != nil || len(options) != 1 || options[0].ID != "fixture-model" {
+		t.Fatalf("local Codex catalog = %v, error = %v", options, err)
+	}
+	t.Setenv("MILEVIA_CODEX_FIXTURE_LARGE_CATALOG", "1")
+	if options, err := runner.codexModelCatalog(ctx); err == nil || options != nil || ctx.Err() != nil {
+		t.Fatalf("oversized catalog = %v, error = %v, context error = %v", options, err, ctx.Err())
+	}
+}
+
+func TestCodexRunRefreshesEffortSupportBetweenTurns(t *testing.T) {
+	path := writeCodexStdinFixture(t)
+	runner := newCodexCLIRunner(Config{CodexPath: path}, nil)
+	request := AgentRunRequest{
+		ProjectPath: t.TempDir(), PermissionMode: "read_only", Prompt: "probe",
+		ReasoningEffort: "high", SessionID: "fixture-session",
+	}
+	for _, tc := range []struct {
+		name     string
+		supports string
+		resume   bool
+		want     []string
+	}{
+		{"new", "1", false, []string{"--effort", "high"}},
+		{"resume on newer CLI", "1", true, []string{"--effort", "high"}},
+		{"resume after same-path downgrade", "0", true, []string{"-c", `model_reasoning_effort="high"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MILEVIA_CODEX_FIXTURE_SUPPORTS_EFFORT", tc.supports)
+			request.Resume = tc.resume
+			sink := &recordingSink{}
+			if err := runner.Run(context.Background(), request, sink); err != nil {
+				t.Fatal(err)
+			}
+			if len(sink.texts) != 1 {
+				t.Fatalf("helper responses=%d, want 1", len(sink.texts))
+			}
+			var got struct{ Args []string }
+			if err := json.Unmarshal([]byte(sink.texts[0]), &got); err != nil {
+				t.Fatal(err)
+			}
+			index := indexOfArgument(got.Args, tc.want[1])
+			if index < 1 || got.Args[index-1] != tc.want[0] {
+				t.Fatalf("unexpected effort arguments %q, want %q", got.Args, tc.want)
+			}
+			if tc.resume && index >= indexOfArgument(got.Args, "resume") {
+				t.Fatalf("resume did not inherit the exec effort setting: %q", got.Args)
+			}
+		})
+	}
 }
 
 func TestCodexRunPreservesPromptViaStdin(t *testing.T) {

@@ -147,12 +147,27 @@ func parseCodexModelCatalog(data []byte) []AgentModelOption {
 	return options
 }
 
-// modelCatalogProbeTimeout 限制单次 `codex debug models` 的探测时间：本机是毫秒级，
-// WSL/SSH 需要拉起远端进程，仍应远小于用户能接受的等待。
+// `codex debug models` 可能访问上游，WSL 和 SSH 还需要跨端启动 CLI。
 const modelCatalogProbeTimeout = 8 * time.Second
-
-// modelCatalogTTL 是目录缓存有效期。目录随 CLI 版本变化，且探测要拉起进程，故做单条缓存。
 const modelCatalogTTL = 10 * time.Minute
+const modelCatalogFailureTTL = 30 * time.Second
+const codexModelCatalogOutputLimit = 4 << 20
+
+const modelCatalogFallbackNote = "读取 Codex 模型目录失败，已回退到内置模型列表；可在下方直接输入模型名。"
+
+type codexModelCatalogKey struct {
+	runnerID    string
+	projectPath string
+	remote      *sshRunner // 同一个 SSH ID 可以换成另一台主机。
+}
+
+type codexModelCatalogEntry struct {
+	done      chan struct{}
+	probeDone <-chan struct{}
+	expiresAt time.Time // 零值表示正在探测。
+	options   []AgentModelOption
+	note      string
+}
 
 // conversationModels 返回该会话的模型目录与当前生效信息，供底部模型选择器使用。
 func (s *Server) conversationModels(w http.ResponseWriter, r *http.Request) {
@@ -375,9 +390,11 @@ func (s *Server) modelCatalogRunnerFor(projectRunner, projectPath string) AgentR
 	return s.codexRunnerFor(s.resolveAgentTargetEnv(projectRunner, projectPath))
 }
 
-// codexModelCatalogFor 返回 Codex 目录与一句来源说明。探测失败时返回 nil，由调用方
-// 回退静态表（note 说明降级原因）。带单条缓存，避免反复打开选择器时重复拉起进程。
+// codexModelCatalogFor 返回目录和来源说明。探测失败时由调用方回退到静态列表。
 func (s *Server) codexModelCatalogFor(ctx context.Context, projectRunner, projectPath string) ([]AgentModelOption, string) {
+	if ctx.Err() != nil {
+		return nil, ""
+	}
 	runner := s.modelCatalogRunnerFor(projectRunner, projectPath)
 	if runner == nil {
 		return nil, "未能解析该项目对应的 Codex runner，已回退到内置模型列表。"
@@ -386,31 +403,79 @@ func (s *Server) codexModelCatalogFor(ctx context.Context, projectRunner, projec
 	if !ok {
 		return nil, "该运行环境暂不支持读取 Codex 模型目录，已回退到内置模型列表。"
 	}
+	if _, ok := runner.(*wslAgentRunner); ok {
+		// WSL 已共享探测并在后台刷新，外层缓存会延长旧目录的有效期。
+		waitCtx, cancel := context.WithTimeout(ctx, modelCatalogProbeTimeout)
+		defer cancel()
+		return readCodexModelCatalog(waitCtx, capable)
+	}
 
-	cacheKey := projectRunner + "|" + projectPath
+	remote, _ := runner.(*sshRunner)
+	key := codexModelCatalogKey{runnerID: projectRunner, projectPath: projectPath, remote: remote}
 	s.modelCatalogMu.Lock()
-	if s.modelCatalogKey == cacheKey && !s.modelCatalogAt.IsZero() && time.Since(s.modelCatalogAt) < modelCatalogTTL {
-		options, note := s.modelCatalogOptions, s.modelCatalogNote
+	now := time.Now()
+	entry := s.modelCatalog[key]
+	if entry == nil || (!entry.expiresAt.IsZero() && !now.Before(entry.expiresAt)) {
+		for cachedKey, cached := range s.modelCatalog {
+			if !cached.expiresAt.IsZero() && !now.Before(cached.expiresAt) {
+				delete(s.modelCatalog, cachedKey)
+			}
+		}
+		if s.modelCatalog == nil {
+			s.modelCatalog = make(map[codexModelCatalogKey]*codexModelCatalogEntry)
+		}
+		entry = s.startCodexModelCatalogProbe(capable)
+		s.modelCatalog[key] = entry
+	}
+	s.modelCatalogMu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		return nil, ""
+	case <-entry.done:
+	case <-entry.probeDone:
+		// 超时可先回退，保留正在收尾的探测，避免后续请求重复启动 CLI。
+		select {
+		case <-entry.done:
+		default:
+			return nil, modelCatalogFallbackNote
+		}
+	}
+	return entry.options, entry.note
+}
+
+func (s *Server) startCodexModelCatalogProbe(runner codexModelCatalogRunner) *codexModelCatalogEntry {
+	// 请求取消只结束该请求的等待，共用探测由服务生命周期和探测超时控制。
+	base := s.runtimeCtx
+	if base == nil {
+		base = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(base, modelCatalogProbeTimeout)
+	entry := &codexModelCatalogEntry{done: make(chan struct{}), probeDone: probeCtx.Done()}
+	go func() {
+		defer cancel()
+		options, note := readCodexModelCatalog(probeCtx, runner)
+		ttl := modelCatalogTTL
+		if len(options) == 0 {
+			ttl = modelCatalogFailureTTL
+		}
+
+		s.modelCatalogMu.Lock()
+		entry.options = options
+		entry.note = note
+		entry.expiresAt = time.Now().Add(ttl)
+		close(entry.done)
 		s.modelCatalogMu.Unlock()
-		return options, note
-	}
-	s.modelCatalogMu.Unlock()
+	}()
+	return entry
+}
 
-	probeCtx, cancel := context.WithTimeout(ctx, modelCatalogProbeTimeout)
-	defer cancel()
-	options, err := capable.codexModelCatalog(probeCtx)
-	note := "模型目录来自 Codex CLI 的 `codex debug models`。"
+func readCodexModelCatalog(ctx context.Context, runner codexModelCatalogRunner) ([]AgentModelOption, string) {
+	options, err := runner.codexModelCatalog(ctx)
 	if err != nil || len(options) == 0 {
-		options, note = nil, "读取 Codex 模型目录失败，已回退到内置模型列表；可在下方直接输入模型名。"
+		return nil, modelCatalogFallbackNote
 	}
-
-	s.modelCatalogMu.Lock()
-	s.modelCatalogKey = cacheKey
-	s.modelCatalogAt = time.Now()
-	s.modelCatalogOptions = options
-	s.modelCatalogNote = note
-	s.modelCatalogMu.Unlock()
-	return options, note
+	return options, "模型目录来自 Codex CLI 的 `codex debug models`。"
 }
 
 // codexFallbackModelCatalog 是探测失败时的内置兜底列表。刻意保持短：它只是"给几个

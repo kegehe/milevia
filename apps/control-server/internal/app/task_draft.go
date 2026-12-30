@@ -53,16 +53,21 @@ func taskDraftPrompt(text string) string {
 }
 
 func (s *Server) taskDraftAgent(ctx context.Context, project Project) (string, error) {
+	agentID, _, _, err := s.taskDraftAgentProfile(ctx, project)
+	return agentID, err
+}
+
+func (s *Server) taskDraftAgentProfile(ctx context.Context, project Project) (string, *AgentRuntimeProfile, string, error) {
 	candidates := []string{"codex", "claude-code"}
 	var failure error
 	for _, agentID := range candidates {
-		profile, err := s.projectRuntimeProfile(ctx, project, agentID)
+		profile, routeRevisionID, err := s.projectRuntimeProfileWithRoute(ctx, project, agentID)
 		if err != nil {
 			failure = err
 			continue
 		}
 		if profile != nil {
-			return agentID, nil
+			return agentID, profile, routeRevisionID, nil
 		}
 	}
 	// 项目没有解析出档案（没配路由，或明确选了「CLI 原有配置」）：与洞察扫描一致，
@@ -72,14 +77,14 @@ func (s *Server) taskDraftAgent(ctx context.Context, project Project) (string, e
 		for _, agentID := range candidates {
 			ready := agentID == "codex" && codexReady || agentID == "claude-code" && claudeReady
 			if ready {
-				return agentID, nil
+				return agentID, nil, "", nil
 			}
 		}
 	}
 	if failure != nil {
-		return "", failure
+		return "", nil, "", failure
 	}
-	return "", errTaskDraftNoAgent
+	return "", nil, "", errTaskDraftNoAgent
 }
 
 // taskDraftCLIReady 报告项目所在环境能否用 CLI 自带配置跑一次只读分析。

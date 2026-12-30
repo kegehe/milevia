@@ -96,5 +96,7 @@ export function useRemoteInstances<T extends RemoteInstance>(options: {
     }
   }, []);
 
-  return { instances: activeSelection?.instances ?? [], instanceID: activeSelection?.instanceID ?? "", clearInstances, loadInstances };
+  // 配对记录已经确认过实例。在线状态返回前也可以显示该实例的本地快照。
+  const instanceID = activeSelection?.instanceID ?? (options.activeToken ? options.readCachedInstanceID(options.activeToken) : "");
+  return { instances: activeSelection?.instances ?? [], instanceID, clearInstances, loadInstances };
 }

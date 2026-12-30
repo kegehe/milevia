@@ -145,10 +145,12 @@ func (h *rpcRequestHub) resolve(requestID string, response rpcResponse) bool {
 
 // cancel 放弃等待。它必须能被重复调用：正常路径上 resolve 已经删过一遍，
 // 调用方仍然会在 defer 里再调一次兜住超时与客户端断开两种情形。
-func (h *rpcRequestHub) cancel(requestID string) {
+func (h *rpcRequestHub) cancel(requestID string) bool {
 	h.mu.Lock()
+	_, waiting := h.pending[requestID]
 	delete(h.pending, requestID)
 	h.mu.Unlock()
+	return waiting
 }
 
 // failInstance 让一台电脑上所有在途的中继请求立刻拿到明确的失败。
@@ -222,7 +224,8 @@ func (s *Server) mobileRPCRequest(w http.ResponseWriter, r *http.Request) {
 		ConversationID string          `json:"conversationId"`
 		Params         json.RawMessage `json:"params"`
 		// TimeoutMs 是**客户端提议**的等待上限（见 rpcMinTimeout / rpcMaxTimeout）。
-		TimeoutMs int `json:"timeoutMs"`
+		TimeoutMs          int  `json:"timeoutMs"`
+		CancelOnDisconnect bool `json:"cancelOnDisconnect"`
 	}
 	if !decode(w, r, &input) {
 		return
@@ -287,6 +290,9 @@ func (s *Server) mobileRPCRequest(w http.ResponseWriter, r *http.Request) {
 		// 业务失败也是 200：通道走通了，只是那次操作没成功。见上面那段说明。
 		writeJSON(w, http.StatusOK, response)
 	case <-ctx.Done():
+		if input.CancelOnDisconnect && s.rpcRequestHub().cancel(requestID) {
+			_ = s.agentWrite(instanceID, session, map[string]string{"kind": "rpc.cancel", "requestId": requestID})
+		}
 		// 文案里的秒数取自**这次实际用的**超时，不写死 20 —— 写死的话，一个把超时
 		// 提到 60s 的 push 超时后会告诉用户"没有在 20 秒内回应"，而它其实等了 60 秒。
 		writeError(w, http.StatusGatewayTimeout, fmt.Errorf("电脑端没有在 %s 内回应这次请求", rpcTimeoutText(timeout)))

@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -24,6 +25,7 @@ const (
 	projectBotRulesLimit   = 4000
 	projectBotNewTitle     = "新对话"
 	projectBotDefaultAgent = "claude-code"
+	projectBotCodexAgent   = "codex"
 )
 
 var (
@@ -541,12 +543,23 @@ func (s *Server) projectBotAgentsHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	catalog := agentCatalog()
-	options := make([]projectBotAgentOption, 0, len(catalog))
-	for _, entry := range catalog {
-		options = append(options, s.projectBotAgentAvailability(r.Context(), project, entry))
+	var entries []AgentCatalogEntry
+	for _, entry := range agentCatalog() {
+		if projectBotAgentIntegrated(entry.ID) {
+			entries = append(entries, entry)
+		}
 	}
+	options := make([]projectBotAgentOption, len(entries))
+	var probes sync.WaitGroup
+	for i, entry := range entries {
+		probes.Go(func() { options[i] = s.projectBotAgentAvailability(r.Context(), project, entry) })
+	}
+	probes.Wait()
 	writeJSON(w, http.StatusOK, options)
+}
+
+func projectBotAgentIntegrated(agentID string) bool {
+	return agentID == projectBotDefaultAgent || agentID == projectBotCodexAgent
 }
 
 func (s *Server) projectBotAgentAvailability(ctx context.Context, project Project, entry AgentCatalogEntry) projectBotAgentOption {
@@ -559,8 +572,23 @@ func (s *Server) projectBotAgentAvailability(ctx context.Context, project Projec
 		option.Reason = err.Error()
 		return option
 	}
+	if entry.ID == projectBotCodexAgent {
+		if _, err := readProjectBotCodexSettings(); err != nil {
+			option.Reason = err.Error()
+			return option
+		}
+		if projectBotCodexAPIKey() != "" {
+			option.Available = true
+			option.Reason = "已配置 API 凭据，有效性以执行结果为准"
+			return option
+		}
+	}
 	runnerID := s.localRunnerID()
-	runner := s.agentClaudeRunnerFor(s.resolveAgentTargetEnv(runnerID, ""))
+	target := s.resolveAgentTargetEnv(runnerID, "")
+	runner := s.agentClaudeRunnerFor(target)
+	if entry.ID == projectBotCodexAgent {
+		runner = s.codexRunnerFor(target)
+	}
 	auth := s.agentAuthFor(ctx, runnerID, entry, runner, false)
 	option.Available = true
 	switch auth.state {

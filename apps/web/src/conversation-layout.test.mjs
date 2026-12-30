@@ -46,8 +46,8 @@ test("message bubbles use their content width without exceeding the reading meas
 
 test("每条消息（用户与 AI 回复）都能从图标按钮复制", () => {
   // 剪贴板实现：现代 API 优先，非安全上下文 / 权限拒绝时退回 execCommand。
-  assert.match(clipboard, /navigator\.clipboard\?\.writeText/);
-  assert.match(clipboard, /await navigator\.clipboard\.writeText\(content\);\s*return true;\s*} catch \{/s);
+  assert.match(clipboard, /try \{\s*const clipboard = [^;]*navigator\.clipboard[^;]*;/);
+  assert.match(clipboard, /if \(clipboard\?\.writeText\) \{\s*await clipboard\.writeText\(content\);\s*return true;\s*}\s*} catch \{/);
   assert.match(clipboard, /document\.execCommand\("copy"\)/);
   assert.match(clipboard, /try \{\s*textarea\.select\(\);[\s\S]*?\} finally \{\s*textarea\.remove\(\);/);
   // 消息按钮在写入失败时给出提示，而不是静默失败。
@@ -205,7 +205,7 @@ test("persisted conversation history loads without waiting for the realtime sock
   assert.match(conversationPage, /if \(detail\.conversation\.projectId !== projectId\) \{\s*removeUnavailableConversationTabs\(\[urlConversationId\]\);\s*return;/s);
   assert.match(conversationPage, /if \(conversationRef\.current\?\.id === detail\.conversation\.id\) setConversation\(detail\.conversation\);\s*else resetConversationView\(detail\.conversation\);/s);
   assert.match(conversationPage, /const removeUnavailableConversationTabs = useCallback\(\(conversationIDs: string\[\]\) => \{/);
-  assert.match(conversationPage, /removeUnavailableConversationTabs\(data\.missingConversationIds \|\| \[\]\);/);
+  assert.match(conversationPage, /removeUnavailableConversationTabs\(\(data\.missingConversationIds \|\| \[\]\)\.filter\(isCurrent\)\);/);
   assert.match(conversationPage, /cause as \{ status\?: unknown \}\)\.status === 404\) \{\s*removeUnavailableConversationTabs\(\[urlConversationId\]\);/s);
   assert.match(conversationPage, /const params = new URLSearchParams\(\{ limit: "100" \}\);\s*if \(query\.trim\(\)\) params\.set\("q", query\.trim\(\)\);\s*if \(cursor\) params\.set\("cursor", cursor\);/s);
   assert.match(conversationPage, /const page = await projectApi<ConversationHistoryPage>/);
@@ -213,12 +213,15 @@ test("persisted conversation history loads without waiting for the realtime sock
 });
 
 test("background conversation polling preserves search results and advances activity cursors", () => {
-  assert.match(conversationPage, /after: state\.latestPositions\[conversationId\] \|\| state\.readPositions\[conversationId\]/);
+  assert.match(conversationPage, /after: state\.readPositions\[conversationId\]/);
   assert.match(conversationPage, /if \(!historyQuery\.trim\(\)\) void requestConversationHistory\("", "", false, true\)\.catch\(\(\) => undefined\);/);
-  assert.match(conversationPage, /\[conversationTabs\.openConversationIds\.length, documentVisible, historyQuery, projectId, requestConversationHistory, syncConversationActivity\]/);
-  // 窗口不可见时不轮询：这一轮固定两个请求（会话动态 + 会话列表），后台空跑最费。
-  // 闸门放在 refreshBackgroundTabs() 之前，所以"隐藏"那一跳也不会顺手多打一轮；
-  // 可见性变化会重跑本效果，回到前台的补拉由它下面那句 refreshBackgroundTabs() 负责。
+  assert.match(conversationPage, /\[conversationTabs\.openConversationIds\.length, documentVisible, historyQuery, projectId, requestConversationHistory\]/);
+  assert.match(conversationPage, /summaryOnly: true/);
+  assert.match(conversationPage, /event\.type === "conversation-activity"/);
+  assert.match(conversationPage, /event\.type === "conversation-reply"/);
+  assert.match(conversationPage, /\[documentVisible, openTabIDs, projectId, syncConversationActivity\]/);
+  // 摘要独立于历史搜索。页面隐藏时，两个轮询都暂停。
+  assert.match(conversationPage, /if \(!projectId \|\| !documentVisible \|\| !openTabIDs\) return;/);
   assert.match(conversationPage, /if \(!documentVisible\) return;\s*const refreshBackgroundTabs = \(\) => \{/);
   assert.match(conversationPage, /refreshBackgroundTabs\(\);\s*const timer = window\.setInterval\(refreshBackgroundTabs, 8_000\);/);
 });
@@ -579,7 +582,7 @@ test("conversation content reserves space for its controls without legacy footer
   assert.match(workspaceStyles, /\.chat-center > \.timeline\s*\{[^}]*padding:\s*32px\s+0\s+20px\s+16px;/s);
   assert.match(workspaceStyles, /@media \(max-width: 820px\)[\s\S]*?\.chat-center > \.timeline\s*\{[^}]*padding:\s*20px\s+0\s+max\(32px, var\(--composer-height, 0px\)\)\s+16px;/);
   assert.doesNotMatch(workspaceStyles, /padding-bottom:\s*(?:130|160)px;/);
-  assert.match(conversationPage, /const updateBottomSafeArea = \(\) => \{\s*const followBottom = userNearBottom\.current;\s*const composerHeight = `\$\{Math\.ceil\(composer\.getBoundingClientRect\(\)\.height\)\}px`;\s*timelineElement\.style\.setProperty\("--composer-height", composerHeight\);\s*timelineElement\.parentElement\?\.style\.setProperty\("--composer-height", composerHeight\);\s*if \(!followBottom\) return;/s);
+  assert.match(conversationPage, /const updateBottomSafeArea = \(\) => \{\s*const followBottom = !autoFollowPaused && userNearBottom\.current;\s*const composerHeight = `\$\{Math\.ceil\(composer\.getBoundingClientRect\(\)\.height\)\}px`;\s*timelineElement\.style\.setProperty\("--composer-height", composerHeight\);\s*timelineElement\.parentElement\?\.style\.setProperty\("--composer-height", composerHeight\);\s*if \(!followBottom\) return;/s);
   assert.match(conversationPage, /const observer = new ResizeObserver\(updateBottomSafeArea\);/);
   assert.match(conversationPage, /if \(userNearBottom\.current\) scrollToBottom\("auto"\);/);
 });
@@ -707,8 +710,8 @@ test("conversation follows streaming updates and explicitly follows dispatched m
   assert.match(timelineLib, /function timelineContentVersion\(timeline: TimelineItem\[\], executions: AgentExecution\[\]\): string/);
   assert.match(conversationPage, /const visibleContentVersion = useMemo\(\(\) => timelineContentVersion\(timeline, agentExecutions\), \[timeline, agentExecutions\]\);/);
   assert.match(conversationPage, /scrollToBottom\("auto"\);/);
-  assert.match(conversationPage, /\[visibleContentVersion, run, pendingApproval, scrollToBottomNextFrame\]/);
-  assert.doesNotMatch(conversationPage, /\[timeline\.length, run, pendingApproval, scrollToBottom\]/);
+  assert.match(conversationPage, /\[visibleContentVersion, run, autoFollowPaused, scrollToBottomNextFrame\]/);
+  assert.doesNotMatch(conversationPage, /\[timeline\.length, run, autoFollowPaused, scrollToBottom\]/);
   // 窄屏下 timeline overflow: visible，滚动容器是 window
   assert.match(conversationPage, /if \(isNarrowConversationLayout\(\)\) \{\s*\/\/ 窄屏下 timeline overflow: visible/s);
   assert.match(conversationPage, /window\.scrollTo\(\{ top: document\.documentElement\.scrollHeight, behavior \}\);/);
@@ -890,7 +893,8 @@ test("agent work is progressive: primary chat stays clean and trace details rema
   assert.match(utilsLib, /function mergeConversationItems<T extends \{ id: string; createdAt: string \}>/);
   assert.match(utilsLib, /function websocketAssistantMessageID\(eventID: string, index: number\)/);
   assert.match(conversationPage, /const primaryMessages = useMemo\(\(\) => messages\.filter\(\(message\) => !isSubagentMessage\(message, knownSubagentTexts\)\)/);
-  assert.match(conversationPage, /const agentExecutions = useMemo\(\(\) => buildAgentExecutions\(timelineEvents\)/);
+  assert.match(conversationPage, /const agentExecutions = useMemo\(\(\) => buildAgentExecutions\(timelineEvents, messages\)/);
+  assert.match(conversationPage, /<ConversationMedia messageId=\{log\.id\} parts=\{log\.parts\}/);
   assert.match(timelineLib, /\["completed", "failed", "stopped", "interrupted", "cancelled"\]\.includes\(execution\.status\)/);
   assert.match(conversationPage, /loadOlderHistory/);
   assert.match(conversationPage, /<AgentExecutionCard key=\{execution\.runId\}/);
@@ -898,7 +902,8 @@ test("agent work is progressive: primary chat stays clean and trace details rema
   assert.match(timelineLib, /node\.status = "unresolved"/);
   // reload 合完本地消息之后还要按会话回退节点的可见性再滤一遍（本地缓存里可能有被丢掉的回合）。
   assert.match(conversationPage, /setMessages\(\(current\) => dropAfterCutoff\(mergeReloadMessages\(filteredMessages, current\), data\.messagesCutoff, data\.messagesVisibleAfter\)\)/);
-  assert.match(conversationPage, /setEvents\(\(current\) => dropAfterCutoff\(mergeConversationItems\(data\.events, current\), data\.messagesCutoff, data\.messagesVisibleAfter\)\)/);
+  assert.match(conversationPage, /const replayEvents = data\.pendingInteractions\?\.length \? \[\.\.\.data\.pendingInteractions, \.\.\.data\.events\] : data\.events;/);
+  assert.match(conversationPage, /setEvents\(\(current\) => dropAfterCutoff\(mergeConversationItems\(replayEvents, current\), data\.messagesCutoff, data\.messagesVisibleAfter\)\)/);
   assert.match(stylesheet, /\.agent-execution-card\s*\{/);
   assert.match(stylesheet, /\.agent-execution-dialog\s*\{/);
 });

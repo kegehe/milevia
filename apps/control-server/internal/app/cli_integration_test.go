@@ -178,7 +178,7 @@ func TestCLIUnsupportedImageTypeUsesPathReference(t *testing.T) {
 	file := AgentAttachment{Path: "design.svg", MediaType: "image/svg+xml"}
 	for _, resume := range []bool{false, true} {
 		request := AgentRunRequest{Attachments: []AgentAttachment{file}, Resume: resume, SessionID: "session"}
-		if containsArgument(codexExecArgs(request, nil, "", "read-only"), "--image") {
+		if containsArgument(codexExecArgs(request, nil, nil, "", "read-only"), "--image") {
 			t.Fatal("SVG passed as native image")
 		}
 		if strings.Contains(buildSSHCodexExecCommand(request, "", "sandbox_mode=read-only", "", "read-only"), "--image") {
@@ -565,7 +565,7 @@ func TestCLIAttachmentPathsAndNativeMapping(t *testing.T) {
 		t.Fatalf("image block missing: %s %v", frame, err)
 	}
 	for _, resume := range []bool{false, true} {
-		args := codexExecArgs(AgentRunRequest{Attachments: []AgentAttachment{image}, Resume: resume, SessionID: "session"}, nil, "", "read-only")
+		args := codexExecArgs(AgentRunRequest{Attachments: []AgentAttachment{image}, Resume: resume, SessionID: "session"}, nil, nil, "", "read-only")
 		if !containsArguments(args, "--image", image.Path) {
 			t.Fatalf("image flag missing: %v", args)
 		}

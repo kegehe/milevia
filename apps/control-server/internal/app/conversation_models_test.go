@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -622,7 +623,7 @@ func TestCodexExecArgsPassModel(t *testing.T) {
 	resume := codexExecArgs(AgentRunRequest{
 		Prompt: "hi", ProjectPath: `C:\proj`, SessionID: "sid", Resume: true,
 		Model: "gpt-5.5", CodexMCPArgs: []string{"-c", `mcp_servers.x.command="npx"`},
-	}, []string{"OPENAI_API_KEY=secret"}, "", "read-only")
+	}, []string{"OPENAI_API_KEY=secret"}, nil, "", "read-only")
 	if joined := strings.Join(resume, " "); strings.Count(joined, "model=") != 1 || !strings.Contains(joined, `model="gpt-5.5"`) {
 		t.Fatalf("模型覆盖缺失或重复: %q", resume)
 	}
@@ -645,7 +646,7 @@ func TestCodexExecArgsPassModel(t *testing.T) {
 		t.Fatalf("审批覆盖必须传给 resume 子命令，并保留只读沙箱: %q", resume)
 	}
 
-	fresh := codexExecArgs(AgentRunRequest{Prompt: "hi", ProjectPath: "/p", Model: "gpt-5.5"}, nil, "/tmp/schema.json", "workspace-write")
+	fresh := codexExecArgs(AgentRunRequest{Prompt: "hi", ProjectPath: "/p", Model: "gpt-5.5"}, nil, nil, "/tmp/schema.json", "workspace-write")
 	if !strings.Contains(strings.Join(fresh, " "), `--output-schema /tmp/schema.json`) {
 		t.Fatalf("schema 参数丢失: %q", fresh)
 	}
@@ -660,38 +661,176 @@ func TestCodexExecArgsPassModel(t *testing.T) {
 	}
 
 	// 没有模型时不得注入任何 model 覆盖。
-	plain := codexExecArgs(AgentRunRequest{Prompt: "hi", ProjectPath: "/p"}, nil, "", "read-only")
+	plain := codexExecArgs(AgentRunRequest{Prompt: "hi", ProjectPath: "/p"}, nil, nil, "", "read-only")
 	if strings.Contains(strings.Join(plain, " "), "model=") {
 		t.Fatalf("无模型时不该出现 model 覆盖: %q", plain)
 	}
 }
 
 // 目录探测失败必须降级成内置列表，而不是让整个接口失败（docs/36 §3.4）。
-func TestCodexModelCatalogFallsBackWhenProbeFails(t *testing.T) {
-	server := newTestServer(t)
-	server.codexRunner = failingCatalogRunner{}
-	options, note := server.codexModelCatalogFor(context.Background(), server.localRunnerID(), t.TempDir())
-	if options != nil {
-		t.Fatalf("探测失败应返回 nil 目录，交给调用方回退: %#v", options)
-	}
-	if !strings.Contains(note, "回退") {
-		t.Fatalf("降级说明未如实告知用户: %q", note)
-	}
-	if len(codexFallbackModelCatalog()) == 0 {
-		t.Fatal("内置兜底列表不能为空，否则选择器会显示空菜单")
-	}
-
-	// 第二次调用走缓存，不应再次探测（探测失败也缓存，避免反复拉起进程）。
-	again, againNote := server.codexModelCatalogFor(context.Background(), server.localRunnerID(), t.TempDir())
-	if again != nil || !strings.Contains(againNote, "回退") {
-		t.Fatalf("缓存命中后行为应一致: %#v %q", again, againNote)
-	}
+func TestCodexModelCatalogRetriesAfterCachedFailure(t *testing.T) {
+	projectPath := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		server := &Server{codexRunner: modelCatalogTestRunner{probe: func(context.Context) ([]AgentModelOption, error) {
+			calls++
+			if calls == 1 {
+				return nil, errors.New("probe failed")
+			}
+			return []AgentModelOption{{ID: "recovered"}}, nil
+		}}}
+		lookup := func() ([]AgentModelOption, string) {
+			return server.codexModelCatalogFor(context.Background(), server.localRunnerID(), projectPath)
+		}
+		if options, note := lookup(); options != nil || note != modelCatalogFallbackNote {
+			t.Fatalf("failed probe returned %v (%s), want fallback", options, note)
+		}
+		if len(codexFallbackModelCatalog()) == 0 {
+			t.Fatal("fallback catalog must not be empty")
+		}
+		time.Sleep(modelCatalogFailureTTL - time.Millisecond)
+		if options, note := lookup(); options != nil || note != modelCatalogFallbackNote || calls != 1 {
+			t.Fatalf("cached failure returned %v (%s) after %d probes", options, note, calls)
+		}
+		time.Sleep(time.Millisecond)
+		if options, note := lookup(); len(options) != 1 || options[0].ID != "recovered" || calls != 2 {
+			t.Fatalf("retry returned %v (%s) after %d probes, want recovered", options, note, calls)
+		}
+	})
 }
 
-type failingCatalogRunner struct{ runnerFunc }
+func TestCodexModelCatalogCachesEachProjectUntilExpiry(t *testing.T) {
+	projectA, projectB := t.TempDir(), t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		server := &Server{codexRunner: modelCatalogTestRunner{probe: func(context.Context) ([]AgentModelOption, error) {
+			calls++
+			return []AgentModelOption{{ID: string(rune('a' + calls - 1))}}, nil
+		}}}
+		check := func(path, want string) {
+			t.Helper()
+			options, note := server.codexModelCatalogFor(context.Background(), server.localRunnerID(), path)
+			if len(options) != 1 || options[0].ID != want {
+				t.Fatalf("catalog for %q = %v (%s), want %q", path, options, note, want)
+			}
+		}
+		check(projectA, "a")
+		check(projectB, "b")
+		check(projectA, "a")
+		check(projectB, "b")
+		time.Sleep(modelCatalogTTL)
+		check(projectA, "c")
+	})
+}
 
-func (failingCatalogRunner) codexModelCatalog(context.Context) ([]AgentModelOption, error) {
-	return nil, errors.New("probe failed")
+func TestCodexModelCatalogSharesProbeAfterCallerCancels(t *testing.T) {
+	projectPath := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		caller, cancelCaller := context.WithCancel(context.Background())
+		defer cancelCaller()
+		release, releaseProbe := context.WithCancel(context.Background())
+		defer releaseProbe()
+		started := make(chan struct{}, 2)
+		server := &Server{codexRunner: modelCatalogTestRunner{probe: func(ctx context.Context) ([]AgentModelOption, error) {
+			started <- struct{}{}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release.Done():
+				return []AgentModelOption{{ID: "shared-model"}}, nil
+			}
+		}}}
+		request := func(ctx context.Context) <-chan []AgentModelOption {
+			result := make(chan []AgentModelOption, 1)
+			go func() {
+				options, _ := server.codexModelCatalogFor(ctx, server.localRunnerID(), projectPath)
+				result <- options
+			}()
+			return result
+		}
+		first := request(caller)
+		<-started
+		second := request(context.Background())
+		synctest.Wait()
+		cancelCaller()
+		if options := <-first; options != nil {
+			t.Errorf("canceled caller received %v", options)
+		}
+		releaseProbe()
+		if options := <-second; len(options) != 1 || options[0].ID != "shared-model" {
+			t.Errorf("remaining caller received %v, want shared-model", options)
+		}
+		if options := <-request(context.Background()); len(options) != 1 || options[0].ID != "shared-model" {
+			t.Errorf("cached catalog = %v, want shared-model", options)
+		}
+		if len(started) != 0 {
+			t.Errorf("extra catalog probes = %d, want 0", len(started))
+		}
+	})
+}
+
+func TestCodexModelCatalogReturnsAtDeadlineWhileProbeFinishes(t *testing.T) {
+	projectPath := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		release, releaseProbe := context.WithCancel(context.Background())
+		defer releaseProbe()
+		started := make(chan struct{}, 2)
+		server := &Server{codexRunner: modelCatalogTestRunner{probe: func(ctx context.Context) ([]AgentModelOption, error) {
+			started <- struct{}{}
+			<-release.Done()
+			return nil, ctx.Err()
+		}}}
+		start := time.Now()
+		for range 2 {
+			options, note := server.codexModelCatalogFor(context.Background(), server.localRunnerID(), projectPath)
+			if options != nil || note != modelCatalogFallbackNote {
+				t.Fatalf("timed-out probe returned %v (%s), want fallback", options, note)
+			}
+			if elapsed := time.Since(start); elapsed != modelCatalogProbeTimeout {
+				t.Fatalf("catalog returned after %s, want %s", elapsed, modelCatalogProbeTimeout)
+			}
+		}
+		if len(started) != 1 {
+			t.Fatalf("catalog probes = %d, want 1 while the probe is still running", len(started))
+		}
+	})
+}
+
+func TestCodexModelCatalogUsesRefreshedWSLCatalog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runner := newWSLAgentRunner(Config{}, "Ubuntu", nil)
+		warm := false
+		runner.probeFn = func(context.Context, string) (string, error) {
+			if !warm {
+				return `{"models":[{"slug":"before-refresh"}]}`, nil
+			}
+			return `{"models":[{"slug":"after-refresh"}]}`, nil
+		}
+		server := &Server{codexRunner: runner, wslRunner: runner}
+		lookup := func() []AgentModelOption {
+			options, _ := server.codexModelCatalogFor(context.Background(), "wsl-local", "/project")
+			return options
+		}
+		if options := lookup(); len(options) != 1 || options[0].ID != "before-refresh" {
+			t.Fatalf("initial WSL catalog = %v", options)
+		}
+		warm = true
+		time.Sleep(wslProbeFreshTTL)
+		lookup() // 开始后台刷新。
+		synctest.Wait()
+		if options := lookup(); len(options) != 1 || options[0].ID != "after-refresh" {
+			t.Fatalf("WSL catalog after refresh = %v, want after-refresh", options)
+		}
+	})
+}
+
+type modelCatalogTestRunner struct {
+	runnerFunc
+	probe func(context.Context) ([]AgentModelOption, error)
+}
+
+func (r modelCatalogTestRunner) codexModelCatalog(ctx context.Context) ([]AgentModelOption, error) {
+	return r.probe(ctx)
 }
 
 func indexOfArgument(args []string, needle string) int {

@@ -37,7 +37,17 @@ export type ConversationWorkspaceCapabilities = { canCreateIsolated: boolean; cr
 export type ConversationWorkspaceList = { items: ConversationWorkspace[]; capabilities: ConversationWorkspaceCapabilities };
 export type ConversationCheckpoint = { id: string; conversationId: string; parentId?: string; agentId: AgentID | string; nativeSessionId?: string; nativeTurnId?: string; runId?: string; prompt: string; hasSnapshot?: boolean; codeRestoreOverlay?: boolean; status: "active" | "rewound" | string; createdAt: string; rewoundAt?: string | null; metadata?: string };
 export type MessageAttachment = { path: string; mediaType?: string; size?: number };
-export type Message = { attachments?: MessageAttachment[]; id: string; runId?: string; clientRequestId?: string; role: "user" | "assistant"; content: string; parentToolUseId?: string; createdAt: string };
+export type ArtifactRef = {
+  id: string;
+  source: "workspace" | "inline";
+  workspaceId?: string;
+  relativePath?: string;
+  mimeType: string;
+  size?: number;
+  filename: string;
+};
+export type ContentPart = { type: "image" | "video" | "audio" | "html"; artifact: ArtifactRef; toolUseId?: string };
+export type Message = { parts?: ContentPart[]; attachments?: MessageAttachment[]; id: string; runId?: string; clientRequestId?: string; role: "user" | "assistant"; content: string; parentToolUseId?: string; createdAt: string };
 export type ShortcutKind = "prompt" | "snippet" | "command_request";
 export type Shortcut = { id: string; name: string; description: string; kind: ShortcutKind; template: string; scope: "local" | "project"; defaultAction: "fill" | "confirm" | "run"; groupName: string; pinned: boolean; enabled: boolean; sortOrder: number; projectIds: string[] };
 export type ShortcutEditorState = { kind: ShortcutKind; shortcut?: Shortcut };
@@ -58,7 +68,7 @@ export type Event = { id: string; type: string; payload: unknown; runId: string;
 export type Directory = { name: string; path: string };
 export type Approval = { approvalId: string; status: "pending" | "allow" | "deny"; toolName: string; toolInput: Record<string, unknown>; toolUseId?: string };
 export type ApprovalEvent = { approval: Approval; runId: string; createdAt: string };
-export type ToolOutput = { content: string; isError: boolean };
+export type ToolOutput = { content: string; isError: boolean; parts?: (ContentPart & { messageId: string })[] };
 // 会话内提问（docs/51）。questions/answers 的结构由服务端 ask.go 定义：
 // answers 以 question.id 为键，不用题目原文 —— 同题同文会撞。
 export type AskOption = { label: string; description?: string };
@@ -334,13 +344,13 @@ export type MCPInjectionStatus = {
   runKey?: string;
   updatedAt: string;
 };
-export type AgentLog = { id: string; createdAt: string; kind: "text" | "tool" | "result" | "error"; title: string; detail: string; isError?: boolean };
+export type AgentLog = { parts?: ContentPart[]; id: string; createdAt: string; kind: "text" | "tool" | "result" | "error"; title: string; detail: string; isError?: boolean };
 export type AgentNode = { id: string; runId: string; parentId?: string; name: string; summary: string; createdAt: string; status: AgentStatus; logs: AgentLog[]; children: AgentNode[] };
 export type AgentExecution = { runId: string; status: string; incomplete: boolean; agents: AgentNode[]; createdAt: string };
 export type ModelUsage = { model: string; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; estimatedCostUsd: number; contextWindow: number };
-export type RunUsage = { runId: string; conversationId: string; available: boolean; reason?: string; status: string; model: string; contextWindow: number; contextInputTokens: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; estimatedCostUsd: number; agentTurns: number; modelSteps: number; toolCalls: number; subagentCount: number; durationMs: number; ttftMs: number; terminalReason: string; hasResult: boolean; startedAt?: string; completedAt?: string; models: ModelUsage[] };
+export type RunUsage = { runId: string; conversationId: string; available: boolean; reason?: string; status: string; model: string; contextWindow: number; contextInputTokens: number; contextUsedTokens?: number; contextRecordedAt?: string; contextSource?: string; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; estimatedCostUsd: number; agentTurns: number; modelSteps: number; toolCalls: number; subagentCount: number; durationMs: number; ttftMs: number; terminalReason: string; hasResult: boolean; startedAt?: string; completedAt?: string; models: ModelUsage[] };
 export type ConversationUsage = { taskCount: number; agentTurns: number; modelSteps: number; toolCalls: number; subagentCount: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheCreationTokens: number; estimatedCostUsd: number };
-export type ConversationUsageResponse = { conversationId: string; available: boolean; reason?: string; context: RunUsage; contextReason?: string; previousContext?: Pick<RunUsage, "contextInputTokens" | "contextWindow"> & { recordedAt?: string }; currentRun?: RunUsage; latestRun?: RunUsage; session: ConversationUsage; models: ModelUsage[] | null };
+export type ConversationUsageResponse = { conversationId: string; available: boolean; reason?: string; context: RunUsage; contextReason?: string; previousContext?: Pick<RunUsage, "contextInputTokens" | "contextUsedTokens" | "contextWindow" | "contextSource"> & { recordedAt?: string }; currentRun?: RunUsage; latestRun?: RunUsage; session: ConversationUsage; models: ModelUsage[] | null };
 export type SystemVariant = "compact" | "compact_result" | "compact_boundary" | "api_retry" | "session" | "task";
 export type SystemItem = { id: string; createdAt: string; runId: string; variant: SystemVariant; title: string; detail?: string; rawOutput?: string; metadata?: Record<string, unknown> };
 export type TimelineItem =

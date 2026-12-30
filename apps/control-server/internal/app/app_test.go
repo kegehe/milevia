@@ -9117,6 +9117,11 @@ func TestWatchStreamingSessionReleasesSessionWhoseProcessNeverExits(t *testing.T
 	server.config.ConversationSessionExitGrace = 40 * time.Millisecond
 	// 这个 session 的 Done 只由 close(release) 关闭，Stop() 不会自己退出进程。
 	session := newDelayedDoneAgentSession()
+	t.Cleanup(func() {
+		session.Stop()
+		close(session.release)
+		<-session.Done()
+	})
 	managed := &activeAgentSession{agent: session, runnerID: "runner", runIDs: map[string]struct{}{}}
 	server.mu.Lock()
 	server.sessions["stuck"] = managed
@@ -9147,6 +9152,11 @@ func TestConversationAcceptsNewTurnsAfterStuckSessionIsReleased(t *testing.T) {
 	server.config.ConversationSessionExitGrace = 40 * time.Millisecond
 	// Done 永不关闭：模拟一个杀不掉的旧进程（历史上 taskkill 被超时掐断就是这样）。
 	stuck := newDelayedDoneAgentSession()
+	t.Cleanup(func() {
+		stuck.Stop()
+		close(stuck.release)
+		<-stuck.Done()
+	})
 	server.runner = blockingStreamingRunner{session: stuck}
 	server.wslRunner = server.runner
 
@@ -9181,6 +9191,11 @@ func TestWatchStreamingSessionReleasesStoppingSessionWithoutTimestamp(t *testing
 	server := newTestServer(t)
 	server.config.ConversationSessionExitGrace = 40 * time.Millisecond
 	session := newDelayedDoneAgentSession()
+	t.Cleanup(func() {
+		session.Stop()
+		close(session.release)
+		<-session.Done()
+	})
 	managed := &activeAgentSession{agent: session, runnerID: "runner", stopping: true}
 	server.mu.Lock()
 	server.sessions["untimed"] = managed

@@ -1,21 +1,21 @@
 {
-  "version": "0.1.18",
-  "notes": "优化任务执行与远程协作体验，改进 GitHub CI 和配置界面，并修复若干稳定性问题。",
-  "pub_date": "2026-12-27T15:54:59.558Z",
+  "version": "0.1.19",
+  "notes": "新增对话媒体预览和 GitHub PR、Actions 工作台，改进 Codex、项目 Bot 与桌面助手，修复下拉选择和附件交互。",
+  "pub_date": "2026-12-30T00:05:35.961Z",
   "platforms": {
     "android": {
-      "version": "0.1.17",
-      "versionCode": 14,
-      "notes": "更新路由依赖，修复 GitHub Actions 列表分页重试，并完善会话回退和移动端工作区文件操作。",
-      "pub_date": "2026-12-23T09:23:07.769Z",
-      "url": "https://github.com/kegehe/milevia/releases/download/v0.1.17/Milevia_0.1.17_android.apk",
-      "size": 28979185,
-      "sha256": "c9091d91a8db4c69278050a6dd6dfc44473433f2daa3c8bb03b13cc3a1d33c3f",
-      "signature": "c9091d91a8db4c69278050a6dd6dfc44473433f2daa3c8bb03b13cc3a1d33c3f"
+      "version": "0.1.18",
+      "versionCode": 15,
+      "notes": "改进手机远程会话的消息、媒体与附件显示，优化同步和通知，修复触屏下拉选择。",
+      "pub_date": "2026-12-30T00:11:51.355Z",
+      "url": "https://github.com/kegehe/milevia/releases/download/v0.1.18/Milevia_0.1.18_android.apk",
+      "size": 28858773,
+      "sha256": "585eec6fa71986eed4f37443aa9d777218cdeefa134eecd2a0e62ee12e7590bf",
+      "signature": "585eec6fa71986eed4f37443aa9d777218cdeefa134eecd2a0e62ee12e7590bf"
     },
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRaG5Ya0xvcDNnczFSMzc1eFgzNE5oVnV2SVdFS1FRakdKa3FWTDdZbjRqQ3BONWVFVFRYTE1uejY3Ri9pYnRzYXZNQmNpeklmMU1qeGZaQkJ2TjlLbElKUTV3alFTa2dNPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4Mzg2ODk5CWZpbGU6TWlsZXZpYV8wLjEuMThfeDY0LXNldHVwLmV4ZQpYNUExL0pTYW9IZEdFSllSZ1F3K1ZUUVd4MFBhTElqSlcwZXZlV1lIS3VxZXhJTTNCdk1CRmZzNDE5bGFMREFpMmkwVWhJQURwdGg1S2E5bFJpUkhEQT09Cg==",
-      "url": "https://github.com/kegehe/milevia/releases/download/v0.1.18/Milevia_0.1.18_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRaG5Ya0xvcDNnczdMODBvbDQwYnJXNHc0bnhzRHVrL2RmM3Z2RDR0S29ZREJEL3B4blRrZHhVQkdrT2NFdERTVmxjSjZqUzZ3a3ZjT3lqSzFRYXE4bUJPVml5QlBoSEF3PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NTg5MTM1CWZpbGU6TWlsZXZpYV8wLjEuMTlfeDY0LXNldHVwLmV4ZQpucTBqdXB5dU4zajFvOUk0NHREcFgwZVYyaFpSNSs3YnQ2MGsyaU44aUVoVnJWNk5VTG9RT1Vid1htYnM2TEN3cmxiRUhnazlzdlczVjRVbDVVL0xCQT09Cg==",
+      "url": "https://github.com/kegehe/milevia/releases/download/v0.1.19/Milevia_0.1.19_x64-setup.exe"
     }
   }
 }

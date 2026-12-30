@@ -74,7 +74,7 @@ func TestWslNativeCommandScript(t *testing.T) {
 }
 
 func TestWSLCodexEnvironmentConvertsManagedHome(t *testing.T) {
-	environment := wslCodexEnvironment([]string{"PATH=C:\\Windows", "CODEX_HOME=D:\\Milevia Data\\codex\\profiles\\revision"})
+	environment := wslCodexEnvironment([]string{"PATH=C:\\Windows", "Codex_Home=D:\\Milevia Data\\codex\\profiles\\revision"})
 	if got := environment[1]; got != "CODEX_HOME=/mnt/d/Milevia Data/codex/profiles/revision" {
 		t.Fatalf("CODEX_HOME = %q", got)
 	}

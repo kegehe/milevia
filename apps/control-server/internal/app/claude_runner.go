@@ -186,6 +186,8 @@ type AgentRunRequest struct {
 	// OutputSchema constrains one-shot machine-consumed responses when the CLI
 	// supports JSON Schema output. Ordinary conversations leave it empty.
 	OutputSchema json.RawMessage
+	// PromptOptimization disables tool and hook access for the draft rewrite.
+	PromptOptimization bool
 	// MCP 注入（本地/WSL 用 MCPConfigPath；SSH 用 MCPConfigJSON 在远端落盘）。
 	// StrictMCP 为真时附加 --strict-mcp-config，只加载此处显式传入的 server。
 	MCPConfigPath string
@@ -536,7 +538,7 @@ func npmVersionQueryError(ctxErr, runErr error, stderr string) error {
 // 前缀，但它是路径不是原因，按前缀内容滤掉。
 func npmFailureDetail(stderr string) string {
 	var lines []string
-	for _, raw := range strings.Split(redactAgentText(stripAnsi(stderr)), "\n") {
+	for _, raw := range strings.Split(redactAgentOutputText(stripAnsi(stderr)), "\n") {
 		line := strings.TrimSpace(raw)
 		// 只要 npm **自己标出来**的错误行。其余一概不算"原因"：`npm notice`（"有新版本
 		// 可装"那类旁白）、进度行、以及别的程序写进 stderr 的东西 —— 把它们当成原因，
@@ -639,7 +641,7 @@ func ensureNpmClaudeCommand(prefix string) error {
 // the CLI's colored/progress output. The tail is bounded in both lines and
 // bytes to keep the message compact and single-line-safe.
 func tailUpdateOutput(out string) string {
-	clean := redactAgentText(stripAnsi(strings.TrimSpace(out)))
+	clean := redactAgentOutputText(stripAnsi(strings.TrimSpace(out)))
 	if len(clean) > maxUpdateOutputDetailBytes {
 		clean = clean[len(clean)-maxUpdateOutputDetailBytes:] // 保留末尾若干字节（含关键报错）
 	}
@@ -945,7 +947,9 @@ func (r *claudeCLIRunner) StartSession(ctx context.Context, request AgentSession
 
 func (r *claudeCLIRunner) args(request AgentRunRequest) ([]string, error) {
 	args := []string{"-p", "--verbose", "--output-format", "stream-json", "--include-partial-messages"}
-	if len(request.ReadOnlyTools) > 0 {
+	if request.PromptOptimization {
+		args = append(args, claudePromptOptimizationArgs...)
+	} else if len(request.ReadOnlyTools) > 0 {
 		// 只读执行：default 模式 + 仅放行只读工具。
 		// 实测 --allowedTools 在本版本并不限制非白名单工具（模型仍可调 PowerShell
 		// 跑 git diff 做全量探索，甚至写文件），故额外用 --settings permissions.deny
@@ -1193,7 +1197,7 @@ func (r *claudeCLIRunner) readOutput(reader io.Reader, sink AgentRunSink) {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
 	for scanner.Scan() {
-		line, err := sanitizeAgentJSONL(decodeAgentOutputBytes(scanner.Bytes()))
+		line, media, err := sanitizeAgentOutput(decodeAgentOutputBytes(scanner.Bytes()))
 		if err != nil {
 			sink.Event("stream.error", mustJSON(map[string]string{"error": errorText(err)}))
 			continue
@@ -1216,6 +1220,7 @@ func (r *claudeCLIRunner) readOutput(reader io.Reader, sink AgentRunSink) {
 			continue
 		}
 		sink.Event(envelope.Type, line)
+		media.emit(sink)
 		if envelope.Type == "result" {
 			if text := claudeStructuredOutputText(line); text != "" {
 				sink.AssistantText(text, envelope.ParentToolUseID)
@@ -1263,6 +1268,10 @@ func claudeStructuredOutputText(payload json.RawMessage) string {
 // parseContentParts extracts text content from a message content field that
 // may be either a JSON array of content blocks or a plain JSON string.
 func parseContentParts(raw json.RawMessage) []string {
+	// Some compatible CLIs send a single block instead of a block array.
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && trimmed[0] == '{' {
+		raw = append(append([]byte{'['}, trimmed...), ']')
+	}
 	// Try array format: [{"type":"text","text":"..."}, ...]
 	var blocks []struct {
 		Type string `json:"type"`
@@ -1367,7 +1376,7 @@ func (session *claudeCLISession) readOutput(reader io.Reader) {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
 	for scanner.Scan() {
-		line, err := sanitizeAgentJSONL(decodeAgentOutputBytes(scanner.Bytes()))
+		line, media, err := sanitizeAgentOutput(decodeAgentOutputBytes(scanner.Bytes()))
 		if err != nil {
 			session.emit("stream.error", mustJSON(map[string]string{"error": errorText(err)}), false)
 			continue
@@ -1403,7 +1412,7 @@ func (session *claudeCLISession) readOutput(reader io.Reader) {
 		}
 		initialized := envelope.Type == "system" && envelope.Subtype == "init"
 		backgroundTurn := session.prepareBackgroundTaskEvent(envelope.Type, envelope.Subtype, line)
-		session.emit(envelope.Type, line, initialized)
+		session.emit(envelope.Type, line, initialized, media...)
 		if envelope.Type == "assistant" {
 			for _, p := range parts {
 				session.assistantText(p, envelope.ParentToolUseID)
@@ -1431,7 +1440,7 @@ func (session *claudeCLISession) readStderr(reader io.Reader) {
 	// 同 readStderr：解码 wsl.exe 的 UTF-16LE 主机侧警告；非 WSL 路径行为不变。
 	scanner.Split(wslStderrSplit)
 	for scanner.Scan() {
-		session.emit("stderr", mustJSON(map[string]string{"message": redactAgentText(decodeAgentOutputLine(scanner.Bytes()))}), false)
+		session.emit("stderr", mustJSON(map[string]string{"message": redactAgentOutputText(decodeAgentOutputLine(scanner.Bytes()))}), false)
 	}
 	if err := scanner.Err(); err != nil {
 		// errorText 对停止时管道关闭（os.ErrClosed）返回空，据此跳过上报。
@@ -1463,7 +1472,7 @@ func (session *claudeCLISession) emitPartial(line json.RawMessage) {
 	handleClaudePartialMessage(line, sink)
 }
 
-func (session *claudeCLISession) emit(eventType string, payload json.RawMessage, initialized bool) {
+func (session *claudeCLISession) emit(eventType string, payload json.RawMessage, initialized bool, media ...mediaOutput) {
 	session.mu.Lock()
 	if initialized {
 		session.initSeen = true
@@ -1482,6 +1491,7 @@ func (session *claudeCLISession) emit(eventType string, payload json.RawMessage,
 	}
 	session.mu.Unlock()
 	sink.Event(eventType, payload)
+	mediaOutputs(media).emit(sink)
 	if initialized {
 		// The init event carries the CLI-assigned session_id. Persist it so a
 		// later process restart resumes the exact session even if the
@@ -2164,7 +2174,7 @@ func (r *claudeCLIRunner) readStderrCapture(reader io.Reader, sink AgentRunSink,
 		if capture != nil {
 			capture.append(line)
 		}
-		sink.Event("stderr", mustJSON(map[string]string{"message": redactAgentText(line)}))
+		sink.Event("stderr", mustJSON(map[string]string{"message": redactAgentOutputText(line)}))
 	}
 	if err := scanner.Err(); err != nil {
 		// errorText 对停止时管道关闭（os.ErrClosed）返回空，据此跳过上报。
@@ -2291,7 +2301,7 @@ func agentDetailText(text string) string {
 
 // agentDetailTextWithin 同上，但首尾空白/ANSI/脱敏照做，长度改用调用方给的预算。
 func agentDetailTextWithin(text string, max int) string {
-	return agentDetailTailWithin(redactAgentText(stripAnsi(strings.TrimSpace(text))), max)
+	return agentDetailTailWithin(redactAgentOutputText(stripAnsi(strings.TrimSpace(text))), max)
 }
 
 // claudeStderrDetail 把一次性运行捕获的 stderr 尾部转成错误信息附加段

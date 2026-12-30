@@ -12,10 +12,7 @@ import (
 // 事件形状：是 CLI 内部自执行工具并给出最终 assistant，还是需要服务器回传 tool_result。
 // 这决定会话的 AgentTurnSink 回合握手要不要实现"工具结果批处理回传"。
 func TestCodebuddyLiveToolUse(t *testing.T) {
-	bin := codebuddyTestBinary()
-	if bin == "" {
-		t.Skip("未安装 codebuddy，跳过")
-	}
+	bin := requireCodebuddyTestBinary(t)
 	dir := t.TempDir()
 	secret := "HELLO-TOOL-42"
 	if err := os.WriteFile(filepath.Join(dir, "data.txt"), []byte(secret), 0o644); err != nil {

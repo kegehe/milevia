@@ -7,6 +7,9 @@ import { createPortal } from "react-dom";
 import { Link, useParams, useNavigate, useSearchParams, useOutletContext, useLocation } from "react-router-dom";
 import type { ProjectLayoutOutletContext } from "../components/ProjectLayout";
 import "../markdown.css";
+import "../components/conversation-media.css";
+import { ConversationMedia, ConversationMediaSource } from "../components/ConversationMedia";
+import { mediaParts } from "../lib/conversation-media";
 import "../permission.css";
 import "../conversation.css";
 import "../run-indicator.css";
@@ -14,15 +17,17 @@ import "../tasks.css";
 import "../git.css";
 import "../run.css";
 import { uploadMessageFiles } from "../features/files/MessageAttachments";
+import { PromptOptimizationButton, PromptOptimizationNotice, usePromptOptimization } from "../features/conversation/PromptOptimization";
 import { attachmentMessageBody, looksLikeAttachmentPath, mergeMessageAttachments, normalizeAttachmentPath, readAttachmentDraft } from "../features/files/message-attachment-model";
 import { TaskQueue } from "../features/tasks/TaskQueue";
 import { ProjectAiConfigDialog } from "../features/run/ProjectAiConfigDialog";
 import { ExternalSessionsDialog } from "../features/external-sessions/ExternalSessionsDialog";
 import { WorkspaceManagerDialog } from "../features/workspaces/WorkspaceManagerDialog";
-import { activeWorkspaceTitle, conversationWorkspaceLabel, workspaceDisplayLabel } from "../features/workspaces/workspace-view";
+import { activeWorkspaceTitle, conversationWorkspaceLabel, workspaceTabLabel } from "../features/workspaces/workspace-view";
 import { ConfirmDialog, type ConfirmDialogProps, type ConfirmImpactItem } from "../components/ConfirmDialog";
 import { AgentLogo } from "../components/AgentLogo";
 import { ConversationMessage } from "../components/ConversationMessage";
+import { ErrorCopyButton } from "../components/ErrorCopyButton";
 import { ConversationContextReadout } from "../components/ConversationContextReadout";
 import { agentLogoKey, formatToolVersion } from "../lib/cli-tools-view";
 import { useProjectContext } from "../stores/useProjectStore";
@@ -53,12 +58,12 @@ import {
   mergeConversationItems, mergeReloadMessages, agentStatusLabel,
 } from "../lib/utils";
 import {
-  buildTimeline, buildAgentExecutions, subagentTextIndex,
+  buildTimeline, buildAgentExecutions, subagentTextIndex, eventMessageParts,
   isSubagentMessage, flattenAgents, timelineContentVersion,
 } from "../lib/timeline";
 import { formatStageClock, indicatorClockStart, latestActiveStage, checkpointFinalizationStage, pickRunIndicatorVariant, pickRunTextVariant, splitLabelChars, type RunIndicatorVariant, type RunTextVariant } from "../lib/run-indicator";
 import {
-  MAX_OPEN_CONVERSATION_TABS, closeConversationTab, markConversationTabRead, openConversationTab, recordConversationActivity,
+  MAX_OPEN_CONVERSATION_TABS, closeConversationTab, markConversationTabRead, openConversationTab, recordConversationActivity, conversationTabStatus, type ConversationTabSummary,
   readClosedConversationIds, clearConversationTabClosed, markConversationTabClosed, readConversationTabs, writeConversationTabs, type ConversationTabsState,
 } from "../lib/conversation-tabs";
 import { readConversationPanels, writeConversationPanels, type ConversationPanelKey, type ConversationPanelsState } from "../lib/conversation-panels";
@@ -549,19 +554,44 @@ function ComposerModelPicker({ conversationID, agentID, selected, displayed, dis
   const menuRef = useRef<HTMLDivElement | null>(null);
   // requestSeq 用来标识"最新一次目录请求"：切换会话或重新打开都会 +1，旧响应据此丢弃。
   const requestSeq = useRef(0);
+  const pendingCatalog = useRef<{ controller: AbortController; result: Promise<ConversationModels> } | null>(null);
   const agentName = agentDisplayName(agentID);
   const buttonModel = selected || view?.effective || displayed;
 
+  const loadCatalog = useCallback(() => {
+    if (pendingCatalog.current) return pendingCatalog.current.result;
+    const controller = new AbortController();
+    // 开发模式的 StrictMode 会立即清理第一次 effect，推迟到清理后再检查请求是否仍需发送。
+    const result = Promise.resolve().then(() => api<ConversationModels>(`/api/conversations/${conversationID}/models`, { signal: controller.signal }));
+    const request = { controller, result };
+    pendingCatalog.current = request;
+    const clear = () => {
+      if (pendingCatalog.current === request) pendingCatalog.current = null;
+    };
+    void result.then(clear, clear);
+    return result;
+  }, [conversationID]);
+
   useEffect(() => {
-    if (agentID === "opencode" || agentID === "qoder") return;
-    let cancelled = false;
-    void api<ConversationModels>(`/api/conversations/${conversationID}/models`).then((data) => {
-      if (!cancelled) setView(data);
-    }).catch(() => {
-      // 打开菜单时会再次请求并显示错误；预取失败不打扰当前对话。
-    });
-    return () => { cancelled = true; };
-  }, [conversationID, agentID]);
+    const seq = (requestSeq.current += 1);
+    setView(null);
+    setCustom("");
+    setCustomVariant("");
+    setLoading(false);
+    setOpen(false);
+    if (agentID !== "opencode" && agentID !== "qoder") {
+      void loadCatalog().then((data) => {
+        if (seq === requestSeq.current) setView(data);
+      }).catch(() => {
+        // 预取失败时留待用户打开菜单后重试。
+      });
+    }
+    return () => {
+      requestSeq.current += 1;
+      pendingCatalog.current?.controller.abort();
+      pendingCatalog.current = null;
+    };
+  }, [agentID, loadCatalog]);
 
   // 打开时定位：弹层贴在触发按钮上方，宽度按视口收敛，避免贴边溢出。
   const placeMenu = useCallback(() => {
@@ -573,12 +603,6 @@ function ComposerModelPicker({ conversationID, agentID, selected, displayed, dis
   }, []);
 
   const close = useCallback(() => setOpen(false), []);
-
-  // 切换会话时清掉上一个会话的目录与草稿：不同会话可能是不同的 Agent（Claude / Codex），
-  // 残留的目录会把上一个会话的模型列给下一个人看。
-  // 同时推进序号：正在飞行的 /models 响应回来时若序号已变，就丢弃它——否则它会把上一个
-  // 会话的目录重新写回来（切换会话正好发生在请求飞行途中时，这条竞态就会触发）。
-  useEffect(() => { requestSeq.current += 1; setView(null); setCustom(""); setOpen(false); }, [conversationID]);
 
   // 菜单开着时用户仍能直接在输入框回车发起任务（菜单浮在输入框上方，不挡输入）。任务一旦
   // 开始就不能切模型了，此时按钮既点不动（selectConversationModel 会直接返回 false）又不像
@@ -618,7 +642,7 @@ function ComposerModelPicker({ conversationID, agentID, selected, displayed, dis
     setLoading(true);
     const seq = (requestSeq.current += 1);
     try {
-      const data = await api<ConversationModels>(`/api/conversations/${conversationID}/models`);
+      const data = await loadCatalog();
       // 过期响应（已切会话或有更新的请求）一律丢弃，别把旧目录写回来。
       if (seq !== requestSeq.current) return;
       setView(data);
@@ -805,7 +829,7 @@ function ComposerMcpTray({ projectID, agentID, runKey }: { projectID: string; ag
       {open && createPortal(
         <div ref={menuRef} className="mcp-menu" role="dialog" aria-label="MCP 服务器" style={position ? { left: position.left, bottom: position.bottom, width: position.width } : undefined}>
           <header>
-            <div><label>MCP SERVERS</label><b>已连接</b></div>
+            <div><b>已连接</b></div>
             <button type="button" className="mcp-menu-manage" onClick={() => { close(); navigate("/mcp-manager"); }}>管理连接</button>
           </header>
           {phase === "loading" && <p className="mcp-menu-note">正在读取连接状态…</p>}
@@ -1352,6 +1376,8 @@ type ConversationHistoryWindow = ConversationHistoryVisibility & { isVisible?: (
 type ConversationReplayPage = ConversationHistoryVisibility & {
   messages: Message[];
   events: Event[];
+  pendingInteractions?: Event[];
+  pendingInteractionIds?: string[];
   activeRunId: string | null;
   hasMore: boolean;
   hasMoreMessages: boolean;
@@ -1367,8 +1393,7 @@ type ConversationHistoryResult = { items: Conversation[]; stale: boolean };
 // 由"当前页面上的弹窗"持有的 search 参数。无 id 分支恢复会话、补全 URL 时必须原样带过去，
 // 否则用户刚打开的弹窗会被那次 navigate 顺手关掉。（`readonly` 是会话视图模式，不在此列。）
 const DIALOG_SEARCH_PARAMS = ["history", "new", "usage", "execution", "config"] as const;
-type ConversationActivityPosition = { createdAt: string; id: string };
-type ConversationActivityItem = { conversationId: string; events: Event[]; latestPosition?: ConversationActivityPosition | null; truncated: boolean };
+type ConversationActivityItem = { conversationId: string; summary: ConversationTabSummary };
 type ConversationActivityResponse = { conversations: ConversationActivityItem[]; missingConversationIds: string[] };
 
 function ConversationHistoryDialog({ conversations, historyQuery, loading, error, activeID, busyID, deletingID, deleteAllBusy, close, activate, view, search, deleteOne, deleteAll, hasMore, loadingMore, loadMore, openExternalSessions }: {
@@ -1608,6 +1633,8 @@ const MessageCard = memo(function MessageCard({ message, agentID, fail, checkpoi
   const action = checkpoint && rewind && <button type="button" className="message-rewind" disabled={rewindDisabled || checkpointBusy} data-tip={rewindTitle} aria-label="回退到此处" onClick={() => rewind(checkpoint)}><RewindInlineIcon /></button>;
   return <ConversationMessage
     role={message.role}
+    parts={message.parts}
+    messageId={message.id}
     speaker={message.role === "user" ? "你" : agentDisplayName(agentID)}
     createdAt={message.createdAt}
     content={[message.content, ...(message.attachments || []).map(attachment => `@${attachment.path}`)].filter(Boolean).join("\n\n")}
@@ -1627,7 +1654,23 @@ const SystemCard = memo(function SystemCard({ system }: { system: SystemItem }) 
 });
 
 const ErrorCard = memo(function ErrorCard({ item, projectId, onViewTask }: { item: TimelineItem & { kind: "error" }; projectId: string; onViewTask: (taskId: string) => void }) {
-  return <article className="error-card"><div className="error-card__header"><span className="error-card__icon" aria-hidden="true">!</span><div className="error-card__heading"><b>{item.title}</b><time>{formatTime(item.createdAt)}</time></div></div><div className="error-card__body"><pre aria-label={`${item.title}详情`}>{item.detail}</pre>{item.rawOutput && <details className="cli-output-details"><summary>查看 CLI 原始输出</summary><pre>{item.rawOutput}</pre></details>}</div>{item.taskId && <footer className="error-card__footer"><button type="button" className="secondary" onClick={() => onViewTask(item.taskId!)}>查看任务详情</button></footer>}</article>;
+  const { taskId } = item;
+  return (
+    <article className="error-card">
+      <div className="error-card__header">
+        <span className="error-card__icon" aria-hidden="true">!</span>
+        <div className="error-card__heading"><b>{item.title}</b><time>{formatTime(item.createdAt)}</time></div>
+      </div>
+      <div className="error-card__body">
+        <pre aria-label={`${item.title}详情`}>{item.detail}</pre>
+        {item.rawOutput && <details className="cli-output-details"><summary>查看 CLI 原始输出</summary><pre>{item.rawOutput}</pre></details>}
+      </div>
+      <footer className="error-card__footer">
+        <ErrorCopyButton detail={item.detail} rawOutput={item.rawOutput} />
+        {taskId && <button type="button" className="secondary" onClick={() => onViewTask(taskId)}>查看任务详情</button>}
+      </footer>
+    </article>
+  );
 });
 
 // MCP 工具名形如 mcp__<server>__<tool>；拆出可读的两段，避免界面直接显示原始标识。
@@ -1657,13 +1700,13 @@ const ToolCard = memo(function ToolCard({ action, resolving, decide }: { action:
   const failed = !denied && (action.output?.isError || action.runStatus === "failed");
   const stopped = action.runStatus === "stopped";
   const status = denied ? "已拒绝" : failed ? "执行失败" : stopped ? "已停止" : action.output ? "已完成" : waiting ? "等待确认" : approval?.status === "allow" ? "已允许" : action.runStatus === "completed" ? "已结束" : "执行中";
-  const output = action.output?.content || "(无输出)";
+  const output = action.output?.content || (action.output?.parts?.length ? "" : "(无输出)");
   const shouldCollapseOutput = output.length > 260 || output.split("\n").length > 5;
   const isFileChange = action.name === "文件修改";
   const outputLabel = failed ? isFileChange ? "查看文件变更" : "查看错误输出" : isFileChange ? "查看文件内容" : "查看命令输出";
   const outputPreview = output.replace(/\s+/g, " ").trim().slice(0, 180);
   const statusClass = failed ? "failed" : stopped || denied ? "denied" : waiting ? "pending" : "";
-  return <article className={`tool-card ${waiting ? "waiting" : ""}`}><header><div><span className="tool-icon" aria-hidden="true">{">_"}</span><div><b>{toolCardTitle(action.name)}</b><small>{description}</small></div></div><div className="tool-meta"><time>{formatTime(action.createdAt)}</time><span className={`tool-status ${statusClass}`}>{status}</span></div></header>{command && <pre className="command"><code>{command}</code></pre>}{!command && parameterPreview && <pre className="command"><code>{parameterPreview}</code></pre>}{waiting && approval && <div className="approval-actions"><span>{mcp ? "该 MCP 工具调用将由本次会话执行。" : "此命令将会在当前项目目录执行。"}</span><div><button className="secondary" disabled={resolving === approval.approvalId} onClick={() => void decide(approval.approvalId, "deny")}>拒绝</button><button className="primary" disabled={resolving === approval.approvalId} onClick={() => void decide(approval.approvalId, "allow")}>{resolving === approval.approvalId ? "处理中" : "允许执行"}</button></div></div>}{action.output && (shouldCollapseOutput ? <details><summary>{outputLabel}<span>{outputPreview}</span></summary><pre className="output">{output}</pre></details> : <pre className={`output inline ${failed ? "error-output" : ""}`}>{output}</pre>)}</article>;
+  return <article className={`tool-card ${waiting ? "waiting" : ""}`}><header><div><span className="tool-icon" aria-hidden="true">{">_"}</span><div><b>{toolCardTitle(action.name)}</b><small>{description}</small></div></div><div className="tool-meta"><time>{formatTime(action.createdAt)}</time><span className={`tool-status ${statusClass}`}>{status}</span></div></header>{command && <pre className="command"><code>{command}</code></pre>}{!command && parameterPreview && <pre className="command"><code>{parameterPreview}</code></pre>}{waiting && approval && <div className="approval-actions"><span>{mcp ? "该 MCP 工具调用将由本次会话执行。" : "此命令将会在当前项目目录执行。"}</span><div><button className="secondary" disabled={resolving === approval.approvalId} onClick={() => void decide(approval.approvalId, "deny")}>拒绝</button><button className="primary" disabled={resolving === approval.approvalId} onClick={() => void decide(approval.approvalId, "allow")}>{resolving === approval.approvalId ? "处理中" : "允许执行"}</button></div></div>}{action.output && output && (shouldCollapseOutput ? <details><summary>{outputLabel}<span>{outputPreview}</span></summary><pre className="output">{output}</pre></details> : <pre className={`output inline ${failed ? "error-output" : ""}`}>{output}</pre>)}{action.output?.parts && <ConversationMedia parts={action.output.parts} />}</article>;
 });
 
 function AgentExecutionCard({ execution, open }: { execution: AgentExecution; open: () => void }) {
@@ -1679,7 +1722,7 @@ function AgentExecutionDialog({ execution, close }: { execution: AgentExecution;
   const counts = agents.reduce<Record<AgentStatus, number>>((value, agent) => { value[agent.status]++; return value; }, { pending: 0, running: 0, completed: 0, failed: 0, stopped: 0, unresolved: 0 });
   const [selectedID, setSelectedID] = useState(agents[0]?.id || "");
   const selected = agents.find((agent) => agent.id === selectedID) || agents[0];
-  return <div className="backdrop" role="dialog" aria-modal="true" aria-labelledby="agent-execution-title" onClick={(e) => { if (e.target === e.currentTarget) close(); }}><section className="modal agent-execution-dialog"><header><div><h2 id="agent-execution-title">子代理过程</h2><p>{execution.incomplete ? "主回合已完成，但部分子代理的最终结果未送达。" : "查看每个子代理已收到的输出、工具调用和结果。"}</p></div><button type="button" className="dialog-close" title="关闭" aria-label="关闭" onClick={close}>×</button></header><div className="agent-execution-summary-bar">{(["running", "completed", "failed", "stopped", "unresolved"] as AgentStatus[]).map((s) => { const c = counts[s]; if (!c) return null; return <span key={s} className={`summary-chip ${s}`}><span className="dot"></span>{agentStatusLabel(s)}: {c}</span>; })}</div><div className="agent-execution-body"><nav className="agent-tree" aria-label="子代理列表">{execution.agents.map((agent) => <AgentTree key={agent.id} agent={agent} selectedID={selectedID} select={setSelectedID} depth={0} />)}</nav><section className="agent-log-panel">{selected ? <><header><div><span className={`agent-status ${selected.status}`}>{agentStatusLabel(selected.status)}</span><h3>{selected.summary}</h3></div><small>{formatTime(selected.createdAt)}</small></header><div className="agent-log-list">{selected.logs.length === 0 ? <p className="agent-log-empty">尚未收到该子代理的过程输出。</p> : selected.logs.map((log) => <article className={`agent-log ${log.kind} ${log.isError ? "failed" : ""}`} key={log.id}><header><span className={`log-kind-badge ${log.kind}`}>{log.kind === "text" ? "文本" : log.kind === "tool" ? "工具" : log.kind === "result" ? "结果" : "错误"}</span><b>{log.title}</b><time>{formatTime(log.createdAt)}</time></header><details open={log.kind === "text"}><summary>{log.detail.replace(/\s+/g, " ").slice(0, 180) || "无输出"}</summary><pre>{log.detail || "(无输出)"}</pre></details></article>)}</div></> : <p className="agent-log-empty">没有可查看的子代理。</p>}</section></div><footer><span>{agents.length} 个子代理 · {counts.completed} 完成{counts.failed > 0 ? ` · ${counts.failed} 失败` : ""}{counts.running > 0 ? ` · ${counts.running} 执行中` : ""}</span><button className="secondary" type="button" onClick={close}>关闭</button></footer></section></div>;
+  return <div className="backdrop" role="dialog" aria-modal="true" aria-labelledby="agent-execution-title" onClick={(e) => { if (e.target === e.currentTarget) close(); }}><section className="modal agent-execution-dialog"><header><div><h2 id="agent-execution-title">子代理过程</h2><p>{execution.incomplete ? "主回合已完成，但部分子代理的最终结果未送达。" : "查看每个子代理已收到的输出、工具调用和结果。"}</p></div><button type="button" className="dialog-close" title="关闭" aria-label="关闭" onClick={close}>×</button></header><div className="agent-execution-summary-bar">{(["running", "completed", "failed", "stopped", "unresolved"] as AgentStatus[]).map((s) => { const c = counts[s]; if (!c) return null; return <span key={s} className={`summary-chip ${s}`}><span className="dot"></span>{agentStatusLabel(s)}: {c}</span>; })}</div><div className="agent-execution-body"><nav className="agent-tree" aria-label="子代理列表">{execution.agents.map((agent) => <AgentTree key={agent.id} agent={agent} selectedID={selectedID} select={setSelectedID} depth={0} />)}</nav><section className="agent-log-panel">{selected ? <><header><div><span className={`agent-status ${selected.status}`}>{agentStatusLabel(selected.status)}</span><h3>{selected.summary}</h3></div><small>{formatTime(selected.createdAt)}</small></header><div className="agent-log-list">{selected.logs.length === 0 ? <p className="agent-log-empty">尚未收到该子代理的过程输出。</p> : selected.logs.map((log) => <article className={`agent-log ${log.kind} ${log.isError ? "failed" : ""}`} key={log.id}><header><span className={`log-kind-badge ${log.kind}`}>{log.kind === "text" ? "文本" : log.kind === "tool" ? "工具" : log.kind === "result" ? "结果" : "错误"}</span><b>{log.title}</b><time>{formatTime(log.createdAt)}</time></header>{log.parts?.length ? <ConversationMedia messageId={log.id} parts={log.parts} /> : <details open={log.kind === "text"}><summary>{log.detail.replace(/\s+/g, " ").slice(0, 180) || "无输出"}</summary><pre>{log.detail || "(无输出)"}</pre></details>}</article>)}</div></> : <p className="agent-log-empty">没有可查看的子代理。</p>}</section></div><footer><span>{agents.length} 个子代理 · {counts.completed} 完成{counts.failed > 0 ? ` · ${counts.failed} 失败` : ""}{counts.running > 0 ? ` · ${counts.running} 执行中` : ""}</span><button className="secondary" type="button" onClick={close}>关闭</button></footer></section></div>;
 }
 
 function AgentTree({ agent, selectedID, select, depth }: { agent: AgentNode; selectedID: string; select: (id: string) => void; depth: number }) {
@@ -1687,9 +1730,10 @@ function AgentTree({ agent, selectedID, select, depth }: { agent: AgentNode; sel
   return <div className="agent-tree-branch"><button className={`agent-tree-row ${agent.id === selectedID ? "selected" : ""}`} style={{ paddingLeft: `${12 + cappedDepth * 16}px` }} onClick={() => select(agent.id)}><span className={`agent-status ${agent.status}`}></span><span><b>{agent.summary}</b><small>{agentStatusLabel(agent.status)} · {agent.logs.length} 条记录</small></span></button>{agent.children.map((child) => <AgentTree key={child.id} agent={child} selectedID={selectedID} select={select} depth={depth + 1} />)}</div>;
 }
 
-function ConversationTabStrip({ state, conversations, workspaceLabels, select, close, create, openHistory }: {
+function ConversationTabStrip({ state, conversations, summaries, workspaceLabels, select, close, create, openHistory }: {
   state: ConversationTabsState;
   conversations: Conversation[];
+  summaries: Record<string, ConversationTabSummary>;
   workspaceLabels: Record<string, string>;
   select: (conversationId: string) => void;
   close: (conversationId: string) => void;
@@ -1712,17 +1756,24 @@ function ConversationTabStrip({ state, conversations, workspaceLabels, select, c
   return <nav className="conversation-tab-strip" aria-label="已打开会话">
     <div className="conversation-tab-list" role="tablist" onKeyDown={navigateConversationTabs}>
       {state.openConversationIds.map((id) => {
-        const conversation = byID.get(id);
+        const summary = summaries[id];
+        const conversation = summary || byID.get(id);
         const active = state.activeConversationId === id;
         const unread = state.unreadConversationIds.includes(id);
         const label = conversation?.title || "会话";
         const workspaceLabel = workspaceLabels[id] || "工作区";
-        const stateClass = conversation?.status === "running" ? "running" : conversation?.status === "archived" ? "archived" : "idle";
-        return <div className={`conversation-tab ${active ? "active" : ""} ${stateClass}`} role="presentation" key={id}>
-          <button data-conversation-id={id} id={`conversation-tab-${id}`} type="button" role="tab" tabIndex={active ? 0 : -1} aria-controls="conversation-panel" aria-selected={active} title={`${label} - ${workspaceLabel}`} onClick={() => select(id)}>
-            <span className="conversation-tab-state" aria-hidden="true" />
-            <span className="conversation-tab-copy"><span className="conversation-tab-label">{label}</span><span className="conversation-tab-workspace">{workspaceLabel}</span></span>
-            {unread && <span className="conversation-tab-unread" aria-label="有未读活动" />}
+        const status = conversationTabStatus(summary, byID.get(id)?.status);
+        const description = `${label} - ${status.detail} - ${workspaceLabel}${unread ? " - 有未读回复" : ""}`;
+        return <div className={`conversation-tab ${active ? "active" : ""} ${status.phase}`} role="presentation" key={id}>
+          <button data-conversation-id={id} id={`conversation-tab-${id}`} type="button" role="tab" tabIndex={active ? 0 : -1} aria-controls="conversation-panel" aria-selected={active} title={description} aria-label={`${description}${conversation ? " - " + agentDisplayName(conversation.agentId) : ""}`} onClick={() => select(id)}>
+            <span className="conversation-tab-copy">
+              <span className="conversation-tab-label">{label}</span>
+              <span className="conversation-tab-meta">
+                <span className="conversation-tab-state"><span aria-hidden="true">{status.icon}</span>{status.label}</span>
+                <span className="conversation-tab-workspace">{workspaceLabel}</span>
+              </span>
+            </span>
+            {unread && <span className="conversation-tab-unread" aria-hidden="true" />}
             {conversation && <span className="conversation-tab-agent">{agentDisplayName(conversation.agentId)}</span>}
           </button>
           <button type="button" className="conversation-tab-close" title={`关闭 ${label}`} aria-label={`关闭 ${label}`} onClick={() => close(id)}>x</button>
@@ -1962,7 +2013,7 @@ function ShortcutEditor({ projectID, state, close, refresh, fail, agentID, catal
     });
   };
 
-  return <><div className="backdrop" role="dialog" aria-modal="true" aria-labelledby="shortcut-editor-title"><section className={`modal shortcut-editor${isCommand ? " command-editor" : " prompt-editor"}`}><header><div className="shortcut-editor-heading"><span className="shortcut-editor-mark"><ShortcutCategoryIcon kind={isCommand ? "command" : "prompt"} /></span><div><label>{isCommand ? "COMMON COMMAND" : "COMMON PROMPT"}</label><h2 id="shortcut-editor-title">{shortcut ? `编辑${isCommand ? "命令" : "提示词"}` : `新增${isCommand ? "命令" : "提示词"}`}</h2></div></div><button type="button" className="shortcut-editor-close" title="关闭" aria-label="关闭" disabled={busy} onClick={close}><DialogCloseIcon /></button></header><form onSubmit={(event) => void save(event)}><div className="shortcut-editor-body">
+  return <><div className="backdrop" role="dialog" aria-modal="true" aria-labelledby="shortcut-editor-title"><section className={`modal shortcut-editor${isCommand ? " command-editor" : " prompt-editor"}`}><header><div className="shortcut-editor-heading"><span className="shortcut-editor-mark"><ShortcutCategoryIcon kind={isCommand ? "command" : "prompt"} /></span><div><h2 id="shortcut-editor-title">{shortcut ? `编辑${isCommand ? "命令" : "提示词"}` : `新增${isCommand ? "命令" : "提示词"}`}</h2></div></div><button type="button" className="shortcut-editor-close" title="关闭" aria-label="关闭" disabled={busy} onClick={close}><DialogCloseIcon /></button></header><form onSubmit={(event) => void save(event)}><div className="shortcut-editor-body">
     {isCommand && <div className="command-picker-modes" role="tablist" aria-label="命令类型">
       <button type="button" role="tab" aria-selected={mode === "cli"} className={mode === "cli" ? "active" : ""} disabled={!supportsCLICommands} onClick={() => setMode("cli")}>CLI 命令</button>
       <button type="button" role="tab" aria-selected={mode === "custom"} className={mode === "custom" ? "active" : ""} onClick={() => setMode("custom")}>自定义 shell 命令</button>
@@ -2138,9 +2189,11 @@ export default function ConversationPage() {
   const [historyError, setHistoryError] = useState("");
   const [conversationHistoryCursor, setConversationHistoryCursor] = useState("");
   const [conversationTabs, setConversationTabs] = useState<ConversationTabsState>({ openConversationIds: [], activeConversationId: null, readPositions: {}, latestPositions: {}, unreadConversationIds: [] });
+  const [tabSummaries, setTabSummaries] = useState<Record<string, ConversationTabSummary>>({});
   const [loadingMoreConversationHistory, setLoadingMoreConversationHistory] = useState(false);
   const [messages, setMessages] = useState<Message[]>([]);
   const [events, setEvents] = useState<Event[]>([]);
+  const [pendingInteractionIds, setPendingInteractionIds] = useState<ReadonlySet<string>>();
 
   const discardedTurnsAfter = useCallback((checkpoint: ConversationCheckpoint) => countDiscardedTurns(messages, checkpoint), [messages]);
 
@@ -2184,9 +2237,9 @@ export default function ConversationPage() {
     void refreshConversationCheckpoints(conversation.id);
   }, [conversation?.id, refreshConversationCheckpoints]);
 
-  const openWorkspaceTabIDs = conversationTabs.openConversationIds.join(",");
+  const openTabIDs = conversationTabs.openConversationIds.join(",");
   useEffect(() => {
-    const openIDs = openWorkspaceTabIDs ? openWorkspaceTabIDs.split(",") : [];
+    const openIDs = openTabIDs ? openTabIDs.split(",") : [];
     const activeID = conversation?.id;
     // 某一次读取完成即可更新标签，不必重启其它读取。
     const labels = workspaceLabelsRef.current;
@@ -2205,7 +2258,7 @@ export default function ConversationPage() {
       }).catch(() => { /* 标签页选择变化时会重试。 */ });
     }
     return () => { cancelled = true; };
-  }, [openWorkspaceTabIDs, conversation?.id, loadConversationWorkspaces]);
+  }, [openTabIDs, conversation?.id, loadConversationWorkspaces]);
 
   // 操作完成后以服务端列表为准刷新：active、canRemove / removeReason 和标签一起更新。
   const refreshConversationWorkspaces = useCallback(async (conversationID: string) => {
@@ -2519,7 +2572,7 @@ export default function ConversationPage() {
   const [commandCatalogLoading, setCommandCatalogLoading] = useState(false);
   const commandCatalogRequestVersion = useRef(0);
   // 技能按来源分组后，各来源组的折叠状态。插件组（系统/官方自带，含大量 marketplace 样板）默认折叠。
-  const [skillGroupsCollapsed, setSkillGroupsCollapsed] = useState<Partial<Record<Skill["source"], boolean>>>({ plugin: true });
+  const [skillGroupsCollapsed, setSkillGroupsCollapsed] = useState<Partial<Record<Skill["source"], boolean>>>({ user: true, plugin: true });
   // 插件包列表（技能块底部「插件」来源组）的折叠状态，默认折叠——与旧 <details> 收起语义一致，
   // 折叠态组头缀健康度摘要（N 启用 · N 禁用 · N 未知），展开后摘要让位给列表本身。
   const [pluginPackagesCollapsed, setPluginPackagesCollapsed] = useState(true);
@@ -2708,6 +2761,8 @@ export default function ConversationPage() {
   const assistantOutputRuns = useRef(new Set<string>());
   // 跟踪被撤回的用户消息 runId — reload 时需过滤避免后端数据重新加回来
   const retractedMessageRuns = useRef(new Set<string>());
+  const renderedMessages = useRef(messages);
+  renderedMessages.current = messages;
   const userNearBottom = useRef(true);
   const [hasNewContent, setHasNewContent] = useState(false);
   const lastReloadRequestedAt = useRef(0);
@@ -2846,6 +2901,7 @@ export default function ConversationPage() {
     const restored = readConversationTabs(projectId || "");
     conversationTabsRef.current = restored;
     setConversationTabs(restored);
+    setTabSummaries({});
   }, [projectId]);
 
   const rememberConversationTab = useCallback((conversationID: string) => {
@@ -3019,15 +3075,33 @@ export default function ConversationPage() {
     }
   }, [conversationURL, navigate, projectId]);
 
+  const isTimelineAtBottom = useCallback(() => {
+    if (isNarrowConversationLayout()) {
+      const distance = document.documentElement.scrollHeight - window.scrollY - window.innerHeight;
+      const composerHeight = composerRef.current?.getBoundingClientRect().height ?? 80;
+      return distance <= Math.max(composerHeight, 60);
+    }
+    const timeline = timelineRef.current;
+    return timeline !== null && timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 64;
+  }, []);
+
   const markActiveConversationTabRead = useCallback(() => {
     const conversationID = conversationRef.current?.id;
     if (!projectId || !conversationID) return;
+    const reply = conversationTabsRef.current.latestPositions[conversationID];
+    if (document.hidden || !reply || !renderedMessages.current.some((message) => message.id === reply.id) || !isTimelineAtBottom()) return;
     const next = markConversationTabRead(conversationTabsRef.current, conversationID);
     if (next === conversationTabsRef.current) return;
     conversationTabsRef.current = next;
     writeConversationTabs(projectId, next);
     setConversationTabs(next);
-  }, [projectId]);
+  }, [isTimelineAtBottom, projectId]);
+
+  useEffect(() => {
+    if (documentVisible && conversationTabs.unreadConversationIds.includes(conversation?.id || "")) {
+      markActiveConversationTabRead();
+    }
+  }, [conversation?.id, conversationTabs.unreadConversationIds, documentVisible, markActiveConversationTabRead, messages]);
 
   // 草稿归属于具体项目与会话。对话页卸载后，ProjectProvider 与浏览器缓存仍会保留它。
   useLayoutEffect(() => {
@@ -3145,8 +3219,8 @@ export default function ConversationPage() {
     }
   };
 
-  const recordAssistantOutput = useCallback((runID: string, content: string) => {
-    if (!runID || !content.trim()) return;
+  const recordAssistantOutput = useCallback((runID: string, content: string, parts?: Message["parts"], parent?: string) => {
+    if (!runID || (!content.trim() && (parent || !parts?.some((part) => !part.toolUseId)))) return;
     const outputs = assistantOutputRuns.current;
     outputs.add(runID);
     if (outputs.size > 128) {
@@ -3188,6 +3262,7 @@ export default function ConversationPage() {
     historyVisibilityRef.current = {};
     olderHistoryRequestRef.current?.abort();
     olderHistoryRequestRef.current = null;
+    setPendingInteractionIds(undefined);
     setMessages([]); setEvents([]); setRun(""); setUsage(null); historyIndex.current = null; draftBeforeHistory.current = ""; finishedRunIds.current.clear(); pendingUserDrafts.current.clear(); assistantOutputRuns.current.clear(); retractedMessageRuns.current.clear(); setShowPermissionMenu(false); setShowFullControlConfirmation(false); closeAgentExecution(); setHasMoreHistory(false); setHasMoreMessageHistory(false); setHistoryCursor(""); pagedBackRef.current = false; setLoadingOlderHistory(false); setCurrentUserMessageIndex(-1); setPendingPreviousUserMessageID(null); setHasNewContent(false); userNearBottom.current = true; setConversation(next);
   };
 
@@ -3287,42 +3362,108 @@ export default function ConversationPage() {
     throw new Error("会话仍在停止，请稍后重试");
   }, [projectApi]);
 
-  const syncConversationActivity = useCallback(async () => {
-    if (!projectId) return;
+  const activityRevisions = useRef(new Map<string, number>());
+  const activityRefresh = useRef<(invalidateIDs?: string[]) => void>(() => {});
+  const syncConversationActivity = useCallback(async (signal: AbortSignal) => {
+    if (!projectId || projectIDRef.current !== projectId) return;
     const state = conversationTabsRef.current;
     if (state.openConversationIds.length === 0) return;
+    const revisions = new Map(activityRevisions.current);
     const data = await projectApi<ConversationActivityResponse>(`/api/projects/${projectId}/conversations/activity`, {
       method: "POST",
-      body: JSON.stringify({ cursors: state.openConversationIds.map((conversationId) => ({ conversationId, after: state.latestPositions[conversationId] || state.readPositions[conversationId] })) }),
+      signal,
+      body: JSON.stringify({
+        summaryOnly: true,
+        cursors: state.openConversationIds.map((conversationId) => ({
+          conversationId, after: state.readPositions[conversationId],
+        })),
+      }),
     });
-    removeUnavailableConversationTabs(data.missingConversationIds || []);
+    if (signal.aborted || !conversationPageActiveRef.current || projectIDRef.current !== projectId) return;
+    if (document.hidden || state.openConversationIds.join(",") !== conversationTabsRef.current.openConversationIds.join(",")) return;
+    const isCurrent = (id: string) => revisions.get(id) === activityRevisions.current.get(id);
+    removeUnavailableConversationTabs((data.missingConversationIds || []).filter(isCurrent));
     let next = conversationTabsRef.current;
-    data.conversations.forEach((item) => {
-      const isActiveAtBottom = item.conversationId === conversationRef.current?.id && userNearBottom.current;
-      next = recordConversationActivity(next, item.conversationId, item.latestPosition || null, item.events.length > 0, isActiveAtBottom);
+    const summaries: Record<string, ConversationTabSummary> = {};
+    for (const { conversationId, summary } of data.conversations) {
+      if (!summary || !next.openConversationIds.includes(conversationId) || !isCurrent(conversationId)) continue;
+      summaries[conversationId] = summary;
+      const isActiveAtBottom = !!summary.latestReply && conversationId === conversationRef.current?.id
+        && renderedMessages.current.some((message) => message.id === summary.latestReply?.id) && isTimelineAtBottom();
+      // 滚动期间可能推进了已读水位。旧水位计算出的未读交给下一次摘要校正。
+      if (state.readPositions[conversationId] !== next.readPositions[conversationId]) {
+        activityRefresh.current();
+        continue;
+      }
+      next = recordConversationActivity(next, conversationId, summary.latestReply ?? null, summary.hasUnreadReply, isActiveAtBottom);
+    }
+    const openIDs = next.openConversationIds;
+    setTabSummaries((previous) => {
+      const updated: Record<string, ConversationTabSummary> = {};
+      for (const id of openIDs) {
+        const summary = summaries[id] ?? previous[id];
+        if (summary) updated[id] = summary;
+      }
+      return updated;
     });
     if (next === conversationTabsRef.current) return;
     conversationTabsRef.current = next;
     writeConversationTabs(projectId, next);
     setConversationTabs(next);
-  }, [projectApi, projectId, removeUnavailableConversationTabs]);
+  }, [isTimelineAtBottom, projectApi, projectId, removeUnavailableConversationTabs]);
 
-  // Background tabs share a bounded incremental activity poll instead of a
-  // WebSocket per tab. The selected tab still reloads complete persisted history.
+  // 只丢弃请求期间发生状态变化的会话快照。回复到达时合并补拉，避免持续输出拖住正文状态。
+  useEffect(() => {
+    if (!projectId || !documentVisible || !openTabIDs) return;
+    const controller = new AbortController();
+    activityRevisions.current.clear();
+    let timer: number | undefined;
+    const sync = coalesceRefresh(async () => {
+      if (!controller.signal.aborted) await syncConversationActivity(controller.signal);
+    });
+    const refresh = (invalidateIDs: string[] = []) => {
+      for (const id of invalidateIDs) activityRevisions.current.set(id, (activityRevisions.current.get(id) ?? 0) + 1);
+      if (timer !== undefined) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        // 请求失败时保留上次成功的状态，重连或轮询时再校正。
+        void sync().catch(() => undefined);
+      }, 80);
+    };
+    activityRefresh.current = refresh;
+    refresh();
+    const poll = window.setInterval(() => void sync(false).catch(() => undefined), 8_000);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      window.clearInterval(poll);
+      activityRefresh.current = () => {};
+    };
+  }, [documentVisible, openTabIDs, projectId, syncConversationActivity]);
+
+  useLiveStateEvents((event) => {
+    const openIDs = conversationTabsRef.current.openConversationIds;
+    if (event.type === "all") {
+      activityRefresh.current(openIDs);
+    } else if (event.type === "projects" && event.projectId === projectId) {
+      activityRefresh.current();
+    } else if (event.conversationId && openIDs.includes(event.conversationId)) {
+      if (event.type === "conversation-activity") activityRefresh.current([event.conversationId]);
+      if (event.type === "conversation-reply") activityRefresh.current();
+    }
+  });
+
   // 列表刷新走 background=true：轮询只"顺手刷新"，不作废前台的刷新（见 requestConversationHistory）。
   useEffect(() => {
-    if (!projectId || conversationTabs.openConversationIds.length === 0) return;
-    // 窗口不可见时既不拉也不起定时器——这里每轮固定两个请求，后台空跑最费。可见性变化会
-    // 重跑本效果，所以回到前台时下面那句会立刻补一次，不必等到下个周期。
+    if (!projectId || conversationTabs.openConversationIds.length === 0 || historyQuery.trim()) return;
     if (!documentVisible) return;
     const refreshBackgroundTabs = () => {
-      void syncConversationActivity().catch(() => undefined);
-      if (!historyQuery.trim()) void requestConversationHistory("", "", false, true).catch(() => undefined);
+      void requestConversationHistory("", "", false, true).catch(() => undefined);
     };
     refreshBackgroundTabs();
     const timer = window.setInterval(refreshBackgroundTabs, 8_000);
     return () => window.clearInterval(timer);
-  }, [conversationTabs.openConversationIds.length, documentVisible, historyQuery, projectId, requestConversationHistory, syncConversationActivity]);
+  }, [conversationTabs.openConversationIds.length, documentVisible, historyQuery, projectId, requestConversationHistory]);
 
   const searchConversationHistory = useCallback((query: string) => {
     setHistoryQuery(query);
@@ -3540,6 +3681,20 @@ export default function ConversationPage() {
     const abort = new AbortController();
     const isCurrentConversation = () => !cancelled && conversationRef.current?.id === conversation.id;
 
+    // 历史请求可能因重连而排队。实时收到的待处理交互在服务端快照确认前必须保留，
+    // 否则后一个排队请求会用暂时为空的 pendingInteractionIds 把新审批或提问抹掉。
+    // 终态事件到达后再按交互 ID 清除，避免旧审批被重新显示。
+    const livePendingInteractions = new Map<string, string>();
+    const interactionKey = (event: Event): string => {
+      const payload = asRecord(event.payload);
+      if (event.type.startsWith("approval.") && typeof payload.approvalId === "string" && payload.approvalId) {
+        return `approval:${payload.approvalId}`;
+      }
+      if (event.type.startsWith("ask.") && typeof payload.askId === "string" && payload.askId) {
+        return `ask:${payload.askId}`;
+      }
+      return "";
+    };
     const refreshHistory = coalesceRefresh(async () => {
       if (!isCurrentConversation()) return;
       const conditional = !forceNext;
@@ -3570,7 +3725,7 @@ export default function ConversationPage() {
             pagedBackRef.current = false;
           }
         }
-        data.messages.forEach((message) => { if (message.role === "assistant") recordAssistantOutput(message.runId || "", message.content); });
+        data.messages.forEach((message) => { if (message.role === "assistant") recordAssistantOutput(message.runId || "", message.content, mediaParts(message.parts), message.parentToolUseId); });
         const filteredMessages = data.messages.filter((message) => !(message.role === "user" && message.runId && retractedMessageRuns.current.has(message.runId)));
         // Merge live messages, then apply the server's rewind boundaries to both sources.
         setMessages((current) => dropAfterCutoff(mergeReloadMessages(filteredMessages, current), data.messagesCutoff, data.messagesVisibleAfter));
@@ -3578,7 +3733,14 @@ export default function ConversationPage() {
         const latestFinishedRun = persistedFinishedRuns[persistedFinishedRuns.length - 1];
         const recoveredFinish = latestFinishedRun && !finishedRunIds.current.has(latestFinishedRun);
         for (const runID of persistedFinishedRuns) rememberFinishedRun(runID);
-        setEvents((current) => dropAfterCutoff(mergeConversationItems(data.events, current), data.messagesCutoff, data.messagesVisibleAfter));
+        if (data.pendingInteractionIds) {
+          const pending = new Set(data.pendingInteractionIds);
+          for (const id of livePendingInteractions.keys()) pending.add(id);
+          for (const id of data.pendingInteractionIds) livePendingInteractions.delete(id);
+          setPendingInteractionIds(pending);
+        }
+        const replayEvents = data.pendingInteractions?.length ? [...data.pendingInteractions, ...data.events] : data.events;
+        setEvents((current) => dropAfterCutoff(mergeConversationItems(replayEvents, current), data.messagesCutoff, data.messagesVisibleAfter));
         // Only the older-page loader may advance a cursor already moved back.
         if (!pagedBackRef.current) {
           setHasMoreHistory(data.hasMore); setHasMoreMessageHistory(data.hasMoreMessages); setHistoryCursor(data.nextCursor || "");
@@ -3640,6 +3802,20 @@ export default function ConversationPage() {
         const event = JSON.parse(raw.data) as Event;
         const isVisible = historyVisibilityRef.current.isVisible;
         const eventVisible = !isVisible || isVisible(event.createdAt);
+        if (eventVisible && (event.type === "approval.pending" || event.type === "ask.pending")) {
+          const key = interactionKey(event);
+          if (key) livePendingInteractions.set(event.id, key);
+          setPendingInteractionIds((ids) => ids && !ids.has(event.id) ? new Set(ids).add(event.id) : ids);
+        }
+        if (eventVisible && event.type !== "approval.pending" && event.type !== "ask.pending" &&
+          (event.type.startsWith("approval.") || event.type.startsWith("ask."))) {
+          const key = interactionKey(event);
+          if (key) {
+            for (const [id, pendingKey] of livePendingInteractions) {
+              if (pendingKey === key) livePendingInteractions.delete(id);
+            }
+          }
+        }
         if (eventVisible) setEvents((old) => old.some((item) => item.id === event.id) ? old : [...old, event]);
         if (event.type === "assistant.message") {
           const m = asRecord(event.payload);
@@ -3650,7 +3826,8 @@ export default function ConversationPage() {
             const canonicalParent = typeof m.parentToolUseId === "string" ? m.parentToolUseId : "";
             const canonicalCreatedAt = typeof m.createdAt === "string" ? m.createdAt : event.createdAt;
             if (isVisible && !isVisible(canonicalCreatedAt)) return;
-            recordAssistantOutput(canonicalRunID, canonicalContent);
+            const canonicalParts = mediaParts(m.parts);
+            recordAssistantOutput(canonicalRunID, canonicalContent, canonicalParts, canonicalParent);
             setMessages((old) => {
               const filtered = old.filter((item) => {
                 if (!isTemporaryMessage(item) || item.role !== "assistant") return true;
@@ -3661,7 +3838,7 @@ export default function ConversationPage() {
               });
               return mergeConversationItems(
                 filtered,
-                [{ id: canonicalID, runId: canonicalRunID, role: "assistant" as const, content: canonicalContent, parentToolUseId: canonicalParent, createdAt: canonicalCreatedAt }],
+                [{ id: canonicalID, runId: canonicalRunID, role: "assistant" as const, content: canonicalContent, parts: canonicalParts, parentToolUseId: canonicalParent, createdAt: canonicalCreatedAt }],
               );
             });
           }
@@ -3672,7 +3849,7 @@ export default function ConversationPage() {
           void projectApi<ProjectCommands>(`/api/projects/${projectId}/commands?agentId=codebuddy&probe=0`).then((catalog) => { if (isCurrentConversation()) setCommandCatalog(catalog); }).catch(() => {});
         }
         if (event.type === "assistant") {
-          const content = asRecord(asRecord(event.payload).message).content || [];
+          const content = eventMessageParts(event);
           const parentToolUseId = typeof asRecord(event.payload).parent_tool_use_id === "string" ? asRecord(event.payload).parent_tool_use_id : "";
           for (const [index, part] of content.entries()) {
             if (part?.type !== "text" || typeof part.text !== "string") continue;
@@ -3930,8 +4107,8 @@ export default function ConversationPage() {
   const knownSubagentTexts = useMemo(() => subagentTextIndex(timelineEvents), [timelineEvents]);
   const primaryMessages = useMemo(() => messages.filter((message) => !isSubagentMessage(message, knownSubagentTexts)), [knownSubagentTexts, messages]);
   const userMessages = useMemo(() => primaryMessages.filter((message) => message.role === "user"), [primaryMessages]);
-  const timeline = useMemo(() => buildTimeline(primaryMessages, timelineEvents), [timelineEvents, primaryMessages]);
-  const agentExecutions = useMemo(() => buildAgentExecutions(timelineEvents), [timelineEvents]);
+  const timeline = useMemo(() => buildTimeline(primaryMessages, timelineEvents, pendingInteractionIds), [timelineEvents, primaryMessages, pendingInteractionIds]);
+  const agentExecutions = useMemo(() => buildAgentExecutions(timelineEvents, messages), [timelineEvents, messages]);
   const executionByRun = useMemo(() => new Map(agentExecutions.map((execution) => [execution.runId, execution])), [agentExecutions]);
   const visibleContentVersion = useMemo(() => timelineContentVersion(timeline, agentExecutions), [timeline, agentExecutions]);
   const isEmptyConversation = timeline.length === 0;
@@ -3957,7 +4134,7 @@ export default function ConversationPage() {
     try {
       const data = await projectApi<ConversationReplayPage>(`/api/conversations/${conversationID}?limit=400&cursor=${encodeURIComponent(historyCursor)}`, { signal: abort.signal, cache: "no-store" });
       if (abort.signal.aborted || conversationRef.current?.id !== conversationID || historyVisibilityRef.current !== visibilityAtRequest) return false;
-      data.messages.forEach((message) => { if (message.role === "assistant") recordAssistantOutput(message.runId || "", message.content); });
+      data.messages.forEach((message) => { if (message.role === "assistant") recordAssistantOutput(message.runId || "", message.content, mediaParts(message.parts), message.parentToolUseId); });
       // 过滤掉被撤回的用户消息
       const olderMessages = data.messages.filter((message) => !(message.role === "user" && message.runId && retractedMessageRuns.current.has(message.runId)));
       const { messagesCutoff, messagesVisibleAfter } = visibilityAtRequest;
@@ -3996,6 +4173,8 @@ export default function ConversationPage() {
     }
     return null;
   }, [timeline]);
+
+  const autoFollowPaused = Boolean(pendingApproval);
 
   // 待答提问：只挑真正的 pending，终态卡片留在时间线里供回看。
   const pendingAsk = useMemo(() => {
@@ -4111,9 +4290,7 @@ export default function ConversationPage() {
 
   const onTimelineScroll = () => {
     if (isNarrowConversationLayout()) return;
-    const container = timelineRef.current;
-    if (!container) return;
-    const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 64;
+    const nearBottom = isTimelineAtBottom();
     userNearBottom.current = nearBottom;
     if (nearBottom) {
       setHasNewContent(false);
@@ -4135,10 +4312,7 @@ export default function ConversationPage() {
     const media = window.matchMedia("(max-width: 820px)");
     const onScroll = () => {
       if (!media.matches) return;
-      const distanceFromBottom = document.documentElement.scrollHeight - window.scrollY - window.innerHeight;
-      const composerHeight = composerRef.current?.getBoundingClientRect().height ?? 80;
-      const threshold = Math.max(composerHeight, 60);
-      const nearBottom = distanceFromBottom <= threshold;
+      const nearBottom = isTimelineAtBottom();
       userNearBottom.current = nearBottom;
       if (nearBottom) {
         setHasNewContent((prev) => prev ? false : prev);
@@ -4151,9 +4325,7 @@ export default function ConversationPage() {
         onScroll();
         return;
       }
-      const container = timelineRef.current;
-      if (!container) return;
-      const nearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 64;
+      const nearBottom = isTimelineAtBottom();
       userNearBottom.current = nearBottom;
       if (nearBottom) {
         setHasNewContent((prev) => prev ? false : prev);
@@ -4168,7 +4340,7 @@ export default function ConversationPage() {
       window.removeEventListener("scroll", onScroll);
       media.removeEventListener("change", onLayoutChange);
     };
-  }, [markActiveConversationTabRead, scheduleCurrentUserMessageIndexUpdate]);
+  }, [isTimelineAtBottom, markActiveConversationTabRead, scheduleCurrentUserMessageIndexUpdate]);
 
   useEffect(() => () => {
     if (userMessageIndexFrame.current !== null) cancelAnimationFrame(userMessageIndexFrame.current);
@@ -4179,7 +4351,7 @@ export default function ConversationPage() {
     const timelineElement = timelineRef.current;
     if (!composer || !timelineElement) return;
     const updateBottomSafeArea = () => {
-      const followBottom = userNearBottom.current;
+      const followBottom = !autoFollowPaused && userNearBottom.current;
       const composerHeight = `${Math.ceil(composer.getBoundingClientRect().height)}px`;
       timelineElement.style.setProperty("--composer-height", composerHeight);
       timelineElement.parentElement?.style.setProperty("--composer-height", composerHeight);
@@ -4203,7 +4375,7 @@ export default function ConversationPage() {
       timelineElement.style.removeProperty("--composer-height");
       timelineElement.parentElement?.style.removeProperty("--composer-height");
     };
-  }, [pendingApproval, scrollToBottom]);
+  }, [autoFollowPaused, scrollToBottom]);
 
   useEffect(() => {
     const frame = requestAnimationFrame(updateCurrentUserMessageIndex);
@@ -4253,13 +4425,13 @@ export default function ConversationPage() {
   // 误翻为 false（内容已增长而 scrollTop 还停在旧底部，nearBottom 会算成 false）。
   // 真正滚动仍延后到下一帧（scrollToBottomNextFrame），确保 scrollHeight 已就绪。
   useLayoutEffect(() => {
-    if (pendingApproval) return;
+    if (autoFollowPaused) return;
     if (userNearBottom.current) {
       scrollToBottomNextFrame("auto");
     } else {
       setHasNewContent((prev) => prev ? prev : true);
     }
-  }, [visibleContentVersion, run, pendingApproval, scrollToBottomNextFrame]);
+  }, [visibleContentVersion, run, autoFollowPaused, scrollToBottomNextFrame]);
 
   // 技能的引用文案。与手机端 MobileRemotePage 的 skillPrompt 必须**逐字一致**（见 docs/22）：
   // 同一个技能在两端要让 Agent 收到同一句指令。
@@ -5194,6 +5366,21 @@ export default function ConversationPage() {
     setComposerText(value);
   };
 
+  const promptOptimizationConversationID = conversation?.id;
+  const promptOptimization = usePromptOptimization({
+    scope: promptOptimizationConversationID && !readOnlyConversation && (!urlConversationId || urlConversationId === promptOptimizationConversationID)
+      ? JSON.stringify([projectId, urlConversationId, promptOptimizationConversationID]) : "",
+    draft: text,
+    readDraft: () => textRef.current,
+    writeDraft: handleTextChange,
+    request: async (value, signal) => {
+      const result = await projectApi<{ text: string }>(`/api/conversations/${promptOptimizationConversationID}/prompt-optimization`, {
+        method: "POST", body: JSON.stringify({ text: value }), signal,
+      });
+      return result.text;
+    },
+  });
+
   // 共享上传入口：粘贴文件与拖放文件走同一条链路（同样的闸门、同样的失败文案）。
   const startAttachmentUpload = (files: File[]) => {
     if (!files.length) return;
@@ -5611,6 +5798,18 @@ export default function ConversationPage() {
       : <div className="quick-tag-group skill-tags">{heading}{body}{scanNotice}{pluginSection}</div>;
   };
 
+  const readyWorkspaces = conversationWorkspaces.filter((item) => item.state === "ready");
+  const activeWorkspaceID = readyWorkspaces.find((item) => item.active)?.id ?? "";
+  const workspaceActionsDisabled = workspaceBusy || attachmentBusy || pendingSendContent !== null || Boolean(run) || clearing || stopping || handingOff || readOnlyConversation;
+  const workspaceOptions = [
+    ...(!activeWorkspaceID ? [{ value: "", label: "未选择", disabled: true }] : []),
+    ...readyWorkspaces.map((item) => ({
+      value: item.id,
+      label: workspaceTabLabel(item),
+      description: item.mode === "isolated_worktree" && item.branch?.trim() ? "Worktree" : undefined,
+    })),
+  ];
+
   return <>
     {createPortal(<div className={`head-actions-menu${showMobileActions ? " mobile-open" : ""}`}>
         <button className="head-actions-mobile-toggle" type="button" aria-expanded={showMobileActions} onClick={() => setShowMobileActions((open) => !open)}>操作</button>
@@ -5623,9 +5822,26 @@ export default function ConversationPage() {
               仍随回合刷新（refreshConversationCheckpoints），只是不再有第二个入口。
               代价（已与用户确认）：「分支 / 恢复代码 / 恢复对话」三种变体动作随列表
               一并撤下 —— 需要时要按变体 C 加第三颗虚线图标钮或恢复精简列表。 */}
-          {conversationWorkspaces.length > 0 && <label className="conversation-workspace-picker" title={activeWorkspaceTitle(conversationWorkspaces)}><WorkspaceFolderIcon /><span>工作区</span><CustomSelect aria-label="会话工作区" value={conversationWorkspaces.find((item) => item.active)?.id || ""} disabled={workspaceBusy || attachmentBusy || pendingSendContent !== null || Boolean(run) || clearing || stopping || handingOff || readOnlyConversation} onChange={value => { const selected = conversationWorkspaces.find((item) => item.id === value); if (!selected) return; void activateWorkspace(selected).catch((cause) => fail(cause instanceof Error ? cause.message : "无法切换会话工作区")); }} options={[{ value: "", label: "选择工作区" }, ...conversationWorkspaces.filter((item) => item.state === "ready").map((item) => ({ value: item.id, label: workspaceDisplayLabel(item) }))]} /></label>}
-          <button className="conversation-head-action secondary workspace-create-action icon-action" type="button" disabled={workspaceBusy || workspaceCapabilities === null || !workspaceCapabilities.canCreateIsolated || attachmentBusy || pendingSendContent !== null || Boolean(run) || clearing || stopping || handingOff || readOnlyConversation} onClick={() => void createIsolatedWorkspace()} title={workspaceBusy ? "正在处理工作区…" : workspaceCapabilities === null ? "正在检查是否可创建隔离 Worktree…" : !workspaceCapabilities.canCreateIsolated ? workspaceCapabilities.createReason || "当前项目不支持创建隔离 Worktree" : run || handingOff || clearing || stopping ? "当前会话正在运行或切换中，完成后再创建隔离 Worktree" : pendingSendContent !== null || attachmentBusy ? "请等待当前操作完成后再创建隔离 Worktree" : "创建会话级 Git worktree 与专用分支"} aria-label={workspaceBusy ? "正在处理工作区" : "新建隔离 Worktree"}><WorkspaceCreateIcon /><span className="action-label">{workspaceBusy ? "处理中" : "新建 Worktree"}</span></button>
-          {conversationWorkspaces.some((item) => item.mode === "isolated_worktree" && item.state === "ready") && <button className="conversation-head-action secondary workspace-manage-action icon-action" type="button" disabled={workspaceBusy || attachmentBusy || pendingSendContent !== null || Boolean(run) || clearing || stopping || handingOff || readOnlyConversation} onClick={openWorkspaceManager} title="管理工作区（查看分支、切换与清理闲置 Worktree）" aria-label="管理工作区"><WorkspaceManageIcon /><span className="action-label">管理工作区</span></button>}
+          <div className="conversation-workspace-actions">
+            {conversationWorkspaces.length > 0 && <div className="conversation-workspace-picker">
+              <CustomSelect
+                aria-label="会话工作区"
+                leading={<span className="conversation-workspace-label" aria-hidden="true"><WorkspaceFolderIcon />工作区</span>}
+                value={activeWorkspaceID}
+                disabled={workspaceActionsDisabled}
+                placeholder="暂无可用工作区"
+                tooltip={activeWorkspaceTitle(readyWorkspaces) || undefined}
+                onChange={(value) => {
+                  const selected = readyWorkspaces.find((item) => item.id === value);
+                  if (!selected) return;
+                  void activateWorkspace(selected).catch((cause) => fail(cause instanceof Error ? cause.message : "无法切换会话工作区"));
+                }}
+                options={workspaceOptions}
+              />
+            </div>}
+            <button className="conversation-head-action secondary workspace-create-action icon-action" type="button" disabled={workspaceActionsDisabled || !workspaceCapabilities?.canCreateIsolated} onClick={() => void createIsolatedWorkspace()} title={workspaceBusy ? "正在处理工作区…" : workspaceCapabilities === null ? "正在检查是否可创建隔离 Worktree…" : !workspaceCapabilities.canCreateIsolated ? workspaceCapabilities.createReason || "当前项目不支持创建隔离 Worktree" : run || handingOff || clearing || stopping ? "当前会话正在运行或切换中，完成后再创建隔离 Worktree" : pendingSendContent !== null || attachmentBusy ? "请等待当前操作完成后再创建隔离 Worktree" : "创建会话级 Git worktree 与专用分支"} aria-label={workspaceBusy ? "正在处理工作区" : "新建隔离 Worktree"}><WorkspaceCreateIcon /><span className="action-label">{workspaceBusy ? "处理中" : "新建 Worktree"}</span></button>
+            {readyWorkspaces.some((item) => item.mode === "isolated_worktree") && <button className="conversation-head-action secondary workspace-manage-action icon-action" type="button" disabled={workspaceActionsDisabled} onClick={openWorkspaceManager} title="管理工作区（查看分支、切换与清理闲置 Worktree）" aria-label="管理工作区"><WorkspaceManageIcon /><span className="action-label">管理工作区</span></button>}
+          </div>
           <button className="conversation-head-action secondary icon-action" type="button" disabled={readOnlyConversation} onClick={openAiConfig} title="AI 配置" aria-label="AI 配置"><ProjectConfigIcon /><span className="action-label">AI 配置</span></button>
           <div className="permission-menu">
           <button className={`permission-trigger ${conversation?.permissionMode === "full_control" ? "full" : ""}`} type="button" aria-haspopup="menu" aria-expanded={showPermissionMenu} disabled={readOnlyConversation || !!run || clearing || stopping || handingOff || changingPermission} onClick={() => setShowPermissionMenu((open) => !open)}><PermissionModeIcon /><span>{permissionLabel}</span></button>
@@ -5668,7 +5884,7 @@ export default function ConversationPage() {
       </aside>
       <div {...panes.splitterProps("left")} />
       <section className="chat-center" id="conversation-panel" role="tabpanel" aria-labelledby={conversationTabs.activeConversationId ? `conversation-tab-${conversationTabs.activeConversationId}` : undefined}>
-      <ConversationTabStrip state={conversationTabs} conversations={conversationHistory} workspaceLabels={conversationWorkspaceLabels} select={selectConversationTab} close={closeConversationTabFromUI} create={openNewConversationParam} openHistory={openConversationHistory} />
+      <ConversationTabStrip state={conversationTabs} conversations={conversationHistory} summaries={tabSummaries} workspaceLabels={conversationWorkspaceLabels} select={selectConversationTab} close={closeConversationTabFromUI} create={openNewConversationParam} openHistory={openConversationHistory} />
       <section className="timeline" ref={timelineRef} onScroll={onTimelineScroll}>
         <div ref={top} />
         {hasMoreHistory && <button className="secondary load-earlier-history" type="button" disabled={loadingOlderHistory || sending} onClick={() => void loadOlderHistory()}>{loadingOlderHistory ? "加载中" : "加载更早记录"}</button>}
@@ -5677,7 +5893,9 @@ export default function ConversationPage() {
             删掉了旧版「新会话」kicker——会话页签已经说明了这一层语义。 */}
         {isEmptyConversation && <section className="conversation-starter" aria-label="新会话建议"><img className="conversation-starter-mark" src="/milevia-mark.svg" alt="" width="52" height="52" /><h2>有什么可以帮你？</h2><p>描述一个任务，或从下面挑一个常用的开始</p><div className="conversation-starter-options">{starterSuggestions.map((suggestion) => <button key={suggestion.label} type="button" onClick={() => startFromSuggestion(suggestion.prompt)}>{suggestion.icon}<span>{suggestion.label}</span></button>)}</div></section>}
         {conversation?.imported && <div className="import-source-banner"><span>该会话由终端导入，历史来自原生 transcript。</span>{importRebuildNotice ? <em>{importRebuildNotice}</em> : <button type="button" className="secondary" disabled={importRebuildBusy || Boolean(run) || readOnlyConversation} onClick={() => void rebuildImportedConversation()}>{importRebuildBusy ? "切换中…" : "原生会话不可用？改用历史重建"}</button>}</div>}
+        <ConversationMediaSource.Provider value={conversation?.id || ""}>
         <MessageList timeline={timeline} agentID={conversation?.agentId || "claude-code"} fail={fail} resolving={resolving} decide={decide} answer={answerAsk} projectId={project.id} onViewTask={onViewTask} executionByRun={executionByRun} onOpenExecution={openExecutionParam} registerUserMessageElement={registerUserMessageElement} checkpointByRun={checkpointByRun} checkpointBusy={checkpointBusy} rewindDisabled={rewindDisabled} discardedTurnsAfter={discardedTurnsAfter} rewindToCheckpoint={rewindFromTimeline} />
+        </ConversationMediaSource.Provider>
         {run && runIndicatorVariant && runTextVariant && <RunIndicatorView variant={runIndicatorVariant} textVariant={runTextVariant} label={stageLabel} stageStartMs={clock.stageStartMs} totalStartMs={clock.totalStartMs} />}
         <div ref={bottom} />
       </section>
@@ -5731,6 +5949,8 @@ export default function ConversationPage() {
         data-placeholder={readOnlyConversation ? "历史会话，仅供查看" : `描述希望 ${activeAgentName} 在当前项目中完成的工作...`}
         data-disabled={(readOnlyConversation || sending || clearing || handingOff || changingModel || Boolean(shortcutBusy)) || undefined}
         onInput={handleComposerInput}
+        onCompositionStart={promptOptimization.startComposition}
+        onCompositionEnd={promptOptimization.endComposition}
         onPaste={handleComposerPaste}
         onKeyDown={handleComposerKeyDown}
       />
@@ -5743,6 +5963,7 @@ export default function ConversationPage() {
         </section>}
           {stopNotice && <div className="composer-stop-note" role="alert"><span>{stopNotice}</span><button type="button" title="关闭" aria-label="关闭" onClick={() => setStopNotice("")}>×</button></div>}
           {attNotice && <div className="composer-att-note" role="status"><span>{attNotice}</span><button type="button" title="关闭" aria-label="关闭附件提示" onClick={() => setAttNotice("")}>×</button></div>}
+          <PromptOptimizationNotice optimization={promptOptimization} />
           <div className="composer-dock">
             <ComposerMcpTray projectID={project.id} agentID={conversation?.agentId || "claude-code"} runKey={run} />
             {conversation?.id && <ComposerContext usage={usage} run={run} loadFailed={usageLoadFailed} to={dialogParamURL(location, "usage", "true") ?? `${location.pathname}${location.search}`} />}
@@ -5751,6 +5972,7 @@ export default function ConversationPage() {
             <button className="composer-icon-btn danger composer-clear" type="button" title="清空内容并新建对话" aria-label="清空内容并新建对话" disabled={readOnlyConversation || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={clearConversationContext}><ComposerActionIcon action="clear" /></button>
             <button className="composer-icon-btn composer-continue" type="button" title="继续任务" aria-label="继续任务" disabled={readOnlyConversation || savingCheckpoint || sending || clearing || stopping || handingOff} onClick={() => void sendContent("继续", false)}><ComposerActionIcon action="continue" /></button>
             {run && <button className="secondary composer-action composer-stop" type="button" disabled={readOnlyConversation || savingCheckpoint} onClick={() => void stopRun()}>{savingCheckpoint ? "保存快照中" : stopping ? "再次停止" : "停止"}</button>}
+            <PromptOptimizationButton optimization={promptOptimization} className="composer-icon-btn" disabled={sending || clearing || stopping || handingOff || changingModel || Boolean(shortcutBusy)} />
             <span className="composer-send-wrap"><button className="primary composer-action composer-send" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || savingCheckpoint || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff}><ComposerActionIcon action="send" /><span>{sending ? "发送中" : "发送"}</span></button><button className={`composer-send-more${showSendMenu ? " open" : ""}`} type="button" title="发送方式" aria-label="发送方式" aria-haspopup="menu" aria-expanded={showSendMenu} disabled={readOnlyConversation || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={() => setShowSendMenu((value) => !value)}><svg className="composer-send-more-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9.5 12 15.5 18 9.5" /></svg></button>{showSendMenu && <span className="send-menu" role="menu"><button className="send-menu-item" type="button" role="menuitem" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || attachmentBusy || workspaceBusy || savingCheckpoint || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={(evt) => { setShowSendMenu(false); evt.currentTarget.form?.requestSubmit(); }}><ComposerActionIcon action="send" /><span><b>立即发送</b><small>{canSteer ? "交给 " + activeAgentName + "；运行中会插入当前任务，模型在下一个工具结果后看到" : "交给 " + activeAgentName + "；当前会话不支持中途插入，会排在本轮之后"}</small></span></button><button className="send-menu-item" type="button" role="menuitem" disabled={readOnlyConversation || (!text.trim() && skillRefs.length === 0 && attachments.length === 0) || pendingSendContent !== null || attachmentBusy || workspaceBusy || sending || clearing || stopping || Boolean(shortcutBusy) || handingOff} onClick={() => void scheduleSend()}><ComposerActionIcon action="schedule" /><span><b>预约发送</b><small>等当前任务（含子代理）全部结束后，作为新的一轮发送</small></span></button></span>}</span>
           </div>
         </div>
@@ -5767,9 +5989,9 @@ export default function ConversationPage() {
     {showNewConversation && <NewConversationDialog runnerID={project.runner} defaults={appPreferences} defaultsLoading={appPreferencesLoading} defaultsError={appPreferencesError} close={closeNewConversation} create={newConversation} />}
     {showHistory && <ConversationHistoryDialog conversations={conversationHistory} historyQuery={historyQuery} loading={historyLoading} error={historyError} activeID={conversation?.id || ""} busyID={activatingConversation} deletingID={deletingConversation} deleteAllBusy={deleteAllConversationsBusy} close={closeHistory} activate={activateConversation} view={viewConversation} search={searchConversationHistory} deleteOne={deleteHistoryConversation} deleteAll={deleteAllHistoryConversations} hasMore={Boolean(conversationHistoryCursor)} loadingMore={loadingMoreConversationHistory} loadMore={loadMoreConversationHistory} openExternalSessions={() => { closeHistory(); setShowExternalSessions(true); }} />}
     {showExternalSessions && <ExternalSessionsDialog projectId={project.id} close={() => setShowExternalSessions(false)} onAdopted={(conversationID) => { setShowExternalSessions(false); void selectConversationTab(conversationID); }} />}
-    {showWorkspaceManager && <WorkspaceManagerDialog items={conversationWorkspaces} capabilities={workspaceCapabilities} busy={workspaceBusy || attachmentBusy || pendingSendContent !== null || Boolean(run) || clearing || stopping || handingOff || readOnlyConversation} onActivate={activateWorkspace} onRemove={removeWorkspace} onClose={() => setShowWorkspaceManager(false)} />}
+    {showWorkspaceManager && <WorkspaceManagerDialog items={conversationWorkspaces} capabilities={workspaceCapabilities} busy={workspaceActionsDisabled} onActivate={activateWorkspace} onRemove={removeWorkspace} onClose={() => setShowWorkspaceManager(false)} />}
     {showFullControlConfirmation && <FullControlConfirmationDialog close={() => setShowFullControlConfirmation(false)} confirm={confirmFullControl} changing={changingPermission} agentID={conversation?.agentId || ""} />}
-    {showAgentExecution && agentExecutions.find((execution) => execution.runId === showAgentExecution) && <AgentExecutionDialog execution={agentExecutions.find((execution) => execution.runId === showAgentExecution)!} close={closeAgentExecution} />}
+    {showAgentExecution && agentExecutions.find((execution) => execution.runId === showAgentExecution) && <ConversationMediaSource.Provider value={conversation?.id || ""}><AgentExecutionDialog execution={agentExecutions.find((execution) => execution.runId === showAgentExecution)!} close={closeAgentExecution} /></ConversationMediaSource.Provider>}
     {showUsage && conversation && <UsageDialog agentID={conversation.agentId || "claude-code"} usage={usage} run={run} detailed={usageIsDetailed} loadFailed={usageLoadFailed} retry={() => void refreshUsage()} close={closeUsage} />}
     {showAiConfig && <ProjectAiConfigDialog projectId={project.id} runnerID={project.runner} close={closeAiConfig} />}
     {shortcutEditor && <ShortcutEditor projectID={project.id} state={shortcutEditor} close={() => setShortcutEditor(null)} refresh={refreshShortcuts} fail={fail} agentID={conversation?.agentId || "claude-code"} catalog={commandCatalog} catalogLoading={commandCatalogLoading} refreshCatalog={refreshCommandCatalog} />}

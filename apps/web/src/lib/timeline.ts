@@ -2,6 +2,7 @@
 
 import type { Event, Message, ToolAction, ToolOutput, AgentExecution, AgentNode, AgentLog, TimelineItem, Approval, ApprovalEvent, SystemItem, SystemVariant, Ask, AskQuestion } from "./types";
 import { asRecord } from "./api";
+import { runStatusIsFinished } from "./conversation-run-state";
 import { contentToText, agentSummary, toolSummary, formatTokens, formatDuration } from "./utils";
 
 const ignoredCodexStderr = new Set(["Reading additional input from stdin..."]);
@@ -177,12 +178,15 @@ export function getAskEvent(event: Event): { askId: string; status: Ask["status"
 export function getApproval(event: Event): Approval | null {
   if (!event.type.startsWith("approval.")) return null;
   const payload = asRecord(event.payload);
-  if (!payload.approvalId || !payload.toolInput) return null;
+  if (!payload.approvalId) return null;
+  const decision = event.type.slice("approval.".length);
+  const status = decision === "allow" || decision === "deny" ? decision : payload.status;
   return {
     approvalId: String(payload.approvalId),
-    status: payload.status === "allow" || payload.status === "deny" ? payload.status : "pending",
+    status: status === "allow" || status === "deny" ? status : "pending",
     toolName: String(payload.toolName || "Bash"),
     toolInput: asRecord(payload.toolInput),
+    toolUseId: typeof payload.toolUseId === "string" ? payload.toolUseId : undefined,
   };
 }
 
@@ -369,35 +373,56 @@ const codexApprovalNotice = "当前 Codex 会话配置了人工审批。后台�
 const notionStartupNotice = "Notion MCP 启动未完成，本轮无法使用 Notion。";
 const notionAuthorizationNotice = "本轮无法使用 Notion MCP，请在对应运行环境中重新授权。";
 
-function codexToolNotice(message: string): string {
+function localizedCodexToolMessage(message: string): { text: string; isError?: true } | null {
+  const plain = message.includes("\x1b[") ? message.replace(/\x1b\[[0-9;]*m/g, "").trim() : message;
+  if (/^(?:\S+\s+)?ERROR codex_core::tools::router: error=exec_command failed: CreateProcess \{ message: "Rejected\(/.test(plain)) {
+    const end = /\\?"\)" \}$/.exec(plain);
+    if (end && plain.slice(0, end.index).endsWith(" rejected: blocked by policy")) {
+      return { text: "Codex 执行策略拒绝了这条命令，命令未启动。", isError: true };
+    }
+    // 手机快照可能只保留日志开头，此时只能从 CreateProcess 的拒绝确认命令未启动。
+    if (!end) return { text: "Codex 拒绝了这条命令，命令未启动。日志不完整，无法确认拒绝原因。", isError: true };
+  }
+  if (message === "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.") {
+    return { text: "Codex CLI 已弃用通过 -c 设置推理强度的方式，推荐使用 --effort。" };
+  }
   if (/^WARNING: This thread is configured to ask a human for approval\./.test(message)
     || /^- To (?:review requests yourself, run this turn from the TUI\.|change the thread's saved reviewer, pass .* to `codex exec resume`\.|disable approval prompts for this and future turns, pass .* to `codex exec resume`\.)$/.test(message)) {
-    return codexApprovalNotice;
+    return { text: codexApprovalNotice };
   }
   if (/^(?:\S+\s+)?WARN codex_mcp_startup: MCP server unavailable server_name="notion" reason="startup still pending; omitted from this turn"$/.test(message)) {
-    return notionStartupNotice;
+    return { text: notionStartupNotice };
   }
   if (/^(?:\S+\s+)?ERROR rmcp::transport::worker: /.test(message)) {
     if (message.includes("AuthRequired(AuthRequiredError")
       && message.includes("https://mcp.notion.com/.well-known/oauth-protected-resource/")) {
-      return notionAuthorizationNotice;
+      return { text: notionAuthorizationNotice };
     }
     if (message.includes("when Client(HttpRequest(")
       && message.includes("error sending request for url (https://mcp.notion.com/mcp)")) {
-      return "Notion MCP 请求发送异常。请检查网络或代理，并在 MCP 管理中测试连接。";
+      return { text: "Notion MCP 请求发送异常。请检查网络或代理，并在 MCP 管理中测试连接。" };
     }
   }
   const session = /^(?:\S+\s+)?ERROR codex_core::tools::router: error=write_stdin failed: Unknown process id (\d+)$/.exec(message);
-  return session ? `Codex 命令会话 ${session[1]} 已失效。需要该命令的结果时，请重新运行该命令。` : "";
+  return session ? { text: `Codex 命令会话 ${session[1]} 已失效。需要该命令的结果时，请重新运行该命令。` } : null;
 }
 
 // CLI 把匹配失败的上下文逐行写到 stderr，没有结束标记。仅折叠能识别的
 // 源码行，遇到其他输出立即结束，避免吞掉随后到达的独立故障。
 const patchMismatch = /^(?:\d{4}-\d\d-\d\dT\S+\s+)?ERROR codex_core::tools::router: error=apply_patch verification failed: Failed to find expected lines in (.+)$/;
-function isPatchSourceLine(line: string): boolean {
+function isPatchSourceLine(line: string, patchTarget: string): boolean {
   if (/^<(?:ERROR|FATAL|WARN|WARNING|PANIC)>/i.test(line)) return false;
   // codexDiagnostic 会截断超长行，结尾的括号和分号可能已被截掉。
-  if (line.endsWith("... [TRUNCATED]")) {
+  const truncated = line.endsWith("... [TRUNCATED]");
+  if (/\.go:$/i.test(patchTarget)) {
+    // 形如 error(...) 的诊断也符合调用外观，优先保留在错误摘要中。
+    if (/^(?:error|warn(?:ing)?|fatal|panic|fail(?:ed|ure)?|exit)\s*\(/i.test(line)) return false;
+    if (/^(?:case\s+.+:|default:)(?:\s*\/\/.*)?$/.test(line) || /^\/\/(?:\s|$|go:)/.test(line)) return true;
+    // 用 gofmt 的等号空格区分普通赋值与 stderr 的 key=value 字段。
+    const goCall = /^(?:(?:\w+\s*,\s*)*\w+(?:\s*:=\s*|\s+=\s+))?[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\(/;
+    if ((truncated || line.endsWith(")")) && goCall.test(line)) return true;
+  }
+  if (truncated) {
     return /^(?:await\s+[\w$.]+\s*\(|expect\(|(?:const|let|var)\s+[\w$]+\s*=)/.test(line);
   }
   // 方括号日志、JSON、进程警告和 key=value 诊断也可能紧跟在源码之后。
@@ -414,26 +439,26 @@ function isPatchSourceLine(line: string): boolean {
 // 所以桌面按 run 聚合成一条"CLI 输出"；手机端也共用这条聚合规则（它把后续行并进同一条卡），
 // 两个界面对同一次失败给出的原因才会是同一段文字。
 export function cliOutputDiagnostic(messages: string[]): { title: string; detail: string; rawOutput?: string; noticeOnly: boolean } | null {
-  const notices = new Set<string>();
+  const translations = new Set<string>();
   const details: string[] = [];
   const rawOutput: string[] = [];
   const patches = new Map<string, number>();
   let incompletePaths = 0;
-  let inPatch = false;
+  let patchTarget: string | undefined;
   let noticeOnly = true;
-  function addOutput(message: string, notice = codexToolNotice(message)) {
+  function addOutput(message: string, translation = localizedCodexToolMessage(message)) {
     if (!message || isIgnoredCLIStderr(message)) return;
-    if (notice) {
-      if (!notices.has(notice)) details.push(notice);
-      notices.add(notice);
+    if (!translation || translation.isError) noticeOnly = false;
+    if (translation) {
+      if (!translations.has(translation.text)) details.push(translation.text);
+      translations.add(translation.text);
       rawOutput.push(message);
     } else {
-      noticeOnly = false;
       details.push(message);
     }
   }
   for (const chunk of messages) {
-    if (!inPatch && !chunk.includes("\n") && !chunk.includes("error=apply_patch verification failed:")) {
+    if (!patchTarget && !chunk.includes("\n") && !chunk.includes("error=apply_patch verification failed:")) {
       addOutput(chunk.trim());
       continue;
     }
@@ -444,7 +469,7 @@ export function cliOutputDiagnostic(messages: string[]): { title: string; detail
       const line = lines[i].trim();
       if (!line) continue;
       const target = patchMismatch.exec(line)?.[1];
-      const notice = target ? "" : codexToolNotice(line);
+      const translation = target ? null : localizedCodexToolMessage(line);
       const ignored = isIgnoredCLIStderr(line);
       if (target) {
         // 手机快照按字节裁剪，可能只留下路径前缀。不能将前缀当成文件名或合并键。
@@ -454,20 +479,20 @@ export function cliOutputDiagnostic(messages: string[]): { title: string; detail
         } else {
           incompletePaths++;
         }
-        inPatch = true;
-      } else if (!ignored && (!inPatch || !isPatchSourceLine(line))) {
-        inPatch = false;
-        if (!notice) continue;
+        patchTarget = target;
+      } else if (!ignored && (!patchTarget || !isPatchSourceLine(line, patchTarget))) {
+        patchTarget = undefined;
+        if (!translation) continue;
       }
-      if (start < i) addOutput(lines.slice(start, i).join("\n").trim(), "");
-      if (notice) addOutput(line, notice);
+      if (start < i) addOutput(lines.slice(start, i).join("\n").trim(), null);
+      if (translation) addOutput(line, translation);
       else if (!ignored) rawOutput.push(line);
       start = i + 1;
     }
-    if (start < lines.length) addOutput(lines.slice(start).join("\n").trim(), "");
+    if (start < lines.length) addOutput(lines.slice(start).join("\n").trim(), null);
   }
   if (!details.length && !patches.size && !incompletePaths) return null;
-  if (notices.has(notionAuthorizationNotice) && notices.delete(notionStartupNotice)) {
+  if (translations.has(notionAuthorizationNotice) && translations.delete(notionStartupNotice)) {
     details.splice(details.indexOf(notionStartupNotice), 1);
   }
   const labels = new Map<string, number>();
@@ -486,8 +511,8 @@ export function cliOutputDiagnostic(messages: string[]): { title: string; detail
   const detail = details.join("\n");
   const fallback = "工具输出异常，请查看任务日志后重试。";
   const localized = noticeOnly ? detail : localizedErrorDetail(detail, fallback, rawOutputTerms, "工具输出异常");
-  // 内部错误触发整组日志兜底时，仍保留已经转成安全文案的工具提示。
-  const visible = localized === fallback ? [...notices, fallback] : [localized];
+  // 内部错误触发整组日志兜底时，仍保留已本地化的诊断。
+  const visible = localized === fallback ? [...translations, fallback] : [localized];
   // 不拆开输出堆栈。仅对独立的已知错误补充固定文案，避免把认证失败一起隐藏。
   if (localized === fallback && details.some((line) => /^(?:\[ERROR\][ \t]*)?authentication failed[.!]?$/im.test(line))) {
     visible.unshift("身份验证失败，请检查登录状态。");
@@ -500,7 +525,7 @@ export function cliOutputDiagnostic(messages: string[]): { title: string; detail
   };
 }
 
-export function buildTimeline(messages: Message[], events: Event[]): TimelineItem[] {
+export function buildTimeline(messages: Message[], events: Event[], pendingInteractionIds?: ReadonlySet<string>): TimelineItem[] {
   const results = new Map<string, ToolOutput>();
   const runStatuses = new Map<string, string>();
   // 每个 run 最后一条事件的时间：判断"这条会话启动阶段是否已经结束"要用它。
@@ -509,39 +534,55 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
   const lastEventAtByRun = new Map<string, number>();
   const approvalStates = new Map<string, ApprovalEvent>();
   // 提问状态按 askId 聚合：pending 建卡，终态事件覆盖状态与答案。
-  const askStates = new Map<string, { ask: Ask; createdAt: string; runId: string }>();
+  const askStates = new Map<string, { ask: Ask; createdAt: string; runId: string; pendingId?: string }>();
   for (const event of events) {
     const at = Date.parse(event.createdAt) || -Infinity;
     const known = lastEventAtByRun.get(event.runId);
     if (known === undefined || at > known) lastEventAtByRun.set(event.runId, at);
-    const payload = asRecord(event.payload);
     if (event.type === "user") {
-      for (const part of asRecord(payload.message).content || []) {
+      for (const part of eventMessageParts(event)) {
         if (part?.type === "tool_result" && part.tool_use_id) {
           const isError = Boolean(part.is_error);
           const content = contentToText(part.content);
-          results.set(String(part.tool_use_id), { content: isError ? localizedErrorDetail(content, "工具执行失败，请查看任务日志后重试。", rawOutputTerms) : content, isError });
+          results.set(`${event.runId}\0${part.tool_use_id}`, { content: isError ? localizedErrorDetail(content, "工具执行失败，请查看任务日志后重试。", rawOutputTerms) : content, isError });
         }
       }
     }
-    if (event.type.startsWith("run.") && event.type !== "run.finalizing") runStatuses.set(event.runId, event.type.slice(4));
+    if (event.type.startsWith("run.") && event.type !== "run.finalizing" && !runStatusIsFinished(runStatuses.get(event.runId) ?? "")) {
+      runStatuses.set(event.runId, event.type.slice(4));
+    }
     const approval = getApproval(event);
-    if (approval) approvalStates.set(approval.approvalId, { approval, runId: event.runId, createdAt: event.createdAt });
+    if (approval && (approval.status !== "pending" || !pendingInteractionIds || pendingInteractionIds.has(event.id))) {
+      const previous = approvalStates.get(approval.approvalId);
+      // 历史补页和实时事件可能交错，已裁决的审批不能再变回待处理。
+      if (!previous || approval.status !== "pending" || previous.approval.status === "pending") {
+        approvalStates.set(approval.approvalId, { approval, runId: event.runId, createdAt: event.createdAt });
+      }
+    }
     const askEvent = getAskEvent(event);
     if (askEvent) {
       const existing = askStates.get(askEvent.askId);
       askStates.set(askEvent.askId, {
         ask: {
           askId: askEvent.askId,
-          status: askEvent.status,
+          status: askEvent.status === "pending" && existing ? existing.ask.status : askEvent.status,
           questions: askEvent.questions || existing?.ask.questions || [],
           answers: askEvent.answers || existing?.ask.answers,
           notes: askEvent.notes || existing?.ask.notes,
         },
         // 卡片的落点固定在 pending 那一刻：终态事件只是改状态，不能把卡挪到时间线末尾。
-        createdAt: existing?.createdAt || event.createdAt,
+        createdAt: askEvent.status === "pending" ? event.createdAt : existing?.createdAt || event.createdAt,
         runId: existing?.runId || event.runId,
+        pendingId: askEvent.status === "pending" ? event.id : existing?.pendingId,
       });
+    }
+  }
+  // 旧分页可能只有提问，答案在中间缺失的页。保留带答案的历史，只有仍可作答的提问才建待处理卡。
+  for (const [id, entry] of askStates) {
+    if (entry.ask.status !== "pending") continue;
+    if (runStatusIsFinished(runStatuses.get(entry.runId) ?? "") ||
+      (pendingInteractionIds && !pendingInteractionIds.has(entry.pendingId ?? ""))) {
+      askStates.delete(id);
     }
   }
   const approvalsByRun = new Map<string, ApprovalEvent[]>();
@@ -560,7 +601,7 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
     if (event.type !== "assistant") continue;
     const payload = asRecord(event.payload);
     if (payload.parent_tool_use_id) continue;
-    for (const part of asRecord(payload.message).content || []) {
+    for (const part of eventMessageParts(event)) {
       if (part?.type !== "tool_use" || !part.id) continue;
       if (part.name === "Agent") continue;
       const input = asRecord(part.input);
@@ -570,8 +611,8 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
       // 回退到 Bash 命令文本匹配，兼容历史数据。
       const matched = approvalsByRun.get(event.runId)?.find((item) => {
         if (usedApprovals.has(item.approval.approvalId)) return false;
-        if (new Date(item.createdAt).getTime() < new Date(event.createdAt).getTime()) return false;
         if (item.approval.toolUseId) return item.approval.toolUseId === toolUseId;
+        if (new Date(item.createdAt).getTime() < new Date(event.createdAt).getTime()) return false;
         const approvalCommand = item.approval.toolInput.command;
         return typeof approvalCommand === "string" && approvalCommand !== "" && approvalCommand === command;
       });
@@ -582,20 +623,38 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
         name: String(part.name || "Tool"),
         input,
         createdAt: event.createdAt,
-        output: results.get(String(part.id)),
-        approval: matched?.approval,
+        output: results.get(`${event.runId}\0${part.id}`),
+        approval: matched?.approval.status === "pending" && runStatusIsFinished(runStatuses.get(event.runId) ?? "")
+          ? undefined
+          : matched?.approval,
         runStatus: runStatuses.get(event.runId),
       });
     }
   }
+  // 审批事件可能来自子代理，或审批对应的工具调用已在历史分页之外。
+  // 只要本轮仍有待处理审批，就保留可操作的卡片。
+  for (const { approval, runId, createdAt } of approvalStates.values()) {
+    const status = runStatuses.get(runId);
+    if (approval.status !== "pending" || usedApprovals.has(approval.approvalId) || runStatusIsFinished(status ?? "")) continue;
+    tools.push({
+      id: `approval:${approval.approvalId}`,
+      runId,
+      name: approval.toolName,
+      input: approval.toolInput,
+      createdAt,
+      approval,
+      runStatus: status,
+    });
+  }
+
   const codexTools = new Map<string, ToolAction>();
   for (const event of events) {
     if (event.type !== "item.started" && event.type !== "item.completed") continue;
     const item = asRecord(asRecord(event.payload).item);
     const itemType = String(item.type || "");
-    if (itemType !== "command_execution" && itemType !== "file_change") continue;
+    if (itemType !== "command_execution" && itemType !== "file_change" && itemType !== "mcp_tool_call") continue;
     const id = String(item.id || event.id);
-    const key = `codex:${id}`;
+    const key = `codex:${event.runId}:${id}`;
     const changes = Array.isArray(item.changes) ? item.changes.map(asRecord) : [];
     const changeLabel = (kind: string): string => {
       switch (String(kind)) {
@@ -607,7 +666,8 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
     };
     const changeSummary = changes.map((change) => `${changeLabel(String(change.kind || ""))} ${shortenPath(String(change.path || "文件"))}`).join("\n");
     const changeDescription = changes.length > 0 ? changeSummary.replace(/\n/g, "、") : "修改项目文件";
-    const input = itemType === "command_execution"
+    const mcp = itemType === "mcp_tool_call";
+    const input = mcp ? asRecord(item.arguments) : itemType === "command_execution"
       ? { command: unwrapCodexShell(String(item.command || "")), description: "执行命令" }
       : { description: changeDescription, changes };
     const existing = codexTools.get(key);
@@ -616,12 +676,13 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
       const header = `${changeLabel(String(change.kind || ""))} ${shortenPath(String(change.path || "文件"))}`;
       return diff ? `${header}\n${diff}` : header;
     }).join("\n\n");
-    const outputText = itemType === "command_execution" ? String(item.aggregated_output || item.output || "") : changeDiffs || changeSummary;
-    const failed = Number(item.exit_code ?? item.exitCode ?? 0) !== 0 || item.status === "failed";
+    const outputText = mcp ? contentToText(asRecord(item.result).content ?? asRecord(item.error).message) : itemType === "command_execution" ? String(item.aggregated_output || item.output || "") : changeDiffs || changeSummary;
+    const failed = Number(item.exit_code ?? item.exitCode ?? 0) !== 0 || item.status === "failed" || item.status === "error" ||
+      (mcp && (item.error != null || item.result?.isError === true || item.result?.is_error === true));
     codexTools.set(key, {
       id: key,
       runId: event.runId,
-      name: itemType === "command_execution" ? "终端命令" : "文件修改",
+      name: mcp ? `mcp__${String(item.server || "MCP")}__${String(item.tool || "工具")}` : itemType === "command_execution" ? "终端命令" : "文件修改",
       input,
       createdAt: existing?.createdAt || event.createdAt,
       output: event.type === "item.completed" ? { content: failed ? localizedErrorDetail(outputText, "命令执行失败，请查看任务日志后重试。", rawOutputTerms) : outputText || "已完成", isError: failed } : existing?.output,
@@ -629,6 +690,23 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
     });
   }
   tools.push(...codexTools.values());
+
+  // Tool events and messages paginate independently. A media-only message is
+  // still visible when its tool is outside the current window (or on a fork).
+  const mediaOwners = new Map<string, ToolAction>();
+  for (const tool of tools) {
+    const id = tool.id.replace(`codex:${tool.runId}:`, "");
+    if (tool.output) mediaOwners.set(`${tool.runId}\0${id}`, tool);
+  }
+  const visibleMessages = messages.filter((message) => {
+    const first = message.parts?.[0];
+    if (!first?.toolUseId || message.content || message.role !== "assistant") return true;
+    const owner = mediaOwners.get(`${message.runId}\0${first.toolUseId}`);
+    if (!owner?.output) return true;
+    const parts = message.parts!.map((part) => ({ ...part, messageId: message.id }));
+    owner.output = { ...owner.output, parts: [...(owner.output.parts ?? []), ...parts] };
+    return false;
+  });
 
   // system 事件（上下文压缩、API 重试、后台任务）的解析与手机端共用一份实现：
   // 见 systemItemFromEvent，这里只负责收集。
@@ -717,8 +795,8 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
     if (!detailedRuns.has(event.runId)) addDiagnostic(event, "执行失败", detail, false);
   }
   const timeline: TimelineItem[] = [
-    ...messages.map((message) => ({ kind: "message" as const, id: message.id, createdAt: message.createdAt, message })),
-    ...tools.map((action) => ({ kind: "tool" as const, id: action.id, createdAt: action.createdAt, action })),
+    ...visibleMessages.map((message) => ({ kind: "message" as const, id: message.id, createdAt: message.createdAt, message })),
+    ...tools.map((action) => ({ kind: "tool" as const, id: `tool:${action.runId}:${action.id}`, createdAt: action.createdAt, action })),
     ...systemItems.map((system) => ({ kind: "system" as const, id: system.id, createdAt: system.createdAt, system })),
     // 没有题目的事件不建卡：启动对账写出的 ask.cancelled 可能落在回放窗口边缘，
     // 只剩一条终态、没有 pending 的题目，渲染出来就是一张空卡。
@@ -729,20 +807,25 @@ export function buildTimeline(messages: Message[], events: Event[]): TimelineIte
 }
 
 export function eventMessageParts(event: Event): Record<string, any>[] {
-  const content = asRecord(asRecord(event.payload).message).content;
-  return Array.isArray(content) ? content.map(asRecord) : [];
+  const message = asRecord(event.payload).message;
+  const content = typeof message === "string" ? message : asRecord(message).content;
+  if (typeof content === "string") return content.trim() ? [{ type: "text", text: content }] : [];
+  if (Array.isArray(content)) return content.map(asRecord);
+  const block = asRecord(content);
+  return typeof block.type === "string" ? [block] : [];
 }
 
-export function buildAgentExecutions(events: Event[]): AgentExecution[] {
+export function buildAgentExecutions(events: Event[], messages: Message[] = []): AgentExecution[] {
   const nodes = new Map<string, AgentNode>();
   const toolOwners = new Map<string, string>();
+  const key = (runId: string, id: string) => `${runId}\0${id}`;
   const runStatuses = new Map<string, string>();
   const runCreatedAt = new Map<string, string>();
   const ensureNode = (id: string, runId: string, parentId: string | undefined, name: string, summary: string, createdAt: string) => {
-    const existing = nodes.get(id);
+    const existing = nodes.get(key(runId, id));
     if (existing) return existing;
     const node: AgentNode = { id, runId, parentId, name, summary, createdAt, status: "pending", logs: [], children: [] };
-    nodes.set(id, node);
+    nodes.set(key(runId, id), node);
     return node;
   };
   const appendLog = (ownerID: string | undefined, log: AgentLog) => {
@@ -758,38 +841,51 @@ export function buildAgentExecutions(events: Event[]): AgentExecution[] {
     if (event.type.startsWith("run.") && event.type !== "run.finalizing") runStatuses.set(event.runId, event.type.slice(4));
     const payload = asRecord(event.payload);
     const parentID = typeof payload.parent_tool_use_id === "string" && payload.parent_tool_use_id ? payload.parent_tool_use_id : undefined;
+    const parentKey = parentID ? key(event.runId, parentID) : "";
     if (event.type === "assistant") {
       for (const part of eventMessageParts(event)) {
         if (part.type === "tool_use" && typeof part.id === "string") {
           const name = typeof part.name === "string" ? part.name : "Tool";
           const input = asRecord(part.input);
           if (name === "Agent") ensureNode(part.id, event.runId, parentID, name, agentSummary(input), event.createdAt);
-          toolOwners.set(part.id, parentID || "");
-          appendLog(parentID, { id: event.id + part.id, createdAt: event.createdAt, kind: "tool", title: name, detail: toolSummary(part) });
+          toolOwners.set(key(event.runId, part.id), parentKey);
+          appendLog(parentKey, { id: event.id + part.id, createdAt: event.createdAt, kind: "tool", title: name, detail: toolSummary(part) });
         }
-        if (part.type === "text" && typeof part.text === "string" && part.text.trim()) appendLog(parentID, { id: event.id + part.text, createdAt: event.createdAt, kind: "text", title: "输出", detail: part.text.trim() });
+        if (part.type === "text" && typeof part.text === "string" && part.text.trim()) appendLog(parentKey, { id: event.id + part.text, createdAt: event.createdAt, kind: "text", title: "输出", detail: part.text.trim() });
       }
       continue;
     }
     if (event.type === "user") {
       for (const part of eventMessageParts(event)) {
         if (part.type !== "tool_result" || typeof part.tool_use_id !== "string") continue;
-        const ownerID = toolOwners.get(part.tool_use_id);
+        const toolKey = key(event.runId, part.tool_use_id);
+        const ownerID = toolOwners.get(toolKey);
         const isError = Boolean(part.is_error);
         const output = contentToText(part.content);
         appendLog(ownerID, { id: event.id + part.tool_use_id, createdAt: event.createdAt, kind: "result", title: isError ? "工具失败" : "工具结果", detail: isError ? localizedErrorDetail(output, "工具执行失败，请查看任务日志后重试。", rawOutputTerms) : output, isError });
-        const agent = nodes.get(part.tool_use_id);
+        const agent = nodes.get(toolKey);
         if (agent) agent.status = part.is_error ? "failed" : "completed";
       }
     }
-    if (event.type === "stream.error") appendLog(parentID, { id: event.id, createdAt: event.createdAt, kind: "error", title: "流错误", detail: localizedErrorDetail(payload.error, "无法读取工具输出，请稍后重试。"), isError: true });
+    if (event.type === "stream.error") appendLog(parentKey, { id: event.id, createdAt: event.createdAt, kind: "error", title: "流错误", detail: localizedErrorDetail(payload.error, "无法读取工具输出，请稍后重试。"), isError: true });
+  }
+
+  // Native media is absent from the sanitized event log. Attach its durable
+  // message to the same agent without leaking it into the primary transcript.
+  for (const message of messages) {
+    if (!message.runId || !message.parentToolUseId || !message.parts?.length) continue;
+    const owner = nodes.get(key(message.runId, message.parentToolUseId));
+    if (!owner) continue;
+    owner.logs.push({ id: message.id, createdAt: message.createdAt, kind: "result", title: "媒体输出", detail: "", parts: message.parts });
   }
 
   const executions = new Map<string, AgentExecution>();
   for (const node of nodes.values()) {
     const execution = executions.get(node.runId) || { runId: node.runId, status: runStatuses.get(node.runId) || "running", incomplete: false, agents: [], createdAt: runCreatedAt.get(node.runId) || node.createdAt };
     executions.set(node.runId, execution);
-    if (node.parentId && nodes.has(node.parentId)) nodes.get(node.parentId)!.children.push(node);
+    if (node.logs.some((log) => log.parts)) node.logs.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+    const parent = node.parentId && nodes.get(key(node.runId, node.parentId));
+    if (parent) parent.children.push(node);
     else execution.agents.push(node);
   }
   for (const execution of executions.values()) {

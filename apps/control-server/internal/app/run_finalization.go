@@ -33,6 +33,7 @@ func (s *Server) finalizeRunCheckpoint(runID, conversationID, prompt string) {
 	started := time.Now()
 
 	s.appendEvent(runID, conversationID, "run.finalizing", mustJSON(map[string]string{"phase": "checkpoint"}))
+	s.broadcastConversationStateEvent(stEvConversationActivity, conversationID)
 	log.Printf("[checkpoint] phase=start run=%s conversation=%s", runID, conversationID)
 	err := s.createConversationCheckpoint(context.Background(), conversationID, runID, prompt)
 	if err != nil {

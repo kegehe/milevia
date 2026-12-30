@@ -34,6 +34,7 @@ const runnerListTimeoutMs = 120_000;
 const externalTaskTimeoutMs = 120_000;
 /** 起草任务。服务端 taskDraftTimeout 是 90 秒；这里多留 10 秒，让服务端的超时文案先回来。 */
 const taskDraftTimeoutMs = 100_000;
+export const promptOptimizationTimeoutMs = 70_000;
 /**
  * 单台 runner 的插件清单：服务端在同一个请求里**串行**跑 list(30s)、marketplaces(30s)
  * 和首次能力探测 --help(10s)，每次 CLI 还有 5 秒的管道收尾宽限，单飞 leader 的硬上限
@@ -88,6 +89,7 @@ const pluginMutationTimeoutMs = 6 * 60_000;
  * 会跟着拿到分钟级预算 —— 那既丢掉了 15 秒的早发现，又让它们失去"重试一次"的资格。
  */
 const longRunningEndpoints: Array<{ methods: string[]; pattern: RegExp; timeoutMs: number }> = [
+	{ methods: ["POST"], pattern: /^\/api\/conversations\/[^/]+\/prompt-optimization$/, timeoutMs: promptOptimizationTimeoutMs },
 	{ methods: ["POST"], pattern: /^\/api\/conversations\/[^/]+\/rewind$/, timeoutMs: checkpointRewindTimeoutMs },
 	{ methods: ["GET", "POST"], pattern: /^\/api\/projects\/[^/]+\/github\//, timeoutMs: externalTaskTimeoutMs },
 	// 终端会话导入（docs/59）：预览要扫 20MB transcript，认领要在一个事务里物化几千条事件。

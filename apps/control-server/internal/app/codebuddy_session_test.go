@@ -56,10 +56,7 @@ func (s *recordingTurnSink) SessionInitialized() {
 // 用真实 codebuddy 驱动一个会话回合，验证 AgentTurnSink 握手：
 // Send 触发 TurnStarted → assistant(text) 落库 → result 触发 TurnFinished(nil)。
 func TestCodebuddyLiveSessionTurn(t *testing.T) {
-	bin := codebuddyTestBinary()
-	if bin == "" {
-		t.Skip("未安装 codebuddy，跳过")
-	}
+	bin := requireCodebuddyTestBinary(t)
 	runner := &codebuddyCLIRunner{paths: &agentPathResolver{override: map[string]string{"codebuddy": bin}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()

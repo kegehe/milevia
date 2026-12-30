@@ -89,7 +89,7 @@
 .assistant-recording-indicator i { background: #c55147; }
 
 .assistant-window-picker { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
-.desktop-assistant :is(select, textarea, input:not([type="checkbox"])) {
+.desktop-assistant :is(textarea, input:not([type="checkbox"])) {
   width: 100%;
   min-width: 0;
   min-height: 36px;
@@ -100,7 +100,6 @@
   color: var(--assistant-ink);
   font: inherit;
 }
-.desktop-assistant select { text-overflow: ellipsis; padding-right: 7px; }
 .desktop-assistant textarea {
   min-height: 78px;
   padding: 9px 11px;
@@ -108,8 +107,8 @@
   line-height: 1.55;
 }
 .desktop-assistant :is(input, textarea)::placeholder { color: #5f7469; opacity: 1; }
-.desktop-assistant :is(select, input):disabled { color: #536459; background: #f0f4f1; }
-.desktop-assistant :is(select, textarea, input, button, summary):focus-visible {
+.desktop-assistant input:disabled { color: #536459; background: #f0f4f1; }
+.desktop-assistant :is(textarea, input, button, summary):focus-visible {
   outline: 2px solid #2b806a;
   outline-offset: 2px;
 }
@@ -309,7 +308,7 @@
 .assistant-timing-status { min-width: 3em; text-align: right; color: var(--assistant-muted); }
 .assistant-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; }
 .assistant-field { display: grid; align-content: start; gap: 4px; min-width: 0; font-size: 13px; font-weight: 650; }
-.assistant-field :is(input, select), .assistant-field small { font-weight: 400; }
+.assistant-field :is(input, .custom-select-trigger), .assistant-field small { font-weight: 400; }
 .assistant-field small { color: var(--assistant-muted); font-size: 11px; }
 .assistant-settings fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
 .assistant-settings legend { padding: 0; margin-bottom: 8px; color: var(--assistant-green); font-size: 12px; font-weight: 700; }

@@ -577,11 +577,13 @@ func (c *opencodeCompletion) lastDiagnostic() string {
 
 type opencodeEvent struct {
 	Type       string `json:"type"`
+	Role       string `json:"role"`
 	SessionID  string `json:"sessionID"`
 	SessionID2 string `json:"sessionId"`
 	SessionID3 string `json:"session_id"`
 	Part       struct {
 		ID        string `json:"id"`
+		Role      string `json:"role"`
 		CallID    string `json:"callID"`
 		MessageID string `json:"messageID"`
 		SessionID string `json:"sessionID"`
@@ -641,7 +643,10 @@ func readOpenCodeJSONL(reader io.Reader, sink AgentRunSink, completion *opencode
 		texts = map[string]string{}
 		textOrder = nil
 		if content := strings.TrimSpace(builder.String()); content != "" {
-			sink.AssistantText(content, "")
+			// A single data URI may span several text deltas. Extract and
+			// redact only after merging the deltas and cumulative snapshots.
+			emitTextImages(sink, content, "")
+			sink.AssistantText(redactAgentOutputText(content), "")
 		}
 	}
 
@@ -649,6 +654,7 @@ func readOpenCodeJSONL(reader io.Reader, sink AgentRunSink, completion *opencode
 	sawOutput := false
 	toolSeen := map[string]bool{}
 	toolOutputs := map[string]string{}
+	mediaSeen := mediaSnapshots{}
 	toolSeq := 0
 
 	for scanner.Scan() {
@@ -656,11 +662,22 @@ func readOpenCodeJSONL(reader io.Reader, sink AgentRunSink, completion *opencode
 		if len(line) == 0 {
 			continue
 		}
-		sanitized, err := sanitizeAgentJSONL(line)
+		payload, err := decodeAgentJSONL(line)
 		if err != nil {
 			if text := opencodeDiagnostic(string(line)); text != "" {
 				sink.Event("stderr", mustJSON(map[string]string{"message": text}))
 			}
+			continue
+		}
+		var textDelta string
+		if frame := mediaObject(payload); frame["type"] == "text" {
+			part := mediaObject(frame["part"])
+			textDelta = mediaString(part["text"])
+			delete(part, "text")
+		}
+		sanitized, media, err := sanitizeAgentPayload(payload)
+		if err != nil {
+			sink.Event("stream.error", mustJSON(map[string]string{"error": errorText(err)}))
 			continue
 		}
 		var event opencodeEvent
@@ -678,10 +695,20 @@ func readOpenCodeJSONL(reader io.Reader, sink AgentRunSink, completion *opencode
 
 		switch event.Type {
 		case "text":
-			if strings.TrimSpace(event.Part.Text) != "" {
+			if event.Role == "user" || event.Part.Role == "user" {
+				continue
+			}
+			if strings.TrimSpace(textDelta) != "" {
 				sawOutput = true
 			}
-			appendText(firstNonEmpty(event.Part.ID, event.Part.MessageID), event.Part.Text)
+			id := firstNonEmpty(event.Part.ID, event.Part.MessageID)
+			appendText(id, textDelta)
+		case "file":
+			if len(media) > 0 {
+				flushText()
+				sawOutput = true
+				mediaSeen.emit(sink, event.Part.ID, media)
+			}
 		case "step_start":
 			// 只用于携带 sessionID；不结束回合。
 		case "tool_use":
@@ -705,6 +732,10 @@ func readOpenCodeJSONL(reader io.Reader, sink AgentRunSink, completion *opencode
 					},
 				}))
 			}
+			for i := range media {
+				media[i].toolID = callID
+			}
+			mediaSeen.emit(sink, "tool:"+callID, media)
 			output := opencodeOutputText(event.Part.State.Output)
 			if output != "" || opencodeToolCompleted(event.Part.State.Status) {
 				if previous, ok := toolOutputs[callID]; !ok || previous != output {
@@ -794,7 +825,7 @@ func waitOpenCodePrompt(ch <-chan error) error {
 }
 
 func opencodeDiagnostic(value string) string {
-	text := strings.TrimSpace(redactAgentText(value))
+	text := strings.TrimSpace(redactAgentOutputText(value))
 	if len(text) <= opencodeMaxDiagnosticBytes {
 		return text
 	}

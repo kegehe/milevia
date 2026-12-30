@@ -103,4 +103,4 @@ func unrenderedSystemSubtypePredicate(alias string) string {
 // task_progress 等）留给 unrenderedSystemSubtypePredicate —— 它们的取舍与这里不同：整类
 // 类型是"这条路上根本没人读"，子类型是"读了也画不出来"，后者一旦判错会把同一类型里真正
 // 该显示的卡片一起抹掉，所以只能靠 payload 逐条判，不能在这里顺手加一行。
-var eventsReplayExcludedTypes = []string{"stream_event", "tool_progress", "usage.updated"}
+var eventsReplayExcludedTypes = []string{"stream_event", "tool_progress", "usage.updated", codexContextClockEvent}

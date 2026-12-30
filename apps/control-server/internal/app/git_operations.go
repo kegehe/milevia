@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -894,10 +895,12 @@ func (s *Server) gitPull(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) gitPush(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Remote      string `json:"remote"`
-		Branch      string `json:"branch"`
-		SetUpstream bool   `json:"setUpstream"`
-		StateToken  string `json:"stateToken"`
+		Remote       string `json:"remote"`
+		Branch       string `json:"branch"`
+		SetUpstream  bool   `json:"setUpstream"`
+		StateToken   string `json:"stateToken"`
+		ExpectedHead string `json:"expectedHead"`
+		ExpectedRepo string `json:"expectedRepo"`
 	}
 	if !decode(w, r, &input) {
 		return
@@ -922,6 +925,27 @@ func (s *Server) gitPush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	if input.ExpectedHead != "" || input.ExpectedRepo != "" {
+		if state.snapshot.Head.OID != input.ExpectedHead || state.snapshot.Head.Branch != input.Branch || state.snapshot.Head.Detached {
+			writeGitHubError(w, githubStale("分支或提交已变化，请更新 PR 表单的分支信息。"))
+			return
+		}
+		git, ok := runner.(workspaceGitRunner)
+		if !ok {
+			writeGitHubError(w, githubStale("无法确认 PR 源分支的推送仓库。"))
+			return
+		}
+		remotes, err := git.runGit(r.Context(), repo, "remote", "-v")
+		if err != nil {
+			writeGitHubError(w, githubStale("无法确认 PR 源分支的推送仓库。"))
+			return
+		}
+		expected := githubRemote{Name: input.Remote, Repo: input.ExpectedRepo}
+		if !slices.Contains(githubPushRemotes(string(remotes)), expected) {
+			writeGitHubError(w, githubStale("推送仓库已变化，请更新 PR 表单的分支信息。"))
+			return
+		}
+	}
 	for _, change := range state.changes {
 		if change.Conflicted {
 			writeError(w, http.StatusConflict, errors.New("resolve Git conflicts before pushing"))

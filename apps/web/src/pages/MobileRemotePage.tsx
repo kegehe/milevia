@@ -2,7 +2,7 @@ import { FormEvent, memo, useCallback, useEffect, useLayoutEffect, useMemo, useR
 import QRCode from "qrcode";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { api, asRecord } from "../lib/api";
+import { api, asRecord, promptOptimizationTimeoutMs } from "../lib/api";
 import { isDesktop } from "../lib/runtime";
 import { copyToClipboard } from "../lib/clipboard";
 // 回退的文案与"默认发哪个 mode"与桌面端共用一份：回退不可撤销，两端不能各说一套。
@@ -17,6 +17,7 @@ import type { Ask, ConversationCheckpoint, ConversationModels, ConversationUsage
 import { conversationContextView } from "../lib/utils";
 import { coalesceRefresh } from "../lib/refresh-coalesce";
 import { MessageAttachmentPicker } from "../features/files/MessageAttachments";
+import { PromptOptimizationButton, PromptOptimizationNotice, usePromptOptimization } from "../features/conversation/PromptOptimization";
 import { attachmentMessageBody, mergeMessageAttachments } from "../features/files/message-attachment-model";
 import { AgentLogo } from "../components/AgentLogo";
 import { ConversationContextReadout } from "../components/ConversationContextReadout";
@@ -33,7 +34,7 @@ import { desktopServiceView, heartbeatAgoText, refreshDesktopStatusMessage, shor
 import { cloudClientWaitMs } from "../features/remote/cloud-budget";
 import { snapshotRequestPath } from "../features/remote/snapshot-request";
 import { hasOtherPendingMessages, mergeSnapshotPendingMessages, pendingMessageMatches } from "../features/remote/snapshot-pending-message-merge";
-import { mergeSnapshotRealtimeMessages } from "../features/remote/snapshot-realtime-merge";
+import { mergeSnapshotRealtimeMessages, preserveMessageMedia } from "../features/remote/snapshot-realtime-merge";
 import { mergeSnapshotStreamingMessages, updateSnapshotStreamingMessage } from "../features/remote/snapshot-streaming-merge";
 import { createStderrBatch, restoreCachedStderr } from "../features/remote/stderr-batch";
 import { mergeSnapshotNotices, mergeStderrEvents, type StderrEvent } from "../features/remote/snapshot-notice-merge";
@@ -99,6 +100,11 @@ import { checkMobileUpdate, type MobileUpdateState } from "../features/updater/m
 // 所以"少这一行"在真机看不出来 —— 但任何绕过 main.tsx 的入口（预览夹具、单页测试）
 // 都会渲染出裸的 pre / blockquote / 复制按钮。页面自包含更稳。
 import "../markdown.css";
+import "../components/conversation-media.css";
+import { ConversationMedia, ConversationMediaSource, MediaLink } from "../components/ConversationMedia";
+import { MarkdownImage } from "../components/ConversationMessage";
+import { ErrorCopyButton } from "../components/ErrorCopyButton";
+import { mediaParts } from "../lib/conversation-media";
 import "./mobile-remote.css";
 // 运行指示器的 7 变体动画（与桌面会话页共用一份变体 CSS，见 lib/run-indicator.ts）。
 import "../run-indicator.css";
@@ -113,7 +119,7 @@ type Instance = { instanceId: string; name: string; status: string; lastAgentSeq
 // `.toLowerCase()`"的直取都会被编译期挡下，而不是等到真机上整页白屏（2026-09-18 复查收紧）。
 // 历史上这里是 `string`，而 `taskSummary` 里那句直取的 `title.trim()` 真炸过（有实测复现）。
 type Task = { id: string; title: string | null; description?: string | null; priority: string; status: string; updatedAt: string };
-type Message = { id: string; runId?: string; clientRequestId?: string; role: "user" | "assistant"; content: string; createdAt: string; attachments?: MessageAttachment[] };
+type Message = { parentToolUseId?: string; parts?: import("../lib/types").ContentPart[]; id: string; runId?: string; clientRequestId?: string; role: "user" | "assistant"; content: string; createdAt: string; attachments?: MessageAttachment[] };
 // Notice 是"运行过程"而非"对话内容"：API 重试、上下文压缩、后台任务、执行失败。
 // 手机端原先只转发 user/assistant 消息，这类事件在到达时被直接丢弃，于是电脑上
 // 已经显示"重试中 / 正在压缩上下文 / 执行失败"，手机端却像卡住了一样什么都没有。
@@ -157,6 +163,7 @@ type RemoteSkill = { name: string; description: string; agent: string; env: stri
 type ProjectEnvironment = "windows" | "wsl" | "remote-linux";
 type Project = { id: string; name: string; runner: string; environment?: ProjectEnvironment; running?: boolean; gitBranch: string; tasks: Task[]; conversations: RemoteConversation[]; skills?: RemoteSkill[]; agentStatuses?: RemoteAgentStatus[]; agentProbeOk?: boolean; agentProbePending?: boolean; agentProbeError?: string };
 type Snapshot = { snapshotRevision: number; observedAt: string; projects: Project[]; shortcuts?: RemoteShortcut[] };
+type DeviceSnapshot = { value: Snapshot; instanceID: string; deviceEpoch: number };
 type CommandState = { commandId: string; status: string; result?: unknown };
 type AcceptedCommand = { commandId: string; status: string };
 type TaskCommandOutcome = { commandId: string; settled: boolean; result: unknown; error: string };
@@ -309,7 +316,7 @@ function conversationAgentLabel(agentId: string): string {
 function mergeRemoteMessages(...sets: ReadonlyArray<Message[]>): Message[] {
   const byID = new Map<string, Message>();
   for (const messages of sets) {
-    for (const message of messages) byID.set(message.id, message);
+    for (const message of messages) byID.set(message.id, preserveMessageMedia(message, byID.get(message.id)));
   }
   return [...byID.values()].sort((left, right) => {
     const byTime = (Date.parse(left.createdAt) || 0) - (Date.parse(right.createdAt) || 0);
@@ -346,7 +353,7 @@ function remoteHistoryMessages(value: unknown): Message[] {
     if (!item || typeof item.id !== "string" || typeof item.content !== "string" || (item.role !== "user" && item.role !== "assistant")) return [];
     // 工具调用的内部子消息不属于用户可继续阅读的对话正文。
     if (typeof item.parentToolUseId === "string" && item.parentToolUseId) return [];
-    return [{ id: item.id, runId: typeof item.runId === "string" ? item.runId : undefined, clientRequestId: typeof item.clientRequestId === "string" ? item.clientRequestId : undefined, role: item.role, content: item.content, attachments: remoteAttachments(item.attachments), createdAt: typeof item.createdAt === "string" ? item.createdAt : "" }];
+    return [{ id: item.id, runId: typeof item.runId === "string" ? item.runId : undefined, clientRequestId: typeof item.clientRequestId === "string" ? item.clientRequestId : undefined, role: item.role, content: item.content, parts: mediaParts(item.parts), attachments: remoteAttachments(item.attachments), createdAt: typeof item.createdAt === "string" ? item.createdAt : "" }];
   });
 }
 
@@ -969,11 +976,12 @@ function MobileInlineCode({ className, children, onOpenFile }: { className?: str
 }
 
 const MobileMessageMarkdown = memo(function MobileMessageMarkdown({ message, onOpenFile }: { message: Message; onOpenFile: (path: string) => void }) {
-  const body = mobileMessageBody(message);
+  const body = message.role === "assistant" ? message.content : mobileMessageBody(message);
   if (isOversizedPlainTextMessage(body)) return <LargeMessageText content={body} />;
   return <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{
     ...markdownCodeComponents,
-    a: ({ href, children }) => <MobileMarkdownLink href={href}>{children}</MobileMarkdownLink>,
+    img: ({ src, alt }) => <MediaLink path={src} parts={message.parts} fallback={<MarkdownImage src={src} alt={alt} />}>{alt}</MediaLink>,
+    a: ({ href, children }) => <MediaLink path={href} parts={message.parts} fallback={<MobileMarkdownLink href={href}>{children}</MobileMarkdownLink>}>{children}</MediaLink>,
     code: ({ className, children }) => <MobileInlineCode className={className} onOpenFile={onOpenFile}>{children}</MobileInlineCode>,
   }}>{body}</ReactMarkdown>;
 });
@@ -1108,11 +1116,18 @@ export default function MobileRemotePage() {
   } = useRemoteDevices();
   const [mobileUpdate, setMobileUpdate] = useState<MobileUpdateState | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
-  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+  const [deviceSnapshot, setDeviceSnapshot] = useState<DeviceSnapshot | null>(null);
+  const setSnapshot = useCallback((update: null | ((value: Snapshot) => Snapshot | null)) => {
+    setDeviceSnapshot((previous) => {
+      if (!previous || !update) return null;
+      const value = update(previous.value);
+      return value === previous.value ? previous : value ? { ...previous, value } : null;
+    });
+  }, []);
+  const [snapshotError, setSnapshotError] = useState("");
   // Realtime callbacks stay registered across snapshot refreshes. Keep the
   // latest snapshot available without recreating the SSE subscription.
   const snapshotRef = useRef<Snapshot | null>(null);
-  snapshotRef.current = snapshot;
   const checkpointVisibilityRef = useRef(new Map<string, RealtimeCheckpointVisibility>());
   const historyCheckpointVisibilityRef = useRef(new Map<string, RealtimeCheckpointVisibility>());
   // RPC 成功到 Agent 上传新快照之间，云端仍可能返回激活前的旧版本。记录这次
@@ -1706,6 +1721,9 @@ export default function MobileRemotePage() {
     },
     reportError: setError,
   });
+  // 设备切换和快照提交可能分开渲染。仅在选中同一设备时使用其项目数据。
+  const snapshot = deviceSnapshot?.deviceEpoch === deviceEpoch && deviceSnapshot.instanceID === instanceID ? deviceSnapshot.value : null;
+  snapshotRef.current = snapshot;
 
   const noticeBatch = useMemo(() => createStderrBatch<RemoteNotice>((parsed) => {
     const pendingNotices = pendingNoticesRef.current;
@@ -1767,8 +1785,8 @@ export default function MobileRemotePage() {
       };
     },
     mergeSnapshot: mergeLoadedSnapshot,
-    setSnapshot,
-    reportError: setError,
+    setSnapshot: (value, target) => { setDeviceSnapshot({ value, instanceID: target, deviceEpoch }); setSnapshotError(""); },
+    reportError: setSnapshotError,
     readCache: (target) => localStorage.getItem(`milevia.snapshot.${target}`),
     writeCache: (target, value) => localStorage.setItem(`milevia.snapshot.${target}`, JSON.stringify(value)),
     unavailableMessage: "无法加载项目快照",
@@ -1804,6 +1822,7 @@ export default function MobileRemotePage() {
   useEffect(() => {
     resetSnapshotRevision();
     setSnapshot(null);
+    setSnapshotError("");
     // These maps are scoped to the selected desktop instance. Retaining them
     // across a logout or instance switch can make a coincidentally reused
     // conversation ID appear to be processing in the new instance.
@@ -1813,6 +1832,7 @@ export default function MobileRemotePage() {
     finishedStreamRunsRef.current.clear();
     pendingNoticesRef.current.clear();
     checkpointVisibilityRef.current.clear();
+    pendingSharedConversationRef.current = null;
     // 待确认的任务改动同样按实例隔离：换一台电脑之后，上一台那份"本地已生效、
     // 还没被确认"的改动不能再叠到新电脑的快照上。
     clearPendingTasks();
@@ -1935,8 +1955,9 @@ export default function MobileRemotePage() {
         return true;
       }
       if ((event.type === "user.message" || event.type === "assistant.message") && typeof payload.id === "string" && typeof payload.conversationId === "string" && typeof payload.content === "string") {
+        if (event.type === "assistant.message" && payload.parentToolUseId) return true;
         const role: Message["role"] = event.type === "assistant.message" ? "assistant" : "user";
-        const realtimeMessage: Message = { id: payload.id, runId: payload.runId, clientRequestId: typeof payload.clientRequestId === "string" ? payload.clientRequestId : undefined, role, content: payload.content, attachments: remoteAttachments(payload.attachments), createdAt: payload.createdAt || event.createdAt || new Date().toISOString() };
+        const realtimeMessage: Message = { id: payload.id, runId: payload.runId, clientRequestId: typeof payload.clientRequestId === "string" ? payload.clientRequestId : undefined, role, content: payload.content, parts: mediaParts(payload.parts), attachments: remoteAttachments(payload.attachments), createdAt: payload.createdAt || event.createdAt || new Date().toISOString() };
         realtimeMessagesRef.current.set(realtimeMessage.id, { conversationId: payload.conversationId, message: realtimeMessage, revision: snapshotRevisionRef.current });
         if (realtimeMessagesRef.current.size > 500) {
           const oldest = realtimeMessagesRef.current.keys().next().value;
@@ -2073,14 +2094,15 @@ export default function MobileRemotePage() {
   });
   const instance = instances.find((item) => item.instanceId === instanceID);
   const instanceResolved = Boolean(instance);
-  useEffect(() => { void loadSnapshot({ cacheOnly: !instanceResolved }); }, [instanceID, instanceResolved, deviceEpoch, loadSnapshot]);
+  useEffect(() => { void loadSnapshot({ cacheOnly: !instanceResolved, cacheFirst: !snapshotRef.current }); }, [instanceID, instanceResolved, deviceEpoch, loadSnapshot]);
   // CLI 探测在电脑端后台进行，不会产生业务事件，因此快照版本号不一定变化。
   // 检测期间显式绕过版本短路，等状态到齐就立刻停下，避免把“尚未检测”长期显示成不可用。
+  const agentProbePending = snapshot?.projects.some((item) => mobileAgentProbePending(item)) ?? false;
   useEffect(() => {
-    if (!snapshot?.projects.some((item) => mobileAgentProbePending(item))) return;
-    const timer = window.setTimeout(() => { void loadSnapshot({ force: true, silent: true }); }, 3000);
-    return () => window.clearTimeout(timer);
-  }, [loadSnapshot, snapshot]);
+    if (!agentProbePending || !documentVisible || !instanceResolved) return;
+    const timer = window.setInterval(() => { void loadSnapshot({ force: true, silent: true, background: true }); }, 3000);
+    return () => window.clearInterval(timer);
+  }, [agentProbePending, deviceEpoch, documentVisible, instanceID, instanceResolved, loadSnapshot]);
   useEffect(() => {
     let cancelled = false;
     if (!pairingURL) {
@@ -2275,15 +2297,17 @@ export default function MobileRemotePage() {
     return () => { cancelled = true; window.clearInterval(timer); };
   }, [agentEnrollWaiting, loadAgentStatus]);
 
-  const remoteConversationRPC = useCallback((projectID: string, conversationID: string, op: string, params: Record<string, string>, timeoutMs: number) =>
+  const remoteConversationRPC = useCallback((projectID: string, conversationID: string, op: string, params: Record<string, string>, timeoutMs: number, signal?: AbortSignal) =>
     cloud<MobileRpcReply>(`/v1/instances/${encodeURIComponent(instanceID)}/rpc`, {
       method: "POST",
       body: JSON.stringify({ op, projectId: projectID, conversationId: conversationID || undefined, params, timeoutMs }),
+      signal,
     }, undefined, timeoutMs).then(localizeRpcReply), [instanceID]);
   const {
     pages: historyPages,
     directory: historyDirectory,
     directoryProjectID: historyDirectoryProjectID,
+    directoryCursor: historyDirectoryCursor,
     directoryLoading: historyDirectoryLoading,
     directoryError: historyDirectoryError,
     load: loadConversationHistory,
@@ -2293,7 +2317,7 @@ export default function MobileRemotePage() {
     instanceID,
     activeToken: token,
     deviceEpoch,
-    projectID: selectedProject,
+    projectID: mobileView === "conversation" ? selectedProject : "",
     readToken: readActiveToken,
     request: remoteConversationRPC,
     messages: remoteHistoryMessages,
@@ -2409,8 +2433,9 @@ export default function MobileRemotePage() {
   const conversations = useMemo(() => {
     const directory = historyDirectoryProjectID === project?.id ? historyDirectory || [] : [];
     const snapshotByID = new Map(snapshotConversations.map((item) => [item.id, item]));
-    const directoryIDs = new Set(directory.map((item) => item.id));
-    const entries = [...directory, ...snapshotConversations.filter((item) => !directoryIDs.has(item.id))];
+    // 翻页间隔内会话活跃时间可能变动，按 ID 合并跨页重复的条目。
+    const directoryByID = new Map(directory.map((item) => [item.id, item]));
+    const entries = [...directoryByID.values(), ...snapshotConversations.filter((item) => !directoryByID.has(item.id))];
     return entries.map((item): RemoteConversation => {
       const snapshotItem = snapshotByID.get(item.id);
       const cached = historyPages[item.id];
@@ -2433,6 +2458,7 @@ export default function MobileRemotePage() {
     });
   }, [historyDirectory, historyDirectoryProjectID, historyPages, project?.id, snapshotConversations]);
   const conversation = conversations.find((item) => item.id === selectedConversation) || conversations.find((item) => item.isCurrent) || conversations[0];
+  const conversationHistoryPage = conversation ? historyPages[conversation.id] : undefined;
   // selectedConversation 仅保留页面过渡状态。服务端 isCurrent 是跨端权威值：
   // 桌面端或另一台手机切换后，下一份快照必须覆盖本机旧选择。
   useEffect(() => {
@@ -2457,16 +2483,16 @@ export default function MobileRemotePage() {
   //
   // 会话还是"本地已建好、电脑端没分配真 id"时**不能**把它的 id 传下去：
   // 服务端要按这个 id 去查工作区，查不到会让整个子视图报错。这时退回项目共享工作区。
-  const projectRPC = useCallback((op: string, params: unknown, timeoutMs?: number, signal?: AbortSignal, conversationID?: string) =>
+  const projectRPC = useCallback((op: string, params: unknown, timeoutMs?: number, signal?: AbortSignal, conversationID?: string, cancelOnDisconnect?: boolean) =>
     cloud<MobileRpcReply>(`/v1/instances/${encodeURIComponent(instanceID)}/rpc`, {
       method: "POST",
-      body: JSON.stringify({ op, projectId: project?.id ?? "", conversationId: conversationID || undefined, params, timeoutMs }),
+      body: JSON.stringify({ op, projectId: project?.id ?? "", conversationId: conversationID || undefined, params, timeoutMs, cancelOnDisconnect }),
       signal,
     }, undefined, timeoutMs).then(localizeRpcReply), [instanceID, project?.id]);
   const rpcTransport = useMemo(() => {
     const conversationID = conversation && !conversationPending ? conversation.id : "";
-    return (op: string, params: unknown, timeoutMs?: number, signal?: AbortSignal) =>
-      projectRPC(op, params, timeoutMs, signal, conversationID);
+    return (op: string, params: unknown, timeoutMs?: number, signal?: AbortSignal, cancelOnDisconnect?: boolean) =>
+      projectRPC(op, params, timeoutMs, signal, conversationID, cancelOnDisconnect);
   }, [projectRPC, conversation?.id, conversationPending]);
 
   // ── 会话回退（节点）───────────────────────────────────────────────────────
@@ -2500,27 +2526,40 @@ export default function MobileRemotePage() {
     }
     if (result.refresh || result.refreshCheckpoints) void loadCheckpoints();
   });
+  const activationScopeKey = JSON.stringify([instanceID, token, deviceEpoch, selectedProject, mobileView]);
+  const activationScopeRef = useRef({ key: activationScopeKey, request: 0 });
+  if (activationScopeRef.current.key !== activationScopeKey) activationScopeRef.current = { key: activationScopeKey, request: 0 };
+  const activationScope = activationScopeRef.current;
   const activateSharedConversation = useCallback(async (projectID: string, conversationID: string) => {
-    if (!projectID || !conversationID || isPendingConversationID(conversationID)) return false;
-    const reply = await remoteConversationRPC(projectID, conversationID, "conversation.activate", {}, 20_000);
-    if (!reply.ok) throw new Error(reply.error || "无法切换当前会话");
-    pendingSharedConversationRef.current = { projectID, conversationID, snapshotRevision: snapshotRevisionRef.current };
-    setSelectedProject(projectID);
-    setSelectedConversation(conversationID);
-    // 激活已在电脑端提交；立即读取权威快照，不等后台轮询。
-    void loadSnapshot({ force: true, silent: true });
-    return true;
-  }, [loadSnapshot, remoteConversationRPC]);
+    if (!projectID || !conversationID || isPendingConversationID(conversationID) ||
+      activationScopeRef.current !== activationScope || readActiveToken() !== token) return false;
+    const request = ++activationScope.request;
+    const stillCurrent = () => activationScopeRef.current === activationScope && activationScope.request === request && readActiveToken() === token;
+    try {
+      const reply = await remoteConversationRPC(projectID, conversationID, "conversation.activate", {}, 20_000);
+      if (!stillCurrent()) return false;
+      if (!reply.ok) throw new Error(reply.error || "无法切换当前会话");
+      pendingSharedConversationRef.current = { projectID, conversationID, snapshotRevision: snapshotRevisionRef.current };
+      setSelectedProject(projectID);
+      setSelectedConversation(conversationID);
+      // 激活已在电脑端提交；立即读取权威快照。
+      void loadSnapshot({ force: true, silent: true });
+      return true;
+    } catch (cause) {
+      if (!stillCurrent()) return false;
+      throw cause;
+    }
+  }, [activationScope, loadSnapshot, remoteConversationRPC, token]);
 
   useEffect(() => {
-    if (conversationHistoryOpen && project?.id) void loadConversationDirectory(project.id);
-  }, [conversationHistoryOpen, loadConversationDirectory, project?.id]);
+    if (mobileView === "conversation" && conversationHistoryOpen && project?.id) void loadConversationDirectory(project.id);
+  }, [conversationHistoryOpen, loadConversationDirectory, mobileView, project?.id]);
   useEffect(() => {
-    if (!project?.id || !conversation || conversationPending) return;
-    const page = historyPages[conversation.id];
+    if (mobileView !== "conversation" || !project?.id || !conversation || conversationPending) return;
+    const page = conversationHistoryPage;
     if (page && (page.loading || page.error || !conversation.messagesVisibleAfter || page.messagesVisibleAfter === conversation.messagesVisibleAfter)) return;
     void loadConversationHistory(project.id, conversation.id);
-  }, [conversation, conversationPending, historyPages, loadConversationHistory, project?.id]);
+  }, [conversation, conversationHistoryPage, conversationPending, loadConversationHistory, mobileView, project?.id]);
   // 文件适配器**持有缓存**（内容 + 子树），所以绝不能在每次渲染时重建 ——
   // 重建就是缓存清零，用户在目录里点两下会不停重新拉取。
   const filesAdapter = useMemo(() => createMobileFsRequest({ transport: rpcTransport, prefetch: true }), [rpcTransport]);
@@ -2692,6 +2731,18 @@ export default function MobileRemotePage() {
   const visibleUsage = contextUsage?.scope === usageScope ? contextUsage : null;
   const usageOffline = instance?.status === "offline" || instance?.status === "machine_offline";
   const contextView = conversationContextView(visibleUsage?.usage ?? null, conversationProcessing, usageOffline || Boolean(visibleUsage?.failed));
+  const promptOptimization = usePromptOptimization({
+    scope: mobileView === "conversation" && !filesOpen && !gitOpen && !conversation?.isOrchestration &&
+      usageConversationID && (!selectedConversation || selectedConversation === usageConversationID) ? usageScope : "",
+    draft: messageDraft,
+    readDraft: () => messageInputRef.current?.value ?? "",
+    writeDraft: setMessageDraft,
+    request: async (text, signal) => {
+      const reply = await rpcTransport("conversation.optimizePrompt", { text }, promptOptimizationTimeoutMs, signal, true);
+      if (!reply.ok) throw new Error(reply.error || "提示词优化失败。");
+      return asRecord(reply.data).text;
+    },
+  });
   useEffect(() => {
     if (!mobileApp || mobileView !== "conversation" || filesOpen || gitOpen || !documentVisible || !token || !instanceID || !usageConversationID || usageOffline) return;
     const controller = new AbortController();
@@ -3003,11 +3054,15 @@ export default function MobileRemotePage() {
   }, []);
 
   // 通知监听与连接由常驻 Provider 持有；快照到达后再认领跳转。
+  const notificationTarget = mobileNotifications?.pendingTarget;
+  const clearNotificationTarget = mobileNotifications?.clearTarget;
+  const notificationProject = snapshot && notificationTarget?.instanceId === instanceID
+    ? pickNotificationProject(projects, notificationTarget)
+    : undefined;
   useEffect(() => {
-    const target = mobileNotifications?.pendingTarget;
-    if (!target) return;
-    const targetDevice = devices.find((item) => item.instanceId === target.instanceId && !item.revoked);
-    if (!targetDevice) { mobileNotifications.clearTarget(); return; }
+    if (!notificationTarget) return;
+    const targetDevice = devices.find((item) => item.instanceId === notificationTarget.instanceId && !item.revoked);
+    if (!targetDevice) { clearNotificationTarget?.(); return; }
     if (targetDevice.token !== token) {
       activateDevice(targetDevice.token);
       setSnapshot(null);
@@ -3015,12 +3070,10 @@ export default function MobileRemotePage() {
       void loadInstances();
       return;
     }
-    if (target.instanceId !== instanceID) return;
-    const projectValue = pickNotificationProject(projects, target);
-    if (!projectValue) return;
-    mobileNotifications.clearTarget();
-    applyNotificationTarget(projectValue, target.conversationId);
-  }, [mobileNotifications?.pendingTarget, devices, token, instanceID, projects, activateDevice, clearInstances, loadInstances]);
+    if (!notificationProject) return;
+    clearNotificationTarget?.();
+    applyNotificationTarget(notificationProject, notificationTarget.conversationId);
+  }, [notificationTarget, clearNotificationTarget, notificationProject, devices, token, activateDevice, clearInstances, loadInstances]);
 
   // Normalize an older cached snapshot as well as network responses. This
   // keeps revision comparisons numeric during offline recovery.
@@ -3356,11 +3409,12 @@ export default function MobileRemotePage() {
   const scanLiveNative = scanning && nativeScanPlatform;
 
   useEffect(() => {
+    if (notificationProject || (!snapshot && notificationTarget)) return;
     if (!selectedProject || projects.some((item) => item.id === selectedProject)) return;
     setSelectedProject("");
     setSelectedConversation("");
     exitConversationView();
-  }, [projects, selectedProject]);
+  }, [notificationProject, notificationTarget, projects, selectedProject, snapshot]);
   useEffect(() => {
     // ⚠️ 新建会话那条链路上，`selectedConversation` 会从**本地临时 id** 换成电脑端**真 id**
     // （见 resolvePendingConversation）。那一次不是"换会话"：用户还停在同一条会话上，
@@ -4859,10 +4913,7 @@ export default function MobileRemotePage() {
       setStoppingConversation(false);
       if (outcome.kind === "needs-force") { if (stillOnConversation) setStopConfirmTarget(target); return; }
       if (outcome.kind === "failed") { if (stillOnConversation) setError(outcome.message); return; }
-      // 这一趟什么都没停。顺序在这里是**必须的**：loadSnapshot 的第一句就是 setError("")
-      // （它在第一个 await 之前，所以是同步跑完的），把它写在 setError 之后等于同一拍里
-      // 又清一次 —— React 批处理后只剩后者，用户一个字都看不到（这是最容易写错的一处，
-      // 界面上表现为"点了停止，什么也没说"）。
+      // 同步当前状态，同时给出这次停止操作的回执。
       void loadSnapshot({ force: true });
       if (stillOnConversation) setError(conversationStopIdleMessage(outcome));
     } catch (cause) {
@@ -5089,9 +5140,7 @@ export default function MobileRemotePage() {
       createdAt: new Date().toISOString(),
       commandId: "",
       // 交棒要等快照版本号真的前进过（见 PendingConversation.seenRevision）。
-      // 取**当前这份快照对象**的版本号，而不是 `snapshotRevisionRef`：断网时页面会回落到
-      // localStorage 缓存（那条路径只 setSnapshot、不动 ref），两者会分叉，而 SSE 塞进会话
-      // 的正是当前这份快照 —— 拿 ref 比就会把"没前进"误判成"前进过"。
+      // 以用户发起操作时已经显示的快照为基线。
       seenRevision: snapshot?.snapshotRevision ?? snapshotRevisionRef.current,
     });
     markPendingConversationsChanged();
@@ -5388,6 +5437,7 @@ export default function MobileRemotePage() {
   // 换会话要清的浮层由 `[selectedProject, selectedConversation]` 那条 effect 统一处理，这里不重写。
   function applyNotificationTarget(projectValue: Project, _conversationId: string) {
     setSelectedProject(projectValue.id);
+    setConversationHistoryOpen(false);
     // 通知仅定位项目。当前会话是跨端共享状态，不能让一条旧通知把所有设备
     // 拉回它所属的历史会话；进入项目后一律读取服务端当前会话。
     const target = projectValue.conversations?.find((entry) => entry.isCurrent)
@@ -5749,6 +5799,7 @@ export default function MobileRemotePage() {
         三态（等待/成功/失败）各自有视觉，不再是一行 12px 绿字。 */}
     {!showMobilePairing && pairingNotice && (!mobileApp || mobileView === "projects") && pairingNoticeBox}
     {error && <div className="mobile-error" role="alert">{error}</div>}
+    {mobileView === "conversation" && snapshotError && <div className="mobile-error" role="alert">{snapshotError}</div>}
     {!tasksOpen && taskNoticeText && <div className="mobile-error" role="alert">{taskNoticeText}</div>}
     {rewindError?.scope === rewindScope && <div className="mobile-error" role="alert">{rewindError.message}</div>}
     {rewinding && <p className="mobile-pairing-notice" role="status">正在等待电脑端回退结果…</p>}
@@ -5907,9 +5958,10 @@ export default function MobileRemotePage() {
         留在屏上就是"「选择项目」+ 一行『暂无项目或电脑尚未同步』"的空标题，而上面那张空态卡
         已经把"接下来该干什么"说清楚了。拖拽排序也要它（没有卡片就没有顺序可排）。 */}
     {mobileApp && mobileView === "projects" && !showPairingStart && <><section className="mobile-project-picker" ref={projectPickerRef} onPointerDown={onProjectPointerDown}>
-      <div className="mobile-section-heading"><h2>选择项目</h2><span>{snapshot ? `${projects.length} 个项目` : "加载中"}</span></div>
+      <div className="mobile-section-heading"><h2>选择项目</h2><span>{snapshot ? `${projects.length} 个项目` : snapshotError || error ? "同步失败" : "加载中"}</span></div>
       {dragHint && canSortProjects && <p className="mobile-project-drag-hint">长按卡片调整顺序</p>}
-      {projects.length === 0 ? <p className="mobile-empty">暂无项目或电脑尚未同步。</p> : <div className="mobile-project-grid">{orderedProjects.map((item) => <MobileProjectChoice key={item.id} item={item} busy={busy} isDragSlot={draggingProjectId === item.id} open={openMobileProject} />)}</div>}
+      {projects.length === 0 ? <p className="mobile-empty">{snapshot ? "暂无项目。" : snapshotError || error || "正在同步项目…"}</p> : <div className="mobile-project-grid">{orderedProjects.map((item) => <MobileProjectChoice key={item.id} item={item} busy={busy} isDragSlot={draggingProjectId === item.id} open={openMobileProject} />)}</div>}
+      {snapshot && snapshotError && <p className="mobile-empty" role="status">{snapshotError}</p>}
     </section>{draggingProject && <div className={`card-drag-ghost${projectLifted ? " is-lifted" : ""}`} ref={projectDragGhostRef} aria-hidden="true"><div className="card-drag-ghost-inner"><MobileProjectChoice item={draggingProject} busy={false} open={openMobileProject} ghost /></div></div>}</>}
     {/* 解绑是不可逆动作（云端吊销这台手机的令牌），复用任务弹层那一套视觉，不另造一套。 */}
     {confirmUnbind && <div className="mobile-task-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="mobile-unbind-title"><section className="mobile-task-modal mobile-task-delete-modal"><header><h2 id="mobile-unbind-title">解除绑定</h2><button type="button" onClick={() => setConfirmUnbind("")} disabled={busy} aria-label="关闭">×</button></header><p>这台手机将失去对「{deviceDisplayName({ alias: confirmUnbindRecord?.alias || "", name: confirmUnbindRecord?.name || instance?.name || "当前电脑" })}」的访问权限，需要重新扫码配对才能恢复。</p><footer><button type="button" onClick={() => setConfirmUnbind("")} disabled={busy}>取消</button><button type="button" className="mobile-task-delete-confirm" onClick={() => void confirmUnbindDevice()} disabled={busy}>确认解除</button></footer></section></div>}
@@ -6021,7 +6073,22 @@ export default function MobileRemotePage() {
       initialPath={filesInitialPath}
       onInitialPathConsumed={() => setFilesInitialPath(null)}
     /></section>}
-    {mobileApp && mobileView === "conversation" && project && !subHeaderActive && <section className="mobile-conversation"><div className="mobile-message-list" ref={messageListRef} data-empty={showConversationEmpty ? "true" : undefined}>{conversationTimeline.length ? conversationTimeline.map((entry, index) => entry.kind === "message" ? <article className={`mobile-message ${entry.message.role}`} key={entry.key} data-group={messageGroups.get(entry.key)} data-transient={isTransientMessage(entry.message) ? "true" : undefined} data-arrive={arrivingKeys.includes(entry.key) ? "true" : undefined} data-actions={messageActionId === entry.message.id ? "open" : undefined} onAnimationEnd={(event) => { if (event.target === event.currentTarget) clearArriving(entry.key); }}><div className="mobile-message-head"><small>{entry.message.role === "user" ? "我" : "Agent"} · {messageTime(entry.message.createdAt)}{isStreamingMessage(entry.message) && <span className="mobile-message-writing" role="img" aria-label="正在写入"><i aria-hidden="true" /><i aria-hidden="true" /><i aria-hidden="true" /></span>}</small><div className="mobile-message-head-actions">{messageActionId === entry.message.id && <div className="mobile-message-actions" id={`mobile-message-actions-${index}`} ref={messageActionsRef} role="group" aria-label={`${entry.message.role === "user" ? "我" : "Agent"}这条消息的操作${isTransientMessage(entry.message) ? `（${transientReason(entry.message, "row")}）` : ""}`}><button type="button" className="mobile-message-action-icon" data-copy-state={messageCopyState} aria-label={messageCopyState === "copied" ? "已复制到剪贴板" : messageCopyState === "failed" ? "复制失败，请重试" : "复制这条消息"} title="复制 Markdown 原文" onClick={() => void copyMessageBody(mobileMessageBody(entry.message))}><MessageActionIcon kind={messageCopyState === "idle" ? "copy" : messageCopyState} /></button><span className="mobile-message-action-status" role="status" aria-live="polite">{messageCopyState === "copied" ? "已复制到剪贴板" : messageCopyState === "failed" ? "复制失败，请检查剪贴板权限" : ""}</span><button type="button" className="mobile-message-action-icon" disabled={isTransientMessage(entry.message)} aria-label={`引用${entry.message.role === "user" ? "我" : "Agent"}这条消息到输入框`} title={isTransientMessage(entry.message) ? transientReason(entry.message, "quote") : "引用到输入框"} onClick={() => quoteMessage({ id: entry.message.id, role: entry.message.role, content: mobileMessageBody(entry.message) })}><MessageActionIcon kind="quote" /></button>{entry.message.role === "user" && <button type="button" className="mobile-message-action-icon" disabled={isTransientMessage(entry.message)} aria-label="把这条消息的原文填回输入框" title={isTransientMessage(entry.message) ? transientReason(entry.message, "resend") : "填回输入框，改完再发"} onClick={() => resendAttachedMessage(entry.message)}><MessageActionIcon kind="resend" /></button>}{entry.message.role === "user" && checkpointByRun.has(entry.message.runId || "") && <button type="button" className="mobile-message-action-icon" disabled={conversationProcessing || rewinding} aria-label="回退到这一轮结束时" title={conversationProcessing ? "这条会话正在跑，等这一轮结束后再回退" : rewindHint(checkpointByRun.get(entry.message.runId || "")!, rewindDiscardedTurns(checkpointByRun.get(entry.message.runId || "")!)) || "回退到这一轮结束时（代码与对话都回到这一刻）"} onClick={() => { const target = checkpointByRun.get(entry.message.runId || ""); closeMessageActions(); if (target) setRewindTarget({ checkpoint: target, mode: rewindPrimaryMode(target) }); }}><MessageActionIcon kind="rewind" /></button>}</div>}<button type="button" className="mobile-message-more" aria-expanded={messageActionId === entry.message.id} aria-controls={messageActionId === entry.message.id ? `mobile-message-actions-${index}` : undefined} aria-label={`${entry.message.role === "user" ? "我" : "Agent"}这条消息的操作`} title="更多操作" onClick={(event) => { if (messageActionId === entry.message.id) { closeMessageActions(); return; } openMessageActions(event.currentTarget, entry.message.id); }}>⋯</button></div></div><div className="mobile-message-markdown markdown"><MobileMessageMarkdown message={entry.message} onOpenFile={openMessageFile} /></div></article> : <article className={`mobile-notice mobile-notice-${entry.notice.variant}${entry.notice.state ? ` mobile-notice-${entry.notice.state}` : ""}`} key={entry.key} data-arrive={arrivingKeys.includes(entry.key) ? "true" : undefined} onAnimationEnd={(event) => { if (event.target === event.currentTarget) clearArriving(entry.key); }}><span className="mobile-notice-icon" aria-hidden="true">{noticeIcons[entry.notice.variant]}</span><div className="mobile-notice-text"><strong>{entry.notice.title}</strong>{entry.notice.detail && <small>{entry.notice.detail}</small>}{entry.notice.rawOutput && <details className="cli-output-details"><summary>查看 CLI 原始输出</summary><small>{entry.notice.rawOutput}</small></details>}</div>{noticeTime(entry.notice.createdAt) && <time className="mobile-notice-time">{noticeTime(entry.notice.createdAt)}</time>}</article>) : conversationEmpty}{conversationProcessing && runIndicatorVariant && <div className="mobile-agent-processing">{/* 裸行三格（2026-10-13 定稿）：动画图形位 / 阶段词 / 阶段计时，判据分别在
+    {mobileApp && mobileView === "conversation" && project && !subHeaderActive && <section className="mobile-conversation"><div className="mobile-message-list" ref={messageListRef} data-empty={showConversationEmpty ? "true" : undefined}>
+      {conversation && !conversationPending && (conversationHistoryPage?.hasMore || conversationHistoryPage?.loading || conversationHistoryPage?.error) && (
+        <div className="mobile-history-controls">
+          {conversationHistoryPage.error && <span role="status">{conversationHistoryPage.error}</span>}
+          <button className="mobile-history-more" type="button" disabled={conversationHistoryPage.loading}
+            onClick={() => {
+              if (conversationHistoryPage.nextCursor) stickToBottomRef.current = false;
+              void loadConversationHistory(project.id, conversation.id, conversationHistoryPage.nextCursor);
+            }}>
+            {conversationHistoryPage.loading ? "正在读取历史…" : conversationHistoryPage.error ? "重试读取历史" : "加载更早的消息"}
+          </button>
+        </div>
+      )}
+      {conversationTimeline.length ? conversationTimeline.map((entry, index) => entry.kind === "message" ? <article className={`mobile-message ${entry.message.role}`} key={entry.key} data-group={messageGroups.get(entry.key)} data-transient={isTransientMessage(entry.message) ? "true" : undefined} data-arrive={arrivingKeys.includes(entry.key) ? "true" : undefined} data-actions={messageActionId === entry.message.id ? "open" : undefined} onAnimationEnd={(event) => { if (event.target === event.currentTarget) clearArriving(entry.key); }}><div className="mobile-message-head"><small>{entry.message.role === "user" ? "我" : "Agent"} · {messageTime(entry.message.createdAt)}{isStreamingMessage(entry.message) && <span className="mobile-message-writing" role="img" aria-label="正在写入"><i aria-hidden="true" /><i aria-hidden="true" /><i aria-hidden="true" /></span>}</small><div className="mobile-message-head-actions">{messageActionId === entry.message.id && <div className="mobile-message-actions" id={`mobile-message-actions-${index}`} ref={messageActionsRef} role="group" aria-label={`${entry.message.role === "user" ? "我" : "Agent"}这条消息的操作${isTransientMessage(entry.message) ? `（${transientReason(entry.message, "row")}）` : ""}`}><button type="button" className="mobile-message-action-icon" data-copy-state={messageCopyState} aria-label={messageCopyState === "copied" ? "已复制到剪贴板" : messageCopyState === "failed" ? "复制失败，请重试" : "复制这条消息"} title="复制 Markdown 原文" onClick={() => void copyMessageBody(mobileMessageBody(entry.message))}><MessageActionIcon kind={messageCopyState === "idle" ? "copy" : messageCopyState} /></button><span className="mobile-message-action-status" role="status" aria-live="polite">{messageCopyState === "copied" ? "已复制到剪贴板" : messageCopyState === "failed" ? "复制失败，请检查剪贴板权限" : ""}</span><button type="button" className="mobile-message-action-icon" disabled={isTransientMessage(entry.message)} aria-label={`引用${entry.message.role === "user" ? "我" : "Agent"}这条消息到输入框`} title={isTransientMessage(entry.message) ? transientReason(entry.message, "quote") : "引用到输入框"} onClick={() => quoteMessage({ id: entry.message.id, role: entry.message.role, content: mobileMessageBody(entry.message) })}><MessageActionIcon kind="quote" /></button>{entry.message.role === "user" && <button type="button" className="mobile-message-action-icon" disabled={isTransientMessage(entry.message)} aria-label="把这条消息的原文填回输入框" title={isTransientMessage(entry.message) ? transientReason(entry.message, "resend") : "填回输入框，改完再发"} onClick={() => resendAttachedMessage(entry.message)}><MessageActionIcon kind="resend" /></button>}{entry.message.role === "user" && checkpointByRun.has(entry.message.runId || "") && <button type="button" className="mobile-message-action-icon" disabled={conversationProcessing || rewinding} aria-label="回退到这一轮结束时" title={conversationProcessing ? "这条会话正在跑，等这一轮结束后再回退" : rewindHint(checkpointByRun.get(entry.message.runId || "")!, rewindDiscardedTurns(checkpointByRun.get(entry.message.runId || "")!)) || "回退到这一轮结束时（代码与对话都回到这一刻）"} onClick={() => { const target = checkpointByRun.get(entry.message.runId || ""); closeMessageActions(); if (target) setRewindTarget({ checkpoint: target, mode: rewindPrimaryMode(target) }); }}><MessageActionIcon kind="rewind" /></button>}</div>}<button type="button" className="mobile-message-more" aria-expanded={messageActionId === entry.message.id} aria-controls={messageActionId === entry.message.id ? `mobile-message-actions-${index}` : undefined} aria-label={`${entry.message.role === "user" ? "我" : "Agent"}这条消息的操作`} title="更多操作" onClick={(event) => { if (messageActionId === entry.message.id) { closeMessageActions(); return; } openMessageActions(event.currentTarget, entry.message.id); }}>⋯</button></div></div><div className="mobile-message-markdown markdown"><MobileMessageMarkdown message={entry.message} onOpenFile={openMessageFile} /></div>{entry.message.role === "assistant" && <ConversationMediaSource.Provider value={rpcTransport}><ConversationMedia messageId={entry.message.id} parts={entry.message.parts} content={entry.message.content} /></ConversationMediaSource.Provider>}</article> : <article className={`mobile-notice mobile-notice-${entry.notice.variant}${entry.notice.state ? ` mobile-notice-${entry.notice.state}` : ""}`} key={entry.key} data-arrive={arrivingKeys.includes(entry.key) ? "true" : undefined} onAnimationEnd={(event) => { if (event.target === event.currentTarget) clearArriving(entry.key); }}><span className="mobile-notice-icon" aria-hidden="true">{noticeIcons[entry.notice.variant]}</span><div className="mobile-notice-text"><strong>{entry.notice.title}</strong>{entry.notice.detail && <small>{entry.notice.detail}</small>}{entry.notice.rawOutput && <details className="cli-output-details"><summary>查看 CLI 原始输出</summary><small>{entry.notice.rawOutput}</small></details>}
+        {entry.notice.variant === "error" && entry.notice.detail && <ErrorCopyButton detail={entry.notice.detail} rawOutput={entry.notice.rawOutput} />}
+      </div>{noticeTime(entry.notice.createdAt) && <time className="mobile-notice-time">{noticeTime(entry.notice.createdAt)}</time>}</article>) : conversationEmpty}{conversationProcessing && runIndicatorVariant && <div className="mobile-agent-processing">{/* 裸行三格（2026-10-13 定稿）：动画图形位 / 阶段词 / 阶段计时，判据分别在
       lib/run-indicator.ts 与 lib/processing-indicator.ts —— 这一格里**不许再出现任何
       条件判断**，否则就是"服务端算了一套、界面又另判一套"。不加 role="status"：
       计时每秒在变，播报读屏反而成骚扰（图形本就 aria-hidden）。 */}
@@ -6123,14 +6190,15 @@ export default function MobileRemotePage() {
 <div className="mobile-tool-group"><h3>技能<span>{projectSkills.length}</span></h3>{projectSkills.length === 0 ? <p className="mobile-tool-empty">电脑端未发现可用技能。</p> : <div className="mobile-tool-subgroups">{skillGroups.map((group) => <div className="mobile-tool-subgroup" key={group.source}><h4>{group.label}<span>{group.items.length}</span></h4><div className="mobile-tool-chips">{group.items.map((skill) => <button type="button" key={`${group.source}-${skill.name}`} disabled={busy || !conversation} onClick={() => fillSkill(skill)} title={skill.description}>{skill.name}</button>)}</div></div>)}</div>}</div>
 <div className="mobile-tool-group"><h3>输入</h3><div className="mobile-tool-chips"><button type="button" disabled={busy || !conversation} onClick={insertComposerLineBreak}>换行</button><button type="button" disabled={attachmentBusy || (!messageDraft && skillRefs.length === 0 && !quoteRef && messageAttachments.length === 0)} onClick={() => { setMessageDraft(""); setSkillRefs([]); setQuoteRef(null); updateMessageAttachments([]); setComposerToolsOpen(false); }}>清空草稿</button></div></div>
 </section>}<form className="mobile-composer" onSubmit={sendConversationMessage}>
-{conversation && <div className="mobile-composer-context" role="status"><ConversationContextReadout context={contextView} /></div>}
+{conversation && <div className="mobile-composer-context"><span role="status"><ConversationContextReadout context={contextView} /></span><PromptOptimizationButton optimization={promptOptimization} className="mobile-prompt-optimization" disabled={busy || usageOffline || handingOff || rewinding} /></div>}
+<PromptOptimizationNotice optimization={promptOptimization} cancelLabel="取消等待" />
 {messageAttachments.length > 0 && <div className="mobile-skill-refs" aria-label="已添加的附件">{messageAttachments.map((file) => <span className="mobile-skill-ref" key={file.path}>{file.path.split("/").pop()}<button type="button" aria-label={`移除附件 ${file.path}`} onClick={() => updateMessageAttachments(messageAttachments.filter((item) => item.path !== file.path))}>×</button></span>)}</div>}{skillRefs.length > 0 && <div className="mobile-skill-refs" role="group" aria-label="已引用的技能">{skillRefs.map((skill) => <span className="mobile-skill-ref" key={`${skill.source}-${skill.name}`}><span className="mobile-skill-ref-name" title={skill.description || skill.name}>{skill.name}</span><button type="button" className="mobile-skill-ref-remove" title={`移除技能 ${skill.name}`} aria-label={`移除技能 ${skill.name}`} disabled={busy} onClick={() => removeSkillRef(skill)}>×</button></span>)}</div>}
 {/* 被引用的消息（消息操作面板里的「引用到输入框」）：与技能引用同一形态的一行胶囊 ——
     正文留给用户自己写、发送那一刻才展开成引用块。**只挂一条**（见 MessageQuote）。
     正文必须夹列宽 + 单行省略：这里回显的是别人写的内容，长度不可控
     （本文件记过四次的「回显用户输入」坑，第四例就是它）。 */}
 {quoteRef && <div className="mobile-quote-refs" role="group" aria-label="已引用的消息"><span className="mobile-quote-ref"><MessageActionIcon kind="quote" /><span className="mobile-quote-ref-text" title={quoteRef.content}>{quoteRef.content}</span><button type="button" className="mobile-quote-ref-remove" title="取消引用" aria-label={`取消引用${quoteRef.role === "user" ? "我" : "Agent"}的这条消息`} disabled={busy} onClick={() => setQuoteRef(null)}>×</button></span><span className="mobile-quote-ref-hint">发送时展开为引用块</span></div>}
-{project && conversation && <MessageAttachmentPicker key={`${instanceID}:${project.id}:${conversation.id}`} projectID={project.id} mobile attachments={messageAttachments} request={attachmentFiles.request} onAdd={addMessageAttachments} onRemove={(target) => updateMessageAttachments(messageAttachments.filter((item) => item.path !== target))} onBusy={setAttachmentBusy} onFail={setError} sheetOpen={attachmentSheetOpen} onSheetOpenChange={setAttachmentSheetOpen} disabled={busy || attachmentBusy || conversationPending || conversationProcessing || Boolean(conversation.isOrchestration)} />}<div className="mobile-composer-box"><button type="button" className="mobile-composer-tool" aria-label="工具" title="工具" aria-expanded={composerToolsOpen} aria-controls="mobile-composer-tools" onClick={() => setComposerToolsOpen((open) => !open)} disabled={busy}><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round"><path d="M12 5v14" /><path d="M5 12h14" /></svg></button><textarea ref={messageInputRef} value={messageDraft} onChange={(event) => setMessageDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} placeholder={conversation ? "输入消息..." : "请先新建会话"} aria-label="输入消息" rows={1} disabled={busy || !conversation} />{/* 运行中：在发送键**左边**多一颗停止键，发送键留着。
+{project && conversation && <MessageAttachmentPicker key={`${instanceID}:${project.id}:${conversation.id}`} projectID={project.id} mobile attachments={messageAttachments} request={attachmentFiles.request} onAdd={addMessageAttachments} onRemove={(target) => updateMessageAttachments(messageAttachments.filter((item) => item.path !== target))} onBusy={setAttachmentBusy} onFail={setError} sheetOpen={attachmentSheetOpen} onSheetOpenChange={setAttachmentSheetOpen} disabled={busy || attachmentBusy || conversationPending || conversationProcessing || Boolean(conversation.isOrchestration)} />}<div className="mobile-composer-box"><button type="button" className="mobile-composer-tool" aria-label="工具" title="工具" aria-expanded={composerToolsOpen} aria-controls="mobile-composer-tools" onClick={() => setComposerToolsOpen((open) => !open)} disabled={busy}><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round"><path d="M12 5v14" /><path d="M5 12h14" /></svg></button><textarea ref={messageInputRef} value={messageDraft} onCompositionStart={promptOptimization.startComposition} onCompositionEnd={promptOptimization.endComposition} onChange={(event) => setMessageDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} placeholder={conversation ? "输入消息..." : "请先新建会话"} aria-label="输入消息" rows={1} disabled={busy || !conversation} />{/* 运行中：在发送键**左边**多一颗停止键，发送键留着。
     刻意不是"把发送键换成停止键"（第一版就是那样，复查时改掉了）：跑着的时候再发一条是
     **既有能力** —— 桌面端在运行中同样能发（还有「立即发送 / 预约发送」两种），而把发送键换掉
     等于在最需要它的时刻把入口藏起来，手机上就只剩"按回车"这一条看不见的路。
@@ -6211,6 +6279,22 @@ export default function MobileRemotePage() {
     </section></div>}
     {modelSheet !== false && <MobileModelSheet models={modelSheet} busy={sessionControlBusy === "model"} onClose={() => { if (sessionControlBusy !== "model") setModelSheet(false); }} onSelect={(model) => void applyModel(model)} onReasoning={(effort) => void applyReasoning(effort)} />}
     {permissionSheetOpen && <MobilePermissionSheet agentName={MOBILE_AGENTS.find((agent) => agent.id === conversation?.agentId)?.name || "Agent"} modes={MOBILE_AGENTS.find((agent) => agent.id === conversation?.agentId)?.permissionModes || []} current={conversation?.permissionMode || ""} busy={sessionControlBusy === "permission"} confirmingFullControl={confirmingFullControl} onClose={() => { if (sessionControlBusy === "permission") return; setConfirmingFullControl(false); setPermissionSheetOpen(false); }} onSelect={(mode) => void applyPermission(mode)} onConfirmFullControl={() => void applyPermission("full_control", true)} />}
-    {conversationHistoryOpen && <div className="mobile-conversation-history-backdrop" role="dialog" aria-modal="true" aria-labelledby="mobile-conversation-history-title" onClick={(event) => { if (event.target === event.currentTarget) setConversationHistoryOpen(false); }}><section className="mobile-conversation-history-dialog"><header><div><h2 id="mobile-conversation-history-title">历史会话</h2><small>{historyDirectoryProjectID === project?.id && historyDirectory ? `${historyDirectory.length} 个会话` : "正在同步目录"}</small></div><button type="button" onClick={() => setConversationHistoryOpen(false)} aria-label="关闭历史会话">×</button></header>{historyDirectoryLoading && <p className="mobile-empty">正在从电脑端读取全部会话...</p>}{historyDirectoryError && <p className="mobile-empty" role="status">{historyDirectoryError}</p>}{!historyDirectoryLoading && conversations.length === 0 ? <p className="mobile-empty">该项目还没有会话。</p> : <ul className="mobile-conversation-history-list">{conversations.map((item) => <li key={item.id}><button type="button" className={`mobile-conversation-history-item${item.id === conversation?.id ? " active" : ""}`} aria-current={item.id === conversation?.id ? "true" : undefined} onClick={() => { if (!project?.id || item.isOrchestration) return; void activateSharedConversation(project.id, item.id).then((activated) => { if (activated) { setConversationHistoryOpen(false); void loadConversationHistory(project.id, item.id); } }).catch((cause) => setError(cause instanceof Error ? cause.message : "无法切换当前会话")); }}><strong>{item.title || "未命名会话"}</strong><small>{conversationStatusLabel(item.status)}{item.isOrchestration ? " · 历史记录（只读）" : ""}{item.lastActivityAt ? ` · ${new Date(item.lastActivityAt).toLocaleString()}` : ""}</small></button></li>)}</ul>}</section></div>}
+    {conversationHistoryOpen && project && <div className="mobile-conversation-history-backdrop" role="dialog" aria-modal="true" aria-labelledby="mobile-conversation-history-title" onClick={(event) => { if (event.target === event.currentTarget) setConversationHistoryOpen(false); }}>
+      <section className="mobile-conversation-history-dialog">
+        <header>
+          <div><h2 id="mobile-conversation-history-title">历史会话</h2><small>{historyDirectoryCursor ? `已加载 ${conversations.length} 个会话` : `${conversations.length} 个会话`}</small></div>
+          <button type="button" onClick={() => setConversationHistoryOpen(false)} aria-label="关闭历史会话">×</button>
+        </header>
+        <ul className="mobile-conversation-history-list">{conversations.map((item) => <li key={item.id}><button type="button" className={`mobile-conversation-history-item${item.id === conversation?.id ? " active" : ""}`} aria-current={item.id === conversation?.id ? "true" : undefined} onClick={() => { if (!project?.id || item.isOrchestration) return; void activateSharedConversation(project.id, item.id).then((activated) => { if (activated) { setConversationHistoryOpen(false); void loadConversationHistory(project.id, item.id); } }).catch((cause) => setError(cause instanceof Error ? cause.message : "无法切换当前会话")); }}><strong>{item.title || "未命名会话"}</strong><small>{conversationStatusLabel(item.status)}{item.isOrchestration ? " · 历史记录（只读）" : ""}{item.lastActivityAt ? ` · ${new Date(item.lastActivityAt).toLocaleString()}` : ""}</small></button></li>)}</ul>
+        {historyDirectoryLoading && <p className="mobile-empty" role="status">正在读取会话目录…</p>}
+        {historyDirectoryError && <p className="mobile-empty" role="status">{historyDirectoryError}</p>}
+        {!historyDirectoryLoading && (historyDirectoryCursor || historyDirectoryError) && (
+          <button className="mobile-history-more" type="button" onClick={() => void loadConversationDirectory(project.id, historyDirectoryCursor)}>
+            {historyDirectoryError ? "重试读取目录" : "加载更多会话"}
+          </button>
+        )}
+        {!historyDirectoryLoading && !historyDirectoryError && conversations.length === 0 && <p className="mobile-empty">该项目还没有会话。</p>}
+      </section>
+    </div>}
   </main>;
 }

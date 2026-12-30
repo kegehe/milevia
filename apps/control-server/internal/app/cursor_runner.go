@@ -386,13 +386,14 @@ func readCursorJSONL(reader io.Reader, sink AgentRunSink, completion *opencodeCo
 	sawAssistantText := false
 	sawOutput := false
 	toolCalls := map[string]bool{}
+	mediaSeen := mediaSnapshots{}
 
 	for scanner.Scan() {
 		line := bytes.TrimSpace(decodeAgentOutputBytes(scanner.Bytes()))
 		if len(line) == 0 {
 			continue
 		}
-		sanitized, err := sanitizeAgentJSONL(line)
+		sanitized, media, err := sanitizeAgentOutput(line)
 		if err != nil {
 			if text := cursorDiagnostic(string(line)); text != "" {
 				sink.Event("stderr", mustJSON(map[string]string{"message": text}))
@@ -411,6 +412,9 @@ func readCursorJSONL(reader io.Reader, sink AgentRunSink, completion *opencodeCo
 			sessionIdentified = true
 		}
 
+		if event.Type != "tool_call" {
+			media.emit(sink)
+		}
 		switch event.Type {
 		case "system":
 			sink.Event("system", sanitized)
@@ -427,7 +431,9 @@ func readCursorJSONL(reader io.Reader, sink AgentRunSink, completion *opencodeCo
 			sink.Event("user", sanitized)
 		case "tool_call":
 			sawOutput = true
-			handleCursorToolCall(event, sink, toolCalls)
+			if handleCursorToolCall(event, sink, toolCalls) {
+				mediaSeen.emit(sink, strings.TrimSpace(event.CallID), media)
+			}
 		case "result":
 			sawOutput = true
 			sink.Event("result", sanitized)
@@ -435,6 +441,9 @@ func readCursorJSONL(reader io.Reader, sink AgentRunSink, completion *opencodeCo
 			// 只有在**一条正文都没收到**时才补发，避免与 assistant 文本重复。
 			if !sawAssistantText {
 				if text := strings.TrimSpace(event.Result); text != "" {
+					if !event.IsError && (event.Subtype == "" || event.Subtype == "success") {
+						emitResultImages(sink, line, text, "")
+					}
 					sink.AssistantText(text, "")
 				}
 			}
@@ -497,19 +506,21 @@ type cursorToolResultEnvelope struct {
 //
 // 完成事件可能比开始事件先到（被截断的流），这时补发 tool_use，否则结果会
 // 落在一张不存在的卡上。
-func handleCursorToolCall(event cursorEvent, sink AgentRunSink, seen map[string]bool) {
+// Only successful, completed calls may publish output media. A shell can
+// return a success envelope with a non-zero process exit code.
+func handleCursorToolCall(event cursorEvent, sink AgentRunSink, seen map[string]bool) bool {
 	callID := strings.TrimSpace(event.CallID)
 	if callID == "" || len(event.ToolCall) == 0 {
-		return
+		return false
 	}
 	var call cursorToolCall
 	if err := json.Unmarshal(event.ToolCall, &call); err != nil {
-		return
+		return false
 	}
 	switch event.Subtype {
 	case "started":
 		if seen[callID] {
-			return
+			return false
 		}
 		seen[callID] = true
 		sink.Event("assistant", cursorToolUsePayload(callID, call))
@@ -520,7 +531,9 @@ func handleCursorToolCall(event cursorEvent, sink AgentRunSink, seen map[string]
 		}
 		output, failed := cursorToolOutput(call)
 		sink.Event("user", cursorToolResultPayload(callID, output, failed))
+		return !failed
 	}
+	return false
 }
 
 func cursorToolUsePayload(callID string, call cursorToolCall) json.RawMessage {
@@ -815,7 +828,7 @@ func readCursorStderr(reader io.Reader, sink AgentRunSink, completion *opencodeC
 }
 
 func cursorDiagnostic(value string) string {
-	text := strings.TrimSpace(redactAgentText(value))
+	text := strings.TrimSpace(redactAgentOutputText(value))
 	if len(text) <= cursorMaxDiagnosticBytes {
 		return text
 	}

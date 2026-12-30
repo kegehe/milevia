@@ -229,10 +229,29 @@ func (c *sshClient) connect(ctx context.Context) error {
 		c.mu.Unlock()
 		_ = client.Close()
 	}
+	newClient, _, err := c.dial(ctx, &c.config)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		_ = newClient.Close()
+		return errors.New("SSH 连接已关闭")
+	}
+	if c.client == nil {
+		c.client = newClient
+		return nil
+	}
+	_ = newClient.Close()
+	return nil
+}
+
+func (c *sshClient) dial(ctx context.Context, config *ssh.ClientConfig) (*ssh.Client, net.Conn, error) {
 	addr := net.JoinHostPort(c.host, fmt.Sprintf("%d", c.port))
 	raw, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return fmt.Errorf("SSH 连接 %s 失败：%w", addr, err)
+		return nil, nil, fmt.Errorf("SSH 连接 %s 失败：%w", addr, err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	if requestedDeadline, ok := ctx.Deadline(); ok && requestedDeadline.Before(deadline) {
@@ -250,33 +269,77 @@ func (c *sshClient) connect(ctx context.Context) error {
 		case <-handshakeDone:
 		}
 	}()
-	conn, channels, requests, err := ssh.NewClientConn(raw, addr, &c.config)
+	conn, channels, requests, err := ssh.NewClientConn(raw, addr, config)
 	close(handshakeDone)
 	if err != nil {
 		_ = raw.Close()
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, nil, ctx.Err()
 		}
-		return fmt.Errorf("SSH 连接 %s 失败：%w", addr, err)
+		return nil, nil, fmt.Errorf("SSH 连接 %s 失败：%w", addr, err)
 	}
 	if err := ctx.Err(); err != nil {
 		_ = conn.Close()
-		return err
+		return nil, nil, err
 	}
 	_ = raw.SetDeadline(time.Time{})
-	newClient := ssh.NewClient(conn, channels, requests)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		_ = newClient.Close()
-		return errors.New("SSH 连接已关闭")
+	return ssh.NewClient(conn, channels, requests), raw, nil
+}
+
+// An optional read must not close the SSH transport that owns a running turn
+// or change its workspace exit receipts. All calls use this probe serially.
+func (c *sshClient) isolatedProbeCommand() (func(context.Context, string, int) ([]byte, error), func()) {
+	var client *ssh.Client
+	var transport net.Conn
+	closeProbe := func() {
+		if transport != nil {
+			_ = transport.Close()
+			transport = nil
+			client = nil
+		}
 	}
-	if c.client == nil {
-		c.client = newClient
-		return nil
-	}
-	_ = newClient.Close()
-	return nil
+	return func(ctx context.Context, command string, limit int) ([]byte, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if client == nil {
+			pin := c.pinnedHostFingerprint
+			if pin == "" {
+				return nil, errors.New("SSH 探测需要已确认的主机指纹")
+			}
+			config := c.config
+			config.HostKeyCallback = func(_ string, _ net.Addr, key ssh.PublicKey) error {
+				if ssh.FingerprintSHA256(key) != pin {
+					return errors.New("SSH 探测主机指纹不匹配")
+				}
+				return nil
+			}
+			var err error
+			client, transport, err = c.dial(ctx, &config)
+			if err != nil {
+				return nil, err
+			}
+		}
+		conn := transport
+		interrupt := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		defer func() {
+			if !interrupt() || ctx.Err() != nil {
+				closeProbe()
+			}
+		}()
+		session, err := client.NewSession()
+		if err != nil {
+			closeProbe()
+			return nil, err
+		}
+		defer session.Close()
+		var out bytes.Buffer
+		session.Stdout = &cappedWriter{buf: &out, limit: limit + 1}
+		if err := session.Run(command); err != nil {
+			return nil, err
+		}
+		return out.Bytes(), nil
+	}, closeProbe
 }
 
 func (c *sshClient) close() error {
@@ -1052,11 +1115,11 @@ func (r *sshRunner) claudeCLIConfig(ctx context.Context) CLIConfigSnapshot {
 
 // codexModelCatalog 列出远端 Codex 的模型目录（modelCatalogRunner 实现）。
 func (r *sshRunner) codexModelCatalog(ctx context.Context) ([]AgentModelOption, error) {
-	out, err := r.client.execCommand(ctx, sshRemoteCommand("codex debug models 2>/dev/null"))
+	out, err := r.crossRunLimited(ctx, "codex debug models", codexModelCatalogOutputLimit)
 	if err != nil {
 		return nil, err
 	}
-	options := parseCodexModelCatalog(out)
+	options := parseCodexModelCatalog([]byte(out))
 	if len(options) == 0 {
 		return nil, errors.New("codex debug models returned no usable model (ssh)")
 	}
@@ -1294,7 +1357,9 @@ func (r *sshRunner) Run(ctx context.Context, request AgentRunRequest, sink Agent
 		)
 	}
 	permissionArgs := sshClaudePermissionArgs(request.PermissionMode, approvalHookCmd, request.MCPAutoApproveTools)
-	if len(request.ReadOnlyTools) > 0 {
+	if request.PromptOptimization {
+		permissionArgs = strings.TrimSpace(codexShellArgs(claudePromptOptimizationArgs))
+	} else if len(request.ReadOnlyTools) > 0 {
 		// 只读执行：default + 仅放行只读工具（与本地 claude runner 一致）。额外用
 		// --settings permissions.deny 把可写/可执行工具从模型工具集里真正移除。
 		settings, err := insightReadOnlySettingsJSON()
@@ -1314,7 +1379,9 @@ func (r *sshRunner) Run(ctx context.Context, request AgentRunRequest, sink Agent
 	// same conversation context. Mirrors claudeCLIRunner.args. 会话无关的只读分析
 	//（SkipSessionID）不带会话参数，避免 plan 模式一次性调用走"待命"分支。
 	sessionArg := ""
-	if !request.SkipSessionID {
+	if request.PromptOptimization {
+		sessionArg = "--no-session-persistence"
+	} else if !request.SkipSessionID {
 		if request.Resume && request.SessionID != "" {
 			sessionArg = "--resume " + shellQuote(request.SessionID)
 		} else if request.SessionID != "" {
@@ -1333,6 +1400,9 @@ func (r *sshRunner) Run(ctx context.Context, request AgentRunRequest, sink Agent
 	// 进程被 SIGKILL / ctx 取消时远端 trap 不会执行，函数返回时无条件兜底删除。
 	defer r.removeRemoteMCPFile(mcpPath)
 	cmd := buildSSHClaudeRunCommand(request, mcpSetup, mcpArg, permissionArgs, sessionArg, modelArg)
+	if request.PromptOptimization {
+		session.Stdin = strings.NewReader(request.Prompt)
+	}
 
 	stdout, err := session.StdoutPipe()
 	if err != nil {
@@ -1497,7 +1567,7 @@ func buildSSHClaudeRunCommand(request AgentRunRequest, mcpSetup, mcpArg, permiss
 	// 会话命令同样要前置平台托管的目录：平台在远端装的那份 CLI 落在托管 npm
 	// prefix 下，不在非交互 shell 的 PATH 上（见 sshRemoteCommand 的注释）。
 	setup := sshSessionPrefix() + mcpSetup
-	if request.PromptViaStdin {
+	if request.PromptViaStdin && !request.PromptOptimization {
 		// --allowedTools（只读执行）要求 prompt 经 stdin 提供（`claude ... -` 读 stdin）。
 		return fmt.Sprintf(
 			"%scd %s && printf '%%s' %s | claude -p --verbose --output-format stream-json --include-partial-messages%s %s %s%s -",
@@ -1510,15 +1580,19 @@ func buildSSHClaudeRunCommand(request AgentRunRequest, mcpSetup, mcpArg, permiss
 			modelArg,
 		)
 	}
+	promptArg := ""
+	if !request.PromptOptimization {
+		promptArg = " " + shellQuote(request.Prompt)
+	}
 	return fmt.Sprintf(
-		"%scd %s && claude -p --verbose --output-format stream-json --include-partial-messages%s %s %s%s %s",
+		"%scd %s && claude -p --verbose --output-format stream-json --include-partial-messages%s %s %s%s%s",
 		setup,
 		shellQuote(request.ProjectPath),
 		mcpArg,
 		permissionArgs,
 		sessionArg,
 		modelArg,
-		shellQuote(request.Prompt),
+		promptArg,
 	)
 }
 
@@ -1527,13 +1601,16 @@ func buildSSHClaudeRunCommand(request AgentRunRequest, mcpSetup, mcpArg, permiss
 // resume/sandbox 之前——这条顺序在生产里已被档案带模型的会话反复验证过，SSH 没有真机可测，
 // 更不该自创一种新排布。
 func buildSSHCodexExecCommand(request AgentRunRequest, transportArgs, configArg, schemaArg, policy string) string {
+	setup, effortArg := codexShellEffort("codex", "exec", request.ReasoningEffort)
+	promptInput, promptArgs := codexExecShellPrompt(request)
+	if request.PromptOptimization {
+		transportArgs += codexShellArgs(codexPromptOptimizationArgs) + codexShellArgs(request.CodexMCPArgs)
+	}
 	modelArg := ""
 	if request.Model != "" {
 		modelArg = fmt.Sprintf(" -c %s", shellQuote(fmt.Sprintf("model=%q", request.Model)))
 	}
-	if request.ReasoningEffort != "" {
-		modelArg += fmt.Sprintf(" -c %s", shellQuote(fmt.Sprintf("model_reasoning_effort=%q", request.ReasoningEffort)))
-	}
+	modelArg += effortArg
 	imageArgs := ""
 	for _, attachment := range request.Attachments {
 		if nativeImageMediaType(attachment.MediaType) {
@@ -1543,25 +1620,21 @@ func buildSSHCodexExecCommand(request AgentRunRequest, transportArgs, configArg,
 	if request.Resume {
 		// resume 同样要跳过 git 仓库检查：远端项目目录也可能还没有 .git，
 		// 缺这个开关时 CLI 会在恢复会话前就退出（与本地/WSL 的 resume 分支一致）。
-		return fmt.Sprintf("codex exec%s resume -c %s -c %s --json --skip-git-repo-check%s %s %s",
-			modelArg, shellQuote(configArg), shellQuote(codexExecApprovalOverride), schemaArg+imageArgs, shellQuote(request.SessionID), shellQuote(request.Prompt))
+		return fmt.Sprintf("%s%scodex exec%s resume -c %s -c %s --json --skip-git-repo-check%s %s%s",
+			setup, promptInput, modelArg, shellQuote(configArg), shellQuote(codexExecApprovalOverride), schemaArg+imageArgs, shellQuote(request.SessionID), promptArgs)
 	}
-	return fmt.Sprintf("codex exec %s%s -c %s -c %s --json --skip-git-repo-check --color never -C %s --sandbox %s%s %s",
-		transportArgs, modelArg, shellQuote(configArg), shellQuote(codexExecApprovalOverride), shellQuote(request.ProjectPath), policy, schemaArg+imageArgs, shellQuote(request.Prompt))
+	return fmt.Sprintf("%s%scodex exec %s%s -c %s -c %s --json --skip-git-repo-check --color never -C %s --sandbox %s%s%s",
+		setup, promptInput, transportArgs, modelArg, shellQuote(configArg), shellQuote(codexExecApprovalOverride), shellQuote(request.ProjectPath), policy, schemaArg+imageArgs, promptArgs)
 }
 
 func buildSSHCodexReviewCommand(request AgentRunRequest, transportArgs string) string {
-	parts := []string{"codex"}
+	setup, effortArg := codexShellEffort("codex", "review", request.ReasoningEffort)
+	promptInput, promptArgs := codexShellPrompt(request.Prompt, codexReviewTargetArgs(request.Prompt, false))
+	command := setup + promptInput + "codex"
 	if transportArgs != "" {
-		parts = append(parts, transportArgs)
+		command += " " + transportArgs
 	}
-	for _, argument := range codexReviewArgs(request, nil) {
-		parts = append(parts, shellQuote(argument))
-	}
-	if request.Prompt != "" {
-		parts = append(parts, shellQuote("--"), shellQuote(request.Prompt))
-	}
-	return strings.Join(parts, " ")
+	return command + codexShellArgs(codexReviewArgs(request, nil, nil)) + effortArg + promptArgs
 }
 
 func (r *sshRunner) runCodexReview(ctx context.Context, request AgentRunRequest, sink AgentRunSink) error {
@@ -1571,7 +1644,7 @@ func (r *sshRunner) runCodexReview(ctx context.Context, request AgentRunRequest,
 			" -c model_providers.milevia.wire_api=responses -c model_providers.milevia.requires_openai_auth=true -c model_providers.milevia.supports_websockets=false -c model_providers.milevia.request_max_retries=2 -c model_providers.milevia.stream_max_retries=2 -c model_auto_compact_token_limit=80000 -c model_context_window=100000"
 	}
 	command := buildSSHCodexReviewCommand(request, transportArgs)
-	fullCommand := fmt.Sprintf("%scd %s && %s", sshSessionPrefix(), shellQuote(request.ProjectPath), command)
+	fullCommand := fmt.Sprintf("%scd %s || exit 1\n%s", sshSessionPrefix(), shellQuote(request.ProjectPath), command)
 	fullCommand, stopCLI, err := ordinaryCLIRemoteScript(ctx, ordinaryCLIConfig(ctx), r, request.ProjectPath, fullCommand)
 	if err != nil {
 		return err
@@ -1657,6 +1730,9 @@ func (r *sshRunner) runCodex(ctx context.Context, request AgentRunRequest, sink 
 			return schemaErr
 		}
 		schemaPath = "/tmp/milevia-codex-schema-" + uuid.NewString() + ".json"
+		if request.PromptOptimization {
+			defer r.removeRemoteMCPFile(schemaPath)
+		}
 		encoded := base64.StdEncoding.EncodeToString(schema)
 		schemaSetup = fmt.Sprintf("printf '%%s' %s | base64 -d > %s && trap 'rm -f %s' EXIT && ", shellQuote(encoded), shellQuote(schemaPath), shellQuote(schemaPath))
 		schemaArg = " --output-schema " + shellQuote(schemaPath)
@@ -1670,15 +1746,32 @@ func (r *sshRunner) runCodex(ctx context.Context, request AgentRunRequest, sink 
 	// 模型与本地 Codex runner 对齐：-c model="..." 由 buildSSHCodexExecCommand 按与本地
 	// 相同的参数顺序拼进远端命令。此前 SSH 路径完全没有模型参数，"项目 AI 配置里填的模型"
 	// 在 SSH 项目上会静默失效。
+	if request.PromptOptimization {
+		probeCtx, cancel := context.WithTimeout(ctx, codexPromptOptimizationMCPBudget)
+		probe := sshRemoteCommand("cd " + shellQuote(request.ProjectPath) + " && codex mcp list --json")
+		output, _, probeErr := r.client.execCommandSeparate(probeCtx, probe, codexPromptOptimizationMCPLimit)
+		cancel()
+		request.CodexMCPArgs, err = codexPromptOptimizationMCPArgs(output, probeErr)
+		if err != nil {
+			return err
+		}
+	}
 	cmd := buildSSHCodexExecCommand(request, transportArgs, configArg, schemaArg, policy)
 	// Run from the project directory so Codex resolves relative paths correctly.
-	fullCmd := fmt.Sprintf("%s%scd %s && %s", sshSessionPrefix(), schemaSetup, shellQuote(request.ProjectPath), cmd)
+	clock := ""
+	if _, ok := sink.(codexContextSink); ok {
+		clock = codexContextClockCommand + "\n"
+	}
+	fullCmd := fmt.Sprintf("%s%scd %s || exit 1\n%s%s", sshSessionPrefix(), schemaSetup, shellQuote(request.ProjectPath), clock, cmd)
 
 	session, err := r.client.newSession(ctx, request.ProjectPath)
 	if err != nil {
 		return err
 	}
 	defer session.Close()
+	if request.PromptOptimization {
+		session.Stdin = strings.NewReader(request.Prompt)
+	}
 
 	stdout, err := session.StdoutPipe()
 	if err != nil {
@@ -1698,6 +1791,9 @@ func (r *sshRunner) runCodex(ctx context.Context, request AgentRunRequest, sink 
 		session.Close()
 		return err
 	}
+	rollouts, closeRollouts := r.codexRollouts(request.ProjectPath)
+	sink, finishContext := observeCodexContext(ctx, sink, rollouts, closeRollouts, true)
+	defer finishContext()
 	if err := session.Start(fullCmd); err != nil {
 		return fmt.Errorf("启动远程 Codex 失败：%w", err)
 	}
@@ -2168,7 +2264,7 @@ func (s *sshAgentSession) readOutputLoop() error {
 	scanner := bufio.NewScanner(s.stdout)
 	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
 	for scanner.Scan() {
-		line, err := sanitizeAgentJSONL(scanner.Bytes())
+		line, media, err := sanitizeAgentOutput(scanner.Bytes())
 		if err != nil {
 			s.emit("stream.error", mustJSON(map[string]string{"error": errorText(err)}), false)
 			continue
@@ -2196,7 +2292,7 @@ func (s *sshAgentSession) readOutputLoop() error {
 			continue
 		}
 		backgroundTurn := s.prepareBackgroundTaskEvent(envelope.Type, envelope.Subtype, line)
-		s.emit(envelope.Type, line, envelope.Type == "system" && envelope.Subtype == "init")
+		s.emit(envelope.Type, line, envelope.Type == "system" && envelope.Subtype == "init", media...)
 		if backgroundTurn != nil {
 			s.releaseTurnIfBackgroundTasksSettled(backgroundTurn)
 		}
@@ -2226,7 +2322,7 @@ func (s *sshAgentSession) readStderrLoop() {
 	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
 	for scanner.Scan() {
 		if text := strings.TrimSpace(scanner.Text()); text != "" {
-			s.emit("stderr", mustJSON(map[string]string{"message": redactAgentText(text)}), false)
+			s.emit("stderr", mustJSON(map[string]string{"message": redactAgentOutputText(text)}), false)
 		}
 	}
 }
@@ -2327,7 +2423,7 @@ func (s *sshAgentSession) noteStreamEvent(eventType string, content json.RawMess
 	s.startTurnTimerLocked(turn)
 }
 
-func (s *sshAgentSession) emit(eventType string, payload json.RawMessage, initialized bool) {
+func (s *sshAgentSession) emit(eventType string, payload json.RawMessage, initialized bool, media ...mediaOutput) {
 	s.mu.Lock()
 	if initialized {
 		s.initSeen = true
@@ -2343,6 +2439,7 @@ func (s *sshAgentSession) emit(eventType string, payload json.RawMessage, initia
 	}
 	s.mu.Unlock()
 	sink.Event(eventType, payload)
+	mediaOutputs(media).emit(sink)
 	if initialized {
 		// The init event carries the CLI-assigned session_id. Persist it so a
 		// later process restart resumes the exact session instead of falling
@@ -2626,7 +2723,7 @@ func readClaudeJSONLines(reader io.Reader, sink AgentRunSink) error {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
 	for scanner.Scan() {
-		line, err := sanitizeAgentJSONL(scanner.Bytes())
+		line, media, err := sanitizeAgentOutput(scanner.Bytes())
 		if err != nil {
 			sink.Event("stream.error", mustJSON(map[string]string{"error": errorText(err)}))
 			continue
@@ -2651,6 +2748,7 @@ func readClaudeJSONLines(reader io.Reader, sink AgentRunSink) error {
 			continue
 		}
 		sink.Event(envelope.Type, line)
+		media.emit(sink)
 		if envelope.Type == "result" {
 			if text := claudeStructuredOutputText(line); text != "" {
 				sink.AssistantText(text, envelope.ParentToolUseID)
@@ -2697,7 +2795,7 @@ func readStderrLines(reader io.Reader, sink AgentRunSink, capture *stderrCapture
 			capture.append(text)
 		}
 		if sink != nil {
-			sink.Event("stderr", mustJSON(map[string]string{"message": redactAgentText(text)}))
+			sink.Event("stderr", mustJSON(map[string]string{"message": redactAgentOutputText(text)}))
 		}
 	}
 }

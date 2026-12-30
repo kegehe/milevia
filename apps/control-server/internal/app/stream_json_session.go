@@ -369,24 +369,20 @@ func (s *streamJSONSession) readOutput(out io.Reader) {
 		if len(raw) == 0 {
 			continue
 		}
-		line, sanitizeErr := sanitizeAgentJSONL(decodeAgentOutputBytes(raw))
+		decoded := decodeAgentOutputBytes(raw)
+		line, media, sanitizeErr := sanitizeAgentOutput(decoded)
 		if sanitizeErr != nil {
 			continue
 		}
 		var ev struct {
-			ParentToolUseID string `json:"parent_tool_use_id"`
-			Type            string `json:"type"`
-			Subtype         string `json:"subtype"`
-			IsError         bool   `json:"is_error"`
-			Error           string `json:"error"`
-			SessionID       string `json:"session_id"`
-			Message         struct {
-				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
-			} `json:"message"`
-			Result string `json:"result"`
+			ParentToolUseID string          `json:"parent_tool_use_id"`
+			Type            string          `json:"type"`
+			Subtype         string          `json:"subtype"`
+			IsError         bool            `json:"is_error"`
+			Error           string          `json:"error"`
+			SessionID       string          `json:"session_id"`
+			Message         json.RawMessage `json:"message"`
+			Result          string          `json:"result"`
 		}
 		if err := json.Unmarshal(line, &ev); err != nil {
 			continue
@@ -425,6 +421,7 @@ func (s *streamJSONSession) readOutput(out io.Reader) {
 		}
 		if ev.Type != "" {
 			sink.Event(ev.Type, append(json.RawMessage(nil), line...))
+			media.emit(sink)
 		}
 		switch ev.Type {
 		case "system":
@@ -433,11 +430,10 @@ func (s *streamJSONSession) readOutput(out io.Reader) {
 				sink.SessionInitialized()
 			}
 		case "assistant":
-			for _, part := range ev.Message.Content {
-				if part.Type == "text" && part.Text != "" {
-					sawAssistantText = true
-					sink.AssistantText(part.Text, ev.ParentToolUseID)
-				}
+			parts, _ := parseClaudeMessage(ev.Message)
+			for _, text := range parts {
+				sawAssistantText = true
+				sink.AssistantText(text, ev.ParentToolUseID)
 			}
 		case "result":
 			// result 收尾回合。error 型 result（subtype 带 error 或 is_error）把原因回给
@@ -450,6 +446,7 @@ func (s *streamJSONSession) readOutput(out io.Reader) {
 			// 且这一帧不是失败时才补上，避免和 assistant 文本重复，也不把错误说明当成分析结果。
 			if turnErr == nil && !sawAssistantText {
 				if text := strings.TrimSpace(ev.Result); text != "" {
+					emitResultImages(sink, decoded, text, ev.ParentToolUseID)
 					sink.AssistantText(text, ev.ParentToolUseID)
 				}
 			}

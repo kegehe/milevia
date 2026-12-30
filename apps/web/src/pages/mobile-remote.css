@@ -676,6 +676,7 @@ html.barcode-scanner-active .mobile-remote > *:not(.mobile-scan) { visibility: h
 .mobile-notice-error { border-left-color: #c65343; background: #fff5f3; }
 .mobile-notice-error .mobile-notice-icon { color: #9d3a2b; background: #ffe6d9; }
 .mobile-notice-error .mobile-notice-text strong { color: #8f3a2c; }
+.mobile-notice-error .error-copy { margin-top: 8px; min-height: 36px; }
 /* 任务队列面板：整页弹层（原来是贴右侧的抽屉）。抽屉在手机上只有 min(390px, 100vw-22px) 宽，
    标题与 7 个分类只好挤成两行、内容还得各自滚动；改成占满视口的一页之后，头栏与分类栏固定、
    只有任务列表在滚，"一打开就能看全所有分类"才成立。
@@ -942,7 +943,8 @@ html.barcode-scanner-active .mobile-remote > *:not(.mobile-scan) { visibility: h
 .mobile-composer, .mobile-composer-tools { padding-right: max(12px, calc((100vw - 860px) / 2)); padding-left: max(12px, calc((100vw - 860px) / 2)); }
 @media (min-width: 621px) { .mobile-composer, .mobile-composer-tools { padding-right: max(16px, 4vw, calc((100vw - 860px) / 2)); padding-left: max(16px, 4vw, calc((100vw - 860px) / 2)); } }
 .mobile-composer { display: flex; flex-wrap: wrap; padding-top: 8px; padding-bottom: 8px; padding-bottom: calc(8px + env(safe-area-inset-bottom)); }
-.mobile-composer-context { display: flex; min-width: 0; flex: 0 0 100%; margin-bottom: 5px; }
+.mobile-composer-context { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; flex: 0 0 100%; margin-bottom: 5px; }
+.mobile-composer-context > [role="status"] { min-width: 0; }
 .mobile-composer-context .conversation-context-readout { padding: 3px 8px; border: 1px solid #d6e5db; border-radius: 6px; background: #f6faf7; }
 /* 盒子自己承担描边与聚焦指示（textarea 不再画自己的焦点环，见下面的 outline: none）。 */
 .mobile-composer-box { display: flex; align-items: flex-end; gap: 6px; width: 100%; min-width: 0; border: 1px solid #cfe0d7; border-radius: 22px; padding: 6px; background: #fff; box-shadow: 0 4px 14px rgba(25, 51, 44, .1); transition: border-color .16s ease, box-shadow .16s ease; }
@@ -991,6 +993,10 @@ html.barcode-scanner-active .mobile-remote > *:not(.mobile-scan) { visibility: h
 .mobile-composer button::after { position: absolute; inset: -3px; content: ""; border-radius: inherit; }
 .mobile-composer .mobile-composer-tool { color: #2c7567; background: #edf5f1; }
 .mobile-composer .mobile-composer-tool[aria-expanded="true"] { color: #fff; background: #2c7567; }
+.mobile-composer .mobile-prompt-optimization { color: #2c7567; background: #edf5f1; }
+.mobile-composer .mobile-prompt-optimization:disabled { color: #64857a; }
+.mobile-composer .prompt-optimization-notice { flex: 0 0 100%; margin: 0 0 5px; }
+.mobile-composer .prompt-optimization-actions > button { width: auto; height: 30px; }
 .mobile-composer .mobile-composer-send { color: #fff; background: #2c7567; }
 /* 禁用态「浅底 + 深灰绿箭头」实测 3.5:1（更浅的 #93ab9f 只有 2.18:1，按钮会像丢了）。
    沿用刷新胶囊的定案：禁用/忙碌不走 opacity，半透明在浅色页面上会糊成一片。 */
@@ -1240,6 +1246,8 @@ html.barcode-scanner-active .mobile-remote > *:not(.mobile-scan) { visibility: h
 .mobile-conversation-history-item small { overflow: hidden; color: #557065; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .mobile-conversation-history-item:hover, .mobile-conversation-history-item:focus-visible { border-color: #5f9d88; background: #eef8f2; }
 .mobile-conversation-history-item.active { border-color: #5f9d88; background: #e5f4eb; box-shadow: 0 0 0 2px #bfe2cf; }
+.mobile-history-controls { display: grid; justify-items: center; gap: 6px; font-size: 13px; }
+.mobile-history-more { align-self: center; min-height: 40px; margin-block: 6px; padding: 6px 12px; }
 /* 旧版新会话弹窗（居中小卡）的取消/创建按钮规则已随 2026-09-24 底部弹层改版删除 ——
    它们与新版同名，留着会向新按钮渗 padding / min-height（旧确认键还是青柠色的）。 */
 

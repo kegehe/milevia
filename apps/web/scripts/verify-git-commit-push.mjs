@@ -8,7 +8,6 @@ const entry = `
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { GitWorkbench } from "/src/features/git/GitWorkbench.tsx";
-import { GitHubCIPanel } from "/src/features/git/GitHubCIPanel.tsx";
 import "/src/style.css";
 import "/src/git.css";
 const request = async (path, init) => {
@@ -19,9 +18,6 @@ const request = async (path, init) => {
 };
 function Harness() {
   const [workspace] = React.useState({ projectID: "p", conversationId: "first" });
-  if (new URLSearchParams(location.search).has("actions")) {
-    return <GitHubCIPanel projectID={workspace.projectID} request={request} />;
-  }
   return <GitWorkbench {...workspace} active
     mobile={new URLSearchParams(location.search).has("mobile")} request={request}
     fail={(message) => { document.getElementById("errors").textContent = message; }} />;
@@ -125,6 +121,7 @@ async function verify({ mobile = false, pushFailure = false, commitFailure = fal
     // ⚠️ 手机端**没有**这个下拉箭头（移动端 DOM 是定稿契约，docs/41 §6.2）。
     const caret = page.getByRole("button", { name: "提交与推送方式", exact: true });
     if (mobile) {
+      assert.equal(await page.locator("#git-tab-pr, #git-tab-ci").count(), 0);
       // 手机端：等页面稳定后再数 —— Vite 首次预构建依赖时会重载一次页面，
       // 那一次量到的是空 DOM（偶发失败就是这么来的）。
       await submit.waitFor();
@@ -240,13 +237,18 @@ async function verifyActionsRetry() {
   const page = await browser.newPage();
   const duplicateKeys = [];
   const requestedPages = [];
+  let pullRequests = 0;
+  await page.route("**/api/projects/p/git/**", route => route.fulfill({ status: 503, json: { error: "Git unavailable" } }));
   page.on("console", (message) => {
     if (message.text().includes("same key")) duplicateKeys.push(message.text());
   });
   await page.route("**/api/projects/p/github/**", (route) => {
     const url = new URL(route.request().url());
     if (url.pathname.endsWith("/remotes")) return route.fulfill({ json: { remotes: [{ name: "origin", repo: "acme/example" }] } });
-    if (url.pathname.endsWith("/pulls")) return route.fulfill({ json: { pulls: [], hasMore: false } });
+    if (url.pathname.endsWith("/pulls")) {
+      pullRequests++;
+      return route.fulfill({ json: { pulls: [], hasMore: false } });
+    }
     const pageNumber = Number(url.searchParams.get("page"));
     requestedPages.push(pageNumber);
     if (pageNumber === 2 && requestedPages.length === 2) {
@@ -259,6 +261,16 @@ async function verifyActionsRetry() {
   });
   try {
     await page.goto(`${base}/__git-commit-push-test?actions=1`);
+    const pr = page.getByRole("tab", { name: "PR", exact: true });
+    const ci = page.getByRole("tab", { name: "CI", exact: true });
+    await pr.click();
+    await page.getByRole("tabpanel", { name: "PR" }).getByText("这个仓库目前没有开放的 PR。", { exact: true }).waitFor();
+    assert.deepEqual(requestedPages, []);
+    await page.setViewportSize({ width: 480, height: 800 });
+    await pr.press("ArrowRight");
+    await page.getByRole("tabpanel", { name: "CI" }).waitFor();
+    assert.equal(await ci.getAttribute("aria-selected"), "true");
+    assert.equal(await page.locator("#git-view-pr").count(), 0);
     const firstRun = page.getByText("Workflow 1", { exact: true });
     await firstRun.waitFor();
     await page.getByRole("button", { name: "加载更多 Actions" }).click();
@@ -269,8 +281,323 @@ async function verifyActionsRetry() {
     await page.getByText("Workflow 2", { exact: true }).waitFor();
     assert.ok(await firstRun.isVisible());
     assert.deepEqual(requestedPages, [1, 2, 2]);
+    await page.route("**/api/github/login", route => route.fulfill({ json: { status: "idle" } }));
+    await page.route("**/github/actions/runs?*", route => route.fulfill({
+      status: 403, json: { code: "github_permission", error: "缺少 Actions 权限" },
+    }), { times: 1 });
+    await page.getByRole("button", { name: "刷新 Actions" }).click();
+    await page.getByRole("button", { name: "连接 GitHub" }).waitFor();
+    await page.getByRole("button", { name: "重新检查权限" }).click();
+    await firstRun.waitFor();
+    assert.deepEqual(requestedPages, [1, 2, 2, 1]);
+    assert.equal(pullRequests, 1);
     assert.deepEqual(duplicateKeys, []);
     console.log("PASS: Actions keeps loaded runs and retries the failed page");
+  } finally {
+    await page.close();
+  }
+}
+
+async function verifyGitHubWorkbench() {
+  const page = await browser.newPage({ viewport: { width: 900, height: 760 } });
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  const firstHead = "a".repeat(40);
+  const nextHead = "b".repeat(40);
+  const baseSha = "c".repeat(40);
+  let head = firstHead;
+  let created = false;
+  let merged = false;
+  let attempt = 1;
+  let checkRunning = true;
+  let focusedLogRequests = 0;
+  let creates = 0;
+  let pushed = false;
+  let inlineComment;
+  let pullDescription = "改动说明";
+  let edits = 0;
+  let dispatchID;
+  let selectedRemote = "upstream";
+  let workflowPageTwoRequests = 0;
+  let jobPageTwoRequests = 0;
+  let cancelState = "in_progress";
+  const writes = [];
+  const pull = () => ({
+    number: 17, title: "改善界面", state: merged ? "closed" : "open", draft: false,
+    head: { ref: "feature/ux", sha: head, repo: { full_name: "fork/example" } }, base: { ref: "main" },
+  });
+  const run = () => ({
+    id: 71, name: "合并前回归检查", runNumber: 31, runAttempt: attempt, status: "completed",
+    conclusion: attempt === 1 ? "failure" : "success", event: "pull_request", headBranch: "feature/ux",
+    pullRequests: [{ number: 17, repoURL: "https://api.github.com/repos/acme/example" }],
+  });
+  await page.route("**/api/projects/p/git/**", (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname.endsWith("/summary")) return route.fulfill({ json: {
+      repositoryState: "ready", stateToken: pushed ? "pushed-token" : "source-token",
+      head: { oid: firstHead, branch: "feature/ux", detached: false, upstream: "origin/feature/ux", ahead: pushed ? 0 : 1, behind: 0 },
+      worktree: { staged: 0, modified: 0, untracked: 0, deleted: 0, renamed: 0, conflicted: 0 }, changes: [],
+    } });
+    if (pathname.endsWith("/conflicts")) return route.fulfill({ json: { context: { operationType: "none" }, files: [] } });
+    if (pathname.endsWith("/push")) {
+      assert.deepEqual(route.request().postDataJSON(), {
+        remote: "origin", branch: "feature/ux", setUpstream: false, expectedHead: firstHead, expectedRepo: "fork/example", stateToken: "source-token",
+      });
+      pushed = true;
+      writes.push("push");
+      return route.fulfill({ status: 202, json: { operationId: "fixture", status: "succeeded" } });
+    }
+    return route.fulfill({ json: [] });
+  });
+  await page.route("**/api/projects/p/github/**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname.split("/github/")[1];
+    const post = request.method() === "POST";
+    if (path === "remotes") return route.fulfill({ json: { remotes: [{ name: selectedRemote, repo: "acme/example" }] } });
+    if (path === "pull-creation") return route.fulfill({ json: {
+      workspaceId: "worktree", branch: "feature/ux", head, upstream: "origin/feature/ux", defaultBranch: "main",
+      pushRemotes: [{ name: "origin", repo: "fork/example" }],
+    } });
+    if (path === "pulls" && !post) return route.fulfill({ json: { pulls: created && !merged ? [pull()] : [], hasMore: false } });
+    if (path === "pulls" && post) {
+      creates++;
+      const payload = request.postDataJSON();
+      assert.equal(payload.source.repo, "fork/example");
+      assert.equal(payload.base, "main");
+      assert.equal(payload.headSha, firstHead);
+      if (!pushed) return route.fulfill({ status: 409, json: { code: "github_push_needed", error: "请先核对并推送当前分支。" } });
+      created = true;
+      return route.fulfill({ status: 201, json: { pull: pull() } });
+    }
+    if (path === "pulls/17") return route.fulfill({ json: {
+      title: pull().title, body: pullDescription, state: merged ? "MERGED" : "OPEN", isDraft: false, viewerCanUpdate: true,
+      headRefOid: head, baseRefOid: baseSha, headRefName: "feature/ux", baseRefName: "main", viewer: "fixture",
+      mergeMethods: ["squash"], mergeBlocked: merged ? "此 PR 已结束。" : "", mergeCommit: merged ? { oid: baseSha } : null,
+    } });
+    if (path === "pulls/17/files") return route.fulfill({ json: { items: [
+      { filename: "README.md", patch: "@@ -0,0 +1 @@\n+说明", status: "modified", additions: 1, deletions: 0 },
+    ], hasMore: false } });
+    if (path === "pulls/17/operation") {
+      const payload = request.postDataJSON();
+      if (payload.action === "edit") {
+        assert.deepEqual(payload.original, { title: "改善界面", body: pullDescription });
+        if (++edits === 1) {
+          pullDescription = "GitHub 上更新的说明";
+          return route.fulfill({ status: 409, json: { code: "github_stale", error: "PR 标题或说明已被修改" } });
+        }
+        pullDescription = payload.body;
+        return route.fulfill({ json: {} });
+      }
+      assert.equal(payload.action, "line_comment");
+      assert.equal(payload.head, firstHead);
+      assert.equal(payload.side, "RIGHT");
+      assert.equal(payload.line, 1);
+      inlineComment = { id: 313, path: payload.path, line: payload.line, body: payload.body, user: "fixture" };
+      return route.fulfill({ status: 202, json: { state: "accepted" } });
+    }
+    if (path === "pulls/17/comments") return route.fulfill({ json: { items: inlineComment ? [inlineComment] : [], hasMore: false } });
+    if (path === "pulls/17/checks") return route.fulfill({ json: { checks: [
+      { id: "frontend", name: "前端测试", status: "completed", conclusion: "failure", runId: 71, jobId: 91 },
+    ] } });
+    if (path === "actions/runs/71") {
+      const focused = url.searchParams.get("job") === "91";
+      const selectedAttempt = focused ? 1 : Number(url.searchParams.get("attempt") || attempt);
+      const running = focused && checkRunning;
+      const conclusion = running ? undefined : selectedAttempt === 1 ? "failure" : "success";
+      const status = running ? "in_progress" : "completed";
+      const job = { id: selectedAttempt === 1 ? 91 : 92, name: "前端测试", status, conclusion,
+        steps: [{ name: "执行测试", status, conclusion }] };
+      return route.fulfill({ json: { run: { ...run(), ...(running ? { status, conclusion } : {}) },
+        attempt: selectedAttempt, attemptStatus: status, attemptConclusion: conclusion, hasMore: focused,
+        jobs: focused ? [{ id: 95, name: "其他 Job", status: "completed", conclusion: "success", steps: [] }] : [job],
+        selectedJob: focused ? job : null,
+      } });
+    }
+    if (path === "actions/runs/71/jobs/91/log") {
+      focusedLogRequests++;
+      assert.equal(checkRunning, false);
+      assert.equal(url.searchParams.get("attempt"), "1");
+      return route.fulfill({ json: { log: "fixture failure from Job" } });
+    }
+    if (path === "actions/runs/71/operation") {
+      assert.deepEqual(request.postDataJSON(), { action: "rerun-failed-jobs", attempt: 1 });
+      writes.push("rerun");
+      attempt++;
+      return route.fulfill({ status: 202, json: { state: "accepted" } });
+    }
+    if (path === "pulls/17/merge") {
+      const payload = request.postDataJSON();
+      assert.deepEqual(payload, { method: "squash", head, base: "main", baseSha, viewer: "fixture" });
+      if (head === firstHead) {
+        head = nextHead;
+        return route.fulfill({ status: 409, json: { code: "github_stale", error: "PR 的源提交已变化，请刷新后重新确认。" } });
+      }
+      merged = true;
+      writes.push("merge");
+      return route.fulfill({ json: { state: "MERGED", mergeCommit: { oid: baseSha } } });
+    }
+    const pushRun = { ...run(), id: 72, name: "Push 验证", displayTitle: "Push 验证", event: "push", runAttempt: 1,
+      runNumber: 32, conclusion: "failure", pullRequests: [] };
+    if (path === "actions/runs/72") {
+      const page = url.searchParams.get("page");
+      if (page === "2") {
+        jobPageTwoRequests++;
+        if (jobPageTwoRequests === 1) return route.fulfill({ status: 502, json: { error: "Job 第 2 页读取失败" } });
+        return route.fulfill({ json: { run: pushRun, attempt: 1, hasMore: false,
+          jobs: [{ id: 94, name: "后续 Job", status: "completed", conclusion: "success", steps: [] }] } });
+      }
+      assert.equal(page, "1");
+      return route.fulfill({ json: { run: pushRun, attempt: 1, hasMore: true,
+        jobs: [{ id: 93, name: "Push 测试", status: "completed", conclusion: "failure", steps: [] }] } });
+    }
+    if (path === "actions/runs/72/jobs/93/log") return route.fulfill({ json: { log: "fixture failure from push" } });
+    const cancelRun = { ...pushRun, id: 73, runNumber: 33, name: "可取消的运行", displayTitle: "可取消的运行",
+      status: cancelState, conclusion: cancelState === "completed" ? "cancelled" : undefined };
+    if (path === "actions/runs/73") return route.fulfill({ json: {
+      run: cancelRun, attempt: 1, attemptStatus: cancelRun.status, attemptConclusion: cancelRun.conclusion, jobs: [], hasMore: false,
+    } });
+    if (path === "actions/runs/73/operation") {
+      assert.equal(cancelState, "in_progress");
+      assert.deepEqual(request.postDataJSON(), { action: "cancel", attempt: 1 });
+      writes.push("cancel");
+      cancelState = "completed";
+      return route.fulfill({ status: 202, json: { state: "accepted" } });
+    }
+    if (path === "actions/runs") return route.fulfill({ json: { runs: [run(), pushRun, cancelRun], hasMore: false } });
+    if (path === "actions/workflows") {
+      if (url.searchParams.get("page") === "2") {
+        workflowPageTwoRequests++;
+        if (workflowPageTwoRequests === 1) return route.fulfill({ status: 502, json: { error: "第 2 页读取失败" } });
+        return route.fulfill({ json: { items: [{ id: 55, name: "另一项测试", path: ".github/workflows/other.yml", state: "active" }], hasMore: false } });
+      }
+      return route.fulfill({ json: { items: [{ id: 54, name: "回归测试", path: ".github/workflows/test.yml", state: "active" }], hasMore: true } });
+    }
+    if (path === "actions/workflows/54/dispatch") {
+      const payload = request.postDataJSON();
+      assert.equal(payload.ref, "feature/ux");
+      assert.deepEqual(payload.inputs, { suite: "web" });
+      assert.match(payload.requestId, /^[0-9a-f-]{36}$/);
+      if (!dispatchID) {
+        dispatchID = payload.requestId;
+        writes.push("dispatch");
+        return route.fulfill({ status: 409, json: { code: "github_outcome_unknown", error: "暂未确认触发结果" } });
+      }
+      assert.equal(payload.requestId, dispatchID);
+      return route.fulfill({ status: 202, json: { state: "accepted" } });
+    }
+    errors.push("Unexpected route " + path);
+    return route.fulfill({ status: 404, json: { error: "Unexpected test route" } });
+  });
+  try {
+    await page.goto(base + "/__git-commit-push-test?github-workbench=1");
+    await page.getByRole("tab", { name: "PR", exact: true }).click();
+    await page.getByRole("button", { name: "新建 PR" }).click();
+    await page.getByLabel("标题", { exact: true }).fill("改善界面");
+    const create = page.getByRole("button", { name: "创建 PR", exact: true });
+    await create.click();
+    await page.getByRole("button", { name: "推送源分支" }).click();
+    await page.getByRole("dialog").getByText("fork/example", { exact: true }).waitFor();
+    await page.getByRole("dialog").getByRole("button", { name: "确认推送" }).click();
+    await page.getByRole("dialog").waitFor({ state: "hidden" });
+    await create.click();
+    await page.getByRole("heading", { name: "#17 改善界面" }).waitFor();
+    assert.equal(creates, 2);
+    await page.getByRole("button", { name: "编辑", exact: true }).click();
+    await page.getByLabel("PR 说明", { exact: true }).fill("我的说明草稿");
+    await page.getByRole("button", { name: "保存 PR" }).click();
+    await page.getByRole("alert").filter({ hasText: "PR 标题或说明已被修改" }).waitFor();
+    const savePull = page.getByRole("button", { name: "保存 PR" });
+    await savePull.waitFor();
+    assert.equal(await savePull.isDisabled(), true);
+    assert.equal(await page.getByLabel("PR 说明", { exact: true }).inputValue(), "我的说明草稿");
+    await page.getByText("查看 GitHub 上的最新标题和说明", { exact: true }).click();
+    await page.getByText("GitHub 上更新的说明", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "以最新内容为基准保留我的草稿" }).click();
+    await savePull.click();
+    await page.getByText("我的说明草稿", { exact: true }).waitFor();
+    assert.equal(edits, 2);
+    await page.getByRole("button", { name: "文件差异" }).click();
+    await page.getByText("README.md", { exact: false }).click();
+    await page.locator("pre").filter({ hasText: "+说明" }).waitFor();
+    await page.getByRole("button", { name: "评论改动行" }).click();
+    await page.getByRole("combobox", { name: "评论行" }).click();
+    await page.getByRole("option", { name: "新增 · 第 1 行" }).click();
+    await page.getByLabel("行评论", { exact: true }).fill("补充一下这个说明");
+    await page.getByRole("button", { name: "提交行评论" }).click();
+    await page.getByText("补充一下这个说明", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "检查", exact: true }).click();
+    await page.getByRole("button", { name: "在 CI 查看" }).click();
+    await page.getByText("Job 完成后可查看日志。", { exact: true }).waitFor();
+    await page.getByText("执行测试 · 进行中", { exact: true }).waitFor();
+    assert.equal(focusedLogRequests, 0);
+    checkRunning = false;
+    await page.getByRole("button", { name: "刷新运行", exact: true }).click();
+    await page.getByText("fixture failure from Job", { exact: true }).waitFor();
+    assert.equal(focusedLogRequests, 1);
+    await page.getByRole("button", { name: "重跑失败 Job", exact: true }).click();
+    await page.getByRole("button", { name: "确认重跑失败 Job", exact: true }).click();
+    const runAttempts = page.getByRole("combobox", { name: "运行次数" });
+    await runAttempts.getByText("第 2 次 · 最新").waitFor();
+    await runAttempts.click();
+    await page.getByRole("option", { name: "第 1 次", exact: true }).click();
+    await page.getByText("#31 · feature/ux · 失败", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "重跑整次" }).count(), 0);
+    await page.getByRole("button", { name: "查看 PR #17" }).click();
+    await page.getByRole("button", { name: "合并 PR", exact: true }).click();
+    await page.getByRole("button", { name: "确认合并", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: "源提交已变化" }).waitFor();
+    assert.deepEqual(writes, ["push", "rerun"]);
+    await page.getByRole("button", { name: "合并 PR", exact: true }).click();
+    await page.getByRole("button", { name: "确认合并", exact: true }).click();
+    await page.getByText(/PR 已合并/).waitFor();
+    await page.getByRole("tab", { name: "CI", exact: true }).click();
+    await page.getByRole("button", { name: "返回运行列表" }).click();
+    await page.getByRole("listitem").filter({ hasText: "Push 验证" }).getByRole("button", { name: "查看运行详情" }).click();
+    await page.getByRole("button", { name: "查看日志", exact: true }).click();
+    await page.getByText("fixture failure from push", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "加载更多 Job", exact: true }).click();
+    await page.getByRole("alert").filter({ hasText: "Job 第 2 页读取失败" }).waitFor();
+    await page.getByRole("button", { name: "重试读取运行" }).click();
+    await page.getByText("后续 Job", { exact: true }).waitFor();
+    await page.getByText("fixture failure from push", { exact: true }).waitFor();
+    assert.equal(jobPageTwoRequests, 2);
+    await page.getByRole("button", { name: "返回运行列表" }).click();
+    await page.getByRole("listitem").filter({ hasText: "可取消的运行" }).getByRole("button", { name: "查看运行详情" }).click();
+    await page.getByRole("button", { name: "取消运行", exact: true }).click();
+    assert.equal(writes.includes("cancel"), false);
+    await page.getByRole("button", { name: "确认取消运行", exact: true }).click();
+    await page.getByText("#33 · feature/ux · 已取消", { exact: true }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "取消运行", exact: true }).count(), 0);
+    await page.getByRole("button", { name: "返回运行列表" }).click();
+    async function openDispatch() {
+      await page.getByRole("button", { name: "手动触发", exact: true }).click();
+    }
+    async function confirmDispatch() {
+      await page.getByRole("combobox", { name: "工作流", exact: true }).click();
+      await page.getByRole("option", { name: /回归测试/ }).click();
+      await page.getByLabel("分支或标签").fill("feature/ux");
+      await page.getByLabel("工作流输入（JSON，可选）").fill('{"suite":"web"}');
+      await page.getByRole("button", { name: "检查触发参数" }).click();
+      await page.getByRole("button", { name: "确认触发" }).click();
+    }
+    await openDispatch();
+    await page.getByRole("button", { name: "加载更多工作流" }).click();
+    await page.getByRole("alert").filter({ hasText: "第 2 页读取失败" }).waitFor();
+    await page.getByRole("button", { name: "重试工作流列表" }).click();
+    await page.getByRole("button", { name: "加载更多工作流" }).waitFor({ state: "hidden" });
+    await confirmDispatch();
+    await page.getByRole("alert").filter({ hasText: "暂未确认触发结果" }).waitFor();
+    selectedRemote = "mirror";
+    await page.reload();
+    await page.getByRole("tab", { name: "CI", exact: true }).click();
+    await openDispatch();
+    await confirmDispatch();
+    await page.getByText(/已接收触发请求/).waitFor();
+    assert.equal(workflowPageTwoRequests, 2);
+    assert.deepEqual(writes, ["push", "rerun", "merge", "cancel", "dispatch"]);
+    assert.deepEqual(errors, []);
+    console.log("PASS: fork PR, CI logs and pagination retry, stale merge recovery, cancel confirmation, and dispatch deduplication after reload");
   } finally {
     await page.close();
   }
@@ -288,6 +615,7 @@ try {
   await verify({ noUpstream: true });
   console.log("PASS: first push establishes the upstream");
   await verifyActionsRetry();
+  await verifyGitHubWorkbench();
 } finally {
   await browser?.close();
   await server.close();

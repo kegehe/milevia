@@ -7,20 +7,28 @@ import { formatTime } from "../lib/utils";
 import { selectedTextWithin, useContextMenu } from "./ContextMenu";
 import { ExternalLink } from "./ExternalLink";
 import { isOversizedPlainTextMessage, LargeMessageText } from "./LargeMessageText";
+import { ConversationMedia, MediaLink } from "./ConversationMedia";
+import type { ContentPart } from "../lib/types";
 import { markdownCodeComponents } from "./MarkdownCodeBlock";
 
-function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
+export function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
   const label = alt?.trim() || "未命名图片";
   const externalImage = src && /^https:\/\//i.test(src) ? src : "";
   return <span className="markdown-image-reference" role="note">图片：{externalImage ? <ExternalLink href={externalImage} target="_blank" rel="noreferrer">{label}</ExternalLink> : label}</span>;
 }
 
-const Markdown = memo(function Markdown({ content }: { content: string }) {
+const Markdown = memo(function Markdown({ content, parts }: { content: string; parts?: ContentPart[] }) {
   if (isOversizedPlainTextMessage(content)) return <LargeMessageText content={content} />;
-  return <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{ ...markdownCodeComponents, a: ({ href, children }) => <ExternalLink href={href} target="_blank" rel="noreferrer">{children}</ExternalLink>, img: MarkdownImage }}>{content}</ReactMarkdown>;
+  return <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={{
+    ...markdownCodeComponents,
+    a: ({ href, children }) => <MediaLink path={href} parts={parts} fallback={<ExternalLink href={href} target="_blank" rel="noreferrer">{children}</ExternalLink>}>{children}</MediaLink>,
+    img: ({ src, alt }) => <MediaLink path={src} parts={parts} fallback={<MarkdownImage src={src} alt={alt} />}>{alt}</MediaLink>,
+  }}>{content}</ReactMarkdown>;
 });
 
-export const ConversationMessage = memo(function ConversationMessage({ role, speaker, createdAt, content, copyContent = content, plainText = false, fail, action }: {
+export const ConversationMessage = memo(function ConversationMessage({ role, speaker, createdAt, content, copyContent = content, plainText = false, fail, action, messageId, parts }: {
+  messageId?: string;
+  parts?: ContentPart[];
   role: "user" | "assistant";
   speaker: string;
   createdAt: string;
@@ -62,7 +70,8 @@ export const ConversationMessage = memo(function ConversationMessage({ role, spe
     <header><span className="message-avatar">{speaker.slice(0, 1).toUpperCase()}</span><b>{speaker}</b><time>{formatTime(createdAt)}</time></header>
     <div className="markdown">{plainText
       ? isOversizedPlainTextMessage(content) ? <LargeMessageText content={content} /> : <p className="message-plain-text">{content}</p>
-      : <Markdown content={content} />}</div>
+      : <Markdown content={content} parts={parts} />}</div>
+    {role === "assistant" && messageId && <ConversationMedia messageId={messageId} parts={parts} content={plainText ? "" : content} />}
     <div className="message-actions glass">
       <button type="button" className={`message-copy${copied ? " copied" : ""}`} data-tip={copied ? "已复制" : "复制消息"} aria-label={copied ? "已复制消息" : "复制消息"} onClick={() => void copy()}>
         {copied

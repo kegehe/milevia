@@ -15,7 +15,7 @@ import "net/http"
 // 请求-响应。选这条的理由写在 remote_relay.go 顶部那段（判据：除非真的需要命令通道的
 // 幂等键、持久化审计与终态机，否则走中继）。
 //
-// ⚠️ 本表的 op **不使用信封里的 projectId**，也不校验会话属于哪个项目 —— 与项目域那些
+// ⚠️ 除 conversation.media 读取时校验项目归属，常规会话域操作不使用信封里的 projectId。与项目域那些
 // 每条都要先解析工作区的 op 不同，这里的落点只有会话。写成"故意不校验"而不是留个漏洞：
 // 中继本来就用 Agent 令牌鉴权，调用方（这台电脑的机主）能触达的就是全部项目，
 // 绑定 projectId 与 conversationId 只是不变量层面的加固，代价却要让中继层认识业务。
@@ -32,6 +32,11 @@ func (s *Server) remoteConversationOperations() map[string]remoteOperation {
 			Path:   "/conversations",
 			Query:  true,
 			Handle: s.listConversations,
+		},
+		// 只允许读取已保存消息上的媒体引用，每次返回至多 192 KiB 原始字节。
+		"conversation.media": {
+			Method: http.MethodGet, Scope: relayScopeConversation, Path: "/media", Query: true,
+			MaxBytes: 300 << 10, Label: "媒体分块", Handle: s.remoteMediaChunk, CancelWithRequest: true,
 		},
 		// 复用桌面端已有的游标分页接口。上限低于中继帧限制，避免一页历史
 		// 因为超长助手回复而断开整条 Agent 连接。
@@ -124,6 +129,15 @@ func (s *Server) remoteConversationOperations() map[string]remoteOperation {
 			MaxBytes: 64 << 10,
 			Label:    "模型目录",
 			Handle:   s.conversationModels,
+		},
+		"conversation.optimizePrompt": {
+			Method:            http.MethodPost,
+			Scope:             relayScopeConversation,
+			Path:              "/prompt-optimization",
+			MaxBytes:          80 << 10,
+			Label:             "提示词优化",
+			Handle:            s.optimizePrompt,
+			CancelWithRequest: true,
 		},
 		// 会话级模型覆盖。空闲才能切，服务端会退役长驻进程；与桌面端同一条 handler。
 		"conversation.model": {

@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef } from "react";
 import { advanceMobileStreamCursor, deduplicateMobileEvents } from "./mobile-stream-state";
 
 export type SharedMobileEvent = { instanceID: string; activeToken: string; event: MessageEvent };
@@ -30,8 +30,12 @@ export async function consumeMobileEventStream(url: string, token: string, lastE
     let buffer = "";
     let eventID = "";
     let data: string[] = [];
+    let dispatched = 0;
     const dispatch = () => {
-      if (data.length > 0) onMessage(new MessageEvent("message", { data: data.join("\n"), lastEventId: eventID }));
+      if (data.length > 0) {
+        onMessage(new MessageEvent("message", { data: data.join("\n"), lastEventId: eventID }));
+        dispatched += 1;
+      }
       data = [];
       eventID = "";
     };
@@ -47,18 +51,22 @@ export async function consumeMobileEventStream(url: string, token: string, lastE
     armIdleWatchdog();
     while (!controller.signal.aborted) {
       const next = await reader.read();
+      // 缺少空行的帧可能只收到一部分。重连后从上一条完整事件补收。
+      if (next.done || controller.signal.aborted) break;
       armIdleWatchdog();
-      if (next.done) {
-        buffer += decoder.decode();
-        if (buffer) processLine(buffer);
-        break;
-      }
       buffer += decoder.decode(next.value, { stream: true });
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() || "";
-      for (const line of lines) processLine(line);
+      for (const line of lines) {
+        processLine(line);
+        // 回放的大块响应需要定期让出主线程，项目卡片和交互才能及时绘制。
+        if (dispatched >= 64) {
+          dispatched = 0;
+          if (!document.hidden) await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+          if (controller.signal.aborted) return;
+        }
+      }
     }
-    dispatch();
   } finally {
     controller.abort();
     if (idleTimer !== undefined) window.clearTimeout(idleTimer);
@@ -68,23 +76,26 @@ export async function consumeMobileEventStream(url: string, token: string, lastE
 
 // 周期兜底刷新传 silent：移动网络抖动时，非静默的失败会每 10 秒弹一次
 // “当前显示的是最近一次同步快照”，而这条兜底的本意只是安静地对齐状态。
-type RefreshSnapshot = (options?: { silent?: boolean }) => Promise<unknown> | unknown;
+type RefreshSnapshot = (options?: { silent?: boolean; background?: boolean }) => Promise<unknown> | unknown;
 
 export function useMobileRemoteEventStream(options: {
   instanceID: string;
   activeToken: string;
   deviceEpoch: number;
+  reconnectEpoch?: number;
   visible: boolean;
   streamURL: string;
   isCurrentToken: (token: string) => boolean;
   onEvent: (event: MessageEvent) => boolean;
   refreshSnapshot: RefreshSnapshot;
   refreshGit: () => void;
-  initialCursor?: (signal: AbortSignal) => Promise<string>;
+  prepareCursor?: (signal: AbortSignal, cursor: string) => Promise<string>;
   onCursor?: (cursor: string) => void;
   onError?: (error: unknown) => void;
 }) {
   const shared = useContext(MobileRemoteEventStreamContext);
+  // 同一设备回到前台时重连，旧片段仍留在页面里。保留本次运行已处理的序号。
+  const seenSequences = useMemo(() => new Set<string>(), [options.instanceID, options.activeToken, options.deviceEpoch, options.streamURL]);
   const eventRef = useRef(options.onEvent);
   const refreshSnapshotRef = useRef(options.refreshSnapshot);
   const refreshGitRef = useRef(options.refreshGit);
@@ -93,10 +104,10 @@ export function useMobileRemoteEventStream(options: {
   const wasVisibleRef = useRef(options.visible);
   const cursorRef = useRef(options.onCursor);
   const errorRef = useRef(options.onError);
-  const initialCursorRef = useRef(options.initialCursor);
+  const prepareCursorRef = useRef(options.prepareCursor);
   cursorRef.current = options.onCursor;
   errorRef.current = options.onError;
-  initialCursorRef.current = options.initialCursor;
+  prepareCursorRef.current = options.prepareCursor;
   eventRef.current = options.onEvent;
   refreshSnapshotRef.current = options.refreshSnapshot;
   refreshGitRef.current = options.refreshGit;
@@ -118,14 +129,14 @@ export function useMobileRemoteEventStream(options: {
     const startFallbackTimer = () => {
       if (fallbackTimer !== null) return;
       fallbackTimer = window.setInterval(() => {
-        if (visibleRef.current) void refreshSnapshotRef.current({ silent: true });
+        if (visibleRef.current) void refreshSnapshotRef.current({ silent: true, background: true });
       }, 10_000);
     };
     const scheduleSnapshotRefresh = () => {
       if (refreshTimer !== null) return;
       refreshTimer = window.setTimeout(() => {
         refreshTimer = null;
-        if (visibleRef.current) void refreshSnapshotRef.current();
+        if (visibleRef.current) void refreshSnapshotRef.current({ background: true });
       }, 500);
     };
     const scheduleGitRefresh = () => {
@@ -142,33 +153,32 @@ export function useMobileRemoteEventStream(options: {
     });
     const runStream = async () => {
       let retryDelay = 1000;
-      let initialized = false;
-      const deliver = deduplicateMobileEvents((event) => {
-        if (stopped || !isCurrentTokenRef.current(options.activeToken)) return;
+      const handleEvent = deduplicateMobileEvents((event) => {
         if (!eventRef.current(event)) {
           scheduleSnapshotRefresh();
           scheduleGitRefresh();
         }
-        // 处理与持久入队失败时不推进断点，重连后才能重新处理这条事件。
+      }, seenSequences);
+      const deliver = (event: MessageEvent) => {
+        if (stopped || !isCurrentTokenRef.current(options.activeToken)) return;
+        handleEvent(event);
+        // 事件处理后单独保存断点。写入失败时可以重试保存，已应用的片段只处理一次。
         const nextCursor = advanceMobileStreamCursor(lastEventID, event.lastEventId);
         if (nextCursor !== lastEventID) {
           cursorRef.current?.(nextCursor);
           lastEventID = nextCursor;
         }
-      });
-      while (!stopped && !controller.signal.aborted) {
+      };
+      while (!stopped && !controller.signal.aborted && isCurrentTokenRef.current(options.activeToken)) {
         try {
-          if (!initialized) {
-            lastEventID = await initialCursorRef.current?.(controller.signal) ?? "";
-            if (stopped || controller.signal.aborted) break;
-            initialized = true;
-          }
+          lastEventID = await prepareCursorRef.current?.(controller.signal, lastEventID) ?? lastEventID;
+          if (stopped || controller.signal.aborted || !isCurrentTokenRef.current(options.activeToken)) break;
           await consumeMobileEventStream(options.streamURL, options.activeToken, lastEventID, deliver, controller.signal);
-          if (stopped || controller.signal.aborted) break;
+          if (stopped || controller.signal.aborted || !isCurrentTokenRef.current(options.activeToken)) break;
           await wait(retryDelay);
           retryDelay = 1000;
         } catch (error) {
-          if (stopped || controller.signal.aborted) break;
+          if (stopped || controller.signal.aborted || !isCurrentTokenRef.current(options.activeToken)) break;
           errorRef.current?.(error);
           startFallbackTimer();
           await wait(retryDelay);
@@ -195,12 +205,12 @@ export function useMobileRemoteEventStream(options: {
       if (refreshTimer !== null) window.clearTimeout(refreshTimer);
       if (gitRefreshTimer !== null) window.clearTimeout(gitRefreshTimer);
     };
-  }, [options.instanceID, options.activeToken, options.deviceEpoch, options.streamURL, shared]);
+  }, [options.instanceID, options.activeToken, options.deviceEpoch, options.streamURL, shared, options.reconnectEpoch, seenSequences]);
   useEffect(() => {
     const wasVisible = wasVisibleRef.current;
     wasVisibleRef.current = options.visible;
     if (!options.visible || wasVisible || !options.instanceID) return;
-    void refreshSnapshotRef.current();
+    void refreshSnapshotRef.current({ background: true });
     refreshGitRef.current();
   }, [options.visible, options.instanceID]);
 }

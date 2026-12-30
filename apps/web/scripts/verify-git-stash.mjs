@@ -51,7 +51,10 @@ const base = `http://127.0.0.1:${server.httpServer.address().port}`;
 let browser;
 
 async function verify({ mobile = false, listFailure = false, restoreConflict = false, restoreWithoutIndex = false, staleState = false, unborn = false, merging = false, switchIdentity = "", operation = "apply", storageOptions = false, clearChanged = false } = {}) {
-  const context = await browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 } });
+  const context = await browser.newContext({
+    viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 900 },
+    hasTouch: mobile,
+  });
   const page = await context.newPage();
   page.setDefaultNavigationTimeout(120_000);
   const pageErrors = [];
@@ -170,8 +173,15 @@ async function verify({ mobile = false, listFailure = false, restoreConflict = f
     }
     await dialog.getByRole("textbox", { name: "说明（可选）" }).fill("切换前保存");
     if (storageOptions) {
-      await dialog.getByRole("combobox", { exact: true }).click();
-      await dialog.getByRole("listbox").getByRole("option").nth(1).click();
+      const scope = dialog.getByRole("combobox", { exact: true });
+      await scope.click();
+      const tracked = dialog.getByRole("option", { name: "仅受跟踪文件", exact: true });
+      if (mobile) {
+        await tracked.tap();
+      } else {
+        await tracked.click();
+      }
+      assert.equal(await scope.getAttribute("aria-expanded"), "false");
       await dialog.getByRole("checkbox", { name: "保留暂存区 (--keep-index)", exact: true }).check();
       await dialog.getByRole("checkbox", { name: "仅收起指定文件", exact: true }).check();
       await dialog.getByRole("checkbox", { name: "tracked.txt", exact: true }).check();
@@ -259,6 +269,7 @@ try {
   }
   await verify({ operation: "clear", clearChanged: true });
   await verify({ storageOptions: true });
+  await verify({ mobile: true, storageOptions: true });
   await verify({ restoreWithoutIndex: true });
   await verify({ mobile: true, restoreWithoutIndex: true });
   await verify({ staleState: true });

@@ -68,6 +68,63 @@ async function mockAPI(route) {
   await route.fulfill({ json: data });
 }
 
+async function verifyModelCatalogRequests(browser, base) {
+  const page = await browser.newPage({ serviceWorkers: "block" });
+  page.setDefaultTimeout(15_000);
+  const initial = Promise.withResolvers();
+  const refresh = Promise.withResolvers();
+  const currentCatalog = (url) => url.pathname === `/api/conversations/${current.id}/models`;
+  let currentReads = 0;
+  let refreshing = false;
+  try {
+    await page.route("**/api/**", mockAPI);
+    await page.route(currentCatalog, async (route) => {
+      currentReads += 1;
+      if (refreshing) {
+        await refresh.promise;
+        await route.fulfill({ json: { effective: "stale-model", models: [] } }).catch(() => {});
+        return;
+      }
+      await initial.promise;
+      await route.fulfill({ json: { effective: "current-model", models: [{ id: "current-model" }] } });
+    });
+    await page.route((url) => url.pathname === `/api/conversations/${target.id}/models`, (route) =>
+      route.fulfill({ json: { effective: "target-model", models: [{ id: "target-model" }] } }));
+
+    const prefetchStarted = page.waitForRequest((request) => currentCatalog(new URL(request.url())));
+    await page.goto(`${base}/projects/p/conversations/${current.id}`);
+    await prefetchStarted;
+    const trigger = page.locator(".composer-model-trigger");
+    const menu = page.getByRole("dialog", { name: /选择.*模型/ });
+    await trigger.click();
+    await menu.getByText("正在读取可用模型…").waitFor();
+    initial.resolve();
+    await menu.getByRole("button", { name: "current-model", exact: true }).waitFor();
+    assert.equal(currentReads, 1, "预取和打开菜单应当共享一次目录请求");
+
+    await menu.getByRole("button", { name: "关闭", exact: true }).click();
+    refreshing = true;
+    const refreshStarted = page.waitForRequest((request) => currentCatalog(new URL(request.url())));
+    await trigger.click();
+    await refreshStarted;
+    const aborted = page.waitForEvent("requestfailed", {
+      predicate: (request) => currentCatalog(new URL(request.url())),
+    });
+    await page.getByRole("button", { name: "会话历史", exact: true }).click();
+    await page.getByRole("dialog", { name: "会话历史" }).getByRole("button", { name: new RegExp(`^${target.title} `) }).click();
+    await page.waitForURL(`${base}/projects/p/conversations/${target.id}`);
+    await aborted;
+    refresh.resolve();
+    await trigger.getByText("target-model", { exact: true }).waitFor();
+    assert.equal(await menu.count(), 0);
+  } finally {
+    initial.resolve();
+    refresh.resolve();
+    await page.close();
+  }
+  console.log("通过模型目录回归：预取与打开共用请求，切换会话取消旧请求");
+}
+
 async function verifyLiveContext(browser, base) {
   const page = await browser.newPage();
   page.setDefaultTimeout(15_000);
@@ -143,6 +200,43 @@ async function verifyLiveContext(browser, base) {
     detailReady.resolve();
     await page.close();
   }
+}
+
+async function verifyPromptOptimizationUndoLifetime(browser, base) {
+  const page = await browser.newPage({ serviceWorkers: "block" });
+  page.setDefaultTimeout(8_000);
+  try {
+    await page.route("**/api/**", mockAPI);
+    const original = "检查登录流程";
+    const optimized = "检查登录流程并总结发现的问题。";
+    let calls = 0;
+    await page.route("**/prompt-optimization", (route) => {
+      calls += 1;
+      return route.fulfill({ json: { text: optimized } });
+    });
+    await page.goto(`${base}/projects/p/conversations/${current.id}`);
+    const composer = page.locator(".composer-edit");
+    const optimize = page.getByRole("button", { name: "优化提示词", exact: true });
+    const undo = page.getByRole("button", { name: "恢复原文", exact: true });
+    await page.locator(".error-card").waitFor();
+    await composer.fill(original);
+    await optimize.click();
+    await undo.waitFor();
+    assert.equal(await composer.textContent(), optimized);
+    await composer.fill("开始另一份草稿");
+    await undo.waitFor({ state: "hidden" });
+    await composer.fill(optimized);
+    assert.equal(await undo.count(), 0);
+
+    await composer.dispatchEvent("compositionstart", { data: "" });
+    await optimize.click();
+    assert.equal(calls, 1);
+    assert.equal(await composer.textContent(), optimized);
+    await composer.dispatchEvent("compositionend", { data: "" });
+  } finally {
+    await page.close();
+  }
+  console.log("Prompt optimization undo lifetime passed");
 }
 
 async function verifyUnsavedFileNavigation(browser, base) {
@@ -256,6 +350,24 @@ async function verifyHistory(browser, base, viewport) {
     await page.getByText("部分插件技能未能读取。").waitFor({ state: "attached" });
     assert.equal(await page.locator(".skill-block .skill-tag").filter({ hasText: /^fixture-skill$/ }).getAttribute("data-tooltip-desc"), "Fixture skill");
 
+    // 长错误有独立滚动区。模拟剪贴板延迟，验证连点只写入一次且包含全部行。
+    await page.evaluate(() => {
+      window.errorWrites = [];
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+        writeText(text) {
+          window.errorWrites.push(text);
+          return new Promise(resolve => { window.finishErrorCopy = resolve; });
+        },
+      } });
+    });
+    const copyError = errorCard.getByRole("button", { name: "复制错误" });
+    await copyError.dblclick();
+    assert.deepEqual(await page.evaluate(() => window.errorWrites), [events[0].payload.message.trim()]);
+    await page.evaluate(() => window.finishErrorCopy());
+    await errorCard.getByRole("button", { name: "复制成功" }).waitFor();
+    await copyError.waitFor();
+    await page.evaluate(() => { delete navigator.clipboard; });
+
     if (viewport.width === 1280) {
       await page.getByRole("button", { name: "main", exact: true }).click();
       assert.equal(branchStateReads, 0, "打开分支列表无需读取完整工作区令牌");
@@ -328,8 +440,252 @@ async function verifyHistory(browser, base, viewport) {
   }
 }
 
+async function verifyConversationTabStatus(browser, base) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, serviceWorkers: "block" });
+  page.setDefaultTimeout(5000);
+  const tabs = [current, history[0], history[1]];
+  const sockets = new Set();
+  const reconnected = Promise.withResolvers();
+  let reconnecting = false;
+  let pausedSummary;
+  const pauseNextSummary = () => {
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    pausedSummary = { started, release };
+    const received = Promise.race([started.promise, page.waitForTimeout(3000).then(() => { throw new Error("后台标签未实时刷新"); })]);
+    return { started: received, release: release.resolve };
+  };
+  let activePhase = "running";
+  let phase = "waiting_approval";
+  let reply;
+  let repliedWhileWaiting = false;
+  const replySocket = Promise.withResolvers();
+  try {
+    await page.addInitScript((ids) => {
+      if (sessionStorage.getItem("milevia.conversation-tabs.v1:p")) return;
+      sessionStorage.setItem("milevia.conversation-tabs.v1:p", JSON.stringify({ openConversationIds: ids, activeConversationId: ids[0] }));
+    }, tabs.map((tab) => tab.id));
+    await page.routeWebSocket("**/ws/events", (ws) => {
+      sockets.add(ws);
+      ws.onClose(() => sockets.delete(ws));
+      if (reconnecting) reconnected.resolve(ws);
+    });
+    const approvalSockets = new Set();
+    const holdReconnect = Promise.withResolvers();
+    const confirmedHistory = "已同步审批记录";
+    const resolvedSnapshot = Promise.withResolvers();
+    const reconnectApproval = Promise.withResolvers();
+    const openedApproval = Promise.withResolvers();
+    let approvalResolved = false;
+    await page.routeWebSocket(`**/ws/conversations/${tabs[1].id}`, (ws) => {
+      approvalSockets.add(ws);
+      ws.onClose(() => approvalSockets.delete(ws));
+      if (approvalResolved) reconnectApproval.resolve(ws);
+      else openedApproval.resolve();
+    });
+    await page.routeWebSocket(`**/ws/conversations/${tabs[2].id}`, (ws) => replySocket.resolve(ws));
+    await page.route("**/api/**", mockAPI);
+    await page.route((url) => url.pathname === `/api/conversations/${tabs[2].id}`, (route) => route.fulfill({ json: {
+      conversation: tabs[2], messages: reply ? [{ ...reply, runId: "reply-run", role: "assistant", content: "后台会话的新回复" }] : [], events: [],
+    } }));
+    await page.route("**/api/projects/p/conversations/activity", async (route) => {
+      const { summaryOnly, cursors } = route.request().postDataJSON();
+      assert.equal(summaryOnly, true);
+      const conversations = cursors.map(({ conversationId, after }) => {
+        const tab = tabs.find((item) => item.id === conversationId);
+        const summary = { title: tab.title, agentId: tab.agentId, phase: activePhase, queuedCount: 0 };
+        if (tab === tabs[1]) Object.assign(summary, { phase, queuedCount: 1 });
+        if (tab === tabs[2]) Object.assign(summary, { phase: repliedWhileWaiting ? "waiting_approval" : "completed", latestReply: reply, hasUnreadReply: !!reply && after?.id !== reply.id });
+        return { conversationId, summary };
+      });
+      if (pausedSummary) {
+        const paused = pausedSummary;
+        pausedSummary = undefined;
+        paused.started.resolve();
+        await paused.release.promise;
+      }
+      return route.fulfill({ json: { conversations, missingConversationIds: [] } });
+    });
+    await page.goto(base + "/projects/p/conversations/current");
+    const status = (index) => page.locator(`#conversation-tab-${tabs[index].id} .conversation-tab-state`);
+    await status(1).filter({ hasText: "待审批" }).waitFor();
+    assert.match(await status(0).innerText(), /运行中/);
+    assert.match(await status(2).innerText(), /已完成/);
+    assert.equal(await page.locator(".conversation-tab-unread").count(), 0);
+    assert.ok(sockets.size > 0);
+    const invalidate = (index = 1, type = "conversation-activity") => {
+      for (const ws of sockets) ws.send(JSON.stringify({ type, conversationId: tabs[index].id }));
+    };
+    await status(1).evaluate((node) => {
+      window.seenTabLabels = [];
+      new MutationObserver(() => window.seenTabLabels.push(node.textContent)).observe(node, { childList: true, subtree: true, characterData: true });
+    });
+    const stale = pauseNextSummary();
+    phase = "completed";
+    invalidate();
+    await stale.started;
+    phase = "waiting_answer";
+    reply = { createdAt, id: "new-reply" };
+    invalidate();
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    stale.release();
+    await status(1).filter({ hasText: "待回答" }).waitFor();
+    await page.locator(`#conversation-tab-${tabs[2].id} .conversation-tab-unread`).waitFor();
+    assert.doesNotMatch(await page.evaluate(() => window.seenTabLabels.join(",")), /已完成/, "旧响应不能短暂覆盖待处理状态");
+    assert.match(await status(1).locator("xpath=ancestor::button").getAttribute("aria-label"), /待回答.*1/);
+
+    const first = pauseNextSummary();
+    activePhase = "finalizing";
+    invalidate(0);
+    await first.started;
+    const second = pauseNextSummary();
+    phase = "running";
+    invalidate(1);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    first.release();
+    try {
+      await second.started;
+      await status(0).filter({ hasText: "收尾中" }).waitFor();
+      assert.match(await status(1).innerText(), /待回答/);
+    } finally {
+      second.release();
+    }
+    const phaseUpdate = pauseNextSummary();
+    phase = "finalizing";
+    invalidate();
+    await phaseUpdate.started;
+    const replyUpdate = pauseNextSummary();
+    invalidate(1, "conversation-reply");
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    phaseUpdate.release();
+    try {
+      await replyUpdate.started;
+      await status(1).filter({ hasText: "收尾中" }).waitFor();
+    } finally {
+      replyUpdate.release();
+    }
+
+    for (const [next, label] of [["running", "运行中"], ["finalizing", "收尾中"], ["failed", "执行失败"]]) {
+      phase = next;
+      invalidate();
+      await status(1).filter({ hasText: label }).waitFor();
+    }
+    assert.equal(await page.locator(".conversation-tab-unread").count(), 1);
+    await page.setViewportSize({ width: 900, height: 720 });
+    assert.equal(await page.locator(".conversation-tab-state").evaluateAll((nodes) => nodes.every((node) =>
+      node.scrollWidth <= node.clientWidth && node.getBoundingClientRect().right <= node.closest("button").getBoundingClientRect().right)), true);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.reload();
+    await status(1).filter({ hasText: "执行失败" }).waitFor();
+    assert.equal(await page.locator(".conversation-tab-unread").count(), 1);
+    await status(2).click();
+    await page.getByText("后台会话的新回复", { exact: true }).first().waitFor();
+    await page.locator(".conversation-tab-unread").waitFor({ state: "detached" });
+    assert.match(await status(1).innerText(), /执行失败/);
+
+    // 待审批时自动跟随会暂停。回复已渲染，但用户还停在原来的底部。
+    const activeSocket = await replySocket.promise;
+    const sendToActive = (id, type, payload, timestamp = createdAt) => activeSocket.send(JSON.stringify({
+      id, type, runId: "reply-run", createdAt: timestamp, payload,
+    }));
+    sendToActive("tool", "assistant", { message: { content: [
+      { type: "tool_use", id: "tool-echo", name: "Bash", input: { command: "echo test" } },
+    ] } });
+    sendToActive("approve", "approval.pending", { approvalId: "approval-echo", toolName: "Bash", status: "pending", toolInput: { command: "echo test" } });
+    await page.locator(".approval-banner").waitFor();
+    const timeline = page.locator(".timeline");
+    await timeline.evaluate((node) => { node.scrollTop = node.scrollHeight; });
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    reply = { createdAt: "2026-11-21T02:00:01Z", id: "long-reply" };
+    sendToActive("reply-event", "assistant.message", { ...reply, content: "审批期间的长回复\n\n" + "尚未查看这一段\n\n".repeat(140) }, reply.createdAt);
+    await timeline.getByText("审批期间的长回复", { exact: true }).waitFor();
+    const scroll = await timeline.evaluate((node) => ({ height: node.clientHeight, content: node.scrollHeight, offset: node.scrollTop, browserWidth: window.innerWidth }));
+    assert.ok(scroll.content - scroll.offset - scroll.height > 64, JSON.stringify(scroll));
+    repliedWhileWaiting = true;
+    invalidate(2);
+    await status(2).filter({ hasText: "待审批" }).waitFor();
+    await page.locator(".conversation-tab-unread").waitFor();
+    await page.getByRole("button", { name: "回到底部", exact: true }).click();
+    await page.locator(".conversation-tab-unread").waitFor({ state: "detached" });
+
+    reconnecting = true;
+    phase = "stopped";
+    for (const ws of sockets) ws.close();
+    const ws = await Promise.race([reconnected.promise, page.waitForTimeout(3000).then(() => { throw new Error("状态连接未重连"); })]);
+    ws.send(JSON.stringify({ type: "all" }));
+    await status(1).filter({ hasText: "已停止" }).waitFor();
+
+    // 模拟审批原始事件已被后续输出挤出首屏，详情通过独立字段返回仍能处理的审批。
+    const pendingApproval = {
+      id: "old-mcp-event", runId: "mcp-run", type: "approval.pending", createdAt,
+      payload: { approvalId: "old-mcp", toolName: "mcp__example__status", toolUseId: "mcp-status", toolInput: null },
+    };
+
+    await page.route((url) => url.pathname === `/api/conversations/${tabs[1].id}`, async (route) => {
+      const url = new URL(route.request().url());
+      const older = url.searchParams.has("cursor");
+      if (approvalResolved && url.searchParams.has("historyVersion")) {
+        resolvedSnapshot.resolve();
+        await holdReconnect.promise;
+      }
+      await route.fulfill({ json: {
+        conversation: tabs[1], activeRunId: "mcp-run", messages: !older && approvalResolved ? [
+          { id: "history-confirmed", runId: "mcp-run", role: "user", createdAt, content: confirmedHistory },
+        ] : [], events: older ? [pendingApproval] : [],
+        hasMore: !older, nextCursor: older ? "" : "older-interactions",
+        pendingInteractionIds: older ? undefined : approvalResolved ? [] : [pendingApproval.id],
+        pendingInteractions: older || approvalResolved ? [] : [pendingApproval],
+      } });
+    });
+    phase = "waiting_approval";
+    invalidate(1);
+    await status(1).filter({ hasText: "待审批" }).waitFor();
+    await status(1).click();
+    await page.locator(".approval-banner").getByRole("button", { name: "允许执行" }).waitFor();
+    await Promise.race([openedApproval.promise, page.waitForTimeout(3000).then(() => { throw new Error("审批会话未建立连接"); })]);
+    // 其他窗口审批完成后，又有大量新日志。重连的历史首屏既没有 pending，也没有 allow。
+    approvalResolved = true;
+    phase = "running";
+    invalidate(1);
+    // 不在客户端注入旧审批的 allow：保持旧 pending 留在前端缓存，覆盖真实丢帧场景。
+    for (const ws of approvalSockets) ws.close();
+    const approvalWS = await Promise.race([reconnectApproval.promise, page.waitForTimeout(3000).then(() => { throw new Error("审批页面未重连"); })]);
+    await status(1).filter({ hasText: "运行中" }).waitFor();
+    await Promise.race([resolvedSnapshot.promise, page.waitForTimeout(3000).then(() => { throw new Error("重连未补拉会话"); })]);
+    // HTTP 已经取到旧快照，实时通道先送来一条新的审批。快照不能抹去这条请求。
+    const liveCommand = { id: "in-flight", type: "approval.pending", runId: "mcp-run", conversationId: tabs[1].id, createdAt, payload: {
+      approvalId: "in-flight", status: "pending", toolName: "Bash", toolInput: { command: "echo during-reload" },
+    } };
+    const liveBanner = page.locator(".approval-banner").filter({ hasText: "echo during-reload" });
+    for (const ws of approvalSockets) ws.send(JSON.stringify(liveCommand));
+    try {
+      await liveBanner.waitFor();
+    } catch (error) {
+      console.error("审批复测", await page.locator(".approval-banner, .ask-card").allInnerTexts(), approvalSockets.size);
+      throw error;
+    } finally {
+      holdReconnect.resolve();
+    }
+    await page.locator(".timeline").getByText(confirmedHistory, { exact: true }).first().waitFor();
+    await liveBanner.waitFor();
+    assert.equal(await page.locator(".approval-banner").filter({ hasText: "mcp__example__status" }).count(), 0, "其他窗口处理完成的审批不再显示");
+    assert.equal(await liveBanner.count(), 1, "重连期间新到达的审批仍然显示");
+    for (const ws of approvalSockets) ws.send(JSON.stringify({ ...liveCommand, id: "decided", type: "approval.deny", payload: { ...liveCommand.payload, status: "deny" } }));
+    await page.locator(".approval-banner").waitFor({ state: "detached" });
+    await page.locator(".load-earlier-history").click();
+    await page.locator(".load-earlier-history").waitFor({ state: "detached" });
+    assert.equal(await page.locator(".approval-banner").count(), 0, "旧分页不能恢复已裁决的审批");
+    for (const ws of approvalSockets) ws.send(JSON.stringify({ ...pendingApproval, id: "new-approval", payload: { ...pendingApproval.payload, approvalId: "live-mcp" } }));
+    await page.locator(".approval-banner").getByRole("button", { name: "允许执行" }).waitFor();
+    await page.locator(".approval-banner").getByRole("button", { name: "允许执行" }).click({ trial: true });
+    console.log("通过多会话标签、未读、审批补回、单标签快照失效及重连验证");
+  } finally {
+    await page.close();
+  }
+}
+
 async function verifyIndependentWorkspaceLabels(browser, base) {
-  const page = await browser.newPage({ serviceWorkers: "block" });
+  const page = await browser.newPage({ serviceWorkers: "block", hasTouch: true });
   page.setDefaultTimeout(10_000);
   const fixtures = [
     { id: current.id, generation: 1 },
@@ -337,6 +693,11 @@ async function verifyIndependentWorkspaceLabels(browser, base) {
     { id: history[1].id, generation: 3 },
   ].map((item) => ({ ...item, started: Promise.withResolvers(), response: Promise.withResolvers(), reads: 0 }));
   const [active, fast, slow] = fixtures;
+  const longBranch = "milevia/conversation-current-1/feature/workspace-selector-with-a-long-branch-name";
+  const extraWorktrees = Array.from({ length: 12 }, (_, index) => ({
+    id: `worktree-${index}`, state: "ready", mode: "isolated_worktree", branch: `feature/worktree-${index}`,
+  }));
+  let selectedWorkspace = `${active.id}-workspace`;
   try {
     await page.addInitScript(({ activeID, tabIDs }) => {
       sessionStorage.setItem("milevia.conversation-tabs.v1:p", JSON.stringify({
@@ -352,13 +713,20 @@ async function verifyIndependentWorkspaceLabels(browser, base) {
       fixture.reads++;
       fixture.started.resolve();
       await fixture.response.promise;
+      const worktree = {
+        id: `${id}-workspace`, active: id !== active.id || selectedWorkspace === `${id}-workspace`,
+        state: "ready", mode: "isolated_worktree", generation: fixture.generation,
+        branch: id === active.id ? longBranch : `milevia/conversation-${id}-${fixture.generation}`,
+      };
       await route.fulfill({ json: {
-        items: [{
-          id: `${id}-workspace`, active: true, state: "ready", mode: "isolated_worktree", generation: fixture.generation,
-          branch: `milevia/conversation-${id}-${fixture.generation}`,
-        }],
+        items: id === active.id ? [worktree, ...extraWorktrees, { id: "main", active: selectedWorkspace === "main", state: "ready", mode: "project_shared" }] : [worktree],
         capabilities: { canCreateIsolated: true },
       } });
+    });
+    await page.route(`**/api/conversations/${active.id}/workspaces/*/activate`, async (route) => {
+      assert.equal(route.request().method(), "POST");
+      selectedWorkspace = new URL(route.request().url()).pathname.split("/").at(-2);
+      await route.fulfill({ json: {} });
     });
     await page.goto(`${base}/projects/p/conversations/${active.id}`);
     await page.locator(".error-card").waitFor();
@@ -370,12 +738,68 @@ async function verifyIndependentWorkspaceLabels(browser, base) {
     fast.response.resolve();
     await label(fast).filter({ hasText: /^milevia\/conversation-history-0-2$/ }).waitFor();
     active.response.resolve();
-    await label(active).filter({ hasText: /^milevia\/conversation-current-1$/ }).waitFor();
+    await label(active).filter({ hasText: longBranch }).waitFor();
     assert.equal(await label(slow).textContent(), "工作区");
     slow.response.resolve();
     await label(slow).filter({ hasText: /^milevia\/conversation-history-1-3$/ }).waitFor();
     assert.deepEqual(fixtures.map((item) => item.reads), [1, 1, 1], "恢复标签时每个工作区只读取一次");
     console.log("通过工作区标签：快速请求先显示，慢请求结束前无需重复查询");
+
+    const picker = page.getByRole("combobox", { name: "会话工作区" });
+    const list = page.getByRole("listbox", { name: "会话工作区" });
+    const create = page.getByRole("button", { name: "新建隔离 Worktree" });
+    await picker.getByText(longBranch, { exact: true }).waitFor();
+    const pickerBox = await picker.boundingBox();
+    const createBox = await create.boundingBox();
+    assert.equal(pickerBox.height, createBox.height);
+    assert.equal(pickerBox.y, createBox.y);
+    assert.ok(await picker.locator(".custom-select-value").evaluate((element) => element.scrollWidth > element.clientWidth));
+    await picker.hover();
+    const tooltip = page.getByRole("tooltip").filter({ hasText: longBranch });
+    await tooltip.waitFor();
+    await picker.getByText("工作区", { exact: true }).click();
+    await list.getByRole("option", { name: `${longBranch} Worktree`, exact: true, selected: true }).waitFor();
+    await tooltip.waitFor({ state: "hidden" });
+    await picker.press("Escape");
+    await list.waitFor({ state: "hidden" });
+    assert.ok(await picker.evaluate((element) => element === document.activeElement));
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: "操作", exact: true }).click();
+    const narrowPickerBox = await picker.boundingBox();
+    const narrowCreateBox = await create.boundingBox();
+    assert.ok(narrowPickerBox.height >= 44);
+    assert.equal(narrowPickerBox.width, narrowCreateBox.width);
+    await picker.press("ArrowDown");
+    await list.waitFor();
+    const listBox = await list.boundingBox();
+    assert.ok(listBox.x >= 0 && listBox.x + listBox.width <= 390);
+
+    const row = await list.getByRole("option", { name: "feature/worktree-2 Worktree", exact: true }).boundingBox();
+    const x = Math.round(row.x + row.width / 2);
+    const y = Math.round(row.y + row.height / 2);
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    for (const offset of [20, 50, 80, 110]) {
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: y - offset }] });
+    }
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    assert.ok(await list.isVisible(), "手指滑动时应保持工作区列表打开");
+    await page.waitForFunction(() => document.querySelector(".conversation-workspace-picker .custom-select-options")?.scrollTop > 0);
+    assert.equal(selectedWorkspace, `${active.id}-workspace`, "滑动列表不应切换工作区");
+
+    await picker.press("End");
+    await picker.press("Enter");
+    await picker.getByText("项目主目录", { exact: true }).waitFor();
+    await list.waitFor({ state: "hidden" });
+    assert.equal(selectedWorkspace, "main");
+
+    await picker.tap();
+    await list.getByRole("option", { name: `${longBranch} Worktree`, exact: true }).tap();
+    await picker.getByText(longBranch, { exact: true }).waitFor();
+    await list.waitFor({ state: "hidden" });
+    assert.equal(selectedWorkspace, `${active.id}-workspace`);
+    console.log("通过页头工作区：桌面对齐、长分支名、触屏滚动、点按与键盘切换");
   } finally {
     for (const fixture of fixtures) fixture.response.resolve();
     await page.close();
@@ -526,7 +950,9 @@ try {
   await server.listen();
   const base = `http://127.0.0.1:${server.httpServer.address().port}`;
   browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined });
+  await verifyModelCatalogRequests(browser, base);
   await verifyLiveContext(browser, base);
+  await verifyPromptOptimizationUndoLifetime(browser, base);
   await verifyUnsavedFileNavigation(browser, base);
   const splitPage = await browser.newPage({ viewport: { width: 960, height: 720 }, serviceWorkers: "block" });
   splitPage.setDefaultTimeout(8000);
@@ -537,6 +963,7 @@ try {
   console.log("Split layout passed");
   await verifyHistory(browser, base, { width: 1280, height: 720 });
   await verifyHistory(browser, base, { width: 800, height: 740 });
+  await verifyConversationTabStatus(browser, base);
   await verifyIndependentWorkspaceLabels(browser, base);
   await verifyPageLoadRecovery(browser, base, "/src/App.tsx");
   await verifyPageLoadRecovery(browser, base, "/src/DesktopApp.tsx");

@@ -14,24 +14,22 @@ import (
 	"time"
 )
 
-// codebuddyTestBinary returns a path to an installed codebuddy that we can drive
-// in a live harness. Returns "" when none is installed/on PATH. 用真实二进制把
-// codebuddy 的 stream-json 会话契约钉死（输入帧 + init/assistant/result 事件），
-// runner 据此实现（见 docs/CodeBuddy 方案 §阶段3）。
-//
-// Windows 下 npm 的 shim 是 .cmd，需经 cmd.exe 启动（与 codexCommandContext 同款）。
-func codebuddyTestBinary() string {
-	if p := os.Getenv("CODEBUDDY_TEST_BIN"); p != "" {
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
+// requireCodebuddyTestBinary enables live tests only for an explicitly selected CLI.
+func requireCodebuddyTestBinary(t *testing.T) string {
+	t.Helper()
+	p := strings.TrimSpace(os.Getenv("CODEBUDDY_TEST_BIN"))
+	if p == "" {
+		t.Skip("设置 CODEBUDDY_TEST_BIN 后运行真实 CodeBuddy 测试")
 	}
-	for _, cand := range []string{"codebuddy", "codebuddy.cmd"} {
-		if p, err := exec.LookPath(cand); err == nil {
-			return p
-		}
+	resolved, err := exec.LookPath(p)
+	if err != nil {
+		t.Fatalf("CODEBUDDY_TEST_BIN 无法执行: %v", err)
 	}
-	return ""
+	resolved, err = filepath.Abs(resolved)
+	if err != nil {
+		t.Fatalf("无法解析 CODEBUDDY_TEST_BIN 的绝对路径: %v", err)
+	}
+	return resolved
 }
 
 // runCodebuddyStreamJSON spawns codebuddy in -p stream-json mode with the given
@@ -100,13 +98,8 @@ func TestCodebuddyStreamJSONHarnessReadsResultAfterStdinCloses(t *testing.T) {
 //
 //	输入 frame 同 Claude（type=user.message.content），输出依次有 system/init →
 //	assistant(text) → result(success)。
-//
-// codebuddy 未安装时跳过（不在常规回归里动不动拉起目录探测）。
 func TestCodebuddyLiveStreamJSONContract(t *testing.T) {
-	bin := codebuddyTestBinary()
-	if bin == "" {
-		t.Skip("未安装 codebuddy，跳过活 harness（设置 CODEBUDDY_TEST_BIN 指向可执行文件可强制启用）")
-	}
+	bin := requireCodebuddyTestBinary(t)
 	frames := []string{`{"type":"user","message":{"role":"user","content":"say hi in one short sentence"}}`}
 	events := runCodebuddyStreamJSON(t, bin, t.TempDir(), frames)
 

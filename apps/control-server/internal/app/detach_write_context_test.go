@@ -158,6 +158,24 @@ func TestWritesThroughRealRouterSurviveAnAlreadyCancelledRequestContext(t *testi
 	}
 }
 
+func TestRemoteConversationWriteSurvivesRelayDisconnect(t *testing.T) {
+	server, projectID, conversationID := seedTaskConversation(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	body := `{"op":"conversation.permissionMode","projectId":"` + projectID + `","conversationId":"` + conversationID + `","params":{"permissionMode":"approval_required"}}`
+	request := httptest.NewRequest(http.MethodPost, "/api/remote/rpc", strings.NewReader(body)).WithContext(ctx)
+	request.RemoteAddr = "127.0.0.1:12345"
+	response := httptest.NewRecorder()
+	server.routes().ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"ok":true`) {
+		t.Fatalf("write returned %d: %s", response.Code, response.Body.String())
+	}
+	var mode string
+	if err := server.db.QueryRow(`select permission_mode from conversations where id=?`, conversationID).Scan(&mode); err != nil || mode != "approval_required" {
+		t.Fatalf("permission mode = %q, err = %v", mode, err)
+	}
+}
+
 // 手工构造的测试 Server（`&Server{db: db}` 这种）没有 runtimeCtx，而
 // `context.AfterFunc(nil, …)` 是**空指针崩溃** —— 崩在中间件里，报错完全指不到原因。
 // 这一条钉住"没有 runtimeCtx 时如实退回不脱开"，而不是炸掉一个请求。

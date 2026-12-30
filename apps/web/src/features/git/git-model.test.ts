@@ -87,12 +87,16 @@ test("reports an unavailable Git state instead of silently ignoring a mutation",
   // 光"字符串在文件里出现过"是拦不住"把代码注释掉"的。
 });
 
-test("shows PR / CI in the desktop workbench and keeps the two mobile tabs", () => {
+test("separates PR and CI in the desktop workbench and keeps the two mobile tabs", () => {
   const source = readFileSync(new URL("./GitWorkbench.tsx", import.meta.url), "utf8");
 
-  assert.match(source, /\{ id: "github", label: "PR \/ CI" \}/);
-  assert.match(source, /tab === "github" && <GitHubCIPanel/);
-  assert.match(source, /mobile \? tabs\.filter\(\(item\) => item\.id !== "stashes" && item\.id !== "github"\) : tabs/);
+  assert.match(source, /\{ id: "pr", label: "PR" \}/);
+  assert.match(source, /\{ id: "ci", label: "CI" \}/);
+  assert.match(source, /<GitHubCIPanel view=\{tab\}/);
+  assert.match(source, /mobile \? tabs\.filter\(\(item\) => item\.id === "changes" \|\| item\.id === "branches"\) : tabs/);
+  const panel = readFileSync(new URL("./GitHubCIPanel.tsx", import.meta.url), "utf8");
+  assert.match(panel, /view === "ci" \? <GitHubActions/);
+  assert.match(panel, /: <GitHubPulls/);
   assert.doesNotMatch(source, /"overview"|"operations"/);
   assert.match(source, /function GitBar\(/);
   assert.match(source, /function Branches\(/);

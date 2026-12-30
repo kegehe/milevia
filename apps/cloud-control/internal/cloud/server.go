@@ -1381,11 +1381,13 @@ func (s *Server) mobileEventStream(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+const instanceEventCursorSQL = `select coalesce(max(agent_sequence),0) from cloud_events where instance_id=$1`
+
 // instanceEventCursor returns the newest stored sequence for an instance, used
 // to start a cursorless stream at the live edge.
 func (s *Server) instanceEventCursor(ctx context.Context, instanceID string) (int64, error) {
 	var newest int64
-	err := s.db.QueryRow(ctx, `select coalesce(max(agent_sequence),0) from cloud_events where instance_id=$1`, instanceID).Scan(&newest)
+	err := s.db.QueryRow(ctx, instanceEventCursorSQL, instanceID).Scan(&newest)
 	return newest, err
 }
 
@@ -1729,7 +1731,8 @@ func (s *Server) instanceOverview(w http.ResponseWriter, r *http.Request) {
 	var id, name, status string
 	var sequence int64
 	var seen *time.Time
-	err := s.db.QueryRow(r.Context(), `select instance_id,name,status,last_agent_sequence,last_seen_at from cloud_instances where instance_id=$1`, chi.URLParam(r, "instanceID")).Scan(&id, &name, &status, &sequence, &seen)
+	// 事件先提交，实例活动信息随后更新。补发基线取与 SSE 相同的已提交事件序号。
+	err := s.db.QueryRow(r.Context(), `select instance_id,name,status,(`+instanceEventCursorSQL+`),last_seen_at from cloud_instances where instance_id=$1`, chi.URLParam(r, "instanceID")).Scan(&id, &name, &status, &sequence, &seen)
 	if errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, 404, errors.New("instance not found"))
 		return

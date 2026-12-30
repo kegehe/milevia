@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 )
 
 // 手机端的远程调用（文件与 Git）：云端发 rpc.request，本机调 control-server 的
@@ -65,7 +66,7 @@ type rpcResponse struct {
 // **绝不能阻塞读循环**：读循环一停，下行的命令就再也读不进来，整条链路静默
 // （这个故障模式在本项目里出现过，见 readCommands 里对 command.status 回执的那段说明）。
 // 所以并发满的时候回一句明确的"忙"，而不是在原地等一个空位。
-func (a *Agent) dispatchRPCRequest(ctx context.Context, request rpcRequest, writeCh chan<- any) {
+func (a *Agent) dispatchRPCRequest(ctx context.Context, request rpcRequest, writeCh chan<- any, pending *sync.Map) {
 	slots := a.rpcSlotPool()
 	select {
 	case slots <- struct{}{}:
@@ -80,9 +81,21 @@ func (a *Agent) dispatchRPCRequest(ctx context.Context, request rpcRequest, writ
 		})
 		return
 	}
+	requestCtx, cancel := context.WithCancel(ctx)
+	// Register before returning to the WebSocket read loop so an immediate cancel can find the request.
+	if _, exists := pending.LoadOrStore(request.RequestID, cancel); exists {
+		cancel()
+		<-slots
+		return
+	}
 	go func() {
 		defer func() { <-slots }()
-		a.sendRPCResponse(ctx, writeCh, a.callRPCRelay(ctx, request))
+		defer cancel()
+		defer pending.Delete(request.RequestID)
+		response := a.callRPCRelay(requestCtx, request)
+		if requestCtx.Err() == nil {
+			a.sendRPCResponse(ctx, writeCh, response)
+		}
 	}()
 }
 

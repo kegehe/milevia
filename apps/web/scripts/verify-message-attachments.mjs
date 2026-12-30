@@ -87,6 +87,7 @@ async function verifyMobileConversation(browser, base) {
     const request = route.request(), p = new URL(request.url()).pathname;
     let data = [];
     if (p === "/v1/instances") data = [{ instanceId: "pc1", name: "回归电脑", status: "online", lastAgentSequence: 1 }];
+    else if (p === "/v1/instances/pc1/overview") data = { lastAgentSequence: 1 };
     else if (p.endsWith("/snapshot")) {
       snapshotRequests++;
       if (holdSnapshotRefresh) await snapshotGate;
@@ -508,8 +509,10 @@ async function verifyConversationPage(browser, base) {
     await pasteFiles(page, [{ name: "uploaded.txt", mimeType: "text/plain", buffer: Buffer.from("fixture") }]);
     await page.getByRole("button", { name: /移除附件 .*uploaded.txt/ }).waitFor();
     // ④ 工作区切换 → 附件按工作区隔离，胶囊随之隐藏。
-    await page.getByRole("combobox", { exact: true }).click();
-    await page.getByRole("listbox").getByRole("option").nth(2).click();
+    await page.getByRole("combobox", { name: "会话工作区", exact: true }).click();
+    const workspaceList = page.getByRole("listbox", { name: "会话工作区", exact: true });
+    assert.equal(await workspaceList.getByRole("option").count(), 2);
+    await workspaceList.getByRole("option", { name: "milevia/conversation-fixture-2 Worktree", exact: true }).click();
     await page.getByRole("button", { name: /移除附件 .*uploaded.txt/ }).waitFor({ state: "hidden" });
     assert.equal(sent.length, 0, "切换工作区不能自动发送旧附件");
     // ⑤ 重新粘贴文件（文本 + 图片）+ 粘贴工作区路径（从文件树复制的那种）→ 三颗胶囊。

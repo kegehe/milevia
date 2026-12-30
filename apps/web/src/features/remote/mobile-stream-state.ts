@@ -27,8 +27,7 @@ export function advanceMobileStreamCursor(previous: string, incoming: string): s
 
 // 断点之后云端还会回查最近 100 个序号。按本次订阅实际处理过的序号去重，
 // 不能按 <= 游标过滤，否则会漏掉乱序补送的事件。处理抛错时仍允许重试。
-export function deduplicateMobileEvents(deliver: (event: MessageEvent) => void) {
-  const seen = new Set<string>();
+export function deduplicateMobileEvents(deliver: (event: MessageEvent) => void, seen = new Set<string>()) {
   return (event: MessageEvent) => {
     const id = event.lastEventId;
     if (id && seen.has(id)) return;
@@ -54,33 +53,38 @@ export function saveMobileStreamCursor(store: DeviceStore, scope: string, cursor
   store.setItem(`milevia.stream-cursor.v1:${scope}`, cursor);
 }
 
-export async function initializeMobileStreamCursor(store: DeviceStore, scope: string, historyURL: string, token: string, signal: AbortSignal): Promise<string> {
-  // 基线落盘后，断点那次写入可能失败；此时仍需从该基线追赶，不能重新跳到最新。
-  const saved = readMobileStreamCursor(store, scope) ?? readMobileNotificationBaseline(store, scope);
+export async function initializeMobileStreamCursor(store: DeviceStore, scope: string, overviewURL: string, token: string, signal: AbortSignal, resumeCursor = "") {
+  const stored = readMobileStreamCursor(store, scope) ?? readMobileNotificationBaseline(store, scope);
+  const saved = advanceMobileStreamCursor(stored ?? "", resumeCursor) || null;
   if (saved !== null) {
     initializeNotificationBaseline(store, scope, saved);
     saveMobileStreamCursor(store, scope, saved);
-    return saved;
   }
-  // 首次启用只建立基线；断点一旦存在，重启后必须继续用它，而不是重新跳到最新。
+  // 只读取序号。每次连接都用当前云端序号划定这批补发的终点。
   const controller = new AbortController();
   const abort = () => controller.abort();
   if (signal.aborted) controller.abort();
   else signal.addEventListener("abort", abort, { once: true });
-  const timer = setTimeout(abort, 15_000);
+  const timer = setTimeout(abort, saved === null ? 15_000 : 3_000);
+  let newest: number;
   try {
-    const response = await fetch(historyURL, { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal });
+    const response = await fetch(overviewURL, { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal });
     if (!response.ok) throw new Error(`无法建立通知接收断点 (${response.status})`);
-    const history: unknown = await response.json();
-    if (!Array.isArray(history)) throw new Error("通知事件列表格式无效");
-    const cursor = String(Math.max(0, ...history.map((item) => Number.isSafeInteger(item?.agentSequence) && item.agentSequence > 0 ? item.agentSequence : 0)));
+    const overview = await response.json();
+    newest = overview?.lastAgentSequence;
+    if (!Number.isSafeInteger(newest) || newest < 0) throw new Error("通知事件序号格式无效");
     if (controller.signal.aborted) throw new Error("建立通知接收断点已取消或超时");
-    initializeNotificationBaseline(store, scope, cursor);
-    saveMobileStreamCursor(store, scope, cursor);
-    return cursor;
+  } catch (cause) {
+    // 已有断点时，概览超时也可以继续接收事件，按事件时间判断是否补发。
+    if (saved !== null && !signal.aborted) return { cursor: saved, replayThrough: Number(saved) };
+    throw cause;
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", abort);
     controller.abort();
   }
+  const cursor = saved ?? String(newest);
+  initializeNotificationBaseline(store, scope, cursor);
+  saveMobileStreamCursor(store, scope, cursor);
+  return { cursor, replayThrough: Math.max(Number(cursor), newest) };
 }

@@ -130,9 +130,13 @@ func githubCommandError(ctx context.Context, err error, output string) error {
 	case strings.Contains(lower, "unknown flag: --allow-escape-sequences"):
 		return githubError(http.StatusBadGateway, "github_cli_log_flag", "当前 GitHub CLI 版本不支持日志转义参数。")
 	case strings.Contains(lower, "http 403") || strings.Contains(lower, "forbidden") || strings.Contains(lower, "saml") || strings.Contains(lower, "resource not accessible"):
-		return githubError(http.StatusForbidden, "github_permission", "当前 GitHub 账号无法读取该资源，请检查仓库权限或组织 SSO 授权。")
+		return githubError(http.StatusForbidden, "github_permission", "当前 GitHub 账号无法访问或操作该资源。请检查仓库权限、分支规则或组织 SSO 授权。")
 	case strings.Contains(lower, "http 404") || strings.Contains(lower, "could not resolve to a repository"):
 		return githubError(http.StatusNotFound, "github_not_found", "GitHub 资源不存在、已过期或当前账号没有访问权限。")
+	case strings.Contains(lower, "http 409") || strings.Contains(lower, "http 405"):
+		return githubError(http.StatusConflict, "github_stale", "GitHub 拒绝了操作。请刷新检查提交、运行状态或仓库规则。")
+	case strings.Contains(lower, "http 422") || strings.Contains(lower, "http 400"):
+		return githubError(http.StatusUnprocessableEntity, "github_invalid_input", "GitHub 拒绝了请求。请核对分支、字段和目标当前状态。")
 	case strings.Contains(lower, "http 410"):
 		return githubError(http.StatusGone, "github_not_found", "GitHub 日志已过期。")
 	}
@@ -190,11 +194,12 @@ func githubJSON(ctx context.Context, path string, input []byte, dest any, option
 }
 
 type githubPull struct {
-	Number int    `json:"number"`
-	Title  string `json:"title"`
-	Draft  bool   `json:"draft"`
-	State  string `json:"state"`
-	Head   struct {
+	Number   int     `json:"number"`
+	Title    string  `json:"title"`
+	Draft    bool    `json:"draft"`
+	State    string  `json:"state"`
+	MergedAt *string `json:"merged_at"`
+	Head     struct {
 		Ref  string `json:"ref"`
 		SHA  string `json:"sha"`
 		Repo *struct {
@@ -208,7 +213,8 @@ type githubPull struct {
 
 // Pull-request descriptions and repository metadata can fill the command's
 // output budget even though the workbench only needs these fields.
-const githubPullListFields = `map({number, title, draft, state, head: {ref: .head.ref, sha: .head.sha, repo: (.head.repo | if . == null then null else {full_name} end)}, base: {ref: .base.ref}})`
+const githubPullFields = `{number, title, draft, state, merged_at, head: {ref: .head.ref, sha: .head.sha, repo: (.head.repo | if . == null then null else {full_name} end)}, base: {ref: .base.ref}}`
+const githubPullListFields = `map(` + githubPullFields + `)`
 
 type githubCheck struct {
 	ID         string `json:"id"`
@@ -216,9 +222,10 @@ type githubCheck struct {
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion,omitempty"`
 	App        string `json:"app,omitempty"`
+	Required   bool   `json:"required,omitempty"`
 	URL        string `json:"url,omitempty"`
-	RunID      int64  `json:"-"`
-	JobID      int64  `json:"-"`
+	RunID      int64  `json:"runId,omitempty"`
+	JobID      int64  `json:"jobId,omitempty"`
 }
 
 func (check githubCheck) failed() bool {
@@ -244,6 +251,7 @@ type githubCheckPage struct {
 								Type       string `json:"__typename"`
 								Name       string
 								DatabaseID int64
+								Required   bool
 								DetailsURL string
 								Status     string
 								Conclusion string
@@ -267,8 +275,8 @@ const githubChecksQuery = `query($owner:String!,$name:String!,$number:Int!,$afte
     commits(last:1) { nodes { commit { oid statusCheckRollup { contexts(first:100,after:$after) {
       pageInfo { hasNextPage endCursor }
       nodes { __typename
-        ... on CheckRun { id name databaseId detailsUrl conclusion status checkSuite { app { slug } } }
-        ... on StatusContext { id context state targetUrl }
+        ... on CheckRun { id name databaseId detailsUrl conclusion status required:isRequired(pullRequestNumber:$number) checkSuite { app { slug } } }
+        ... on StatusContext { id context state targetUrl required:isRequired(pullRequestNumber:$number) }
       }
     } } } } }
   } }
@@ -330,6 +338,7 @@ func readGitHubChecks(ctx context.Context, repo string, number int, expectedHead
 			default:
 				continue
 			}
+			check.Required = node.Required
 			checks = append(checks, check)
 		}
 		page := rollup.Contexts.PageInfo
@@ -362,6 +371,8 @@ func githubActionsURL(repo, raw string) (int64, int64) {
 }
 
 type githubJob struct {
+	Name        string `json:"name"`
+	HTMLURL     string `json:"html_url"`
 	ID          int64  `json:"id"`
 	RunID       int64  `json:"run_id"`
 	RunAttempt  int    `json:"run_attempt"`
@@ -372,6 +383,7 @@ type githubJob struct {
 	Workflow    string `json:"workflow_name"`
 	Steps       []struct {
 		Name       string `json:"name"`
+		Status     string `json:"status"`
 		Conclusion string `json:"conclusion"`
 		StartedAt  string `json:"started_at"`
 		EndedAt    string `json:"completed_at"`
@@ -397,18 +409,13 @@ type githubWorkflowRun struct {
 	UpdatedAt    string `json:"updatedAt"`
 	RunNumber    int    `json:"runNumber"`
 	RunAttempt   int    `json:"runAttempt"`
+	PullRequests []struct {
+		Number  int    `json:"number"`
+		RepoURL string `json:"repoURL"`
+	} `json:"pullRequests,omitempty"`
 }
 
-const githubWorkflowRunListFields = `.workflow_runs | map({id, name, displayTitle: .display_title, event, status, conclusion, headBranch: .head_branch, headSHA: .head_sha, htmlURL: .html_url, createdAt: .created_at, updatedAt: .updated_at, runNumber: .run_number, runAttempt: .run_attempt})`
-
-func readGitHubActionsRuns(ctx context.Context, repo string, page int) ([]githubWorkflowRun, error) {
-	runs := []githubWorkflowRun{}
-	path := fmt.Sprintf("repos/%s/actions/runs?per_page=20&page=%d", repo, page)
-	if err := githubJSON(ctx, path, nil, &runs, "--jq", githubWorkflowRunListFields); err != nil {
-		return nil, err
-	}
-	return runs, nil
-}
+const githubWorkflowRunListFields = `.workflow_runs | map(` + githubRunFields + `)`
 
 func (attempt githubWorkflowAttempt) check(expected int) error {
 	if attempt.Number == expected && expected > 0 {
@@ -465,8 +472,12 @@ func readGitHubJobLog(ctx context.Context, repo string, job githubJob) (string, 
 	// Job downloads and the workflow archive can fail independently. Keep the
 	// selected job and attempt fixed, including when the direct download was cut
 	// off before the failed step in a large job log.
+	logFlag := "--log"
+	if job.Conclusion == "failure" || job.Conclusion == "timed_out" || job.Conclusion == "error" {
+		logFlag = "--log-failed"
+	}
 	fallbackData, fallbackClipped, fallbackErr := githubCLI(ctx, nil, limit, "run", "view", strconv.FormatInt(job.RunID, 10),
-		"--repo", "github.com/"+repo, "--attempt", strconv.Itoa(job.RunAttempt), "--job", strconv.FormatInt(job.ID, 10), "--log-failed")
+		"--repo", "github.com/"+repo, "--attempt", strconv.Itoa(job.RunAttempt), "--job", strconv.FormatInt(job.ID, 10), logFlag)
 	if fallbackErr == nil {
 		excerpt, truncated := githubLogExcerpt(fallbackData, job, fallbackClipped)
 		if excerpt != "" || err != nil {

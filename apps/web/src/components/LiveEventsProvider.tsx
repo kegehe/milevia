@@ -21,6 +21,7 @@ export type StateEvent = {
   id?: string;
   type: "projects" | "scheduled-tasks" | "all" | string;
   projectId?: string;
+  conversationId?: string;
 };
 
 type LiveEventsHandler = (event: StateEvent) => void;

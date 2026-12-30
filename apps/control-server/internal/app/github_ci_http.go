@@ -115,8 +115,16 @@ func (s *Server) githubProjectPulls(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	pulls := []githubPull{}
-	path := fmt.Sprintf("repos/%s/pulls?state=open&sort=updated&direction=desc&per_page=30&page=%d", remote.Repo, page)
-	if err := githubJSON(r.Context(), path, nil, &pulls, "--jq", githubPullListFields); err != nil {
+	state := r.URL.Query().Get("state")
+	if state == "" {
+		state = "open"
+	}
+	if state != "open" && state != "all" && state != "closed" {
+		githubInvalid(w, "无效的 PR 状态。")
+		return
+	}
+	path := fmt.Sprintf("repos/%s/pulls?state=%s&sort=updated&direction=desc&per_page=30&page=%d", remote.Repo, state, page)
+	if err := s.githubRequest(r.Context(), http.MethodGet, path, nil, &pulls, "--jq", githubPullListFields); err != nil {
 		writeGitHubError(w, err)
 		return
 	}
@@ -137,8 +145,17 @@ func (s *Server) githubProjectActionsRuns(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
-	runs, err := readGitHubActionsRuns(r.Context(), remote.Repo, page)
-	if err != nil {
+	runs := []githubWorkflowRun{}
+	base := "repos/" + remote.Repo + "/actions"
+	if raw := r.URL.Query().Get("workflow"); raw != "" {
+		workflow, ok := githubPositiveParam(w, raw)
+		if !ok {
+			return
+		}
+		base += fmt.Sprintf("/workflows/%d", workflow)
+	}
+	path := base + "/runs?" + githubActionsRunQuery(r, page).Encode()
+	if err := s.githubRequest(r.Context(), http.MethodGet, path, nil, &runs, "--jq", githubWorkflowRunListFields); err != nil {
 		writeGitHubError(w, err)
 		return
 	}
@@ -197,6 +214,20 @@ func (evidence githubCIEvidence) checkExpiry() error {
 func (evidence githubCIEvidence) verify(ctx context.Context) error {
 	if err := evidence.checkExpiry(); err != nil {
 		return err
+	}
+	if evidence.PullNumber == 0 {
+		job, err := readGitHubActionsJob(ctx, requestGitHub, evidence.Remote.Repo, evidence.Check.RunID, evidence.Check.JobID)
+		if err != nil {
+			return err
+		}
+		if err := verifyGitHubJobAttempt(ctx, requestGitHub, evidence.Remote.Repo, &job, evidence.JobAttempt); err != nil {
+			return err
+		}
+		if job.HeadSHA != evidence.Head.OID ||
+			job.Conclusion != evidence.Check.Conclusion || job.Status != "completed" {
+			return githubStale("该 Job 已变化，请重新读取日志。")
+		}
+		return checkGitHubJobAttempt(ctx, evidence.Remote.Repo, job.RunID, job.RunAttempt)
 	}
 	checks, err := readGitHubChecks(ctx, evidence.Remote.Repo, evidence.PullNumber, evidence.Head.OID)
 	if err != nil {

@@ -49,6 +49,64 @@ test("patch classification is independent of how lines are grouped into events",
   }
 });
 
+test("Go patch context stays in the raw output instead of becoming a separate error", () => {
+  const lines = [
+    mismatch("07:39:44.890929", "D:\\projects\\Programs\\milevia\\apps\\cloud-control\\internal\\cloud\\rpc.go"),
+    "case <-ctx.Done():",
+    "// 文案里的秒数取自**这次实际用的**超时（不是写死 20 —— 写死的话，一个把超时",
+    'writeError(w, http.StatusGatewayTimeout, fmt.Errorf("电脑端没有在 %s 内回应这次请求", rpcTimeoutText(timeout)))',
+  ];
+  const expected = {
+    title: "CLI 提示",
+    detail: "cloud/rpc.go 未找到补丁要匹配的原文。",
+    rawOutput: lines.join("\n"),
+    noticeOnly: true,
+  };
+  assert.deepEqual(cliOutputDiagnostic(lines), expected);
+  assert.deepEqual(cliOutputDiagnostic([lines.join("\r\n")]), expected);
+
+  const failure = "//server/share: access denied";
+  const mixed = cliOutputDiagnostic([...lines, failure, "// 后续输出"]);
+  assert.equal(mixed?.noticeOnly, false);
+  assert.equal(mixed?.rawOutput, expected.rawOutput);
+  assert.ok(mixed?.detail.includes(failure));
+  assert.ok(mixed?.detail.includes("// 后续输出"));
+});
+
+test("Go patch context handles assignments and truncated calls while keeping diagnostics visible", () => {
+  const header = mismatch("07:39:44", "D:/app/cloud/rpc.go");
+  const lines = [
+    header,
+    "case <-time.After(5 * time.Second): // race-instrumented child processes delay exit",
+    "if input.CancelOnDisconnect && s.rpcRequestHub().cancel(requestID) {",
+    '_ = s.agentWrite(instanceID, session, map[string]string{"kind": "rpc.cancel", "requestId": requestID})',
+    "}",
+    '//go:generate go run ./generate',
+    'writeError(w, http.StatusGatewayTimeout, fmt.Errorf("' + "超时".repeat(300) + "... [TRUNCATED]",
+  ];
+  const expected = {
+    title: "CLI 提示",
+    detail: "cloud/rpc.go 未找到补丁要匹配的原文。",
+    rawOutput: lines.join("\n"),
+    noticeOnly: true,
+  };
+  assert.deepEqual(cliOutputDiagnostic(lines), expected);
+  assert.deepEqual(cliOutputDiagnostic([lines.join("\r\n")]), expected);
+
+  for (const failure of [
+    "error(connection refused)",
+    "warning(exit status 1)",
+    "error=transport(timeout)",
+    "go: cannot find main module",
+  ]) {
+    const output = cliOutputDiagnostic([...lines, failure]);
+    assert.equal(output?.noticeOnly, false, failure);
+    assert.equal(output?.rawOutput, expected.rawOutput, failure);
+    assert.ok(output?.detail.includes(failure), failure);
+    assert.deepEqual(cliOutputDiagnostic([[...lines, failure].join("\n")]), output);
+  }
+});
+
 test("mixed stderr preserves ordinary paragraphs and does not swallow errors after notices", () => {
   const header = mismatch("03:12:03");
   const warning = "WARNING: This thread is configured to ask a human for approval.";
@@ -58,6 +116,81 @@ test("mixed stderr preserves ordinary paragraphs and does not swallow errors aft
   assert.ok(output?.detail.includes(failure));
   assert.equal(output?.rawOutput, [header, "await run();", warning].join("\n"));
   assert.equal(cliOutputDiagnostic([warning + "\nauthentication failed"])?.noticeOnly, false);
+});
+
+test("Codex reasoning effort deprecation is a notice and preserves real failures", () => {
+  const warning = "Warning: -c/--config for model_reasoning_effort is deprecated. Use --effort <LEVEL>.";
+  const notice = cliOutputDiagnostic([warning]);
+  assert.equal(notice?.title, "CLI 提示");
+  assert.equal(notice?.noticeOnly, true);
+  assert.equal(notice?.rawOutput, warning);
+  assert.match(notice!.detail, /推理强度.*--effort/);
+
+  const failure = "authentication failed";
+  const mixed = cliOutputDiagnostic([warning + "\n" + failure]);
+  assert.equal(mixed?.noticeOnly, false);
+  assert.match(mixed!.detail, /authentication failed/);
+  assert.equal(mixed?.rawOutput, warning);
+  assert.equal(cliOutputDiagnostic([warning.replace("-c/--config", "--other")])?.noticeOnly, false);
+
+  const timeline = buildTimeline([], [
+    event("warning", "stderr", { message: warning }),
+    event("end", "run.failed", { error: "Codex 运行失败：exit status 1" }),
+  ]);
+  assert.ok(timeline.some((item) => item.kind === "system" && item.system.rawOutput === warning));
+  assert.ok(timeline.some((item) => item.kind === "error" && item.detail.includes("exit status 1")));
+});
+
+test("identifies Codex command policy rejections without changing the run outcome", () => {
+  const message = '2026-12-28T04:15:00.294909Z ERROR codex_core::tools::router: error=exec_command failed: CreateProcess { message: "Rejected(\\"powershell.exe -Command ...1275 chars truncated... rejected: blocked by policy\\")" }';
+  const detail = "Codex 执行策略拒绝了这条命令，命令未启动。";
+  assert.deepEqual(cliOutputDiagnostic([message]), {
+    title: "CLI 输出",
+    detail,
+    rawOutput: message,
+    noticeOnly: false,
+  });
+
+  const mixed = cliOutputDiagnostic([message + "\n" + "build failure"]);
+  assert.equal(mixed?.rawOutput, message);
+  assert.ok(mixed?.detail.includes(detail));
+  assert.ok(mixed?.detail.includes("build failure"));
+  const accessDenied = message.replace('Rejected(\\"powershell.exe -Command ...1275 chars truncated... rejected: blocked by policy\\")', "Access is denied");
+  assert.ok(cliOutputDiagnostic([accessDenied])?.detail.includes("Access is denied"));
+  const approval = message.replace("blocked by policy", "human approval is required");
+  assert.ok(cliOutputDiagnostic([approval])?.detail.includes("human approval is required"));
+
+  const finished = buildTimeline([], [
+    event("stderr", "stderr", { message }),
+    event("done", "run.completed", { status: "completed" }),
+  ]);
+  assert.deepEqual(finished.filter((item) => item.kind === "error").map((item) => item.detail), [detail]);
+
+  const failed = buildTimeline([], [
+    event("stderr", "stderr", { message }),
+    event("done", "run.failed", { error: "Codex 运行失败：exit status 1" }),
+  ]);
+  assert.deepEqual(failed.filter((item) => item.kind === "error").map((item) => item.detail), [detail, "Codex 运行失败：exit status 1"]);
+});
+
+test("recognizes colored and truncated Codex command rejections", () => {
+  const message = '2026-12-28T04:15:00.294909Z \x1b[31mERROR\x1b[0m \x1b[2mcodex_core::tools::router\x1b[0m: \x1b[3merror\x1b[0m=exec_command failed: CreateProcess { message: "Rejected(\\"powershell.exe -Command ';
+  const full = message + "x".repeat(1600) + ' rejected: blocked by policy\\")" }';
+  assert.deepEqual(cliOutputDiagnostic([full]), {
+    title: "CLI 输出",
+    detail: "Codex 执行策略拒绝了这条命令，命令未启动。",
+    rawOutput: full,
+    noticeOnly: false,
+  });
+
+  for (const partial of [full.slice(0, 1000), full.slice(0, 1000) + "... [TRUNCATED]"]) {
+    assert.deepEqual(cliOutputDiagnostic([partial]), {
+      title: "CLI 输出",
+      detail: "Codex 拒绝了这条命令，命令未启动。日志不完整，无法确认拒绝原因。",
+      rawOutput: partial,
+      noticeOnly: false,
+    });
+  }
 });
 
 test("snapshot truncation preserves patch severity without guessing the missing file name", () => {
@@ -585,6 +718,32 @@ test("含中文的 Go 内部错误也要被换成兜底句（判据顺序与服�
   assert.equal(readable?.detail, "Codex 运行失败：exit status 1");
 });
 
+test("MCP approval attaches by tool use ID and remains actionable when the tool is outside the replay window", () => {
+  const input = { query: "summary" };
+  const tool = event("mcp-tool", "assistant", {
+    message: { content: [{ type: "tool_use", id: "tool-mcp", name: "mcp__test__lookup", input }] },
+  });
+  const approval = { ...event("approval", "approval.pending", {
+    approvalId: "approval", status: "pending", toolUseId: "tool-mcp", toolName: "mcp__test__lookup", toolInput: input,
+  }), createdAt: "2026-07-30T11:28:59.999Z" };
+  const tools = buildTimeline([], [tool, approval]).filter((item) => item.kind === "tool");
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].action.approval?.approvalId, "approval");
+  const paged = buildTimeline([], [approval]).find((item) => item.kind === "tool");
+  assert.equal(paged?.action.approval?.approvalId, "approval");
+  assert.equal(buildTimeline([], [approval], new Set()).length, 0);
+  assert.equal(buildTimeline([], [approval], new Set([approval.id])).length, 1);
+  const resolved = event("allow", "approval.allow", { ...approval.payload as object, status: "allow" });
+  assert.equal(buildTimeline([], [approval, resolved]).length, 0);
+  assert.equal(buildTimeline([], [resolved, approval]).length, 0);
+  const noInput = event("empty-input", "approval.pending", {
+    approvalId: "empty-input", status: "pending", toolName: "mcp__test__status", toolInput: null,
+  });
+  const waiting = buildTimeline([], [noInput]).find((item) => item.kind === "tool");
+  assert.equal(waiting?.action.approval?.approvalId, "empty-input");
+  assert.equal(buildTimeline([], [approval, event("end", "run.failed", {})]).some((item) => item.kind === "tool"), false);
+});
+
 test("ask.pending 建卡，终态事件只改状态、不挪位置", () => {
   const questions = [{ id: "q1", header: "数据库", question: "选哪个？", options: [{ label: "PG" }, { label: "SQLite" }] }];
   const pendingAt = "2026-10-28T10:00:00.000Z";
@@ -598,6 +757,19 @@ test("ask.pending 建卡，终态事件只改状态、不挪位置", () => {
   assert.equal(asks[0].ask.answers?.q1, "PG");
   // 卡片的落点必须是提问那一刻：终态事件只是收口。
   assert.equal(asks[0].createdAt, pendingAt);
+});
+
+test("补回迟到的提问正文时，不恢复已经结束的作答入口", () => {
+  const openedAt = "2026-10-28T10:00:00.000100Z";
+  const endedAt = "2026-10-28T10:00:00.000200Z";
+  const finished = { ...event("a-end", "ask.answered", { askId: "a", answers: { q: "是" } }), createdAt: endedAt };
+  const pending = { ...event("z-start", "ask.pending", { askId: "a", questions: [{ id: "q", header: "确认", question: "继续？" }] }), createdAt: openedAt };
+  assert.equal(buildTimeline([], [pending], new Set()).length, 0);
+  assert.equal(buildTimeline([], [pending], new Set([pending.id])).length, 1);
+  const ask = buildTimeline([], [finished, pending], new Set()).find((item) => item.kind === "ask");
+  assert.equal(ask?.ask.status, "answered");
+  assert.deepEqual(ask?.ask.answers, { q: "是" });
+  assert.equal(ask?.createdAt, openedAt);
 });
 
 test("只有终态、没有题目的 ask 事件不建卡", () => {

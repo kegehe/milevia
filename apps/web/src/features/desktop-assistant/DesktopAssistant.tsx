@@ -5,6 +5,7 @@ import { api, type APIError } from "../../lib/api";
 import { permissionCopy } from "../../lib/agent-registry";
 import { apiURL, sessionHeaders } from "../../lib/runtime";
 import type { MessageAttachment, PermissionMode, Project } from "../../lib/types";
+import CustomSelect from "../../components/CustomSelect";
 import { FILE_UPLOAD_LIMIT, uploadFiles } from "../files/file-upload";
 import { audioPlayer, bytes64, decode64, microphone, prepareMicrophone, waitForIceGathering, wave } from "./media";
 import "./desktop-assistant.css";
@@ -735,11 +736,18 @@ export function DesktopAssistant() {
           <span className="assistant-window-state" data-authorized={Boolean(target)}><i />{target ? "已选定窗口" : "未选择窗口"}</span>
         </div>
         <div className="assistant-window-picker">
-          <select aria-label="授权窗口" title={target?.title} value={target?.id ?? ""} disabled={Boolean(live)} onChange={(event) => void selectWindow(event.target.value)}>
-            <option value="">选择要观察的窗口</option>
-            {target && !windows.some((choice) => choice.id === target.id) && <option value={target.id}>{target.title}</option>}
-            {windows.map((choice) => <option key={choice.id} value={choice.id}>{choice.title}</option>)}
-          </select>
+          <CustomSelect
+            aria-label="授权窗口"
+            value={target?.id ?? ""}
+            disabled={Boolean(live)}
+            tooltip={target?.title}
+            onChange={(value) => void selectWindow(value)}
+            options={[
+              { value: "", label: "选择要观察的窗口" },
+              ...(target && !windows.some((choice) => choice.id === target.id) ? [{ value: target.id, label: target.title }] : []),
+              ...windows.map((choice) => ({ value: choice.id, label: choice.title })),
+            ]}
+          />
           <button type="button" className="assistant-button assistant-icon-button" aria-label="刷新窗口" title="刷新窗口列表" onClick={() => void refreshWindows()}><AssistantIcon name="refresh" /></button>
         </div>
         <div className="assistant-stage" data-image={Boolean(image)}>
@@ -840,15 +848,22 @@ export function DesktopAssistant() {
         <div className="assistant-disclosure-body">
           <div className="assistant-fields">
             <label className="assistant-field">项目
-              <select aria-label="项目" value={projectId} disabled={handoffBusy || Boolean(handoff)} onChange={(event) => setProjectId(event.target.value)}>
-                <option value="">选择项目</option>{projects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-              </select>
+              <CustomSelect
+                aria-label="项目"
+                value={projectId}
+                disabled={handoffBusy || Boolean(handoff)}
+                onChange={setProjectId}
+                options={[{ value: "", label: "选择项目" }, ...projects.map((item) => ({ value: item.id, label: item.name }))]}
+              />
             </label>
             <label className="assistant-field">会话
-              <select aria-label="会话" value={conversationId} disabled={!projectId || handoffBusy || Boolean(handoff)} onChange={(event) => setConversationId(event.target.value)}>
-                <option value="">{loadingConversations ? "正在读取会话…" : "选择会话"}</option>
-                {conversations.map((item) => <option key={item.id} value={item.id}>{item.title} · {item.agentId}</option>)}
-              </select>
+              <CustomSelect
+                aria-label="会话"
+                value={conversationId}
+                disabled={!projectId || handoffBusy || Boolean(handoff)}
+                onChange={setConversationId}
+                options={[{ value: "", label: loadingConversations ? "正在读取会话…" : "选择会话" }, ...conversations.map((item) => ({ value: item.id, label: `${item.title} · ${item.agentId}` }))]}
+              />
             </label>
           </div>
           {conversationCursor && <button type="button" className="assistant-button assistant-quiet assistant-small" disabled={loadingConversations || handoffBusy || Boolean(handoff)} onClick={() => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { MAX_OPEN_CONVERSATION_TABS, clearConversationTabClosed, closeConversationTab, markConversationTabClosed, markConversationTabRead, openConversationTab, readClosedConversationIds, readConversationTabs, recordConversationActivity, writeConversationTabs } from "./conversation-tabs.ts";
+import { MAX_OPEN_CONVERSATION_TABS, clearConversationTabClosed, closeConversationTab, markConversationTabClosed, markConversationTabRead, openConversationTab, readClosedConversationIds, readConversationTabs, recordConversationActivity, conversationTabStatus, writeConversationTabs } from "./conversation-tabs.ts";
 
 function memoryStorage(initial: Record<string, string> = {}) {
   const values = new Map(Object.entries(initial));
@@ -59,6 +59,35 @@ test("closing a restored unavailable tab removes its activity state and selects 
 test("opening a new tab respects the per-project limit", () => {
   const full = { openConversationIds: Array.from({ length: MAX_OPEN_CONVERSATION_TABS }, (_, index) => `c-${index}`), activeConversationId: "c-0", readPositions: {}, latestPositions: {}, unreadConversationIds: [] };
   assert.equal(openConversationTab(full, "overflow"), null);
+});
+
+test("reply baseline survives an empty tab, command activity, reload and rewind", () => {
+  const storage = memoryStorage();
+  const tabs = openConversationTab(readConversationTabs("p", storage), "b")!;
+  const empty = recordConversationActivity(tabs, "b", null, false, false);
+  writeConversationTabs("p", empty, storage);
+  const restored = readConversationTabs("p", storage);
+  assert.equal(restored.latestPositions.b, null);
+  const reply = { createdAt: "2026-01-01T00:00:01Z", id: "reply" };
+  const unread = recordConversationActivity(restored, "b", reply, true, false);
+  assert.deepEqual(unread.unreadConversationIds, ["b"]);
+  assert.equal(recordConversationActivity(unread, "b", reply, true, false), unread);
+  const newer = { ...reply, id: "reply-2", createdAt: "2026-01-01T00:00:02Z" };
+  const twoUnread = recordConversationActivity(unread, "b", newer, true, false);
+  assert.deepEqual(recordConversationActivity(twoUnread, "b", reply, true, false).unreadConversationIds, ["b"]);
+  assert.deepEqual(recordConversationActivity(unread, "b", null, false, false).unreadConversationIds, []);
+  assert.deepEqual(recordConversationActivity(tabs, "b", reply, true, false).unreadConversationIds, []);
+  const read = markConversationTabRead(unread, "b");
+  assert.equal(recordConversationActivity(read, "b", reply, true, false), read);
+});
+
+test("tab phase stays independent of unread replies and history search", () => {
+  const summary = { title: "b", agentId: "codex", phase: "waiting_approval", queuedCount: 1, hasUnreadReply: false };
+  assert.match(conversationTabStatus(summary, "idle").detail, /待审批.*1/);
+  assert.equal(conversationTabStatus({ ...summary, phase: "waiting_answer" }).label, "待回答");
+  assert.equal(conversationTabStatus({ ...summary, phase: "completed", hasUnreadReply: true }, "running").label, "已完成");
+  assert.equal(conversationTabStatus({ ...summary, phase: "failed" }).label, "执行失败");
+  assert.equal(conversationTabStatus(undefined).phase, "syncing");
 });
 
 test("background activity is unread until its tab reaches the read watermark", () => {

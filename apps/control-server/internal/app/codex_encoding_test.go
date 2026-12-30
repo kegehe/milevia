@@ -24,7 +24,7 @@ func TestCodexDiagnosticUTF8Boundary(t *testing.T) {
 	}
 }
 
-func TestCodexEncodingHintOnlyReachesRunner(t *testing.T) {
+func TestCodexWindowsHintsOnlyReachRunner(t *testing.T) {
 	server := newTestServer(t)
 	seedIndependentCodexConversation(t, server)
 	requests := make(chan AgentRunRequest, 2)
@@ -45,8 +45,14 @@ func TestCodexEncodingHintOnlyReachesRunner(t *testing.T) {
 			if request.Resume != (i > 0) || !strings.HasSuffix(request.Prompt, content) {
 				t.Fatalf("turn %d: resume=%v prompt=%q", i, request.Resume, request.Prompt)
 			}
-			if (server.localRunnerID() == "windows-local") != (strings.Count(request.Prompt, "-Encoding UTF8") == 1) {
-				t.Fatalf("unexpected encoding hint on %s: %q", server.localRunnerID(), request.Prompt)
+			want := 0
+			if server.localRunnerID() == "windows-local" {
+				want = 1
+			}
+			for _, hint := range []string{"-Encoding UTF8", "独立的工具调用执行 HTTP 探测"} {
+				if count := strings.Count(request.Prompt, hint); count != want {
+					t.Fatalf("hint %q appeared %d times on %s, want %d", hint, count, server.localRunnerID(), want)
+				}
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("runner did not receive prompt")
@@ -62,18 +68,19 @@ func TestCodexEncodingHintOnlyReachesRunner(t *testing.T) {
 	}
 }
 
-func TestCodexEncodingHint(t *testing.T) {
+func TestCodexWindowsHints(t *testing.T) {
 	const prompt = "查看 Asset 0 详情\n"
-	got := withCodexEncodingHint("codex", agentTargetEnvWindows, prompt)
-	if !strings.Contains(got, "Get-Content -LiteralPath $path -Encoding UTF8") || !strings.HasSuffix(got, "\n\n"+prompt) {
+	got := withCodexWindowsHints("codex", agentTargetEnvWindows, prompt)
+	if !strings.Contains(got, "Get-Content -LiteralPath $path -Encoding UTF8") ||
+		!strings.Contains(got, "独立的工具调用执行 HTTP 探测") || !strings.HasSuffix(got, "\n\n"+prompt) {
 		t.Fatalf("unexpected prompt %q", got)
 	}
 	for _, target := range []agentTargetEnv{agentTargetEnvRemote, agentTargetEnvWSL} {
-		if withCodexEncodingHint("codex", target, prompt) != prompt {
+		if withCodexWindowsHints("codex", target, prompt) != prompt {
 			t.Errorf("changed %s prompt", target)
 		}
 	}
-	if withCodexEncodingHint("claude-code", agentTargetEnvWindows, prompt) != prompt {
+	if withCodexWindowsHints("claude-code", agentTargetEnvWindows, prompt) != prompt {
 		t.Error("changed Claude prompt")
 	}
 }

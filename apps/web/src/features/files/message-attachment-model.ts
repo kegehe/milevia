@@ -1,4 +1,4 @@
-import type { MessageAttachment } from "../../lib/types";
+import type { ContentPart, MessageAttachment } from "../../lib/types";
 
 // Match the server's path spelling before optimistic messages or drafts are
 // compared. Keep '..' intact so the server can reject it rather than hide it.
@@ -32,7 +32,10 @@ export function readAttachmentDraft(raw: string | null): MessageAttachment[] {
   } catch { return []; }
 }
 
-export function attachmentMessageBody(message: { content: string; attachments?: MessageAttachment[] }): string {
+export function attachmentMessageBody(message: { content: string; attachments?: MessageAttachment[]; parts?: ContentPart[] }): string {
+  if (!message.content && !message.attachments?.length && message.parts?.length) {
+    return message.parts.map(({ artifact }) => artifact.relativePath || artifact.filename).join("\n");
+  }
   return [message.content, ...(message.attachments || []).map((file) => `@${file.path}`)].filter(Boolean).join("\n\n");
 }
 

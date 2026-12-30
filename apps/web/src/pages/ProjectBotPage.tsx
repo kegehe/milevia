@@ -166,6 +166,7 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
   const [stopConfirmation, setStopConfirmation] = useState<Pick<Assignment, "state" | "version">>();
   const [syncFailed, setSyncFailed] = useState(false);
   const refreshBot = useRef<() => void>(() => {});
+  const savedSettings = useRef<BotSettings | undefined>(undefined);
   const currentWrite = useRef<AbortController | null>(null);
   const submittingMessage = useRef(false);
   const draftRequest = useRef(savedRequest);
@@ -212,7 +213,8 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
       if (!(event.target instanceof Node)) return;
       if (preview.current?.open && preview.current.contains(event.target)) return;
       const menu = header.current?.querySelector<HTMLDetailsElement>(".project-bot-menu[open]");
-      if (menu && !menu.contains(event.target)) menu.open = false;
+      // CustomSelect 可能在 pointerdown 时就移除选项，事件路径仍保留它所在的菜单。
+      if (menu && !event.composedPath().includes(menu)) menu.open = false;
     };
     document.addEventListener("pointerdown", closeOutside);
     return () => document.removeEventListener("pointerdown", closeOutside);
@@ -325,8 +327,12 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
       refreshPending = false;
       let delay = 8000;
       try {
-        const nextList = await api<BotList>(`${base}/`, { signal: controller.signal });
+        const previousSettings = savedSettings.current;
+        const loadedList = await api<BotList>(`${base}/`, { signal: controller.signal });
         if (controller.signal.aborted) return;
+        // 旧列表仍可更新对话索引，但可能带着保存前的设置。
+        const latestSettings = savedSettings.current;
+        const nextList = latestSettings && latestSettings !== previousSettings ? { ...loadedList, ...latestSettings } : loadedList;
         // Let the first message handle navigation and clear its draft after the receipt.
         if (!assignmentId && nextList.homeId && !submittingMessage.current) {
           navigate(`${page}/${encodeURIComponent(nextList.homeId)}`, { replace: true });
@@ -397,6 +403,15 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
       currentWrite.current = null;
       if (!controller.signal.aborted) setPending(false);
     }
+  };
+
+  const saveSettings = async (patch: Partial<BotSettings>) => {
+    const settings = await write<BotSettings>(`${base}/settings`, patch, "PUT");
+    if (settings) {
+      savedSettings.current = settings;
+      setList(previous => previous && { ...previous, ...settings });
+    }
+    return settings;
   };
 
   const message = async (path: string, text: string, references: string[], source: "draft" | "stop") => {
@@ -639,7 +654,7 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
   const conversationAgent = agentOptions?.find(option => option.id === detail?.assignment.agentId);
 
   const hasWorkDetails = Boolean(detail && (detail.tasks.length || detail.assignment.resultVersion || detail.checks?.length || evidence.length || detail.usage));
-  const enableBot = () => void write(`${base}/settings`, { enabled: true }, "PUT");
+  const enableBot = () => void saveSettings({ enabled: true });
   const title = isHistory && detail ? detail.assignment.title : "项目 Bot";
   function goToLatest() {
     prependAnchor.current = undefined;
@@ -723,12 +738,10 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
               <form className="project-bot-rules" onSubmit={async event => {
                 event.preventDefault();
                 if ((!rulesChanged && !agentChanged) || (agentChanged && !selectedAgentOption?.available)) return;
-                const settings = await write<BotSettings>(`${base}/settings`, {
+                if (await saveSettings({
                   rules: rulesChanged ? rulesDraft : undefined,
                   agentId: agentChanged ? agentDraft : undefined,
-                }, "PUT");
-                if (settings) {
-                  setList(previous => previous && { ...previous, rules: settings.rules, agentId: settings.agentId });
+                })) {
                   setRulesDraft(undefined);
                   setAgentDraft(undefined);
                 }
@@ -736,7 +749,7 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
                 <span className="project-bot-agent-label" id="project-bot-agent-label">执行 Agent</span>
                 <CustomSelect id="project-bot-agent" aria-label="执行 Agent" aria-describedby="project-bot-agent-note" value={selectedAgent} disabled={pending || !agentOptions} onChange={value => setAgentDraft(value)} options={[...(!selectedAgentOption ? [{ value: selectedAgent, label: agentOptions ? "当前选项不可用" : agentOptionsError ? "读取失败" : "正在检查…" }] : []), ...(agentOptions?.map(option => ({ value: option.id, label: (option.name) + (option.available ? "" : `（${option.reason || "不可用"}）`), disabled: !option.available })) ?? [])]} />
 
-                <p className="project-bot-agent-note" id="project-bot-agent-note">从新对话生效，额度沿用所选 Agent 的本机配置。
+                <p className="project-bot-agent-note" id="project-bot-agent-note">从新对话生效。{selectedAgent === "codex" ? "使用本机 Codex 的 OpenAI 服务配置与凭据。" : "额度沿用所选 Agent 的本机配置。"}
                   {conversationAgent && conversationAgent.id !== selectedAgent && `当前对话使用 ${conversationAgent.name}。`}
                   {selectedAgentOption?.reason && ` ${selectedAgentOption.reason}。`}
                 </p>
@@ -747,7 +760,7 @@ function ProjectBotWorkspace({ projectId, assignmentId }: { projectId: string; a
                 <div className="project-bot-settings-actions">
                   {list.enabled && <button className="secondary" type="button" disabled={pending} onClick={async event => {
                     const menu = event.currentTarget.closest("details");
-                    if (await write<BotSettings>(`${base}/settings`, { enabled: false }, "PUT")) {
+                    if (await saveSettings({ enabled: false })) {
                       if (menu?.open) {
                         menu.open = false;
                         menu.querySelector("summary")?.focus();

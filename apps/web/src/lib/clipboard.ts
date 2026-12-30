@@ -30,13 +30,14 @@ function copyWithLegacyClipboard(content: string): boolean {
 }
 
 export async function copyToClipboard(content: string): Promise<boolean> {
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(content);
+  try {
+    const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
+    if (clipboard?.writeText) {
+      await clipboard.writeText(content);
       return true;
-    } catch {
-      // 权限策略可能拒绝现代 API，而旧方案仍然可用。
     }
+  } catch {
+    // 权限限制可能在读取 clipboard 或写入时触发，此时仍可尝试旧方案。
   }
   try {
     return copyWithLegacyClipboard(content);

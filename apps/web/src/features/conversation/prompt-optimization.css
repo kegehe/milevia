@@ -1,0 +1,51 @@
+.prompt-optimization-icon {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.prompt-optimization-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 5px 10px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: #edf5f1;
+  color: #275f52;
+  font-size: 12px;
+}
+
+.prompt-optimization-notice[data-error] {
+  background: #fdf1ee;
+  color: #963d2b;
+}
+
+.prompt-optimization-notice > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.prompt-optimization-actions {
+  display: flex;
+  gap: 8px;
+  flex: none;
+}
+
+.prompt-optimization-actions > button {
+  flex: none;
+  border: 0;
+  border-radius: 4px;
+  padding: 5px 2px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}

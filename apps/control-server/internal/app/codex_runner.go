@@ -231,8 +231,11 @@ const codexExecApprovalOverride = `approval_policy="never"`
 // policy 是调用方已校验过的 sandbox 值。prompt 始终通过 stdin 提供，末尾的 "-"
 // 是 CLI 的 stdin 标记：Windows npm .cmd 会截断 argv 中的多行文本，也有命令长度限制。
 // resume 分支不带 -C/--sandbox 是既有行为。
-func codexExecArgs(request AgentRunRequest, profileArgs []string, schemaPath, policy string) []string {
+func codexExecArgs(request AgentRunRequest, profileArgs, effortArgs []string, schemaPath, policy string) []string {
 	args := []string{"exec"}
+	if request.PromptOptimization {
+		args = append(args, codexPromptOptimizationArgs...)
+	}
 	if schemaPath != "" {
 		args = append(args, "--output-schema", schemaPath)
 	}
@@ -243,9 +246,8 @@ func codexExecArgs(request AgentRunRequest, profileArgs []string, schemaPath, po
 	if request.Model != "" {
 		args = append(args, "-c", fmt.Sprintf("model=%q", request.Model))
 	}
-	if request.ReasoningEffort != "" {
-		args = append(args, "-c", fmt.Sprintf("model_reasoning_effort=%q", request.ReasoningEffort))
-	}
+	// The exec option is inherited by resume.
+	args = append(args, effortArgs...)
 	// --skip-git-repo-check：新建目录常常还不是 git 仓库，缺这个开关时 CLI 直接以
 	// "Not inside a trusted directory and --skip-git-repo-check was not specified" 退出，
 	// 用户看到的就是一句「工具输出异常」。SSH/WSL 两处 runner 同样会踩到，三处 resume 分支一起补上。
@@ -267,6 +269,13 @@ func codexExecArgs(request AgentRunRequest, profileArgs []string, schemaPath, po
 	return args
 }
 
+func codexExecShellPrompt(request AgentRunRequest) (stdin, arguments string) {
+	if request.PromptOptimization {
+		return "", " -"
+	}
+	return codexShellPrompt(request.Prompt, []string{"--", request.Prompt})
+}
+
 func (r *codexCLIRunner) Run(ctx context.Context, request AgentRunRequest, sink AgentRunSink) error {
 	if instructions, ok := codexReviewInstructions(request.AgentID, request.Prompt); ok {
 		if len(request.Attachments) > 0 {
@@ -275,8 +284,9 @@ func (r *codexCLIRunner) Run(ctx context.Context, request AgentRunRequest, sink 
 		request.Prompt = instructions
 		return r.runReview(ctx, request, sink)
 	}
+	binary := r.codexBinary()
 	if runtime.GOOS == "windows" {
-		if err := validateAttachmentShimArgs(r.codexBinary(), request.Attachments); err != nil {
+		if err := validateAttachmentShimArgs(binary, request.Attachments); err != nil {
 			return err
 		}
 	}
@@ -301,8 +311,20 @@ func (r *codexCLIRunner) Run(ctx context.Context, request AgentRunRequest, sink 
 	if len(request.MCPEnv) > 0 {
 		environment = append(environment, request.MCPEnv...)
 	}
-	args := codexExecArgs(request, profileArgs, schemaPath, policy)
-	cmd := codexCommandContext(context.Background(), r.codexBinary(), args...)
+	if request.PromptOptimization {
+		probeCtx, cancel := context.WithTimeout(ctx, codexPromptOptimizationMCPBudget)
+		probe := codexCommandContext(probeCtx, binary, "mcp", "list", "--json")
+		probe.Dir, probe.Env = request.ProjectPath, environment
+		output, _, probeErr := runProbeCommandStreamsLimit(probeCtx, probe, codexPromptOptimizationMCPLimit)
+		cancel()
+		request.CodexMCPArgs, err = codexPromptOptimizationMCPArgs(output, probeErr)
+		if err != nil {
+			return err
+		}
+	}
+	effortArgs := probeCodexEffortArgs(ctx, binary, "exec", request.ReasoningEffort)
+	args := codexExecArgs(request, profileArgs, effortArgs, schemaPath, policy)
+	cmd := codexCommandContext(context.Background(), binary, args...)
 	cmd.Dir = request.ProjectPath
 	cmd.Env = environment
 	// os/exec 并发复制 stdin 与读取输出，避免长 prompt 填满管道后与 CLI 互相等待。
@@ -317,6 +339,8 @@ func (r *codexCLIRunner) Run(ctx context.Context, request AgentRunRequest, sink 
 	if err != nil {
 		return fmt.Errorf("open Codex stderr: %w", err)
 	}
+	sink, finishContext := observeCodexContext(ctx, sink, localCodexRollouts(localCodexHome(codexHomeEnv(cmd.Environ()), cmd.Dir)), nil, false)
+	defer finishContext()
 	if err := startOrdinaryCLICommand(ctx, cmd, r.config); err != nil {
 		return fmt.Errorf("start Codex: %w", err)
 	}
@@ -356,11 +380,11 @@ func (r *codexCLIRunner) runReview(ctx context.Context, request AgentRunRequest,
 	}
 	defer closeProfile()
 
-	args := codexReviewArgs(request, profileArgs)
-	if request.Prompt != "" {
-		args = append(args, "-")
-	}
-	cmd := codexCommandContext(context.Background(), r.codexBinary(), args...)
+	binary := r.codexBinary()
+	effortArgs := probeCodexEffortArgs(ctx, binary, "review", request.ReasoningEffort)
+	args := codexReviewArgs(request, profileArgs, effortArgs)
+	args = append(args, codexReviewTargetArgs(request.Prompt, true)...)
+	cmd := codexCommandContext(context.Background(), binary, args...)
 	cmd.Dir = request.ProjectPath
 	cmd.Env = environment
 	if request.Prompt != "" {
@@ -779,10 +803,7 @@ func (r *codexCLIRunner) codexCLIConfig(context.Context) CLIConfigSnapshot {
 // 属调试子命令，解析失败或版本不支持时返回错误，由调用方回退到静态表。
 func (r *codexCLIRunner) codexModelCatalog(ctx context.Context) ([]AgentModelOption, error) {
 	cmd := codexCommandContext(ctx, r.codexBinary(), "debug", "models")
-	// 与 Version()/Run() 一致地设置进程组：超时取消时能把 cmd.exe 及其拉起的
-	// codex 子进程一起收掉，不留孤儿。
-	configureProcessGroup(cmd)
-	output, err := cmd.Output()
+	output, _, err := runProbeCommandStreamsLimit(ctx, cmd, codexModelCatalogOutputLimit)
 	if err != nil {
 		return nil, fmt.Errorf("run codex debug models: %w", err)
 	}
@@ -814,14 +835,15 @@ func readCodexJSONL(ctx context.Context, reader io.Reader, sink AgentRunSink, pr
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
 	for scanner.Scan() {
-		line, err := sanitizeCodexJSONL(decodeAgentOutputBytes(scanner.Bytes()))
+		line, media, err := sanitizeAgentOutput(decodeAgentOutputBytes(scanner.Bytes()))
 		if err != nil {
 			sink.Event("stream.error", mustJSON(map[string]string{"error": errorText(err)}))
 			continue
 		}
 		var event struct {
-			Type     string `json:"type"`
-			ThreadID string `json:"thread_id"`
+			Type     string          `json:"type"`
+			ThreadID string          `json:"thread_id"`
+			UnixMS   json.RawMessage `json:"unix_ms"`
 			Item     struct {
 				Type    string `json:"type"`
 				Text    string `json:"text"`
@@ -835,6 +857,13 @@ func readCodexJSONL(ctx context.Context, reader io.Reader, sink AgentRunSink, pr
 			sink.Event("stream.error", mustJSON(map[string]string{"error": errorText(err)}))
 			continue
 		}
+		if event.Type == codexContextClockEvent {
+			var unixMS int64
+			if observer, ok := sink.(*codexContextObserver); ok && json.Unmarshal(event.UnixMS, &unixMS) == nil && unixMS > 0 {
+				observer.setLaunchClock(time.UnixMilli(unixMS).UTC())
+			}
+			continue
+		}
 		// When running locally, enrich file_change items with the actual file
 		// content or git diff so the UI can show what changed. SSH runners
 		// pass an empty projectPath and skip this — the files are remote.
@@ -845,6 +874,7 @@ func readCodexJSONL(ctx context.Context, reader io.Reader, sink AgentRunSink, pr
 			}
 		}
 		sink.Event(event.Type, emitted)
+		media.emit(sink)
 		if event.Type == "thread.started" && event.ThreadID != "" {
 			sink.SessionIdentified(event.ThreadID)
 			sink.SessionInitialized()
@@ -867,12 +897,13 @@ func readCodexJSONL(ctx context.Context, reader io.Reader, sink AgentRunSink, pr
 
 // PowerShell 5.1 默认按本地代码页读取无 BOM 文件。父进程的输出编码无法改变
 // 子进程 Get-Content 的解码方式。只在发给模型的会话上下文里提示，不改用户配置。
-func withCodexEncodingHint(agent string, target agentTargetEnv, prompt string) string {
+func withCodexWindowsHints(agent string, target agentTargetEnv, prompt string) string {
 	if agent != "codex" || target != agentTargetEnvWindows {
 		return prompt
 	}
-	const hint = "Windows 文件操作提示：在 PowerShell 中读取 UTF-8 源文件请用 Get-Content -LiteralPath $path -Encoding UTF8。遇到乱码或异常问号，先用 [IO.File]::ReadAllBytes($path) 核对原始字节，按实际编码重读后再生成补丁，不要用损坏的文本匹配。写入时保留原编码、BOM 和换行格式。"
-	return hint + "\n\n" + prompt
+	const encodingHint = "Windows 文件操作提示：在 PowerShell 中读取 UTF-8 源文件请用 Get-Content -LiteralPath $path -Encoding UTF8。遇到乱码或异常问号，先用 [IO.File]::ReadAllBytes($path) 核对原始字节，按实际编码重读后再生成补丁，不要用损坏的文本匹配。写入时保留原编码、BOM 和换行格式。"
+	const buildHint = "在 Windows 上为任务组织构建与 HTTP 验证时，直接运行项目的构建命令，使用独立的工具调用执行 HTTP 探测。需要验证构建期间的服务状态时，可以并行发起两个调用。"
+	return encodingHint + "\n" + buildHint + "\n\n" + prompt
 }
 
 func readCodexStderr(reader io.Reader, sink AgentRunSink) {
@@ -897,10 +928,17 @@ func readCodexStderr(reader io.Reader, sink AgentRunSink) {
 	}
 }
 
-// sanitizeAgentJSONL removes credentials before a CLI event reaches any
-// parser, persistence sink, or client-facing stream. Both supported CLIs use
-// JSONL output, so this must remain independent of a particular CLI schema.
+// sanitizeAgentJSONL removes credentials and binary fields for consumers
+// that do not persist media.
 func sanitizeAgentJSONL(line []byte) (json.RawMessage, error) {
+	payload, err := decodeAgentJSONL(line)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(redactAgentJSONValue(payload, ""))
+}
+
+func decodeAgentJSONL(line []byte) (any, error) {
 	var payload any
 	decoder := json.NewDecoder(bytes.NewReader(line))
 	decoder.UseNumber()
@@ -910,11 +948,23 @@ func sanitizeAgentJSONL(line []byte) (json.RawMessage, error) {
 	if err := decoder.Decode(&payload); err != nil {
 		return nil, err
 	}
+	return payload, nil
+}
+
+func sanitizeAgentOutput(line []byte) (json.RawMessage, mediaOutputs, error) {
+	payload, err := decodeAgentJSONL(line)
+	if err != nil {
+		return nil, nil, err
+	}
+	return sanitizeAgentPayload(payload)
+}
+
+func sanitizeAgentPayload(payload any) (json.RawMessage, mediaOutputs, error) {
 	sanitized, err := json.Marshal(redactAgentJSONValue(payload, ""))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return json.RawMessage(sanitized), nil
+	return json.RawMessage(sanitized), extractAgentMedia(payload), nil
 }
 
 // sanitizeCodexJSONL is kept for existing callers and tests.
@@ -927,11 +977,15 @@ func redactAgentJSONValue(value any, field string) any {
 	case map[string]any:
 		redacted := make(map[string]any, len(typed))
 		for key, item := range typed {
-			if typed["type"] == "image" && key == "source" {
+			if redactBinaryField(typed, key, item) {
+				redacted[key] = "[REDACTED_IMAGE]"
+				continue
+			}
+			if mediaBlock(typed["type"]) && (key == "source" || key == "file") {
 				if source, ok := item.(map[string]any); ok {
 					copySource := make(map[string]any, len(source))
 					for sourceKey, sourceValue := range source {
-						if sourceKey == "data" {
+						if sourceKey == "data" || sourceKey == "base64" || sourceKey == "bytes" {
 							copySource[sourceKey] = "[REDACTED_IMAGE]"
 						} else {
 							copySource[sourceKey] = redactAgentJSONValue(sourceValue, sourceKey)
@@ -954,7 +1008,7 @@ func redactAgentJSONValue(value any, field string) any {
 		if isSensitiveAgentField(field) {
 			return "[REDACTED]"
 		}
-		return redactAgentText(typed)
+		return redactAgentOutputText(typed)
 	default:
 		return value
 	}
@@ -994,7 +1048,7 @@ func redactAgentText(value string) string {
 
 // redactCodexText is kept for existing callers that redact Codex-specific
 // file diffs. The implementation is deliberately shared with Claude output.
-func redactCodexText(value string) string { return redactAgentText(value) }
+func redactCodexText(value string) string { return redactAgentOutputText(value) }
 
 func codexDiagnostic(value string) string {
 	value = redactCodexText(value)
